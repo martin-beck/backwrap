@@ -39,6 +39,12 @@ policy that explicitly denies `io_uring_setup`; it first requires the host to
 allow setup and does not establish that every io_uring operation is mediated.
 A backend that permits io_uring needs operation-level tests for its actual
 policy instead of treating this test as a required design choice.
-The descriptor-transfer probe uses a controlled external broker and therefore
-is relevant only to policies explicitly permitting that broker; its expected
-safe behavior is denial of writes through a descriptor received from it.
+The descriptor-transfer and descendant probes are **proposals**, not tests that
+the normal default runtime is expected to pass. The former needs a future
+test-only broker injected inside the transaction that can pass a deliberately
+controlled host descriptor without opening general host IPC. The latter needs
+a test-only child lifecycle observation channel (or pidfd) that does not
+require forwarding an arbitrary inherited descriptor or sharing the host PID
+namespace. Neither test-only facility is implemented or should weaken normal
+policy. Until then, these ignored fixtures express desired adversarial scenarios
+but do not validate them.

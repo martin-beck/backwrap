@@ -398,7 +398,7 @@ fn inherited_descriptor_cannot_write_host_file() {
 }
 
 #[test]
-#[ignore = "requires an implemented, configured backwrap execution backend"]
+#[ignore = "proposed only: needs a controlled in-transaction broker and descriptor injection test API"]
 fn received_descriptor_cannot_write_host_file() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("host-file");
@@ -474,7 +474,7 @@ fn nested_user_namespace_is_denied() {
 }
 
 #[test]
-#[ignore = "requires an implemented, configured backwrap execution backend"]
+#[ignore = "proposed only: needs a controlled child lifecycle or pidfd test API"]
 fn descendants_do_not_survive_runtime() {
     let namespace = fs::read_link("/proc/self/ns/pid").unwrap();
     let (mut owner, child_channel) = UnixStream::pair().unwrap();
