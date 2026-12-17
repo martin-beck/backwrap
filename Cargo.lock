@@ -59,6 +59,7 @@ dependencies = [
  "clap",
  "landlock",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
