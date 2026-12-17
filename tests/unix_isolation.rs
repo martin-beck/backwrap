@@ -10,7 +10,7 @@ fn offline_child() {
     let Some(directory) = std::env::var_os("BACKWRAP_OFFLINE_TEST_DIR") else {
         return;
     };
-    backwrap::unix_isolation::enforce(backwrap::unix_isolation::Strategy::OfflineSeccomp)
+    backwrap::unix_isolation::enforce(backwrap::isolation_plan::SocketPolicy::SeccompOffline)
         .expect("install offline filter");
     let error =
         UnixStream::connect(std::path::Path::new(&directory).join("outside-stream")).unwrap_err();
@@ -58,9 +58,14 @@ fn landlock_child() {
         return;
     };
     let directory = std::path::PathBuf::from(directory);
-    let strategy = backwrap::unix_isolation::select(backwrap::config::UnixSockets::Auto)
-        .expect("select pathname strategy");
-    assert_eq!(strategy, backwrap::unix_isolation::Strategy::Landlock);
+    let strategy = backwrap::isolation_plan::select(
+        backwrap::config::UnixSockets::Auto,
+        backwrap::isolation_plan::NetworkMode::Live,
+        backwrap::isolation_plan::LandlockProbe::Abi(9),
+        true,
+    )
+    .expect("select pathname strategy");
+    assert_eq!(strategy, backwrap::isolation_plan::SocketPolicy::Landlock);
     backwrap::unix_isolation::enforce(strategy).expect("enforce pathname Landlock");
     let error = UnixStream::connect(directory.join("outside-stream")).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EACCES));
