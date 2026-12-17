@@ -57,6 +57,16 @@ transaction handle so the caller can fix the cause and retry; it is not an
 atomic rollback or an evidence-preservation mechanism.
 There is deliberately no command-line exposure or full-sandbox guarantee yet.
 
+## Teardown coordinator prototype
+
+The Linux transaction lifecycle module prepares an overlay layer and sequences
+caller-supplied process-stop and unmount adapters before discarding it. It does
+not start processes, mount filesystems, or independently verify adapter claims.
+The caller must prevent new users or mounts from appearing once teardown begins.
+An error retains the current stage and storage handle for retry; cleanup may be
+partial. Dropping the coordinator does not perform cleanup. This ordering is not
+an enforcement or rollback guarantee.
+
 ## Socket policy planning
 
 The standalone selector consumes a caller-supplied Landlock ABI probe, fallback
