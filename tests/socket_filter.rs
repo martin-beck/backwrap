@@ -102,7 +102,7 @@ fn restricted_child() {
     );
     assert_eq!(buffer, [b'y']);
 
-    let mut payload = [b'z'];
+    let mut payload = *b"z";
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
         iov_len: 1,
