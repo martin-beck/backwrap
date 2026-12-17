@@ -39,12 +39,14 @@ pub fn compile() -> Result<BpfProgram, String> {
         architecture,
     )
     .map_err(|error| format!("cannot construct socket filter: {error}"))?;
-    let mut program: BpfProgram = filter
+    let program: BpfProgram = filter
         .try_into()
         .map_err(|error| format!("cannot compile socket filter: {error}"))?;
 
     // x32 uses the same audit architecture as x86_64, but a separate syscall
     // number space. Kill it before seccompiler's normal syscall dispatch.
+    #[cfg(target_arch = "x86_64")]
+    let mut program = program;
     #[cfg(target_arch = "x86_64")]
     program.splice(
         3..3,
