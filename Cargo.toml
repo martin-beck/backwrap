@@ -16,6 +16,8 @@ toml = "1.1.6"
 landlock = "0.4.8"
 libc = "0.2"
 seccompiler = "0.5.0"
+rustix = { version = "1.1.6", features = ["fs"] }
+tempfile = "3.27.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
