@@ -65,7 +65,15 @@ while permitting servers created inside the domain. It installs no host path
 allow-rules. Apply it only in a dedicated single-threaded launcher after closing
 untrusted descriptors. It neither revokes preexisting connections nor limits
 abstract sockets, other IPC, network access, devices, or filesystem writes.
-It is not a sandbox and does not provide rollback. Auto selection chooses the
-separate, more restrictive offline seccomp fallback only when the ABI is known
-to be unavailable; probe and enforcement failures are errors, never downgrades.
-The selected backend must actually be installed before launching a process.
+It is not a sandbox and does not provide rollback. The selected backend must
+actually be installed before launching a process.
+
+## Socket policy planning
+
+The standalone selector consumes a caller-supplied Landlock ABI probe, fallback
+availability and offline/live requirement. Auto chooses Landlock at ABI 9 or
+newer; on an unsupported host it can choose seccomp only for offline execution.
+A failed or invalid probe is an error, not permission to fall back. Explicit
+Landlock never falls back, and explicit seccomp rejects live execution. A
+launcher must report the choice and abort if the chosen policy cannot be applied;
+this selector does not implement policy application, launching or rollback.
