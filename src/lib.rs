@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod doctor;
+pub mod isolation_plan;
 
 #[cfg(target_os = "linux")]
 pub mod storage;

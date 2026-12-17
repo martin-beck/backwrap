@@ -56,3 +56,13 @@ An unsuccessful discard may have already deleted some entries. It retains the
 transaction handle so the caller can fix the cause and retry; it is not an
 atomic rollback or an evidence-preservation mechanism.
 There is deliberately no command-line exposure or full-sandbox guarantee yet.
+
+## Socket policy planning
+
+The standalone selector consumes a caller-supplied Landlock ABI probe, fallback
+availability and offline/live requirement. Auto chooses Landlock at ABI 9 or
+newer; on an unsupported host it can choose seccomp only for offline execution.
+A failed or invalid probe is an error, not permission to fall back. Explicit
+Landlock never falls back, and explicit seccomp rejects live execution. A
+launcher must report the choice and abort if the chosen policy cannot be applied;
+this selector does not implement policy application, launching or rollback.
