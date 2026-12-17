@@ -69,6 +69,12 @@ an enforcement or rollback guarantee.
 
 ## Socket policy planning
 
+The standalone Linux abstract-socket primitive uses a hard-required Landlock
+scope and verifies full enforcement. It must run in a dedicated single-threaded
+launcher after untrusted descriptors are closed. It does not revoke existing
+connections, restrict pathname sockets or other IPC, or provide a sandbox. Its
+caller must separately enforce every other required policy and abort on failure.
+
 The standalone selector consumes a caller-supplied Landlock ABI probe, fallback
 availability and offline/live requirement. Auto chooses Landlock at ABI 9 or
 newer; on an unsupported host it can choose seccomp only for offline execution.
