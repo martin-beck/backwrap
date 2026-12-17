@@ -1,8 +1,56 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::process::Command;
+
+#[test]
+fn offline_child() {
+    let Some(directory) = std::env::var_os("BACKWRAP_OFFLINE_TEST_DIR") else {
+        return;
+    };
+    backwrap::unix_isolation::enforce(backwrap::unix_isolation::Strategy::OfflineSeccomp)
+        .expect("install offline filter");
+    let error =
+        UnixStream::connect(std::path::Path::new(&directory).join("outside-stream")).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    let local = UnixStream::pair().unwrap();
+    // SAFETY: both descriptors and buffers remain valid during these calls.
+    assert_eq!(
+        unsafe { libc::write(local.0.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+        1
+    );
+    let mut message = [0];
+    // SAFETY: `message` has one writable byte and the descriptor is valid.
+    assert_eq!(
+        unsafe { libc::read(local.1.as_raw_fd(), message.as_mut_ptr().cast(), 1) },
+        1
+    );
+    assert_eq!(message, *b"x");
+}
+
+#[test]
+fn selected_offline_filter_is_actually_installed() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(temp.path().join("outside-stream")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "offline_child", "--nocapture"])
+        .env("BACKWRAP_OFFLINE_TEST_DIR", temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
 
 #[test]
 fn landlock_child() {
@@ -10,7 +58,10 @@ fn landlock_child() {
         return;
     };
     let directory = std::path::PathBuf::from(directory);
-    backwrap::unix_isolation::enforce_landlock().expect("enforce pathname Landlock");
+    let strategy = backwrap::unix_isolation::select(backwrap::config::UnixSockets::Auto)
+        .expect("select pathname strategy");
+    assert_eq!(strategy, backwrap::unix_isolation::Strategy::Landlock);
+    backwrap::unix_isolation::enforce(strategy).expect("enforce pathname Landlock");
     let error = UnixStream::connect(directory.join("outside-stream")).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EACCES));
     let datagram = UnixDatagram::unbound().unwrap();

@@ -68,4 +68,4 @@ abstract sockets, other IPC, network access, devices, or filesystem writes.
 It is not a sandbox and does not provide rollback. Auto selection chooses the
 separate, more restrictive offline seccomp fallback only when the ABI is known
 to be unavailable; probe and enforcement failures are errors, never downgrades.
-The fallback must actually be installed by the caller before launching a process.
+The selected backend must actually be installed before launching a process.

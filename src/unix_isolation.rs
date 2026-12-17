@@ -84,13 +84,14 @@ pub fn enforce_landlock() -> Result<(), String> {
 
 /// Apply exactly the selected strategy. A selected backend's failure is final.
 ///
-/// The callback must actually install the offline seccomp filter, or return an
-/// error; selection alone does not install any protection.
-pub fn enforce_with_fallback(
-    strategy: Strategy,
-    install_offline_filter: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    enforce_with(strategy, enforce_landlock, install_offline_filter)
+/// Both backends restrict only the calling thread; use a dedicated launcher.
+/// The offline seccomp backend also blocks outgoing network connections.
+pub fn enforce(strategy: Strategy) -> Result<(), String> {
+    enforce_with(strategy, enforce_landlock, || {
+        let program = crate::socket_filter::compile()?;
+        seccompiler::apply_filter(&program)
+            .map_err(|error| format!("cannot enforce offline socket filter: {error}"))
+    })
 }
 
 fn enforce_with(
@@ -141,7 +142,11 @@ mod tests {
 
     #[test]
     fn fallback_errors_are_returned() {
-        let error = enforce_with_fallback(Strategy::OfflineSeccomp, || Err("filter failed".into()));
+        let error = enforce_with(
+            Strategy::OfflineSeccomp,
+            || panic!("landlock must not run"),
+            || Err("filter failed".into()),
+        );
         assert_eq!(error.unwrap_err(), "filter failed");
     }
 
