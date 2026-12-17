@@ -145,21 +145,31 @@ arbitrary file must not be forwarded as stdio by default. Policies with other
 external channels, including live providers, need a separately declared contract;
 they cannot claim their external actions are rollbackable.
 
-The helper sends a structured setup success only after mandatory restrictions
-are installed. Its status descriptor is close-on-exec so the supervisor can
-distinguish setup failure and an `exec` error from a successful exec transition;
-EOF alone is not proof of success. Setup timeout, failed handshake, unexpected
-helper exit or any policy/mount failure prevents payload execution and enters
-teardown. Tests must verify the ordering against the actual bubblewrap version,
-including whether the filter allows every helper operation required after it is
-installed.
+The helper sends a structured `READY` only after mandatory restrictions are
+installed, then attempts `exec`. On an `exec` error it sends a structured
+`EXEC_ERROR` and exits; on successful exec the close-on-exec status descriptor
+closes. `READY` followed by EOF is not proof of successful exec: the helper can
+die between those events. The supervisor must observe the helper's termination
+status and any available reliable exec-transition signal; absent such evidence,
+it must report an ambiguous start rather than assert that the payload ran. Tests
+that require proof of payload execution must receive a separate payload-originated
+marker. Setup timeout, malformed or missing handshake, unexpected helper exit or
+any policy/mount failure aborts and enters teardown. Tests must verify the
+ordering against the actual bubblewrap version, including whether the filter
+allows every helper operation required after it is installed.
 
 ### Lifecycle and acceptance tests
 
-The supervisor tracks the child, its descendants and private namespace lifetime,
-forwards signals deliberately, and waits for termination; exiting the initial
-payload is insufficient proof that descendants are gone. On normal exit, setup
-failure, cancellation or supervisor interruption, it stops all transaction
+The supervisor tracks the child and private namespace lifetime, forwards signals
+deliberately, and waits for termination; exiting the initial payload is
+insufficient proof that descendants are gone. It must use a kernel-backed
+containment and lifecycle mechanism, such as a private PID namespace with a
+supervised reaper and, where available and properly delegated, a dedicated
+cgroup, to terminate and reap all descendants. Adapter bookkeeping or a process
+tree snapshot alone is insufficient. The exact mechanism must be validated to
+handle descendants that reparent or outlive the initial payload, and failure to
+establish or confirm complete termination must prevent discard. On normal exit,
+setup failure, cancellation or supervisor interruption, it stops all transaction
 processes, confirms quiescence, unmounts transaction mounts, then discards the
 upper/work layers. A failure at any step is reported and leaves recoverable
 transaction state; never discard while processes or mounts may still use it.
