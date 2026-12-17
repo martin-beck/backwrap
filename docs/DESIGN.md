@@ -56,3 +56,16 @@ An unsuccessful discard may have already deleted some entries. It retains the
 transaction handle so the caller can fix the cause and retry; it is not an
 atomic rollback or an evidence-preservation mechanism.
 There is deliberately no command-line exposure or full-sandbox guarantee yet.
+
+## Pathname Unix-socket primitive
+
+On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
+and addressed datagram delivery to socket servers created outside its domain,
+while permitting servers created inside the domain. It installs no host path
+allow-rules. Apply it only in a dedicated single-threaded launcher after closing
+untrusted descriptors. It neither revokes preexisting connections nor limits
+abstract sockets, other IPC, network access, devices, or filesystem writes.
+It is not a sandbox and does not provide rollback. Auto selection chooses the
+separate, more restrictive offline seccomp fallback only when the ABI is known
+to be unavailable; probe and enforcement failures are errors, never downgrades.
+The fallback must actually be installed by the caller before launching a process.

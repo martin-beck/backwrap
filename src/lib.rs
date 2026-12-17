@@ -5,3 +5,6 @@ pub mod doctor;
 
 #[cfg(target_os = "linux")]
 pub mod storage;
+
+#[cfg(target_os = "linux")]
+pub mod unix_isolation;

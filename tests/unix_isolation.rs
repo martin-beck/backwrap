@@ -1,0 +1,60 @@
+#![cfg(target_os = "linux")]
+
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::process::Command;
+
+#[test]
+fn landlock_child() {
+    let Some(directory) = std::env::var_os("BACKWRAP_LANDLOCK_TEST_DIR") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    backwrap::unix_isolation::enforce_landlock().expect("enforce pathname Landlock");
+    let error = UnixStream::connect(directory.join("outside-stream")).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+    let datagram = UnixDatagram::unbound().unwrap();
+    let error = datagram
+        .send_to(b"x", directory.join("outside-datagram"))
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+
+    let local_path = directory.join("inside-stream");
+    let listener = UnixListener::bind(&local_path).unwrap();
+    let mut client = UnixStream::connect(&local_path).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    client.write_all(b"x").unwrap();
+    let mut message = [0];
+    server.read_exact(&mut message).unwrap();
+    assert_eq!(message, *b"x");
+}
+
+#[test]
+#[ignore = "requires Linux Landlock ABI >= 9"]
+fn external_sockets_blocked_and_domain_local_sockets_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let stream = UnixListener::bind(temp.path().join("outside-stream")).unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let datagram = UnixDatagram::bind(temp.path().join("outside-datagram")).unwrap();
+    datagram.set_nonblocking(true).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "landlock_child", "--nocapture"])
+        .env("BACKWRAP_LANDLOCK_TEST_DIR", temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stream.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let mut message = [0];
+    assert_eq!(
+        datagram.recv(&mut message).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
