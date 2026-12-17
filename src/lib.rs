@@ -1,5 +1,6 @@
 //! Capability discovery for the experimental backwrap runtime.
 
+pub mod config;
 pub mod doctor;
 
 #[cfg(target_os = "linux")]
