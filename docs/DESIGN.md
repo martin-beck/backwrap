@@ -66,3 +66,113 @@ A failed or invalid probe is an error, not permission to fall back. Explicit
 Landlock never falls back, and explicit seccomp rejects live execution. A
 launcher must report the choice and abort if the chosen policy cannot be applied;
 this selector does not implement policy application, launching or rollback.
+
+## Proposed Linux launcher
+
+This section is an implementation design, not a description of a working
+runtime. The first candidate profile is offline and supports one explicitly
+designated ordinary-directory workspace; it does not promise arbitrary host
+reads or general rollback. It must not be presented as a sandbox until the
+implementation and adversarial tests establish its actual boundaries.
+
+### Plan and mount tree
+
+The supervisor validates configuration and paths, obtains capability probe
+results, selects one socket policy using `isolation_plan`, and reports the
+selection and restrictions before starting the payload. A failed probe is an
+error. `auto` may choose offline seccomp only when Landlock ABI 9 is known to be
+unavailable; live mode cannot use that fallback. An application failure is
+always terminal, never a reason to retry another mechanism.
+
+The proposed first profile constructs a fresh private mount tree, without
+propagating mount changes back to the host:
+
+```text
+/                  read-only, explicitly assembled runtime files and directories
+/workspace         transaction overlay: specified lower + private upper/work
+/tmp               private bounded tmpfs
+/run               private bounded tmpfs, no host service sockets
+/proc              fresh procfs for the private PID namespace
+/dev               minimal private device set, no host block or hardware devices
+```
+
+The trusted supervisor owns the upper and work directories outside the payload
+tree; neither their paths nor the real lower workspace are mounted writable in
+the payload. The overlay, its upper and work must reside on a compatible
+filesystem, be mounted in the private mount namespace, and fail closed if the
+requested setup is unsupported. Read-only runtime inputs are explicitly selected
+and mounted with recursive read-only handling verified for nested mount points;
+do not bind the host root recursively and assume it is entirely read-only. Do
+not expose host `/sys`, `/proc`, `/run`, device trees, cgroups, writable host
+mounts, or sensitive sockets by default. A workspace containing nested mounts,
+special files or other externally affecting objects needs an explicit supported
+policy or must be rejected; an overlay alone does not make such objects safe.
+Read-only access can still disclose data or trigger side effects in special and
+remote filesystems. Storage setup must not follow untrusted links or traverse
+unexpected mounts. The precise allowlist and filesystem checks require their own
+implementation and tests; merely creating overlay directories does not provide
+this mount tree.
+
+### Launch and policy ordering
+
+The supervisor starts bubblewrap using an argument array and a trusted executable,
+not a shell command string. It requires user, mount, PID, IPC, UTS and network
+isolation for the offline profile and fails rather than using `*-try` options.
+Mount propagation and nested user namespace handling must be explicitly verified;
+capabilities are dropped before untrusted execution. A private network namespace
+is not a substitute for Unix socket policy or descriptor hygiene.
+
+For `SeccompOffline`, compile the filter before launch and supply its owned,
+rewound BPF descriptor to bubblewrap's `--seccomp` option. Failure to compile,
+pass or install it aborts setup. For `Landlock`, bubblewrap starts a trusted,
+single-threaded backwrap helper inside the prepared tree; the helper sets
+`no_new_privs`, applies the required ABI 9 pathname rule and separately required
+abstract-socket scope, and only then executes the payload. Any missing right,
+partial enforcement or error aborts; neither path retries the other after setup
+begins. The current filter and future Landlock primitive address socket access
+only and must not be treated as complete process, device or network isolation.
+
+Only explicitly enumerated setup descriptors survive into bubblewrap. Before
+payload execution, the helper closes every descriptor except the intended stdio
+channels and a close-on-exec setup-status channel; this includes host sockets,
+io_uring rings, namespace, directory and privileged descriptors. The launcher
+must separately deny or isolate paths for reacquiring external descriptors,
+including procfs, descriptor passing and `pidfd_getfd`, and drop inherited
+capabilities. Stdio is an explicit exception: supervisor-owned pipes convey
+input/output across the boundary, so output and any user-supplied input are
+external effects, not rollbackable state. An inherited terminal, socket or
+arbitrary file must not be forwarded as stdio by default. Policies with other
+external channels, including live providers, need a separately declared contract;
+they cannot claim their external actions are rollbackable.
+
+The helper sends a structured setup success only after mandatory restrictions
+are installed. Its status descriptor is close-on-exec so the supervisor can
+distinguish setup failure and an `exec` error from a successful exec transition;
+EOF alone is not proof of success. Setup timeout, failed handshake, unexpected
+helper exit or any policy/mount failure prevents payload execution and enters
+teardown. Tests must verify the ordering against the actual bubblewrap version,
+including whether the filter allows every helper operation required after it is
+installed.
+
+### Lifecycle and acceptance tests
+
+The supervisor tracks the child, its descendants and private namespace lifetime,
+forwards signals deliberately, and waits for termination; exiting the initial
+payload is insufficient proof that descendants are gone. On normal exit, setup
+failure, cancellation or supervisor interruption, it stops all transaction
+processes, confirms quiescence, unmounts transaction mounts, then discards the
+upper/work layers. A failure at any step is reported and leaves recoverable
+transaction state; never discard while processes or mounts may still use it.
+Crash and host-reboot recovery require a separate durable ownership and cleanup
+protocol and are not solved by this proposal. Partial cleanup must be reported.
+
+Disposable-guest tests must cover the exact mount tree and nested mount attempts,
+write and metadata isolation, host Unix pathname/abstract sockets and datagrams,
+local IPC, inherited descriptors and SCM_RIGHTS, io_uring and process escape
+attempts, stdio exceptions, missing capabilities, and each injected setup failure.
+Test ABI 8 and ABI 9+ and x86_64/aarch64, require actual payload execution for
+positive tests, and assert that no payload runs on setup failure. Exercise
+descendants, cancellation, busy mounts, failed cleanup and retry. A live provider
+or replay experiment is useful integration coverage but cannot prove rollback of
+external effects. Report verified behavior, unsupported cases and residual risks
+separately instead of asserting an unconditional guarantee.
