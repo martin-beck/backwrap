@@ -17,7 +17,7 @@ pub struct Isolation {
     pub unix_sockets: UnixSockets,
 }
 
-/// Every option represents required enforcement, never an advisory check.
+/// Selects pathname socket enforcement only. Other IPC isolation is separate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UnixSockets {
@@ -55,7 +55,11 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Parse(error) => write!(formatter, "invalid configuration: {error}"),
+            // Parser errors may contain the entire source, including secrets.
+            Self::Parse(_) => write!(
+                formatter,
+                "invalid configuration: check TOML syntax, field names, and supported values"
+            ),
             Self::UnsupportedVersion(version) => write!(
                 formatter,
                 "unsupported configuration version {version}; this build supports version 1"
