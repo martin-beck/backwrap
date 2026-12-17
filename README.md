@@ -20,10 +20,25 @@ an ignored test is not evidence that any isolation is enforced.
 
 These tests execute untrusted test processes and probe temporary host files,
 Unix sockets and inherited descriptors. Run them only in a dedicated VM or
-other disposable environment, with permission to inspect same-user processes
-in `/proc`. The namespace case also requires the `unshare` executable and a
+other disposable environment. The descendant test currently requires the
+payload to share the host PID namespace so it can observe the reported PID;
+private PID namespaces need a future host-PID lifecycle interface before that
+test is meaningful. It also intentionally passes a controlled inherited socket,
+so it must be adapted to a test-only IPC channel if the backend closes all
+inherited descriptors. The namespace case also requires the `unshare` executable and a
 host where unprivileged user namespaces actually work. The initial cases do
 not establish a comprehensive security or rollback guarantee. A future backend
 may need test-specific configuration to expose the controlled host paths while
 keeping them isolated, and must preserve the test payload's environment and
 standard output so that execution can be verified.
+
+The host pathname socket cases use a temporary directory under `HOME` (outside
+`/run`). Positive local IPC, external datagram `sendmsg`, abstract sockets and
+inherited descriptors are exercised separately. The io_uring case tests only a
+policy that explicitly denies `io_uring_setup`; it first requires the host to
+allow setup and does not establish that every io_uring operation is mediated.
+A backend that permits io_uring needs operation-level tests for its actual
+policy instead of treating this test as a required design choice.
+The descriptor-transfer probe uses a controlled external broker and therefore
+is relevant only to policies explicitly permitting that broker; its expected
+safe behavior is denial of writes through a descriptor received from it.
