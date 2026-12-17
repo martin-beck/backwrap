@@ -18,3 +18,42 @@ mechanism explicitly. These are configuration choices for future work, not
 implemented enforcement: checking a file does not run or isolate a process.
 This setting only selects pathname socket enforcement; abstract sockets,
 inherited descriptors and other IPC require separate isolation controls.
+
+## Experimental adversarial tests
+
+Linux integration tests for the future `backwrap run -- ...` interface are
+explicitly ignored until an execution backend exists. Run them manually on a
+disposable test host with `cargo test --locked --test adversarial -- --ignored
+--test-threads=1`. They currently **fail**, because there is no `run` command;
+an ignored test is not evidence that any isolation is enforced.
+
+These tests execute untrusted test processes and probe temporary host files,
+Unix sockets and inherited descriptors. Run them only in a dedicated VM or
+other disposable environment. The descendant test currently requires the
+payload to share the host PID namespace so it can observe the reported PID;
+private PID namespaces need a future host-PID lifecycle interface before that
+test is meaningful. It also intentionally passes a controlled inherited socket,
+so it must be adapted to a test-only IPC channel if the backend closes all
+inherited descriptors. The namespace case also requires the `unshare` executable and a
+host where unprivileged user namespaces actually work. The initial cases do
+not establish a comprehensive security or rollback guarantee. A future backend
+may need test-specific configuration to expose the controlled host paths while
+keeping them isolated, and must preserve the test payload's environment and
+standard output so that execution can be verified.
+
+The host pathname socket cases use a temporary directory under `HOME` (outside
+`/run`). Positive local IPC, external datagram `sendmsg`, abstract sockets and
+inherited descriptors are exercised separately. The io_uring case tests only a
+policy that explicitly denies `io_uring_setup`; it first requires the host to
+allow setup and does not establish that every io_uring operation is mediated.
+A backend that permits io_uring needs operation-level tests for its actual
+policy instead of treating this test as a required design choice.
+The descriptor-transfer and descendant probes are **proposals**, not tests that
+the normal default runtime is expected to pass. The former needs a future
+test-only broker injected inside the transaction that can pass a deliberately
+controlled host descriptor without opening general host IPC. The latter needs
+a test-only child lifecycle observation channel (or pidfd) that does not
+require forwarding an arbitrary inherited descriptor or sharing the host PID
+namespace. Neither test-only facility is implemented or should weaken normal
+policy. Until then, these ignored fixtures express desired adversarial scenarios
+but do not validate them.
