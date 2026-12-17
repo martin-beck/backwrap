@@ -57,6 +57,17 @@ transaction handle so the caller can fix the cause and retry; it is not an
 atomic rollback or an evidence-preservation mechanism.
 There is deliberately no command-line exposure or full-sandbox guarantee yet.
 
+## Pathname Unix-socket primitive
+
+On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
+and addressed datagram delivery to socket servers created outside its domain,
+while permitting servers created inside the domain. It installs no host path
+allow-rules. Apply it only in a dedicated single-threaded launcher after closing
+untrusted descriptors. It neither revokes preexisting connections nor limits
+abstract sockets, other IPC, network access, devices, or filesystem writes.
+It is not a sandbox and does not provide rollback. The selected backend must
+actually be installed before launching a process.
+
 ## Teardown coordinator prototype
 
 The Linux transaction lifecycle module prepares an overlay layer and sequences
