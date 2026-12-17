@@ -62,3 +62,5 @@ For a separate Linux kernel capability probe, run
 `python3 tests/landlock_socket_probe.py` in a disposable environment. It
 requires Landlock ABI 9 or newer and tests host and domain-local Unix sockets.
 It probes the kernel directly; it does not test backwrap enforcement.
+Other active security modules may also affect probe results; the checks do not
+prove that Landlock alone caused a denial.

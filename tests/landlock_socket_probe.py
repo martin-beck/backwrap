@@ -57,6 +57,21 @@ def send_datagram(address):
         client.sendto(b"probe", address)
 
 
+def probe_connection(address, expected_errno, description):
+    # Socket creation is outside the checked operation, so a restriction on
+    # socket creation cannot masquerade as a successful connection test.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        require_denied(lambda: client.connect(address), description, expected_errno)
+
+
+def probe_datagram(address):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+        require_denied(
+            lambda: client.sendto(b"probe", address),
+            "external pathname datagram", errno.EACCES,
+        )
+
+
 def child(path, datagram, abstract):
     version = checked(LIBC.syscall(CREATE_RULESET, 0, 0, CREATE_RULESET_VERSION), "query ABI")
     if version < 9:
@@ -66,9 +81,9 @@ def child(path, datagram, abstract):
     checked(LIBC.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "set no_new_privs")
     checked(LIBC.syscall(RESTRICT_SELF, fd, 0), "restrict self")
     os.close(fd)
-    require_denied(lambda: connect_stream(path), "external pathname stream", errno.EACCES)
-    require_denied(lambda: send_datagram(datagram), "external pathname datagram", errno.EACCES)
-    require_denied(lambda: connect_stream(abstract), "external abstract stream", errno.EPERM)
+    probe_connection(path, errno.EACCES, "external pathname stream")
+    probe_datagram(datagram)
+    probe_connection(abstract, errno.EPERM, "external abstract stream")
     with tempfile.TemporaryDirectory(prefix="backwrap-ll-local-") as directory:
         local = os.path.join(directory, "local.sock")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -77,7 +92,19 @@ def child(path, datagram, abstract):
             connect_stream(local)
             connection, _ = listener.accept()
             connection.close()
-    print(f"PASS: local pathname stream allowed; Landlock ABI {version}", flush=True)
+        local_datagram = os.path.join(directory, "local-dgram.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(local_datagram)
+            send_datagram(local_datagram)
+            assert receiver.recv(16) == b"probe"
+        local_abstract = f"\0backwrap-local-{os.getpid()}"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(local_abstract)
+            listener.listen(1)
+            connect_stream(local_abstract)
+            connection, _ = listener.accept()
+            connection.close()
+    print(f"PASS: local pathname stream/datagram and abstract stream allowed; Landlock ABI {version}", flush=True)
 
 
 def main():
