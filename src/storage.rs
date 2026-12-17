@@ -71,7 +71,9 @@ impl OverlayTransaction {
     ///
     /// This does not prove quiescence. It refuses to cross mount points or follow
     /// symbolic links, and reports errors rather than silently abandoning data.
-    pub fn discard(self) -> io::Result<()> {
+    /// Failure may leave partially deleted contents. The handle remains available
+    /// so the caller can address the failure and retry.
+    pub fn discard(&mut self) -> io::Result<()> {
         // The parent must remain trusted; compare identity before removing the name.
         let metadata = std::fs::symlink_metadata(&self.directory)?;
         use std::os::unix::fs::MetadataExt;
@@ -125,7 +127,7 @@ mod tests {
     #[test]
     fn prepares_private_layers_and_discards_changes() -> io::Result<()> {
         let parent = tempfile::tempdir()?;
-        let transaction = OverlayStorage.prepare(parent.path())?;
+        let mut transaction = OverlayStorage.prepare(parent.path())?;
         let path = transaction.directory().to_owned();
         assert_eq!(
             std::fs::metadata(&path)?.permissions().mode() & 0o777,
@@ -144,7 +146,7 @@ mod tests {
         let parent = tempfile::tempdir()?;
         let outside = tempfile::tempdir()?;
         std::fs::write(outside.path().join("keep"), "original")?;
-        let transaction = OverlayStorage.prepare(parent.path())?;
+        let mut transaction = OverlayStorage.prepare(parent.path())?;
         symlink(outside.path(), transaction.upper().join("escape"))?;
         transaction.discard()?;
         assert_eq!(
@@ -157,7 +159,7 @@ mod tests {
     #[test]
     fn rejects_replaced_transaction_directory() -> io::Result<()> {
         let parent = tempfile::tempdir()?;
-        let transaction = OverlayStorage.prepare(parent.path())?;
+        let mut transaction = OverlayStorage.prepare(parent.path())?;
         let original = transaction.directory().to_owned();
         let moved = parent.path().join("moved");
         std::fs::rename(&original, &moved)?;
@@ -183,7 +185,7 @@ mod tests {
         let parent = tempfile::tempdir()?;
         let outside = tempfile::tempdir()?;
         std::fs::write(outside.path().join("keep"), "original")?;
-        let transaction = OverlayStorage.prepare(parent.path())?;
+        let mut transaction = OverlayStorage.prepare(parent.path())?;
         std::fs::remove_dir(transaction.upper())?;
         symlink(outside.path(), transaction.upper())?;
         transaction.discard()?;
@@ -219,7 +221,7 @@ mod tests {
         std::fs::create_dir(&lower)?;
         std::fs::create_dir(&merged)?;
         std::fs::write(lower.join("original"), "before")?;
-        let transaction = OverlayStorage.prepare(parent.path())?;
+        let mut transaction = OverlayStorage.prepare(parent.path())?;
 
         let status = Command::new("sh")
             .arg("-ec")
@@ -246,7 +248,7 @@ mod tests {
             let parent = tempfile::tempdir()?;
             let source = tempfile::tempdir()?;
             std::fs::write(source.path().join("keep"), "original")?;
-            let transaction = OverlayStorage.prepare(parent.path())?;
+            let mut transaction = OverlayStorage.prepare(parent.path())?;
             let nested = transaction.upper().join("nested");
             std::fs::create_dir(&nested)?;
             let status = Command::new("mount")
@@ -261,6 +263,7 @@ mod tests {
                 "original"
             );
             assert!(Command::new("umount").arg(nested).status()?.success());
+            transaction.discard()?;
             return Ok(());
         }
 

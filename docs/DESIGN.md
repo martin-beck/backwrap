@@ -52,4 +52,7 @@ this prototype's trust boundary. Cleanup must run in the owning user namespace
 or with equivalent access to kernel-created overlay work directories; otherwise
 it can fail with permission denied. Cleanup rejects mount traversal using openat2
 and reports failures; systems lacking openat2 cannot discard through this API.
+An unsuccessful discard may have already deleted some entries. It retains the
+transaction handle so the caller can fix the cause and retry; it is not an
+atomic rollback or an evidence-preservation mechanism.
 There is deliberately no command-line exposure or full-sandbox guarantee yet.
