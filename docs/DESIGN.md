@@ -211,6 +211,22 @@ any policy/mount failure aborts and enters teardown. Tests must verify the
 ordering against the actual bubblewrap version, including whether the filter
 allows every helper operation required after it is installed.
 
+An experimental `backwrap-exec-helper` implements descriptor closure, the selected
+socket policy, and a shell-free absolute-path `execve` in an already prepared
+single-threaded helper process. Its supervisor must select the policy using the
+planner and establish and verify every required namespace, mount, capability,
+process-lifetime and environment restriction. The helper neither creates nor
+attests those conditions, and by itself is not a sandbox or rollback guarantee.
+It must start single-threaded with an exclusive descriptor table and no signal
+handlers that open descriptors while closure is in progress. These assumptions
+are supervisor obligations, not properties established by the helper.
+It inherits the environment; the supervisor must provide safe stdio pipes and a
+writable setup-status pipe and control all inherited environment values. The
+offline socket filter alone is not network isolation. Setup and policy failures
+must abort without retrying another policy. The status pipe communicates
+`READY`, `POLICY_ERROR`, and `EXEC_ERROR`; invalid initial arguments or status
+descriptors can fail before a status message is possible.
+
 ### Lifecycle and acceptance tests
 
 The supervisor tracks the child and private namespace lifetime, forwards signals
