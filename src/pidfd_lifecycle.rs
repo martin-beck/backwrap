@@ -16,11 +16,14 @@ impl ChildIdentity {
     ///
     /// No other thread or signal handler may reap the child while opening or
     /// using this identity; otherwise PID reuse can target an unrelated process.
+    /// SIGCHLD must not be ignored or configured with SA_NOCLDWAIT from before
+    /// spawn until pidfd acquisition: automatic reaping also permits reuse.
     /// This does not establish descendant containment or ownership.
     ///
     /// # Safety
     /// The caller must exclusively own waits for this child until identity is
-    /// opened and must ensure no other reaper can race subsequent operations.
+    /// opened, prevent SIGCHLD auto-reaping from before spawn until acquisition,
+    /// and ensure no other reaper can race subsequent operations.
     pub unsafe fn open(child: &Child) -> io::Result<Self> {
         let pid = child.id();
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
@@ -54,6 +57,7 @@ impl ChildIdentity {
     ///
     /// This does not kill, reap, or otherwise account for descendants. Kernel
     /// I/O and an uninterruptible task can exceed any desired cleanup deadline;
+    /// the timeout is best-effort rather than a hard wall-clock guarantee.
     /// timeout is an error and is not proof of process-tree quiescence.
     pub fn wait(&self, child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
         if child.id() != self.pid {

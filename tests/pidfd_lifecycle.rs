@@ -1,5 +1,48 @@
 #![cfg(target_os = "linux")]
 
+#[test]
+fn auto_reaping_removes_child_before_pidfd_open() {
+    if std::env::var_os("BACKWRAP_AUTO_REAP_CHILD").is_some() {
+        // This subprocess changes only its own SIGCHLD disposition.
+        unsafe {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+        }
+        let child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let pid = child.id();
+        let start = std::time::Instant::now();
+        loop {
+            let result = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            if result == -1 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+                break;
+            }
+            unsafe {
+                libc::close(result as i32);
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "auto_reaping_removes_child_before_pidfd_open",
+            "--nocapture",
+        ])
+        .env("BACKWRAP_AUTO_REAP_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 use backwrap::pidfd_lifecycle::ChildIdentity;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
