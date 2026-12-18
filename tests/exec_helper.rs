@@ -1,7 +1,9 @@
 #![cfg(target_os = "linux")]
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 
@@ -85,10 +87,8 @@ fn missing_status_reader_prevents_exec() {
 }
 
 #[test]
+#[ignore = "requires enabled Linux Landlock ABI >= 9"]
 fn landlock_helper_executes_payload_and_reports_ready() {
-    if std::env::var_os("BACKWRAP_TEST_LANDLOCK").is_none() {
-        return;
-    }
     let (output, status) = invoke("landlock", "/bin/echo", &["payload-executed"], false);
     assert!(
         output.status.success(),
@@ -101,15 +101,22 @@ fn landlock_helper_executes_payload_and_reports_ready() {
 
 #[test]
 fn payload_observes_no_unapproved_descriptor() {
-    if std::env::var_os("BACKWRAP_EXEC_FD_PAYLOAD").is_none() {
+    let Some(mode) = std::env::var_os("BACKWRAP_EXEC_FD_PAYLOAD") else {
         return;
+    };
+    let flags = unsafe { libc::fcntl(900, libc::F_GETFD) };
+    if mode == "open" {
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::FD_CLOEXEC, 0);
+        println!("UNAPPROVED_FD_OPEN");
+    } else {
+        assert_eq!(flags, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        println!("UNAPPROVED_FD_CLOSED");
     }
-    assert_eq!(unsafe { libc::fcntl(900, libc::F_GETFD) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::EBADF)
-    );
-    println!("UNAPPROVED_FD_CLOSED");
 }
 
 #[test]
@@ -122,7 +129,33 @@ fn closes_unapproved_descriptors_before_exec() {
     let mut reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
     let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
     let status_fd = writer.as_raw_fd();
+    let extra = std::fs::File::open("/dev/null").unwrap();
+    let extra_fd = extra.as_raw_fd();
     let test_binary = std::env::current_exe().unwrap();
+    let mut control = Command::new(&test_binary);
+    control
+        .args([
+            "--exact",
+            "payload_observes_no_unapproved_descriptor",
+            "--nocapture",
+        ])
+        .env("BACKWRAP_EXEC_FD_PAYLOAD", "open");
+    // SAFETY: dup2 only duplicates the unrelated control descriptor.
+    unsafe {
+        control.pre_exec(move || {
+            if libc::dup2(extra_fd, 900) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let control = control.output().unwrap();
+    assert!(
+        control.status.success(),
+        "{}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    assert!(String::from_utf8_lossy(&control.stdout).contains("UNAPPROVED_FD_OPEN"));
     let helper = std::env::var_os("BACKWRAP_TEST_HELPER")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into());
     let mut command = Command::new(helper);
@@ -134,13 +167,13 @@ fn closes_unapproved_descriptors_before_exec() {
             "payload_observes_no_unapproved_descriptor",
             "--nocapture",
         ])
-        .env("BACKWRAP_EXEC_FD_PAYLOAD", "1")
+        .env("BACKWRAP_EXEC_FD_PAYLOAD", "closed")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // SAFETY: the hook uses only async-signal-safe descriptor operations before exec.
     unsafe {
         command.pre_exec(move || {
-            if libc::fcntl(status_fd, libc::F_SETFD, 0) == -1 || libc::dup2(status_fd, 900) == -1 {
+            if libc::fcntl(status_fd, libc::F_SETFD, 0) == -1 || libc::dup2(extra_fd, 900) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -158,4 +191,139 @@ fn closes_unapproved_descriptors_before_exec() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("UNAPPROVED_FD_CLOSED"));
     assert_eq!(status, "READY\n");
+}
+
+#[test]
+fn socket_policy_payload() {
+    let Some(mode) = std::env::var_os("BACKWRAP_EXEC_SOCKET_MODE") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(std::env::var_os("BACKWRAP_EXEC_SOCKET_DIR").unwrap());
+    let name = std::env::var("BACKWRAP_EXEC_SOCKET_NAME").unwrap();
+    let outside = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let expected = if mode == "landlock" {
+        libc::EACCES
+    } else {
+        libc::EPERM
+    };
+    assert_eq!(
+        UnixStream::connect(directory.join("outside"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(expected)
+    );
+    assert_eq!(
+        UnixStream::connect_addr(&outside)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EPERM)
+    );
+    if mode == "landlock" {
+        let path = directory.join("inside");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(b"p").unwrap();
+        let mut buf = [0];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, *b"p");
+        let name = format!("backwrap-helper-inside-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixListener::bind_addr(&address).unwrap();
+        let mut client = UnixStream::connect_addr(&address).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(b"a").unwrap();
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, *b"a");
+    } else {
+        let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        assert!(socket >= 0);
+        let payload = [1_u8];
+        let result =
+            unsafe { libc::sendto(socket, payload.as_ptr().cast(), 1, 0, std::ptr::null(), 0) };
+        assert_eq!(result, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        unsafe { libc::close(socket) };
+    }
+    println!("SOCKET_POLICY_PAYLOAD_PASSED");
+}
+
+fn assert_socket_policy(policy: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let path_listener = UnixListener::bind(temp.path().join("outside")).unwrap();
+    let name = format!("backwrap-helper-outside-{}-{policy}", std::process::id());
+    let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let abstract_listener = UnixListener::bind_addr(&address).unwrap();
+    let control = UnixStream::connect(temp.path().join("outside")).unwrap();
+    let (accepted, _) = path_listener.accept().unwrap();
+    drop((control, accepted));
+    let control = UnixStream::connect_addr(&address).unwrap();
+    let (accepted, _) = abstract_listener.accept().unwrap();
+    drop((control, accepted));
+    path_listener.set_nonblocking(true).unwrap();
+    abstract_listener.set_nonblocking(true).unwrap();
+    let mut pipe = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let mut reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
+    let status_fd = writer.as_raw_fd();
+    let helper = std::env::var_os("BACKWRAP_TEST_HELPER")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into());
+    let mut command = Command::new(helper);
+    command
+        .args([policy, &status_fd.to_string()])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "socket_policy_payload", "--nocapture"])
+        .env("BACKWRAP_EXEC_SOCKET_MODE", policy)
+        .env("BACKWRAP_EXEC_SOCKET_DIR", temp.path())
+        .env("BACKWRAP_EXEC_SOCKET_NAME", name)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: this hook only clears FD_CLOEXEC for the designated status pipe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(status_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    let mut status = String::new();
+    reader.read_to_string(&mut status).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SOCKET_POLICY_PAYLOAD_PASSED"));
+    assert_eq!(status, "READY\n");
+    assert_eq!(
+        path_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        abstract_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn offline_helper_denies_outbound_socket_syscalls() {
+    assert_socket_policy("offline-seccomp");
+}
+
+#[test]
+#[ignore = "requires enabled Linux Landlock ABI >= 9"]
+fn landlock_helper_denies_external_sockets_and_allows_domain_local_ipc() {
+    assert_socket_policy("landlock");
 }
