@@ -1,6 +1,5 @@
 #![cfg(target_os = "linux")]
 
-use std::path::Path;
 use std::process::Command;
 
 #[test]
@@ -38,41 +37,22 @@ fn offline_fixture_in_disposable_guest() {
         std::fs::create_dir(&lower).unwrap();
         std::fs::create_dir(&merged).unwrap();
         std::fs::write(lower.join("file"), "before").unwrap();
-        let fixture_bwrap = if mode == "success" {
-            Path::new(&bwrap)
-        } else {
-            Path::new("/does-not-exist-backwrap")
-        };
-        // SAFETY: this test is running in a disposable, single-purpose VM. The
-        // forked child performs all namespace and fixture work and then exits.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0);
-        if pid == 0 {
-            let result = unsafe {
-                backwrap::offline_fixture::run_controlled_fixture(
-                    fixture_bwrap,
-                    Path::new(&helper),
-                    &root,
-                    &lower,
-                    &merged,
-                )
-            };
-            let valid = if mode == "success" {
-                result.is_ok()
-                    && std::fs::read_dir(&merged).is_ok_and(|mut entries| entries.next().is_none())
-            } else {
-                result.is_err_and(|error| {
-                    error.kind() == std::io::ErrorKind::NotFound
-                        && error
-                            .to_string()
-                            .starts_with("bubblewrap spawn after overlay mount:")
-                }) && std::fs::read(merged.join("file")).is_ok_and(|content| content == b"before")
-            };
-            unsafe { libc::_exit(if valid { 0 } else { 1 }) };
-        }
-        let mut status = 0;
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        let fixture_child = std::env::var_os("BACKWRAP_FIXTURE_RUNNER")
+            .expect("set the separately built offline_fixture_child test executable");
+        let output = Command::new(fixture_child)
+            .arg(mode)
+            .arg(&bwrap)
+            .arg(&helper)
+            .arg(&root)
+            .arg(&lower)
+            .arg(&merged)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode} fixture child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(std::fs::read(lower.join("file")).unwrap(), b"before");
         assert_eq!(
             std::fs::read_dir(&root).unwrap().count(),
