@@ -19,6 +19,12 @@ implemented enforcement: checking a file does not run or isolate a process.
 This setting only selects pathname socket enforcement; abstract sockets,
 inherited descriptors and other IPC require separate isolation controls.
 
+`backwrap socket-plan` previews which socket mechanism the current kernel and
+default configuration would select for an offline workload. Add `--live` to
+check live-provider selection or `--config PATH` to use a configuration file.
+It does not apply or verify a policy, launch a process, or establish rollback.
+The seccomp fallback is deliberately offline-only and blocks outbound sockets.
+
 ## Experimental adversarial tests
 
 Linux integration tests for the future `backwrap run -- ...` interface are
