@@ -11,6 +11,11 @@ name = "backwrap-exec-helper"
 path = "src/bin/exec_helper.rs"
 
 [[test]]
+name = "landlock_fixture_child"
+path = "tests/support/landlock_fixture_child.rs"
+harness = false
+
+[[test]]
 name = "offline_fixture_child"
 path = "tests/support/offline_fixture_child.rs"
 harness = false
