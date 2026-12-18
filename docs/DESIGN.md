@@ -66,7 +66,10 @@ layers (Linux 6.13 or newer), trusted stable inputs and a dedicated helper.
 It does not validate lower filesystem objects or nested mounts, hide the lower
 tree, launch or stop processes, or establish a rollback guarantee. Callers must
 stop all users and explicitly unmount before discarding layers; unmount errors
-leave the handle available for retry. Dropping the handle does not unmount.
+leave the handle available for retry. Dropping an active handle does not
+unmount and leaves the layer marked active, preventing discard; recovery of an
+abandoned handle is not implemented. Target and ancestor paths must remain
+trusted and stable, including during the pre-mount emptiness check.
 
 ## Pathname Unix-socket primitive
 

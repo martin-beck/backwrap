@@ -45,14 +45,19 @@ impl PrivateMountNamespace {
     ///
     /// Requires kernel OverlayFS fd-layer support (Linux 6.13 or newer). All
     /// paths and their ancestors must remain trusted and stable until unmount.
-    /// Do not drop an active handle and discard the layer: Rust's borrow ends
-    /// on drop even though dropping does not unmount the overlay.
+    /// Dropping an active handle leaves the layer marked mounted and prevents
+    /// discard; a recovery path must be provided by a future supervisor.
     pub fn mount_overlay<'a>(
         &'a self,
         lower: &Path,
         layer: &'a mut OverlayTransaction,
         target: &Path,
     ) -> io::Result<OverlayMount<'a>> {
+        if layer.is_mounted() {
+            return Err(io::Error::other(
+                "overlay layer already has an active mount",
+            ));
+        }
         if std::fs::read_dir(target)?.next().transpose()?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -87,10 +92,11 @@ impl PrivateMountNamespace {
             "",
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
         )?;
+        layer.set_mounted(true);
         Ok(OverlayMount {
             target: target.to_owned(),
             active: true,
-            _layer: std::marker::PhantomData,
+            layer,
             _not_send_or_sync: std::marker::PhantomData,
         })
     }
@@ -101,7 +107,7 @@ impl PrivateMountNamespace {
 pub struct OverlayMount<'a> {
     target: std::path::PathBuf,
     active: bool,
-    _layer: std::marker::PhantomData<&'a mut OverlayTransaction>,
+    layer: &'a mut OverlayTransaction,
     _not_send_or_sync: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -111,6 +117,7 @@ impl OverlayMount<'_> {
         if self.active {
             mount::unmount(&self.target, UnmountFlags::empty())?;
             self.active = false;
+            self.layer.set_mounted(false);
         }
         Ok(())
     }
@@ -180,6 +187,21 @@ mod tests {
         drop(mounted);
         layer.discard()?;
         assert_eq!(std::fs::read_to_string(lower.join("file"))?, "before");
+
+        let mut abandoned = OverlayStorage.prepare(parent.path())?;
+        let mounted = namespace.mount_overlay(&lower, &mut abandoned, &target)?;
+        drop(mounted);
+        assert!(abandoned.discard().is_err());
+        assert!(
+            namespace
+                .mount_overlay(&lower, &mut abandoned, &target)
+                .is_err()
+        );
+        // The namespace is disposable. This cleanup is test-only; the current
+        // API intentionally does not clear an abandoned layer's mount state.
+        rustix::mount::unmount(&target, UnmountFlags::empty())?;
+        abandoned.set_mounted(false);
+        abandoned.discard()?;
         Ok(())
     }
 }
