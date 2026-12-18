@@ -4,6 +4,7 @@ pub mod config;
 #[cfg(target_os = "linux")]
 pub mod descriptors;
 pub mod doctor;
+pub mod durable_rollback;
 #[cfg(target_os = "linux")]
 pub mod exec_observation;
 pub mod isolation_plan;

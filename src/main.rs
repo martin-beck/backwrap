@@ -40,6 +40,17 @@ enum Command {
         #[arg(long, value_enum)]
         export_selection: Option<ExportSelection>,
     },
+    /// Persist a rollback request without deleting transaction data.
+    RollbackRequest {
+        /// Existing trusted transaction record.
+        record: PathBuf,
+        /// New request file in a trusted directory; never overwritten.
+        #[arg(long)]
+        request_file: PathBuf,
+        /// Transaction-owned class to request.
+        #[arg(long, value_enum, default_value = "all")]
+        class: RollbackSelection,
+    },
     /// Print or validate an execution configuration.
     Config {
         #[command(subcommand)]
@@ -96,6 +107,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             export_result,
             export_selection,
         } => lifecycle_plan(config, rollback, export_result, export_selection)?,
+        Command::RollbackRequest {
+            record,
+            request_file,
+            class,
+        } => {
+            let mut record = backwrap::durable_rollback::read(&record)?;
+            record.request(match class {
+                RollbackSelection::All => backwrap::durable_rollback::Class::All,
+                RollbackSelection::Filesystem => backwrap::durable_rollback::Class::Filesystem,
+            })?;
+            backwrap::durable_rollback::write_request(&request_file, &record)?;
+            println!(
+                "Rollback request recorded; no data was deleted. A trusted supervisor must verify quiescence and artifact ownership before rollback."
+            );
+        }
         Command::Config { command } => match command {
             ConfigCommand::Template => {
                 print!("{}", backwrap::config::template()?);

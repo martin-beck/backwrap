@@ -35,6 +35,11 @@ selects that scope explicitly. These are plans only: this build cannot execute, 
 back a transaction, and no path is created or checked. External effects such as
 network messages or charges cannot be undone by this plan.
 
+`backwrap rollback-request RECORD --request-file NEW_FILE` records a request
+for a record marked quiescent, without deleting anything. Records and request
+directories must be trusted. A recorded state is not proof of quiescence, and
+no backend currently consumes the request or performs a rollback.
+
 ## Experimental adversarial tests
 
 Linux integration tests for the future `backwrap run -- ...` interface are
