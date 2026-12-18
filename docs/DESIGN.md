@@ -71,6 +71,17 @@ unmount and leaves the layer marked active, preventing discard; recovery of an
 abandoned handle is not implemented. Target and ancestor paths must remain
 trusted and stable, including during the pre-mount emptiness check.
 
+## Workspace inspection primitive
+
+The Linux workspace inspection API walks a trusted, stable directory with
+bounded depth and entry count. It rejects nested mounts and special filesystem
+objects without opening them, and counts but does not follow symlinks. The
+caller must preserve tree and mount stability during inspection and subsequent
+use, and confine symlink resolution separately. The API does not create a
+snapshot, identify remote or otherwise effectful filesystems, inspect hard-link
+semantics, or prevent mutations after inspection. It therefore is not a
+rollback guarantee and is not integrated into a launcher.
+
 ## Pathname Unix-socket primitive
 
 On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
