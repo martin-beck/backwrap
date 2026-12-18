@@ -16,7 +16,7 @@ will require Landlock pathname isolation when supported and otherwise a more
 restrictive syscall-filter fallback. `landlock` and `seccomp` request one
 mechanism explicitly. These are configuration choices for future work, not
 implemented enforcement: checking a file does not run or isolate a process.
-This setting only selects pathname socket enforcement; abstract sockets,
+The current Landlock plan requires both pathname and abstract socket controls;
 inherited descriptors and other IPC require separate isolation controls.
 
 `backwrap socket-plan` previews which socket mechanism the current kernel and
