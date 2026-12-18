@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 use serde::Serialize;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Disposable, single-threaded test executable; not an installed CLI command.
 
 #[cfg(target_os = "linux")]

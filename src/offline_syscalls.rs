@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Experimental default-deny syscall policy for an offline workload.
 //!
 //! This is not a sandbox and is not connected to the launcher. Before use, a

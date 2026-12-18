@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Transaction teardown ordering. No process or mount operations are implemented here.
 //!
 //! An adapter must only report success after it has verified that every owned

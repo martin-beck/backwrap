@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Disposable controlled-fixture orchestration, not a general launcher.
 //!
 //! This module has no security or rollback guarantee and must never run untrusted

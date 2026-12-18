@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! A narrowly scoped offline socket filter for use by a trusted launcher.
 //!
 //! This offline-only filter blocks outbound network connections too and is not

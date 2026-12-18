@@ -6,3 +6,9 @@ of every backend, and do not silently downgrade requested enforcement.
 
 Changes go through pull requests with independent review and applicable tests.
 Keep live provider credentials out of source, logs, test fixtures and artifacts.
+
+All project-owned source files use the Huawei copyright notice and MIT SPDX
+identifier checked by `python3 scripts/check_license_headers.py`. The checker
+scans the working tree recursively, including untracked files, while excluding
+build and vendor directories. Run its tests with `python3 -m unittest discover
+-s scripts -p 'test_*.py'`. See `LICENSE` for the project license.
