@@ -57,6 +57,17 @@ transaction handle so the caller can fix the cause and retry; it is not an
 atomic rollback or an evidence-preservation mechanism.
 There is deliberately no command-line exposure or full-sandbox guarantee yet.
 
+## Pathname Unix-socket primitive
+
+On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
+and addressed datagram delivery to socket servers created outside its domain,
+while permitting servers created inside the domain. It installs no host path
+allow-rules. Apply it only in a dedicated single-threaded launcher after closing
+untrusted descriptors. It neither revokes preexisting connections nor limits
+abstract sockets, other IPC, network access, devices, or filesystem writes.
+It is not a sandbox and does not provide rollback. The selected backend must
+actually be installed before launching a process.
+
 ## Teardown coordinator prototype
 
 The Linux transaction lifecycle module prepares an overlay layer and sequences
@@ -151,7 +162,12 @@ only and must not be treated as complete process, device or network isolation.
 Only explicitly enumerated setup descriptors survive into bubblewrap. Before
 payload execution, the helper closes every descriptor except the intended stdio
 channels and a close-on-exec setup-status channel; this includes host sockets,
-io_uring rings, namespace, directory and privileged descriptors. The launcher
+io_uring rings, namespace, directory and privileged descriptors. A future
+launcher may use the standalone `descriptors::close_except` primitive in a dedicated
+single-threaded process. It fails on unsupported kernels, may partially close
+descriptors before an error, and does not provide isolation or prevent later
+descriptor acquisition. Callers must uphold its safety preconditions and abort
+on failure; the primitive is not yet integrated into a launcher. The launcher
 must separately deny or isolate paths for reacquiring external descriptors,
 including procfs, descriptor passing and `pidfd_getfd`, and drop inherited
 capabilities. Stdio is an explicit exception: supervisor-owned pipes convey

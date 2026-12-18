@@ -1,6 +1,8 @@
 //! Capability discovery for the experimental backwrap runtime.
 
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod descriptors;
 pub mod doctor;
 pub mod isolation_plan;
 #[cfg(target_os = "linux")]
@@ -11,3 +13,5 @@ pub mod socket_filter;
 pub mod storage;
 #[cfg(target_os = "linux")]
 pub mod unix_abstract;
+#[cfg(target_os = "linux")]
+pub mod unix_isolation;
