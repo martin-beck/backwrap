@@ -11,6 +11,7 @@ pub mod lifecycle;
 pub mod socket_filter;
 #[cfg(target_os = "linux")]
 pub mod storage;
-
+#[cfg(target_os = "linux")]
+pub mod unix_abstract;
 #[cfg(target_os = "linux")]
 pub mod unix_isolation;
