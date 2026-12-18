@@ -2,7 +2,6 @@
 // Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-
 use backwrap::exec_observation::{ArmedExec, ObservationError, RecoverableError, StartEvidence};
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
