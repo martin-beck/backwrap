@@ -1,0 +1,307 @@
+//! Kernel-observed cgroup-v2 teardown, not a process launcher or sandbox.
+//!
+//! The caller must establish and retain exclusive ownership of a dedicated
+//! cgroup before starting untrusted processes. This primitive does not attach
+//! tasks, prevent migration, reap children, or protect the cgroup hierarchy.
+
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rustix::fs::{self, Mode, OFlags};
+
+/// A trusted, already established cgroup-v2 ownership boundary.
+pub struct Cgroup {
+    directory: OwnedFd,
+}
+
+impl Cgroup {
+    /// Open a dedicated cgroup directory.
+    ///
+    /// The caller must ensure this is a cgroup-v2 directory exclusively owned
+    /// by the transaction, that all descendants are placed inside before they
+    /// can run, and that no process can migrate in or out or modify the cgroup.
+    /// Its hierarchy must remain stable and contain no threaded cgroups.
+    /// Never pass a shared or ancestor cgroup: termination kills all its tasks.
+    /// A bind-mounted subtree or cgroup namespace can obscure the true root;
+    /// the root check below is only a guard, not proof of ownership.
+    ///
+    /// # Safety
+    /// The caller must establish the exclusive ownership and migration
+    /// guarantees above before calling `terminate_and_wait`.
+    pub unsafe fn open(path: &Path) -> io::Result<Self> {
+        let directory = fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        // SAFETY: zero is a valid initialization and fstatfs fills this struct.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: directory is an open fd and stat is writable for the syscall.
+        if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut stat) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if stat.f_type as u64 != libc::CGROUP2_SUPER_MAGIC as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a cgroup-v2 filesystem",
+            ));
+        }
+        // The global root includes unrelated workloads and must never be killed.
+        let parent = fs::openat(
+            &directory,
+            "..",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let here = fs::fstat(&directory)?;
+        let above = fs::fstat(&parent)?;
+        if here.st_dev == above.st_dev && here.st_ino == above.st_ino {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing the cgroup filesystem root",
+            ));
+        }
+        Ok(Self { directory })
+    }
+
+    /// Kill the cgroup subtree and wait for the kernel to report no live tasks.
+    ///
+    /// An error or timeout is not proof of quiescence. The owner must retain the
+    /// cgroup and must not discard storage until it can confirm termination.
+    /// This does not reap the launcher's children; the launcher must separately
+    /// wait for its owned children and account for all reparented descendants.
+    /// The timeout bounds polling only; kernel file I/O can itself block.
+    pub fn terminate_and_wait(&self, timeout: Duration) -> io::Result<()> {
+        let fd = fs::openat(
+            &self.directory,
+            "cgroup.kill",
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        std::fs::File::from(fd).write_all(b"1")?;
+        wait_until_empty(timeout, || self.populated())
+    }
+
+    fn populated(&self) -> io::Result<bool> {
+        let fd = fs::openat(
+            &self.directory,
+            "cgroup.events",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut content = String::new();
+        std::fs::File::from(fd)
+            .take(4097)
+            .read_to_string(&mut content)?;
+        if content.len() > 4096 {
+            return Err(io::Error::other("cgroup.events exceeds expected size"));
+        }
+        parse_populated(&content)
+    }
+}
+
+fn wait_until_empty(
+    timeout: Duration,
+    mut populated: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        if !populated()? {
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "cgroup remains populated after termination",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())));
+    }
+}
+
+fn parse_populated(content: &str) -> io::Result<bool> {
+    let mut result = None;
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("populated") {
+            continue;
+        }
+        if result.is_some() {
+            return Err(io::Error::other("duplicate populated field"));
+        }
+        result = match (fields.next(), fields.next()) {
+            (Some("0"), None) => Some(false),
+            (Some("1"), None) => Some(true),
+            _ => return Err(io::Error::other("invalid populated field")),
+        };
+    }
+    result.ok_or_else(|| io::Error::other("missing populated field"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_only_unambiguous_kernel_population_values() {
+        assert!(!parse_populated("populated 0\nfrozen 0\n").unwrap());
+        assert!(parse_populated("frozen 0\npopulated 1\n").unwrap());
+        for invalid in [
+            "",
+            "populated 2",
+            "populated 0 extra",
+            "populated 0\npopulated 1",
+        ] {
+            assert!(parse_populated(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn polling_never_reports_success_on_timeout_or_read_error() {
+        assert_eq!(
+            wait_until_empty(Duration::ZERO, || Ok(true))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            wait_until_empty(Duration::ZERO, || Err(io::Error::other("read failed")))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Other
+        );
+        let mut calls = 0;
+        wait_until_empty(Duration::from_secs(1), || {
+            calls += 1;
+            Ok(calls == 1)
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn empty_cgroup_is_confirmed() {
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+            .expect("set a delegated disposable cgroup parent");
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-empty-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the newly created child cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        cgroup.terminate_and_wait(Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn rejects_non_cgroup_filesystems() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(unsafe { Cgroup::open(directory.path()) }.is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn kills_descendants_in_a_disposable_cgroup() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+            .expect("set a delegated disposable cgroup parent");
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-test-")
+            .tempdir_in(parent)
+            .unwrap();
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let (mut owner, child_channel) = UnixStream::pair().unwrap();
+        owner
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let fd = child_channel.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "process_lifecycle::tests::owned_child",
+                "--nocapture",
+            ])
+            .env("BACKWRAP_OWNED_CHILD", "1")
+            .env("BACKWRAP_CHILD_CHANNEL", fd.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: this modifies only the child's descriptor flags before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildGuard(command.spawn().unwrap());
+        drop(child_channel);
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            child.0.id().to_string(),
+        )
+        .unwrap();
+        owner.write_all(b"g").unwrap();
+        let mut ready = [0];
+        owner.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, *b"r");
+        // The detached grandchild survives its original parent and is adopted
+        // elsewhere before the cgroup owner attempts teardown.
+        assert!(child.0.wait().unwrap().success());
+        assert!(cgroup.populated().unwrap());
+        cgroup.terminate_and_wait(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            owner.read(&mut ready).unwrap(),
+            0,
+            "descendant survived cgroup termination"
+        );
+    }
+
+    #[test]
+    fn owned_child() {
+        if std::env::var_os("BACKWRAP_OWNED_CHILD").is_none() {
+            return;
+        }
+        use std::os::fd::FromRawFd;
+        let fd: i32 = std::env::var("BACKWRAP_CHILD_CHANNEL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: the test parent intentionally passes ownership of this fd.
+        let mut channel = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+        let mut go = [0];
+        channel.read_exact(&mut go).unwrap();
+        assert_eq!(go, *b"g");
+        // SAFETY: this is a dedicated test subprocess and has no sibling threads.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) },
+            0
+        );
+        // SAFETY: fork is used in this disposable test child; the descendant
+        // only calls async-signal-safe syscalls before exiting.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::setsid();
+                libc::write(fd, b"r".as_ptr().cast(), 1);
+                libc::sleep(10);
+                libc::_exit(0);
+            }
+        }
+    }
+}
