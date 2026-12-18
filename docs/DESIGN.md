@@ -312,6 +312,10 @@ gate-release authority; the watchdog retains independent pidfd and cgroup
 cleanup authority. If transfer, acknowledgement or owner liveness is ambiguous,
 the watchdog revokes release and terminates the child. Gate revocation must be
 serialized against the release write, with a recorded terminal decision: a
+watchdog cannot assume closing its copy revokes another writer or a byte already
+in the pipe. A post-release ambiguity requires full cgroup teardown, not a
+claim that the payload never ran. No such protocol exists yet.
+
 Each stage uses a single monotonic deadline. The owner retains an independently
 usable child identity and cgroup handle throughout every transition; errors,
 timeout, cancellation or observer failure kill the cgroup, confirm `populated 0`,
