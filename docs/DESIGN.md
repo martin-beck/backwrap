@@ -85,6 +85,10 @@ scope and verifies full enforcement. It must run in a dedicated single-threaded
 launcher after untrusted descriptors are closed. It does not revoke existing
 connections, restrict pathname sockets or other IPC, or provide a sandbox. Its
 caller must separately enforce every other required policy and abort on failure.
+When both pathname and abstract socket restrictions are needed, the combined
+primitive applies both rights in one hard-required ruleset and Landlock domain;
+do not chain the standalone primitives as a substitute. This remains a socket
+primitive, not a launcher or a rollback guarantee.
 
 The standalone selector consumes a caller-supplied Landlock ABI probe, fallback
 availability and offline/live requirement. Auto chooses Landlock at ABI 9 or
