@@ -111,6 +111,9 @@ A failed or invalid probe is an error, not permission to fall back. Explicit
 Landlock never falls back, and explicit seccomp rejects live execution. A
 launcher must report the choice and abort if the chosen policy cannot be applied;
 this selector does not implement policy application, launching or rollback.
+The Linux ABI probe classifies only `ENOSYS` and `EOPNOTSUPP` as unavailable;
+other errors retain their diagnostic and are failures, not permission to fall
+back. An ABI version is a capability observation, not proof of enforcement.
 
 ## Proposed Linux launcher
 
@@ -238,6 +241,14 @@ upper/work layers. A failure at any step is reported and leaves recoverable
 transaction state; never discard while processes or mounts may still use it.
 Crash and host-reboot recovery require a separate durable ownership and cleanup
 protocol and are not solved by this proposal. Partial cleanup must be reported.
+
+The standalone cgroup-v2 termination primitive writes `cgroup.kill` and waits
+for `cgroup.events` to report `populated 0`. It requires an exclusively owned,
+properly delegated cgroup established by a trusted caller before any payload
+can run, and does not create that boundary or prevent task migration. It does
+not reap the launcher's children, so callers must separately wait for them.
+It is not integrated into a launcher and does not establish a sandbox or prove
+rollback. Failed or timed-out termination must block storage discard.
 
 Disposable-guest tests must cover the exact mount tree and nested mount attempts,
 write and metadata isolation, host Unix pathname/abstract sockets and datagrams,
