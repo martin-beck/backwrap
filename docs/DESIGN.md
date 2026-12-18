@@ -89,11 +89,14 @@ tree into a new private destination with entry, depth and byte limits. This is
 not an atomic snapshot: the caller must quiesce source writers and mount changes
 throughout copying and protect the destination for its entire lifetime, including
 from existing writable descriptors and privileged processes. The module does not
-enforce those conditions or identify remote or effectful filesystems. It rejects
-nested mounts and special objects, copies symlink text without resolving it,
-and duplicates hard-linked files. Ownership, timestamps, ACLs, xattrs, special
+enforce those conditions or identify remote or effectful filesystems. Its ancestry
+checks do not detect all bind-mount aliases; the caller must establish disjoint
+source and destination mounts even through aliases. It rejects nested mounts,
+symlinks and special objects, and duplicates hard-linked files. Source reads
+require `O_NOATIME` without fallback; symlinks are rejected because reading their
+targets can update atime despite an `O_PATH|O_NOATIME` descriptor. Ownership, timestamps, ACLs, xattrs, special
 mode bits and sparse layout are not retained, so this is not a faithful archive.
-It does not confine later symlink use, integrate with a launcher, or guarantee
+Same-size concurrent modifications may remain undetected. It does not integrate with a launcher, or guarantee
 rollback. Failed copies may leave partial private directories; no recovery or
 cleanup API is supplied.
 

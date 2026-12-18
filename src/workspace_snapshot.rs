@@ -5,7 +5,7 @@
 //! No filesystem, process, network or rollback isolation is provided here.
 
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
@@ -51,22 +51,33 @@ impl WorkspaceSnapshot {
 ///
 /// This is not an atomic filesystem snapshot: the caller must prevent source
 /// content, metadata, namespace, and mount changes throughout the copy. Source
-/// and destination parents must be trusted, disjoint, and outside one another;
-/// their ancestors and mounts must stay stable. Other users, inherited writable
+/// and destination parents must be trusted, disjoint, and outside one another
+/// even through bind mounts or other aliases; the inode ancestry check does not
+/// detect all aliases. Their ancestors and mounts must stay stable. Other users, inherited writable
 /// descriptors and privileged processes must not be able to modify the result.
 ///
-/// Regular files, directories and symlink text are copied; symlinks are never
-/// followed but may point outside the tree, so later use must confine resolution.
+/// Regular files and directories are copied. Symlinks are rejected: Linux can
+/// update a link's atime on readlink and O_PATH|O_NOATIME cannot prevent it.
 /// Hard links become independent files. Ownership, timestamps, ACLs, xattrs,
 /// capabilities, sparse layout and other metadata are not preserved. File modes
 /// retain only ordinary rwx bits; set-id and sticky bits are stripped. Nested
-/// mounts, special files, and sizes exceeding limits fail. Remote or effectful
+/// mounts, symlinks, special files, and sizes exceeding limits fail. Source
+/// file and directory opens require `O_NOATIME`, including permission to use it;
+/// inability to open with it fails rather than falling back. Filesystems that
+/// ignore `O_NOATIME` or have other read side effects are not supported.
+/// Remote or effectful
 /// filesystems are not identified; use only a trusted local source and parent.
 ///
 /// Failures may leave a partially copied directory in `parent`, including on a
 /// crash. The operation does not enforce immutability, validate consistency,
-/// provide cleanup, or establish rollback. Callers must never use failed copies.
-pub fn copy_workspace(
+/// provide cleanup, or establish rollback. Size checks detect only some races;
+/// even a successful copy cannot detect all concurrent same-size writes.
+/// Callers must never use failed copies.
+///
+/// # Safety
+/// The caller must enforce source quiescence, mount/path stability, no aliased
+/// overlap, and destination protection as described above; these are not verified.
+pub unsafe fn copy_workspace(
     source: &Path,
     parent: &Path,
     limits: SnapshotLimits,
@@ -77,25 +88,30 @@ pub fn copy_workspace(
             "workspace depth limit exceeds 128",
         ));
     }
-    let open_dir = |path: &Path| {
+    let open_dir = |path: &Path, noatime: bool| {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         fs::openat2(
             fs::CWD,
             path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            if noatime {
+                flags | OFlags::NOATIME
+            } else {
+                flags
+            },
             Mode::empty(),
             ResolveFlags::NO_SYMLINKS,
         )
     };
-    let root = open_dir(source)?;
-    let parent_fd = open_dir(parent)?;
-    // Validate disjointness by filesystem identity rather than textual prefixes.
+    let root = open_dir(source, true)?;
+    let parent_fd = open_dir(parent, false)?;
+    // Detect ordinary ancestry; alternate mount aliases remain a caller duty.
     reject_nested(&root, &parent_fd)?;
     reject_nested(&parent_fd, &root)?;
     let directory = tempfile::Builder::new()
         .prefix("backwrap-snapshot-")
         .tempdir_in(parent)?
         .keep();
-    let target = open_dir(&directory)?;
+    let target = open_dir(&directory, false)?;
     let mut budget = Budget {
         entries: 0,
         bytes: 0,
@@ -151,13 +167,7 @@ fn copy_directory(
                 if budget.bytes > budget.limits.max_bytes {
                     return Err(io::Error::other("workspace copy byte limit exceeded"));
                 }
-                let input = fs::openat2(
-                    source,
-                    name,
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                    Mode::empty(),
-                    RESOLVE_CHILD,
-                )?;
+                let input = open_source_file(source, name)?;
                 let current = fs::fstat(&input)?;
                 if FileType::from_raw_mode(current.st_mode) != FileType::RegularFile
                     || current.st_dev != stat.st_dev
@@ -179,21 +189,7 @@ fn copy_directory(
                 let mut input = std::fs::File::from(input);
                 let mut output = std::fs::File::from(output);
                 let mut buffer = [0; 65536];
-                let mut copied = 0u64;
-                while copied < size {
-                    let remaining = (size - copied).min(buffer.len() as u64) as usize;
-                    let n = input.read(&mut buffer[..remaining])?;
-                    if n == 0 {
-                        break;
-                    }
-                    copied = copied
-                        .checked_add(n as u64)
-                        .ok_or_else(|| io::Error::other("workspace byte count overflow"))?;
-                    output.write_all(&buffer[..n])?;
-                }
-                if copied != size {
-                    return Err(io::Error::other("source file changed size during copy"));
-                }
+                copy_bytes(&mut input, &mut output, size, &mut buffer)?;
                 if fs::fstat(&input)?.st_size != stat.st_size {
                     return Err(io::Error::other("source file changed size during copy"));
                 }
@@ -207,7 +203,7 @@ fn copy_directory(
                 let from = fs::openat2(
                     &node,
                     ".",
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOATIME,
                     Mode::empty(),
                     RESOLVE_CHILD,
                 )?;
@@ -222,26 +218,9 @@ fn copy_directory(
                 fs::fchmod(&to, Mode::from_bits_truncate(stat.st_mode as u32 & 0o777))?;
             }
             FileType::Symlink => {
-                let mut bytes = [0u8; 4097];
-                // SAFETY: node is an open symlink fd and the buffer is writable.
-                let length = unsafe {
-                    libc::readlinkat(
-                        node.as_raw_fd(),
-                        c"".as_ptr(),
-                        bytes.as_mut_ptr().cast(),
-                        bytes.len(),
-                    )
-                };
-                if length < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let length = length as usize;
-                if length > 4096 {
-                    return Err(io::Error::other("workspace symlink target too long"));
-                }
-                let link = std::ffi::CString::new(&bytes[..length])
-                    .map_err(|_| io::Error::other("invalid symlink target"))?;
-                fs::symlinkat(&link, target, name)?;
+                return Err(io::Error::other(
+                    "workspace contains a symlink; copying its target can change source atime",
+                ));
             }
             _ => {
                 return Err(io::Error::other(
@@ -251,6 +230,37 @@ fn copy_directory(
         }
     }
     Ok(())
+}
+
+fn copy_bytes(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    size: u64,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let mut copied = 0u64;
+    while copied < size {
+        let remaining = (size - copied).min(buffer.len() as u64) as usize;
+        let n = input.read(&mut buffer[..remaining])?;
+        if n == 0 {
+            return Err(io::Error::other("source file changed size during copy"));
+        }
+        copied = copied
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("workspace byte count overflow"))?;
+        output.write_all(&buffer[..n])?;
+    }
+    Ok(())
+}
+
+fn open_source_file(source: &impl AsFd, name: &std::ffi::CStr) -> io::Result<std::os::fd::OwnedFd> {
+    Ok(fs::openat2(
+        source,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOATIME,
+        Mode::empty(),
+        RESOLVE_CHILD,
+    )?)
 }
 
 fn reject_nested(ancestor: &impl AsFd, candidate: &impl AsFd) -> io::Result<()> {
@@ -290,8 +300,40 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
 
+    fn copy_workspace(
+        source: &Path,
+        parent: &Path,
+        limits: SnapshotLimits,
+    ) -> io::Result<WorkspaceSnapshot> {
+        // SAFETY: tests own and quiesce their disjoint directories.
+        unsafe { super::copy_workspace(source, parent, limits) }
+    }
+
     #[test]
-    fn copies_files_links_and_modes_without_sharing_source() -> io::Result<()> {
+    fn same_size_mutations_cannot_be_detected_by_copy_length() -> io::Result<()> {
+        struct ChangingReader(usize);
+        impl Read for ChangingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.0 == 4 {
+                    return Ok(0);
+                }
+                let part = if self.0 == 0 { b"aa" } else { b"bb" };
+                buffer[..2].copy_from_slice(part);
+                self.0 += 2;
+                Ok(2)
+            }
+        }
+        let mut output = Vec::new();
+        copy_bytes(&mut ChangingReader(0), &mut output, 4, &mut [0u8; 2])?;
+        assert_eq!(
+            output, b"aabb",
+            "equal-size concurrent changes are not a consistent snapshot"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn copies_hardlinks_and_modes_without_sharing_source() -> io::Result<()> {
         let source = tempfile::tempdir()?;
         let parent = tempfile::tempdir()?;
         std::fs::create_dir(source.path().join("dir"))?;
@@ -304,13 +346,8 @@ mod tests {
             source.path().join("dir/file"),
             source.path().join("hardlink"),
         )?;
-        symlink("../../outside", source.path().join("escape"))?;
         let snapshot = copy_workspace(source.path(), parent.path(), SnapshotLimits::default())?;
         assert_eq!(std::fs::read(snapshot.path().join("dir/file"))?, b"before");
-        assert_eq!(
-            std::fs::read_link(snapshot.path().join("escape"))?,
-            Path::new("../../outside")
-        );
         assert_eq!(
             std::fs::metadata(snapshot.path().join("dir/file"))?.mode() & 0o7777,
             0o751
@@ -324,6 +361,144 @@ mod tests {
         let retained = snapshot.path().to_owned();
         drop(snapshot);
         assert!(retained.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlinks_without_reading_their_targets() -> io::Result<()> {
+        let source = tempfile::tempdir()?;
+        let parent = tempfile::tempdir()?;
+        let link = source.path().join("escape");
+        symlink("../../outside", &link)?;
+        let before = std::fs::symlink_metadata(&link)?;
+        let error = copy_workspace(source.path(), parent.path(), SnapshotLimits::default())
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("symlink"));
+        let after = std::fs::symlink_metadata(&link)?;
+        assert_eq!(
+            (before.atime(), before.atime_nsec()),
+            (after.atime(), after.atime_nsec())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn source_regular_files_and_directories_keep_access_times() -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let source = tempfile::tempdir()?;
+        let parent = tempfile::tempdir()?;
+        let directory = source.path().join("dir");
+        let file = directory.join("file");
+        std::fs::create_dir(&directory)?;
+        std::fs::write(&file, b"content")?;
+        for path in [source.path(), directory.as_path(), file.as_path()] {
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let times = [libc::timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            }; 2];
+            // SAFETY: path and the two timespecs remain valid for this syscall.
+            if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let before: Vec<_> = [source.path(), directory.as_path(), file.as_path()]
+            .into_iter()
+            .map(|path| {
+                std::fs::metadata(path).map(|metadata| (metadata.atime(), metadata.atime_nsec()))
+            })
+            .collect::<io::Result<_>>()?;
+        let _snapshot = copy_workspace(source.path(), parent.path(), SnapshotLimits::default())?;
+        let after: Vec<_> = [source.path(), directory.as_path(), file.as_path()]
+            .into_iter()
+            .map(|path| {
+                std::fs::metadata(path).map(|metadata| (metadata.atime(), metadata.atime_nsec()))
+            })
+            .collect::<io::Result<_>>()?;
+        assert_eq!(before, after);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires user namespaces and mapped ownership"]
+    fn noatime_permission_failure_does_not_fall_back() -> io::Result<()> {
+        use std::process::Command;
+        if std::env::var_os("BACKWRAP_COPY_NOATIME_CHILD").is_none() {
+            let status = Command::new("unshare")
+                .args(["--user", "--map-root-user", "--fork"])
+                .env("BACKWRAP_COPY_NOATIME_CHILD", "1")
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "workspace_snapshot::tests::noatime_permission_failure_does_not_fall_back",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let source = tempfile::tempdir()?;
+        let parent = tempfile::tempdir()?;
+        std::fs::write(source.path().join("foreign"), b"readable")?;
+        let nobody = std::path::Path::new("/proc");
+        let ordinary = fs::openat2(
+            fs::CWD,
+            nobody,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?;
+        let file_error = open_source_file(&ordinary, c"version").unwrap_err();
+        assert_eq!(file_error.raw_os_error(), Some(libc::EPERM));
+        drop(ordinary);
+        // A non-dumpable user namespace root lacks CAP_FOWNER over host /proc.
+        // Using this readable foreign root must fail instead of reading it.
+        let error = copy_workspace(nobody, parent.path(), SnapshotLimits::default())
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(libc::EPERM) | Some(libc::EACCES)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires user and mount namespaces"]
+    fn documents_alias_ancestry_limitation_in_mount_namespace() -> io::Result<()> {
+        if std::env::var_os("BACKWRAP_COPY_ALIAS_CHILD").is_none() {
+            let status = std::process::Command::new("unshare").args(["--user", "--map-root-user", "--mount", "--fork"])
+                .env("BACKWRAP_COPY_ALIAS_CHILD", "1").arg(std::env::current_exe()?)
+                .args(["--exact", "workspace_snapshot::tests::documents_alias_ancestry_limitation_in_mount_namespace", "--ignored"]).status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let source = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        let nested = source.path().join("nested");
+        let alias = external.path().join("alias");
+        std::fs::create_dir(&nested)?;
+        std::fs::create_dir(&alias)?;
+        rustix::mount::mount_change(
+            "/",
+            rustix::mount::MountPropagationFlags::PRIVATE
+                | rustix::mount::MountPropagationFlags::REC,
+        )?;
+        rustix::mount::mount_bind(&nested, &alias)?;
+        let root = fs::open(
+            source.path(),
+            OFlags::PATH | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?;
+        let aliased = fs::open(&alias, OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?;
+        assert!(
+            reject_nested(&root, &aliased).is_ok(),
+            "bind aliases are a caller precondition, not proved by ancestry"
+        );
+        drop(aliased);
+        rustix::mount::unmount(&alias, rustix::mount::UnmountFlags::empty())?;
         Ok(())
     }
 
