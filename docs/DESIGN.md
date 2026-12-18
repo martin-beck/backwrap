@@ -276,6 +276,10 @@ requires a dedicated single-threaded disposable process with an unshared fs
 context. On failure it may retain mounted state without a recovery handle; the
 disposable process must exit, its namespace must be destroyed, and retained
 files require manual investigation. No retry or crash-recovery path is provided.
+The opt-in integration test executes its fixture in the separate, test-only
+`offline_fixture_child` executable, not as Rust code after a multithreaded fork.
+The test observes only the successful case and an injected spawn failure; it
+does not establish descendant cleanup or namespace destruction under failures.
 
 This is a design and test plan, not implemented enforcement. The existing
 socket filter and trusted exec helper do **not** implement this profile. The
