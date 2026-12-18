@@ -172,6 +172,7 @@ fn compile_native() -> Result<BpfProgram, String> {
         libc::SYS_readlink,
         libc::SYS_pipe,
         libc::SYS_dup2,
+        libc::SYS_unlink,
         libc::SYS_fork,
         libc::SYS_vfork,
         libc::SYS_poll,
