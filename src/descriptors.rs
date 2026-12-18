@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Explicit descriptor closure for a dedicated launcher process.
 //!
 //! This helper is not a sandbox and does not prevent later descriptor

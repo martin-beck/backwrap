@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Strict, versioned configuration shared by future execution backends.
 
 use serde::{Deserialize, Serialize};

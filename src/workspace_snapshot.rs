@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Bounded copies of trusted, quiescent workspace trees, not a sandbox.
 //!
 //! The caller must prevent all source writes and mount changes during copying,

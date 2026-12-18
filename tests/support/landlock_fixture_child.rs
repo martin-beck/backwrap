@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Disposable guest fixture helper; not a production launcher.
 #[cfg(target_os = "linux")]
 fn main() {

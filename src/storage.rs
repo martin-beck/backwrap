@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Private OverlayFS layer preparation, not a sandbox or a mounting API.
 //!
 //! The caller must prevent untrusted access to the layer parent, and must stop
