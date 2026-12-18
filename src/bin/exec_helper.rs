@@ -157,7 +157,7 @@ fn run() -> Result<(), String> {
             let _ = report(status_fd, b"GATE_ERROR\n");
             return Err("gate closed before release".into());
         }
-        if token != [b'G'] {
+        if token != *b"G" {
             let _ = report(status_fd, b"GATE_ERROR\n");
             return Err("invalid gate release token".into());
         }
