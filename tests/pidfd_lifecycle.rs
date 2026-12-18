@@ -7,7 +7,7 @@ fn auto_reaping_removes_child_before_pidfd_open() {
         unsafe {
             libc::signal(libc::SIGCHLD, libc::SIG_IGN);
         }
-        let child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
         let pid = child.id();
         let start = std::time::Instant::now();
         loop {
@@ -25,6 +25,7 @@ fn auto_reaping_removes_child_before_pidfd_open() {
             assert!(start.elapsed() < std::time::Duration::from_secs(5));
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        assert!(child.wait().is_err(), "SIGCHLD auto-reaped the child");
         return;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
