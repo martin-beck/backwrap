@@ -18,9 +18,11 @@ invocation until an upstream release fixes its bytecode size scan.
    never overlap active work. Heartbeat before expiration and record material
    progress, failures and exact next actions through the coordinator.
 3. Use `PYTHONDONTWRITEBYTECODE=1 tools/handoffctl run --owner OWNER AR-NNNN --
-   COMMAND ...` from the state directory for every product, Git, review and
-   publication mutation. Inspect the task and tool help for current syntax.
-   Never edit coordinator task or generated status projections directly.
+   env -C /absolute/product/worktree COMMAND ...` from the state directory for
+   every product, Git, review and publication mutation. Verify the explicit
+   worktree and branch before every command: unbound execution does not fence
+   them. Inspect the task and tool help for current syntax. Never edit task or
+   generated status projections directly.
 4. Before claiming completion, independently review the complete change and run
    focused tests plus `cargo fmt --all -- --check`,
    `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`,
@@ -30,9 +32,10 @@ invocation until an upstream release fixes its bytecode size scan.
 5. Publish a clean exact-head PR, obtain independent technical review and green
    applicable branch CI, merge, and verify the merged result. Do not wait for
    main CI before starting unrelated work; investigate and repair failures.
-   Bind and accept the task specification with reproducible evidence, release
-   it via `handoffctl`, reconcile, and run doctor. No external signing authority
-   is required for development.
+   Bind and accept a valid task specification with reproducible evidence, or
+   use the supported best-effort acceptance for a task without a bound spec.
+   Release it via `handoffctl`, reconcile, and run doctor. No external signing
+   authority is required for development.
 
 ## Boundaries
 
