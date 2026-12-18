@@ -25,11 +25,29 @@ enum Command {
         #[arg(long)]
         live: bool,
     },
+    /// Preview transaction retention, rollback and export settings; changes nothing.
+    LifecyclePlan {
+        /// Configuration file to check; defaults to retention.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Preview an explicit rollback request for this class.
+        #[arg(long, value_enum)]
+        rollback: Option<RollbackSelection>,
+        /// Preview an independently retained filesystem result destination.
+        #[arg(long)]
+        export_result: Option<PathBuf>,
+    },
     /// Print or validate an execution configuration.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RollbackSelection {
+    All,
+    Filesystem,
 }
 
 #[derive(Subcommand)]
@@ -64,6 +82,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::SocketPlan { config, live } => socket_plan(config, live)?,
+        Command::LifecyclePlan {
+            config,
+            rollback,
+            export_result,
+        } => lifecycle_plan(config, rollback, export_result)?,
         Command::Config { command } => match command {
             ConfigCommand::Template => {
                 print!("{}", backwrap::config::template()?);
@@ -82,6 +105,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     }
+    Ok(())
+}
+
+fn lifecycle_plan(
+    path: Option<PathBuf>,
+    requested: Option<RollbackSelection>,
+    export: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use backwrap::config::RollbackClass;
+    let config = match path {
+        Some(path) => backwrap::config::parse(&std::fs::read_to_string(path)?)?,
+        None => backwrap::config::Config::default(),
+    };
+    let selected = match requested {
+        Some(RollbackSelection::All) => RollbackClass::All,
+        Some(RollbackSelection::Filesystem) => RollbackClass::Filesystem,
+        None => config.lifecycle.rollback,
+    };
+    let export = export.or(config.lifecycle.export_result);
+    println!(
+        "Automatic rollback: {}",
+        if config.lifecycle.auto_rollback {
+            "requested"
+        } else {
+            "disabled (retain)"
+        }
+    );
+    println!(
+        "Rollback selection: {}",
+        match selected {
+            RollbackClass::All => "all supported transaction-owned classes",
+            RollbackClass::Filesystem => "transaction-owned filesystem state",
+        }
+    );
+    if let Some(path) = export {
+        println!("Result export destination (unverified): {}", path.display());
+    } else {
+        println!("Result export: not requested");
+    }
+    println!(
+        "Preview only: execution, export and rollback are not implemented; no state was changed."
+    );
+    println!("External effects cannot be undone by this plan.");
     Ok(())
 }
 

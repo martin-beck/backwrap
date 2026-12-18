@@ -25,6 +25,14 @@ check live-provider selection or `--config PATH` to use a configuration file.
 It does not apply or verify a policy, launch a process, or establish rollback.
 The seccomp fallback is deliberately offline-only and blocks outbound sockets.
 
+`backwrap lifecycle-plan` previews transaction handling. State retention is the
+default; the configuration can request automatic rollback and select `all` or
+`filesystem`. `--rollback all` or `--rollback filesystem` previews an explicit
+request, and `--export-result PATH` previews an independent filesystem result
+destination. These are plans only: this build cannot execute, export, or roll
+back a transaction, and no path is created or checked. External effects such as
+network messages or charges cannot be undone by this plan.
+
 ## Experimental adversarial tests
 
 Linux integration tests for the future `backwrap run -- ...` interface are

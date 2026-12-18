@@ -32,6 +32,27 @@ claiming a complete general-purpose rollback system.
 - Machine-readable evidence distinguishing supported, unavailable and
   unverified guarantees.
 
+## Lifecycle requests and future export
+
+The versioned configuration defaults to retention and can request automatic
+rollback, select all supported transaction-owned state classes or filesystem
+state, and specify a result-export destination. `lifecycle-plan` only displays
+these requests; no transaction store, export, rollback command, or execution
+backend exists. The destination is neither checked nor created by preview.
+
+A future backend must make transitions explicit: active, quiescing, quiescent,
+exporting, retained or rollback-in-progress, and rolled-back or failed. It must
+confirm process exit and mount quiescence before inspecting or removing state;
+failed cleanup is not a successful rollback. An exported filesystem result must
+be independently retained outside transaction-owned storage, fully materialized
+and verified before rollback starts, and never silently overwritten. A failed
+or partial export must not trigger automatic deletion. The default export
+includes all transaction filesystem changes; narrowing the selection is an
+explicit future option. A backend must reject
+unsupported classes, unsafe or overlapping destinations, and unverified state
+rather than expanding scope or guessing. None of this reverses information
+disclosure, network effects, external services, or other non-owned changes.
+
 ## Validation
 
 Each supported guarantee requires positive and adversarial tests. Tests should
