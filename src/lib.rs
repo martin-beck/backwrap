@@ -4,6 +4,8 @@ pub mod config;
 #[cfg(target_os = "linux")]
 pub mod descriptors;
 pub mod doctor;
+#[cfg(target_os = "linux")]
+pub mod exec_observation;
 pub mod isolation_plan;
 #[cfg(target_os = "linux")]
 pub mod landlock_probe;
