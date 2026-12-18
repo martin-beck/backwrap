@@ -59,13 +59,14 @@ fn offline_fixture_in_disposable_guest() {
             };
             let valid = if mode == "success" {
                 result.is_ok()
+                    && std::fs::read_dir(&merged).is_ok_and(|mut entries| entries.next().is_none())
             } else {
                 result.is_err_and(|error| {
                     error.kind() == std::io::ErrorKind::NotFound
                         && error
                             .to_string()
                             .starts_with("bubblewrap spawn after overlay mount:")
-                })
+                }) && std::fs::read(merged.join("file")).is_ok_and(|content| content == b"before")
             };
             unsafe { libc::_exit(if valid { 0 } else { 1 }) };
         }
@@ -76,10 +77,6 @@ fn offline_fixture_in_disposable_guest() {
         assert_eq!(
             std::fs::read_dir(&root).unwrap().count(),
             if mode == "success" { 2 } else { 3 }
-        );
-        assert!(
-            std::fs::read_dir(&merged).unwrap().next().is_none(),
-            "mount remains after fixture process exited"
         );
     }
 }
