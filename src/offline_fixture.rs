@@ -15,11 +15,14 @@ use crate::storage::{OverlayStorage, StorageBackend};
 /// Execute a fixed, controlled shell fixture in a disposable guest.
 ///
 /// # Safety
-/// The caller must own a disposable VM and its user namespace, ensure the
+/// The caller must invoke this in a dedicated single-threaded disposable process
+/// with an unshared filesystem context, own the disposable VM and user namespace, ensure the
 /// absolute tool paths, directory ancestors and system image are trusted and
 /// stable, and ensure the fixture and all available executables are benign.
 /// The kernel-interface profile and atomic cgroup ownership are not implemented;
-/// never use this API for untrusted or general workloads.
+/// never use this API for untrusted or general workloads. Errors may leave a
+/// mounted layer without a recoverable handle; terminate the disposable process
+/// and investigate retained files only after its namespace is destroyed.
 pub unsafe fn run_controlled_fixture(
     bwrap: &Path,
     helper: &Path,

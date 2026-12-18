@@ -30,46 +30,51 @@ fn offline_fixture_in_disposable_guest() {
         return;
     }
     let parent = tempfile::tempdir().unwrap();
-    let lower = parent.path().join("lower");
-    let merged = parent.path().join("merged");
-    std::fs::create_dir(&lower).unwrap();
-    std::fs::create_dir(&merged).unwrap();
-    std::fs::write(lower.join("file"), "before").unwrap();
-    // SAFETY: this test is explicitly restricted to a caller-provided disposable guest.
-    unsafe {
-        backwrap::offline_fixture::run_controlled_fixture(
-            Path::new(&bwrap),
-            Path::new(&helper),
-            parent.path(),
-            &lower,
-            &merged,
-        )
+    for mode in ["success", "failure"] {
+        let root = parent.path().join(mode);
+        let lower = root.join("lower");
+        let merged = root.join("merged");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&lower).unwrap();
+        std::fs::create_dir(&merged).unwrap();
+        std::fs::write(lower.join("file"), "before").unwrap();
+        let fixture_bwrap = if mode == "success" {
+            Path::new(&bwrap)
+        } else {
+            Path::new("/does-not-exist-backwrap")
+        };
+        // SAFETY: this test is running in a disposable, single-purpose VM. The
+        // forked child performs all namespace and fixture work and then exits.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let result = unsafe {
+                backwrap::offline_fixture::run_controlled_fixture(
+                    fixture_bwrap,
+                    Path::new(&helper),
+                    &root,
+                    &lower,
+                    &merged,
+                )
+            };
+            let valid = if mode == "success" {
+                result.is_ok()
+            } else {
+                result.is_err()
+            };
+            unsafe { libc::_exit(if valid { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert_eq!(std::fs::read(lower.join("file")).unwrap(), b"before");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            if mode == "success" { 2 } else { 3 }
+        );
+        assert!(
+            std::fs::read_dir(&merged).unwrap().next().is_none(),
+            "mount remains after fixture process exited"
+        );
     }
-    .unwrap();
-    assert_eq!(std::fs::read(lower.join("file")).unwrap(), b"before");
-    assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 2);
-
-    let failed = tempfile::tempdir().unwrap();
-    let failed_lower = failed.path().join("lower");
-    let failed_merged = failed.path().join("merged");
-    std::fs::create_dir(&failed_lower).unwrap();
-    std::fs::create_dir(&failed_merged).unwrap();
-    std::fs::write(failed_lower.join("file"), "before").unwrap();
-    // SAFETY: this test is explicitly restricted to a caller-provided disposable guest.
-    let error = unsafe {
-        backwrap::offline_fixture::run_controlled_fixture(
-            Path::new("/does-not-exist-backwrap"),
-            Path::new(&helper),
-            failed.path(),
-            &failed_lower,
-            &failed_merged,
-        )
-    };
-    assert!(error.is_err());
-    assert_eq!(std::fs::read(failed_lower.join("file")).unwrap(), b"before");
-    assert_eq!(
-        std::fs::read_dir(failed.path()).unwrap().count(),
-        3,
-        "failed launch must retain its transaction"
-    );
 }
