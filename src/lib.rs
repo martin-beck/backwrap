@@ -4,11 +4,15 @@ pub mod config;
 #[cfg(target_os = "linux")]
 pub mod descriptors;
 pub mod doctor;
+#[cfg(target_os = "linux")]
+pub mod exec_observation;
 pub mod isolation_plan;
 #[cfg(target_os = "linux")]
 pub mod landlock_probe;
 #[cfg(target_os = "linux")]
 pub mod lifecycle;
+#[cfg(target_os = "linux")]
+pub mod offline_syscalls;
 #[cfg(target_os = "linux")]
 pub mod overlay_mount;
 #[cfg(target_os = "linux")]
