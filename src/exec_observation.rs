@@ -1,7 +1,5 @@
-//! Kernel exec-transition observation for a trusted, stopped child.
-//!
-//! This is not a process launcher, sandbox, liveness probe, or proof that the
-//! new image initialized. It must not be used as evidence of policy setup.
+//! Kernel exec-transition observation for a trusted, gated child.
+//! This is not a launcher, sandbox, liveness probe, or proof of policy setup.
 
 use std::io;
 use std::os::unix::process::ExitStatusExt;
@@ -9,40 +7,32 @@ use std::process::{Child, ExitStatus};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// A tracee that was gated by its trusted supervisor before its next exec.
-///
-/// This object exclusively borrows the child so that its PID cannot be reaped
-/// and reused while the observer is alive. Dropping it requests `SIGKILL`;
-/// the owner must still wait for the child and perform transaction teardown.
+/// Owns the child until a successful detach. Drop attempts to kill and wait.
 #[must_use]
-pub struct ArmedExec<'a> {
-    child: &'a mut Child,
+pub struct ArmedExec {
+    child: Option<Child>,
     active: bool,
     _same_tracer_thread: std::marker::PhantomData<Rc<()>>,
 }
 
-/// The kernel observed a successful exec transition; the tracee is still stopped.
-///
-/// This does not prove which object was executed, that a dynamic loader or the
-/// payload initialized, that any work occurred, or that restrictions are intact.
+/// A successful exec transition; the tracee remains stopped.
+/// This does not establish executable identity, policy, or payload initialization.
 #[must_use]
-pub struct ExecEvent<'a> {
-    armed: ArmedExec<'a>,
+pub struct ExecEvent {
+    armed: ArmedExec,
 }
 
-/// A separate fact from observing an exec transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartEvidence {
-    /// The kernel observed an exec; payload initialization is not established.
+    /// Kernel observed an exec; payload initialization is not established.
     KernelExecTransition,
 }
 
-/// A terminal status consumed by the observer or an observation failure.
 #[derive(Debug)]
 pub enum ObservationError {
-    /// `waitpid` consumed this terminal status; do not wait for it again.
+    /// Terminal status has been consumed; no stale child handle is returned.
     Exited(ExitStatus),
-    /// Observation failed; terminate, wait for the child, and tear down.
+    /// Observation failed; caller must still perform transaction teardown.
     Failed(io::Error),
 }
 
@@ -52,55 +42,36 @@ impl From<io::Error> for ObservationError {
     }
 }
 
-impl<'a> ArmedExec<'a> {
-    /// Attach to a supervisor-owned child gated *before* the relevant exec.
+impl ArmedExec {
+    /// Attach to a supervisor-owned child gated before its intended next exec.
     ///
-    /// The caller must exclusively own the child, gate it before this call, and
-    /// ensure no other thread or signal handler waits for it or changes its
-    /// tracing state. It must ensure the next exec belongs to the intended
-    /// helper operation, rather than a helper, interpreter, or unrelated exec.
-    /// `PTRACE_EVENT_EXEC` observes a transition, not executable identity.
-    ///
-    /// On any failure or timeout, kill, wait, and tear down the child; never
-    /// treat missing or ambiguous observation as successful execution. The child
-    /// must be the process thread-group leader and single threaded. The owner
-    /// must keep the `Child` handle valid, not signal it concurrently, and never
-    /// manipulate its PID or wait status outside this observer. Yama,
-    /// seccomp, dumpability, PID namespaces and privilege changes can prevent
-    /// observation. Tracing itself can change security-sensitive exec behavior.
+    /// No other thread or signal handler may wait for, signal, or change the
+    /// tracing state of the child. The child must be its single-threaded group
+    /// leader, and the next exec must be the intended operation. The event does
+    /// not identify the executable. Tracing may change privileged exec behavior.
+    /// On failure the observer attempts termination and waits; errors from that
+    /// cleanup cannot be reported by Drop. The caller must independently verify
+    /// process-tree quiescence before transaction teardown and treat ambiguity as
+    /// failure. The wait can block if the kernel cannot complete termination.
     ///
     /// # Safety
-    /// The caller must satisfy all the exclusive-child, wait, signal, and
-    /// pre-exec gating requirements above for the observer's entire lifetime.
-    pub unsafe fn attach(
-        child: &'a mut Child,
-        timeout: Duration,
-    ) -> Result<Self, ObservationError> {
-        let pid = pid(child)?;
+    /// The caller must enforce the exclusive ownership, wait, signal, and gate
+    /// requirements throughout observation.
+    pub unsafe fn attach(child: Child, timeout: Duration) -> Result<Self, ObservationError> {
+        let pid = pid(&child)?;
         let mut armed = Self {
-            child,
+            child: Some(child),
             active: true,
             _same_tracer_thread: std::marker::PhantomData,
         };
-        // SAFETY: ptrace targets a caller-owned child; no pointers are passed.
         ptrace(libc::PTRACE_SEIZE, pid, libc::PTRACE_O_TRACEEXEC as usize)?;
-        if let Err(error) = ptrace(libc::PTRACE_INTERRUPT, pid, 0) {
-            armed.kill();
-            return Err(error.into());
-        }
-        let status = match wait_event(pid, timeout) {
-            Ok(status) => status,
-            Err(error) => {
-                armed.kill();
-                return Err(error.into());
-            }
-        };
+        ptrace(libc::PTRACE_INTERRUPT, pid, 0)?;
+        let status = wait_event(pid, timeout)?;
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-            armed.active = false;
+            armed.reaped();
             return Err(ObservationError::Exited(ExitStatus::from_raw(status)));
         }
         if !is_event(status, libc::PTRACE_EVENT_STOP) {
-            armed.kill();
             return Err(
                 io::Error::other(format!("unexpected initial trace status: {status:#x}")).into(),
             );
@@ -109,16 +80,13 @@ impl<'a> ArmedExec<'a> {
     }
 
     /// Resume the child and wait for its next kernel-reported exec transition.
-    ///
-    /// The caller must separately release whatever pre-exec gate it established.
-    /// Any exit, signal stop, unexpected event, timeout, or observation failure
-    /// is an error and requests termination rather than guessing success.
-    pub fn wait_for_exec(mut self, timeout: Duration) -> Result<ExecEvent<'a>, ObservationError> {
-        let pid = pid(self.child)?;
+    /// The caller must separately release the gate. Unexpected events fail closed.
+    pub fn wait_for_exec(mut self, timeout: Duration) -> Result<ExecEvent, ObservationError> {
+        let pid = pid(self.child.as_ref().expect("active observer owns child"))?;
         ptrace(libc::PTRACE_CONT, pid, 0)?;
         let status = wait_event(pid, timeout)?;
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-            self.active = false;
+            self.reaped();
             return Err(ObservationError::Exited(ExitStatus::from_raw(status)));
         }
         if !is_event(status, libc::PTRACE_EVENT_EXEC) {
@@ -130,28 +98,34 @@ impl<'a> ArmedExec<'a> {
         Ok(ExecEvent { armed: self })
     }
 
-    fn kill(&mut self) {
+    fn reaped(&mut self) {
+        self.active = false;
+        self.child.take();
+    }
+}
+
+impl Drop for ArmedExec {
+    fn drop(&mut self) {
         if self.active {
-            let _ = self.child.kill();
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             self.active = false;
         }
     }
 }
 
-impl Drop for ArmedExec<'_> {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-impl ExecEvent<'_> {
-    /// Detach and allow the observed image to run. The caller retains the child.
-    /// Failure requests child termination and must be treated as startup failure.
-    pub fn resume(mut self) -> io::Result<StartEvidence> {
-        let pid = pid(self.armed.child)?;
+impl ExecEvent {
+    /// Detach and return the still-owned child to its caller.
+    pub fn resume(mut self) -> io::Result<(StartEvidence, Child)> {
+        let pid = pid(self.armed.child.as_ref().expect("event owns child"))?;
         ptrace(libc::PTRACE_DETACH, pid, 0)?;
         self.armed.active = false;
-        Ok(StartEvidence::KernelExecTransition)
+        Ok((
+            StartEvidence::KernelExecTransition,
+            self.armed.child.take().expect("event owns child"),
+        ))
     }
 }
 
@@ -161,7 +135,7 @@ fn pid(child: &Child) -> io::Result<libc::pid_t> {
 }
 
 fn ptrace(request: libc::c_uint, pid: libc::pid_t, data: usize) -> io::Result<()> {
-    // SAFETY: these ptrace requests pass scalar options and no dereferenced pointer.
+    // SAFETY: these requests pass scalar options and no dereferenced pointer.
     if unsafe { libc::ptrace(request, pid, std::ptr::null_mut::<libc::c_void>(), data) } == -1 {
         Err(io::Error::last_os_error())
     } else {

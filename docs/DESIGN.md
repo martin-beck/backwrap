@@ -213,15 +213,18 @@ allows every helper operation required after it is installed.
 
 An experimental, opt-in `exec_observation` primitive can trace an exclusively
 owned, single-threaded, pre-exec-gated child and observe `PTRACE_EVENT_EXEC`.
-The caller must establish that the next exec is the intended operation and
-retain control of all waits and signals. A transition proves neither executable
+The observer owns the child handle until successful detach and consumes it on
+terminal exit; the caller must establish that the next exec is the intended
+operation and retain exclusive control of all waits and signals. A transition proves neither executable
 identity nor successful dynamic loading, payload initialization, policy setup,
 or payload work. Tracing is observable, can alter privilege-sensitive exec
 semantics, and can fail under kernel security policy or namespace restrictions;
 the caller must treat failure as ambiguous and abort. It is not integrated into
 the helper or launcher. A future supervisor must decide explicitly whether the
 tracing tradeoff is acceptable and handle consumed exit statuses, timeouts,
-tracer loss, process lifetime, and teardown independently.
+tracer loss, process lifetime, and teardown independently. Observer drop requests
+termination and waits for the direct child; this can block and does not establish
+descendant termination.
 
 ### Lifecycle and acceptance tests
 
