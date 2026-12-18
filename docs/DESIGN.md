@@ -310,6 +310,21 @@ separately instead of asserting an unconditional guarantee.
 
 ## Proposed offline kernel-interface profile
 
+The unsafe `offline_fixture` test harness exercises a fixed benign command with
+OverlayFS, bubblewrap namespaces, the socket-only exec helper and cleanup in a
+disposable guest. It is not a supervisor for arbitrary commands: it has no
+atomic cgroup placement, timeout, interruption recovery, lower-tree inspection,
+kernel-interface allowlist, complete descriptor audit, or crash recovery. It
+does not validate security or rollback and must not run untrusted workloads. It
+requires a dedicated single-threaded disposable process with an unshared fs
+context. On failure it may retain mounted state without a recovery handle; the
+disposable process must exit, its namespace must be destroyed, and retained
+files require manual investigation. No retry or crash-recovery path is provided.
+The opt-in integration test executes its fixture in the separate, test-only
+`offline_fixture_child` executable, not as Rust code after a multithreaded fork.
+The test observes only the successful case and an injected spawn failure; it
+does not establish descendant cleanup or namespace destruction under failures.
+
 The standalone `offline_syscalls` module compiles an experimental native
 x86_64/aarch64 default-deny seccomp allowlist. It is not integrated into the
 launcher and is not the profile described below: it does not establish or
