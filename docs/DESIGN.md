@@ -292,6 +292,14 @@ separately instead of asserting an unconditional guarantee.
 
 ## Proposed offline kernel-interface profile
 
+An opt-in disposable-guest Landlock fixture exercises the combined socket
+helper with a private bubblewrap network namespace and transaction overlay.
+It checks an unconfined pathname positive control, pathname denial under
+Landlock, in-domain pathname and abstract IPC, and overlay discard. The host
+abstract socket is hidden by the network namespace; this fixture does not
+attribute that denial to Landlock. Same-network-namespace abstract isolation
+is tested separately. The fixture is not a general launcher or security proof.
+
 The unsafe `offline_fixture` test harness exercises a fixed benign command with
 OverlayFS, bubblewrap namespaces, the socket-only exec helper and cleanup in a
 disposable guest. It is not a supervisor for arbitrary commands: it has no
