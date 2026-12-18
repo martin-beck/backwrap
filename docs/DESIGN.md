@@ -297,6 +297,21 @@ that interval. A payload must never run until membership and observation are
 established. A private PID namespace or equivalent independent containment is
 still needed to prevent host-process interaction; the cgroup is not a sandbox.
 
+Before spawn, the recovery owner must hold the only gate writer and establish
+an independently retained pidfd while the child remains an exclusively owned
+unreaped child. Every failure before verified cgroup placement must revoke the
+gate, signal that exact pidfd, and confirm the direct child was reaped; cgroup
+cleanup alone cannot reach a helper that has not entered the cgroup. The owner
+must keep a stable cgroup directory handle and bind membership verification to
+the pidfd-identified live process. Numeric PID checks without exclusive reaping
+and migration exclusion do not establish that binding. Exclude both external
+migration and payload access to cgroup management before releasing the gate.
+
+The watchdog and supervisor must use an acknowledged, exclusive transfer of
+gate-release authority; the watchdog retains independent pidfd and cgroup
+cleanup authority. If transfer, acknowledgement or owner liveness is ambiguous,
+the watchdog revokes release and terminates the child. Gate revocation must be
+serialized against the release write, with a recorded terminal decision: a
 Each stage uses a single monotonic deadline. The owner retains an independently
 usable child identity and cgroup handle throughout every transition; errors,
 timeout, cancellation or observer failure kill the cgroup, confirm `populated 0`,
