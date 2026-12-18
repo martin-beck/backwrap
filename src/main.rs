@@ -36,6 +36,9 @@ enum Command {
         /// Preview an independently retained filesystem result destination.
         #[arg(long)]
         export_result: Option<PathBuf>,
+        /// Select which filesystem changes a future result image will include.
+        #[arg(long, value_enum)]
+        export_selection: Option<ExportSelection>,
     },
     /// Print or validate an execution configuration.
     Config {
@@ -48,6 +51,11 @@ enum Command {
 enum RollbackSelection {
     All,
     Filesystem,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExportSelection {
+    All,
 }
 
 #[derive(Subcommand)]
@@ -86,7 +94,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             config,
             rollback,
             export_result,
-        } => lifecycle_plan(config, rollback, export_result)?,
+            export_selection,
+        } => lifecycle_plan(config, rollback, export_result, export_selection)?,
         Command::Config { command } => match command {
             ConfigCommand::Template => {
                 print!("{}", backwrap::config::template()?);
@@ -112,6 +121,7 @@ fn lifecycle_plan(
     path: Option<PathBuf>,
     requested: Option<RollbackSelection>,
     export: Option<PathBuf>,
+    selection: Option<ExportSelection>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::config::RollbackClass;
     let config = match path {
@@ -123,7 +133,10 @@ fn lifecycle_plan(
         Some(RollbackSelection::Filesystem) => RollbackClass::Filesystem,
         None => config.lifecycle.rollback,
     };
-    let export = export.or(config.lifecycle.export_result);
+    let export = export.or(config.lifecycle.export.destination);
+    let _selection = selection.unwrap_or(match config.lifecycle.export.selection {
+        backwrap::config::ExportSelection::All => ExportSelection::All,
+    });
     println!(
         "Automatic rollback: {}",
         if config.lifecycle.auto_rollback {
@@ -142,8 +155,9 @@ fn lifecycle_plan(
     if let Some(path) = export {
         println!("Result export destination (unverified): {}", path.display());
     } else {
-        println!("Result export: not requested");
+        println!("Result export destination: generate independent destination at execution time");
     }
+    println!("Result export selection: all filesystem changes");
     println!(
         "Preview only: execution, export and rollback are not implemented; no state was changed."
     );

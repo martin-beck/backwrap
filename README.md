@@ -29,7 +29,9 @@ The seccomp fallback is deliberately offline-only and blocks outbound sockets.
 default; the configuration can request automatic rollback and select `all` or
 `filesystem`. `--rollback all` or `--rollback filesystem` previews an explicit
 request, and `--export-result PATH` previews an independent filesystem result
-destination. These are plans only: this build cannot execute, export, or roll
+destination. By default a future run will generate a unique independent result
+destination and export all filesystem changes; `--export-selection all`
+selects that scope explicitly. These are plans only: this build cannot execute, export, or roll
 back a transaction, and no path is created or checked. External effects such as
 network messages or charges cannot be undone by this plan.
 

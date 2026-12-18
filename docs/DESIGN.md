@@ -36,13 +36,17 @@ claiming a complete general-purpose rollback system.
 
 The versioned configuration defaults to retention and can request automatic
 rollback, select all supported transaction-owned state classes or filesystem
-state, and specify a result-export destination. `lifecycle-plan` only displays
+state, and specify a result-export destination and selection. Export is requested
+by default, includes all filesystem changes, and uses a newly generated unique
+independent destination if none was specified. `lifecycle-plan` only displays
 these requests; no transaction store, export, rollback command, or execution
 backend exists. The destination is neither checked nor created by preview.
 
 A future backend must make transitions explicit: active, quiescing, quiescent,
 exporting, retained or rollback-in-progress, and rolled-back or failed. It must
-confirm process exit and mount quiescence before inspecting or removing state;
+confirm the launched process and all owned descendants have exited and mounts
+are quiescent before inspecting or removing state; the initial process exit alone
+is not sufficient. It must durably complete export before automatic rollback;
 failed cleanup is not a successful rollback. An exported filesystem result must
 be independently retained outside transaction-owned storage, fully materialized
 and verified before rollback starts, and never silently overwritten. A failed

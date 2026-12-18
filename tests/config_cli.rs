@@ -75,9 +75,20 @@ fn lifecycle_preview_defaults_to_retain_and_does_not_create_export() {
     let output = String::from_utf8_lossy(&result.stdout);
     assert!(output.contains("disabled (retain)"));
     assert!(output.contains("transaction-owned filesystem state"));
+    assert!(output.contains("Result export selection: all filesystem changes"));
     assert!(output.contains("not implemented"));
     assert!(output.contains("External effects cannot be undone"));
     assert!(!destination.exists());
+}
+
+#[test]
+fn lifecycle_preview_defaults_to_generated_result_without_creating_it() {
+    let result = command().arg("lifecycle-plan").output().unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains("generate independent destination at execution time"));
+    assert!(output.contains("Result export selection: all filesystem changes"));
+    assert!(output.contains("no state was changed"));
 }
 
 #[test]
