@@ -57,6 +57,20 @@ transaction handle so the caller can fix the cause and retry; it is not an
 atomic rollback or an evidence-preservation mechanism.
 There is deliberately no command-line exposure or full-sandbox guarantee yet.
 
+## Overlay mount primitive
+
+The Linux mount primitive creates a new mount namespace, marks propagation
+recursively private, and uses the fd-based OverlayFS mount API with prepared
+upper and work directories. It requires kernel support for fd-based overlay
+layers (Linux 6.13 or newer), trusted stable inputs and a dedicated helper.
+It does not validate lower filesystem objects or nested mounts, hide the lower
+tree, launch or stop processes, or establish a rollback guarantee. Callers must
+stop all users and explicitly unmount before discarding layers; unmount errors
+leave the handle available for retry. Dropping an active handle does not
+unmount and leaves the layer marked active, preventing discard; recovery of an
+abandoned handle is not implemented. Target and ancestor paths must remain
+trusted and stable, including during the pre-mount emptiness check.
+
 ## Pathname Unix-socket primitive
 
 On Linux with Landlock ABI 9 or later, the pathname primitive denies connection

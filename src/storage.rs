@@ -26,6 +26,7 @@ pub struct OverlayStorage;
 pub struct OverlayTransaction {
     directory: PathBuf,
     handle: OwnedFd,
+    mounted: bool,
 }
 
 impl StorageBackend for OverlayStorage {
@@ -47,6 +48,7 @@ impl StorageBackend for OverlayStorage {
         Ok(OverlayTransaction {
             directory: temporary.keep(),
             handle,
+            mounted: false,
         })
     }
 }
@@ -74,6 +76,11 @@ impl OverlayTransaction {
     /// Failure may leave partially deleted contents. The handle remains available
     /// so the caller can address the failure and retry.
     pub fn discard(&mut self) -> io::Result<()> {
+        if self.mounted {
+            return Err(io::Error::other(
+                "overlay mount is active; unmount before discard",
+            ));
+        }
         // The parent must remain trusted; compare identity before removing the name.
         let metadata = std::fs::symlink_metadata(&self.directory)?;
         use std::os::unix::fs::MetadataExt;
@@ -86,6 +93,14 @@ impl OverlayTransaction {
         }
         clear_directory(&self.handle)?;
         std::fs::remove_dir(&self.directory)
+    }
+
+    pub(crate) fn set_mounted(&mut self, mounted: bool) {
+        self.mounted = mounted;
+    }
+
+    pub(crate) fn is_mounted(&self) -> bool {
+        self.mounted
     }
 }
 
