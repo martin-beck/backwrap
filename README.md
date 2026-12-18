@@ -10,6 +10,12 @@ sandbox, or guarantee that any operation can be rolled back.
 
 Build and test with `cargo build --locked` and `cargo test --locked`.
 
+`backwrap view RESULT.ext4` opens a read-only terminal explorer for the
+experimental version-one result inventory. It requires `debugfs` from
+e2fsprogs, reads without mounting the image, and does not apply changes. The
+image parser handles untrusted input outside a sandbox; only inspect images
+from sources you trust. Result export itself is not yet available in the CLI.
+
 `backwrap config template` prints a versioned TOML configuration;
 `backwrap config check PATH` validates one. The `auto` Unix-socket strategy
 will require Landlock pathname isolation when supported and otherwise a more
