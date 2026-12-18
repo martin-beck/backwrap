@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use backwrap::exec_observation::{ArmedExec, ObservationError, StartEvidence};
+use backwrap::exec_observation::{ArmedExec, ObservationError, RecoverableError, StartEvidence};
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
@@ -68,7 +68,10 @@ fn failure_or_exit_before_exec_is_not_a_transition() {
         let observer = unsafe { ArmedExec::attach(child, TIMEOUT) }.unwrap();
         gate.write_all(b"g\n").unwrap();
         match observer.wait_for_exec(TIMEOUT) {
-            Err(ObservationError::Exited(status)) => assert_eq!(
+            Err(RecoverableError {
+                error: ObservationError::Exited(status),
+                child: None,
+            }) => assert_eq!(
                 status.code(),
                 Some(if mode == "missing" { 127 } else { 42 })
             ),
@@ -79,7 +82,8 @@ fn failure_or_exit_before_exec_is_not_a_transition() {
 }
 
 #[test]
-fn timeout_and_dropped_observer_terminate_child() {
+#[allow(clippy::zombie_processes)] // The bounded __WALL wait below reaps the traced child.
+fn timeout_returns_child_and_drop_never_waits() {
     for drop_only in [false, true] {
         let child = gated("exec", None);
         let pid = child.id() as libc::pid_t;
@@ -88,12 +92,28 @@ fn timeout_and_dropped_observer_terminate_child() {
         if drop_only {
             drop(observer);
         } else {
+            let failure = match observer.wait_for_exec(Duration::from_millis(20)) {
+                Err(failure) => failure,
+                Ok(_) => panic!("expected timeout"),
+            };
             assert!(
-                matches!(observer.wait_for_exec(Duration::from_millis(20)), Err(ObservationError::Failed(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+                matches!(failure.error, ObservationError::Failed(error) if error.kind() == std::io::ErrorKind::TimedOut)
             );
+            let mut child = failure.child.expect("child ownership returned");
+            child.kill().unwrap();
         }
         let mut status = 0;
-        // SAFETY: this observes only the test child; it must already have been reaped.
+        // SAFETY: this test exclusively owns the traced child and waits only for it.
+        let start = std::time::Instant::now();
+        loop {
+            let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+            if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+                break;
+            }
+            assert!(result >= 0 && start.elapsed() < TIMEOUT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // SAFETY: the terminal status was consumed above.
         assert_eq!(
             unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
             -1
@@ -114,8 +134,30 @@ fn signal_before_exec_is_not_a_transition() {
     // SAFETY: pid is the test-owned live child.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
     match observer.wait_for_exec(TIMEOUT) {
-        Err(ObservationError::Exited(status)) => assert_eq!(status.signal(), Some(libc::SIGKILL)),
-        Err(ObservationError::Failed(_)) => {}
+        Err(RecoverableError {
+            error: ObservationError::Exited(status),
+            child: None,
+        }) => assert_eq!(status.signal(), Some(libc::SIGKILL)),
+        Err(RecoverableError {
+            error: ObservationError::Failed(_),
+            child: Some(child),
+        }) => {
+            assert_eq!(child.id() as libc::pid_t, pid);
+            let start = std::time::Instant::now();
+            let mut status = 0;
+            loop {
+                // SAFETY: this test exclusively owns the traced child.
+                let result =
+                    unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+                if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+                    assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+                    break;
+                }
+                assert!(result >= 0 && start.elapsed() < TIMEOUT);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Err(error) => panic!("unexpected recoverable error: {error:?}"),
         Ok(_) => panic!("a signal is not an exec event"),
     }
 }
