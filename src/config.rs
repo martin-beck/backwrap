@@ -9,6 +9,50 @@ pub struct Config {
     pub version: u32,
     #[serde(default)]
     pub isolation: Isolation,
+    #[serde(default)]
+    pub lifecycle: Lifecycle,
+}
+
+/// Future transaction handling. These settings are not applied by this build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Lifecycle {
+    /// Opt in to rollback after execution; retention is the default.
+    pub auto_rollback: bool,
+    /// Requested rollback class. The default is every supported class.
+    pub rollback: RollbackClass,
+    /// Result image request; the destination is generated unless specified.
+    pub export: Export,
+}
+
+/// Future independent filesystem result export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Export {
+    /// Explicit destination; absent means generate a new independent path.
+    pub destination: Option<std::path::PathBuf>,
+    /// Which filesystem changes to export.
+    pub selection: ExportSelection,
+}
+
+/// Scope of filesystem changes in the result image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportSelection {
+    /// Include all changes; narrower selection is future work.
+    #[default]
+    All,
+}
+
+/// The class of transaction-owned state requested for rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RollbackClass {
+    /// Roll back every class supported by a future backend.
+    #[default]
+    All,
+    /// Roll back transaction-owned filesystem state only.
+    Filesystem,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +78,7 @@ impl Default for Config {
         Self {
             version: 1,
             isolation: Isolation::default(),
+            lifecycle: Lifecycle::default(),
         }
     }
 }
@@ -118,5 +163,23 @@ mod tests {
         assert!(parse("version = 1\nextra = true").is_err());
         assert!(parse("version = 1\n[isolation]\nextra = true").is_err());
         assert!(parse("version = 1\n[isolation]\nunix_sockets = 'none'").is_err());
+        assert!(parse("version = 1\n[lifecycle]\nunknown = true").is_err());
+        assert!(parse("version = 1\n[lifecycle]\nrollback = 'network'").is_err());
+        assert!(parse("version = 1\n[lifecycle.export]\nselection = 'unknown'").is_err());
+    }
+
+    #[test]
+    fn lifecycle_defaults_to_retention_and_accepts_explicit_plan() {
+        assert!(!parse("version = 1").unwrap().lifecycle.auto_rollback);
+        let config = parse(
+            "version = 1\n[lifecycle]\nauto_rollback = true\nrollback = 'filesystem'\n[lifecycle.export]\ndestination = '/tmp/result'\nselection = 'all'\n",
+        )
+        .unwrap();
+        assert!(config.lifecycle.auto_rollback);
+        assert_eq!(config.lifecycle.rollback, RollbackClass::Filesystem);
+        assert_eq!(
+            config.lifecycle.export.destination.unwrap(),
+            std::path::Path::new("/tmp/result")
+        );
     }
 }
