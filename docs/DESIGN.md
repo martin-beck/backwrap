@@ -111,6 +111,9 @@ A failed or invalid probe is an error, not permission to fall back. Explicit
 Landlock never falls back, and explicit seccomp rejects live execution. A
 launcher must report the choice and abort if the chosen policy cannot be applied;
 this selector does not implement policy application, launching or rollback.
+The Linux ABI probe classifies only `ENOSYS` and `EOPNOTSUPP` as unavailable;
+other errors retain their diagnostic and are failures, not permission to fall
+back. An ABI version is a capability observation, not proof of enforcement.
 
 ## Proposed Linux launcher
 
