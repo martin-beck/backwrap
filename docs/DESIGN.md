@@ -266,6 +266,14 @@ separately instead of asserting an unconditional guarantee.
 
 ## Proposed offline kernel-interface profile
 
+The unsafe `offline_fixture` test harness exercises a fixed benign command with
+OverlayFS, bubblewrap namespaces, the socket-only exec helper and cleanup in a
+disposable guest. It is not a supervisor for arbitrary commands: it has no
+atomic cgroup placement, timeout, interruption recovery, lower-tree inspection,
+kernel-interface allowlist, complete descriptor audit, or crash recovery. It
+does not validate security or rollback and must not run untrusted workloads. On
+failure it deliberately retains transaction data rather than asserting cleanup.
+
 This is a design and test plan, not implemented enforcement. The existing
 socket filter and trusted exec helper do **not** implement this profile. The
 initial profile favors a small supported workload set over unrestricted Linux
