@@ -16,4 +16,6 @@ pub mod storage;
 #[cfg(target_os = "linux")]
 pub mod unix_abstract;
 #[cfg(target_os = "linux")]
+pub mod unix_combined;
+#[cfg(target_os = "linux")]
 pub mod unix_isolation;
