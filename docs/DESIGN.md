@@ -39,8 +39,13 @@ rollback, select all supported transaction-owned state classes or filesystem
 state, and specify a result-export destination and selection. Export is requested
 by default, includes all filesystem changes, and uses a newly generated unique
 independent destination if none was specified. `lifecycle-plan` only displays
-these requests; no transaction store, export, rollback command, or execution
+these requests; no transaction store, export, rollback execution, or execution
 backend exists. The destination is neither checked nor created by preview.
+The standalone `rollback-request` command can write a new durable request from
+a trusted record marked quiescent, but the record is not proof of quiescence
+and no consumer or destructive operation exists yet. The caller must protect
+record and request directories against concurrent or untrusted writers; a failed
+write can leave a partial request that must not be consumed.
 
 A future backend must make transitions explicit: active, quiescing, quiescent,
 exporting, retained or rollback-in-progress, and rolled-back or failed. It must
