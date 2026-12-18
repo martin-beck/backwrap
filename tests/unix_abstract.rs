@@ -28,6 +28,7 @@ fn confined_child() {
 }
 
 #[test]
+#[ignore = "requires enabled Linux Landlock ABI >= 6"]
 fn external_abstract_denied_and_domain_local_allowed() {
     let name = format!("backwrap-external-{}", std::process::id());
     let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
@@ -51,4 +52,40 @@ fn external_abstract_denied_and_domain_local_allowed() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn unsupported_landlock_fails_closed_in_child() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "unsupported_child", "--nocapture"])
+        .env("BACKWRAP_ABSTRACT_UNSUPPORTED_TEST", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn unsupported_child() {
+    if std::env::var_os("BACKWRAP_ABSTRACT_UNSUPPORTED_TEST").is_none() {
+        return;
+    }
+    // An outer seccomp filter simulates a kernel with no Landlock syscalls.
+    let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+        [(libc::SYS_landlock_create_ruleset, vec![])]
+            .into_iter()
+            .collect(),
+        seccompiler::SeccompAction::Allow,
+        seccompiler::SeccompAction::Errno(libc::ENOSYS as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    seccompiler::apply_filter(&program).unwrap();
+    assert!(backwrap::unix_abstract::enforce().is_err());
 }
