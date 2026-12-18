@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from check_license_headers import NOTICE, SPDX, violations
+from check_license_headers import MIT_LICENSE, NOTICE, SPDX, project_violations, violations
 
 
 class HeaderTests(unittest.TestCase):
@@ -49,6 +49,19 @@ class HeaderTests(unittest.TestCase):
         target.mkdir()
         (self.root / "alias").symlink_to(target, target_is_directory=True)
         self.assertEqual(len(violations(self.root)), 1)
+
+    def test_project_license_and_cargo_metadata(self):
+        self.write("LICENSE", MIT_LICENSE)
+        self.write("Cargo.toml", '[package]\nlicense = "MIT"\n')
+        self.assertEqual(project_violations(self.root), [])
+        self.write("LICENSE", MIT_LICENSE.replace("MIT License", "Altered License"))
+        self.assertTrue(any("LICENSE" in error for error in project_violations(self.root)))
+        (self.root / "LICENSE").unlink()
+        self.assertTrue(any("LICENSE" in error for error in project_violations(self.root)))
+        self.write("LICENSE", MIT_LICENSE)
+        for cargo in ['[package]\nlicense = "Apache-2.0"\n', '[package]\n', 'invalid = [']:
+            self.write("Cargo.toml", cargo)
+            self.assertTrue(any("Cargo.toml" in error for error in project_violations(self.root)))
 
 
 if __name__ == "__main__":
