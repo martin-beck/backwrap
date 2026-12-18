@@ -1,0 +1,161 @@
+#![cfg(target_os = "linux")]
+
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Output, Stdio};
+
+fn invoke(policy: &str, executable: &str, args: &[&str], close_reader: bool) -> (Output, String) {
+    let mut pipe = [0; 2];
+    // SAFETY: pipe2 initializes both descriptors on success.
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
+    let status_fd = writer.as_raw_fd();
+    let helper = std::env::var_os("BACKWRAP_TEST_HELPER")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into());
+    let mut command = Command::new(helper);
+    command
+        .arg(policy)
+        .arg(status_fd.to_string())
+        .arg(executable)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: this pre-exec hook only clears FD_CLOEXEC on the inherited pipe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(status_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    if close_reader {
+        drop(reader);
+        let output = command.output().unwrap();
+        return (output, String::new());
+    }
+    let child = command.spawn().unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    let mut status = String::new();
+    let mut reader = reader;
+    reader.read_to_string(&mut status).unwrap();
+    (output, status)
+}
+
+#[test]
+fn offline_helper_executes_payload_and_reports_ready() {
+    let (output, status) = invoke("offline-seccomp", "/bin/echo", &["payload-executed"], false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"payload-executed\n");
+    assert_eq!(status, "READY\n");
+}
+
+#[test]
+fn failed_exec_is_reported_after_ready() {
+    let (output, status) = invoke("offline-seccomp", "/does-not-exist-backwrap", &[], false);
+    assert!(!output.status.success());
+    assert_eq!(status, "READY\nEXEC_ERROR\n");
+}
+
+#[test]
+fn invalid_policy_and_relative_executable_never_execute() {
+    for (policy, executable) in [("invalid", "/bin/echo"), ("offline-seccomp", "echo")] {
+        let (output, status) = invoke(policy, executable, &["must-not-run"], false);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(status.is_empty());
+    }
+}
+
+#[test]
+fn missing_status_reader_prevents_exec() {
+    let (output, _) = invoke("offline-seccomp", "/bin/echo", &["must-not-run"], true);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn landlock_helper_executes_payload_and_reports_ready() {
+    if std::env::var_os("BACKWRAP_TEST_LANDLOCK").is_none() {
+        return;
+    }
+    let (output, status) = invoke("landlock", "/bin/echo", &["payload-executed"], false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"payload-executed\n");
+    assert_eq!(status, "READY\n");
+}
+
+#[test]
+fn payload_observes_no_unapproved_descriptor() {
+    if std::env::var_os("BACKWRAP_EXEC_FD_PAYLOAD").is_none() {
+        return;
+    }
+    assert_eq!(unsafe { libc::fcntl(900, libc::F_GETFD) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    println!("UNAPPROVED_FD_CLOSED");
+}
+
+#[test]
+fn closes_unapproved_descriptors_before_exec() {
+    let mut pipe = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let mut reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
+    let status_fd = writer.as_raw_fd();
+    let test_binary = std::env::current_exe().unwrap();
+    let helper = std::env::var_os("BACKWRAP_TEST_HELPER")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into());
+    let mut command = Command::new(helper);
+    command
+        .args(["offline-seccomp", &status_fd.to_string()])
+        .arg(test_binary)
+        .args([
+            "--exact",
+            "payload_observes_no_unapproved_descriptor",
+            "--nocapture",
+        ])
+        .env("BACKWRAP_EXEC_FD_PAYLOAD", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the hook uses only async-signal-safe descriptor operations before exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(status_fd, libc::F_SETFD, 0) == -1 || libc::dup2(status_fd, 900) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    let mut status = String::new();
+    reader.read_to_string(&mut status).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("UNAPPROVED_FD_CLOSED"));
+    assert_eq!(status, "READY\n");
+}
