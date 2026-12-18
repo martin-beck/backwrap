@@ -82,6 +82,24 @@ snapshot, identify remote or otherwise effectful filesystems, inspect hard-link
 semantics, or prevent mutations after inspection. It therefore is not a
 rollback guarantee and is not integrated into a launcher.
 
+## Trusted workspace copy prototype
+
+The Linux `workspace_snapshot` module copies a caller-stabilized, trusted local
+tree into a new private destination with entry, depth and byte limits. This is
+not an atomic snapshot: the caller must quiesce source writers and mount changes
+throughout copying and protect the destination for its entire lifetime, including
+from existing writable descriptors and privileged processes. The module does not
+enforce those conditions or identify remote or effectful filesystems. Its ancestry
+checks do not detect all bind-mount aliases; the caller must establish disjoint
+source and destination mounts even through aliases. It rejects nested mounts,
+symlinks and special objects, and duplicates hard-linked files. Source reads
+require `O_NOATIME` without fallback; symlinks are rejected because reading their
+targets can update atime despite an `O_PATH|O_NOATIME` descriptor. Ownership, timestamps, ACLs, xattrs, special
+mode bits and sparse layout are not retained, so this is not a faithful archive.
+Same-size concurrent modifications may remain undetected. It does not integrate with a launcher, or guarantee
+rollback. Failed copies may leave partial private directories; no recovery or
+cleanup API is supplied.
+
 ## Pathname Unix-socket primitive
 
 On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
@@ -253,6 +271,18 @@ must abort without retrying another policy. The status pipe communicates
 `READY`, `POLICY_ERROR`, and `EXEC_ERROR`; invalid initial arguments or status
 descriptors can fail before a status message is possible.
 
+For explicit exec observation the helper accepts `--gate-fd FD` before its
+policy argument. The supervisor must provide an exclusive blocking read end of
+a separate pipe and retain its write end without writing early. After policy
+installation the helper sends `READY`, then blocks until it reads exactly the
+release byte `G`; EOF, read failure or a different byte yields `GATE_ERROR` and
+no exec. It closes the gate before exec. The observer must attach after READY
+and before release, and must abort on attachment or observation failure. The
+supervisor owns channel identity, lifecycle and timeout; an inherited writer,
+premature release or compromised supervisor invalidates the gate assumption.
+READY and status EOF still do not prove an exec transition or payload success.
+This opt-in primitive does not provide a launcher, containment or rollback.
+
 ### Lifecycle and acceptance tests
 
 The supervisor tracks the child and private namespace lifetime, forwards signals
@@ -310,6 +340,24 @@ requires a dedicated single-threaded disposable process with an unshared fs
 context. On failure it may retain mounted state without a recovery handle; the
 disposable process must exit, its namespace must be destroyed, and retained
 files require manual investigation. No retry or crash-recovery path is provided.
+The opt-in integration test executes its fixture in the separate, test-only
+`offline_fixture_child` executable, not as Rust code after a multithreaded fork.
+The test observes only the successful case and an injected spawn failure; it
+does not establish descendant cleanup or namespace destruction under failures.
+
+The standalone `offline_syscalls` module compiles an experimental native
+x86_64/aarch64 default-deny seccomp allowlist. It is not integrated into the
+launcher and is not the profile described below: it does not establish or
+verify namespaces, descriptor hygiene, capabilities, device or filesystem
+boundaries. It denies unknown calls, network socket creation, io_uring,
+namespace-creating clone flags, and clone3. It allows ordinary filesystem and
+process operations whose safety depends on the other layers. In particular,
+it cannot distinguish transaction files from host files, and signals require
+a verified private PID namespace. Some modern libraries use clone3 for process
+creation and will fail because this primitive intentionally returns EPERM for
+clone3. It may break normal workloads. Failing to
+compile or install the policy must prevent execution; it does not authorize a
+fallback. The complete cross-architecture guest test matrix remains pending.
 
 This is a design and test plan, not implemented enforcement. The existing
 socket filter and trusted exec helper do **not** implement this profile. The
