@@ -2,7 +2,6 @@
 // Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-
 #[test]
 fn auto_reaping_removes_child_before_pidfd_open() {
     if std::env::var_os("BACKWRAP_AUTO_REAP_CHILD").is_some() {
