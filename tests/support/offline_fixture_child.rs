@@ -1,0 +1,89 @@
+//! Disposable, single-threaded test executable; not an installed CLI command.
+
+#[cfg(target_os = "linux")]
+fn main() {
+    if std::env::var_os("BACKWRAP_FIXTURE_CHILD").is_none() {
+        return;
+    }
+    let task_count = std::fs::read_dir("/proc/self/task")
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .map(|entries| entries.len());
+    if !matches!(task_count, Ok(1)) {
+        eprintln!("fixture child requires exactly one thread");
+        std::process::exit(1);
+    }
+    if let Err(error) = run() {
+        eprintln!("fixture child failed: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}
+
+#[cfg(target_os = "linux")]
+fn run() -> std::io::Result<()> {
+    use std::path::{Path, PathBuf};
+
+    let mut args = std::env::args_os().skip(1);
+    let mode = args
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing mode"))?;
+    let bwrap = PathBuf::from(
+        args.next()
+            .ok_or_else(|| std::io::Error::other("missing bubblewrap"))?,
+    );
+    let helper = PathBuf::from(
+        args.next()
+            .ok_or_else(|| std::io::Error::other("missing helper"))?,
+    );
+    let root = PathBuf::from(
+        args.next()
+            .ok_or_else(|| std::io::Error::other("missing root"))?,
+    );
+    let lower = PathBuf::from(
+        args.next()
+            .ok_or_else(|| std::io::Error::other("missing lower"))?,
+    );
+    let merged = PathBuf::from(
+        args.next()
+            .ok_or_else(|| std::io::Error::other("missing merged"))?,
+    );
+    if args.next().is_some() || (mode != "success" && mode != "failure") {
+        return Err(std::io::Error::other("invalid fixture child arguments"));
+    }
+    let selected_bwrap = if mode == "success" {
+        bwrap.as_path()
+    } else {
+        Path::new("/does-not-exist-backwrap")
+    };
+    // SAFETY: this test executable is a fresh, single-threaded disposable guest
+    // process; its test-owned paths and helper are supplied by the harness.
+    let result = unsafe {
+        backwrap::offline_fixture::run_controlled_fixture(
+            selected_bwrap,
+            &helper,
+            &root,
+            &lower,
+            &merged,
+        )
+    };
+    let valid = if mode == "success" {
+        result.is_ok()
+            && std::fs::read_dir(&merged).is_ok_and(|mut entries| entries.next().is_none())
+    } else {
+        result.is_err_and(|error| {
+            error.kind() == std::io::ErrorKind::NotFound
+                && error
+                    .to_string()
+                    .starts_with("bubblewrap spawn after overlay mount:")
+        }) && std::fs::read(merged.join("file")).is_ok_and(|content| content == b"before")
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "unexpected fixture result or mount state",
+        ))
+    }
+}
