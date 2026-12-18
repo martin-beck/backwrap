@@ -263,3 +263,114 @@ descendants, cancellation, busy mounts, failed cleanup and retry. A live provide
 or replay experiment is useful integration coverage but cannot prove rollback of
 external effects. Report verified behavior, unsupported cases and residual risks
 separately instead of asserting an unconditional guarantee.
+
+## Proposed offline kernel-interface profile
+
+This is a design and test plan, not implemented enforcement. The existing
+socket filter and trusted exec helper do **not** implement this profile. The
+initial profile favors a small supported workload set over unrestricted Linux
+compatibility. Missing kernel primitives, unrecognized architectures, unknown
+syscalls, inability to drop capabilities or inability to prove the required
+mount and process boundaries must stop before payload execution. The profile
+cannot promise rollback of information disclosure, stdio, external effects,
+kernel bugs or unmodeled kernel interfaces.
+
+### Authority and filesystem prerequisites
+
+- Start from a trusted supervisor and single-threaded helper. Establish the
+  private mount, user, PID, IPC, UTS and network namespaces and transaction-owned
+  overlay described above; make propagation private. Secure the helper binary,
+  its environment, arguments and setup channel. Close all non-allowlisted fds,
+  including io_uring, pidfds, host directory fds, namespace fds, device fds and
+  sockets, before the final policy. Standard streams are supervisor-owned pipes
+  and explicit non-rollbackable communication exceptions, not inherited host
+  files, terminals or sockets. Verify descriptor identity and flags rather than
+  accepting a claimed fd number as authority.
+- Clear effective, permitted, inheritable, ambient and bounding capability
+  sets, disable privilege gain with `no_new_privs`, reject setuid/file-capability
+  elevation, and verify these conditions before payload exec. Capabilities in a
+  user namespace are not by themselves a safe policy. Restrict `/proc` to a
+  fresh private PID namespace and do not expose host procfs, sysfs, securityfs,
+  debugfs, tracefs, bpffs, cgroupfs, kernel control files, host IPC endpoints or
+  writable host paths. Do not mount writable filesystem or hardware devices.
+  Nested mounts and special objects in input trees need rejection or an explicit
+  separately reviewed adapter; normal filesystem reads alone are not a safety
+  guarantee.
+- Expose only an audited minimal private `/dev` set, initially `null`, `zero`,
+  `full`, `random` and `urandom`, with suitable mount flags and no externally
+  writable device controls. The exact device behavior and randomness semantics
+  remain an explicit exception. No PTY or host terminal is exposed initially.
+  Deny creating device nodes and prevent access through preexisting descriptors.
+
+### Syscall boundary
+
+After namespace/mount setup and descriptor closure, the dedicated helper installs
+an architecture-specific seccomp allowlist with a default deny action before
+payload exec; unknown and future syscalls must not become implicitly allowed.
+Validate the native audit architecture and reject compatibility ABIs, including
+x86 `int 0x80` and x32, unless independently supported and tested. Maintain
+separate reviewed syscall/argument policies for x86_64 and aarch64. The final
+policy is inherited by descendants and must not be removable or replaceable by
+them; helper startup and the payload's dynamic loader must be tested against the
+actual installed filter. A seccomp check only sees syscall numbers and scalar
+arguments: it cannot safely inspect pointed-to paths or structures. It is not a
+replacement for mount, descriptor, capability, Landlock or process isolation.
+
+Initially deny all `ioctl` operations; selected terminal or device operations
+are future reviewed exceptions, not broad numeric allowlists. Deny `mount`,
+`umount2`, `pivot_root`, `chroot`, `open_tree`, `move_mount`, `fsopen`,
+`fsconfig`, `fsmount`, `fspick`, `mount_setattr`, `setns`, `unshare`, and
+namespace-creating `clone` flags. Fail closed for `clone3` until its pointed-to
+flags can be mediated without a time-of-check/time-of-use race; normal
+`clone`/`fork`/`exec` are allowed only as needed within the controlled process
+boundary. Deny `ptrace`, `process_vm_readv`, `process_vm_writev`, `kcmp`,
+`pidfd_getfd` and other cross-process inspection or mutation paths; use a
+private PID namespace and no host `/proc` so signals and pidfds cannot target
+external processes. Permit ordinary signals only to in-namespace processes,
+after validating that the namespace boundary makes that true; kill/reaping is
+controlled by the supervisor outside the payload's authority.
+
+Deny `bpf`, `perf_event_open`, `io_uring_setup`, `io_uring_enter`,
+`io_uring_register`, `userfaultfd`, keyring operations (`add_key`, `request_key`,
+`keyctl`), `quotactl`, `swapon`, `swapoff`, `reboot`, `kexec_load`,
+`kexec_file_load`, module loading/unloading, kernel key or policy controls,
+and privileged clock, scheduler and system configuration interfaces. The
+allowlist, not this illustrative list, is authoritative; new alternate or
+indirect kernel interfaces require explicit review. Deny access to non-owned
+cgroups, prevent task migration, and keep delegated cgroup management fds and
+paths outside the payload; a private cgroup namespace alone does not establish
+ownership or stop migration.
+
+Offline mode denies external networking by an unshared network namespace, no
+host network fds and an explicit socket policy, not by seccomp alone. The
+Landlock ABI 9 combined pathname/abstract policy may permit domain-local Unix
+IPC; the fallback blocks `connect`, message syscalls and other interfaces, so
+some local IPC and applications are intentionally unsupported. Network-capable
+future profiles require a separate external-effects contract. For both paths,
+deny indirect access through `io_uring`, descriptor transfer and inherited or
+reopened host descriptors. Even permitted reads, polling and ordinary file
+operations can have side effects when applied to special or remote objects;
+the initial profile must exclude those objects or declare the exception.
+
+### Required disposable-guest tests
+
+Run the following on supported x86_64 and aarch64 kernels, including ABI 8
+fallback and ABI 9+ Landlock. Each test must prove its payload ran, distinguish
+setup failure from policy denial and check host-side state, not just an errno.
+Use only disposable test fixtures, no real host services or destructive targets.
+
+| Area | Positive control | Required adversarial check |
+| --- | --- | --- |
+| Syscall/ABI | Loader, basic compute, ordinary workspace read/write, fork/exec and local process signals work when supported. | Unknown syscall, x32/compat ABI, denied syscall and unsupported architecture abort or deny; no alternate ABI bypass. |
+| Files/mounts | Overlay changes and metadata are visible inside and discarded after quiescence. | Mount API family, nested namespace, host mount propagation, device nodes, nested mounts, symlink/path replacement and write-through attempts cannot change host fixtures. |
+| Devices/ioctl | Audited private `/dev` reads/writes work as specified. | Arbitrary ioctl, host device paths, leaked device fds and device-node creation are denied without host effects. |
+| Process/signals | In-namespace parent/child signaling and wait work. | Host-process signal, pidfd, ptrace, process-vm and procfs access fail; reparented and long-lived descendants are killed and reaped. |
+| Networking/IPC | Domain-local IPC works only for the selected supported policy. | Host pathname/abstract sockets, TCP/UDP, descriptor passing, leaked sockets and io_uring variants cannot produce external traffic. |
+| Kernel state | Ordinary permitted workload execution completes. | eBPF, perf, keyrings, userfaultfd, modules, system settings and non-owned cgroup operations are denied with no external state change. |
+| Failure/cleanup | Correct setup and explicit stdio exchange succeed. | Inject failed namespace, fd closure, filter install, capability drop, mount, exec, termination and unmount; payload never runs after setup failure and storage is not discarded while still in use. |
+
+Tests must also exercise seccomp installation and denial through the final exec
+path, retained and reacquired descriptors, interrupted or killed helpers, and
+post-run cleanup retries. Any missing test is an unverified assumption, not a
+passed security gate. Review the allowlist and generated BPF for each supported
+architecture before integration into the launcher.
