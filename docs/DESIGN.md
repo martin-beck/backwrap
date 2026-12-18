@@ -271,6 +271,18 @@ must abort without retrying another policy. The status pipe communicates
 `READY`, `POLICY_ERROR`, and `EXEC_ERROR`; invalid initial arguments or status
 descriptors can fail before a status message is possible.
 
+For explicit exec observation the helper accepts `--gate-fd FD` before its
+policy argument. The supervisor must provide an exclusive blocking read end of
+a separate pipe and retain its write end without writing early. After policy
+installation the helper sends `READY`, then blocks until it reads exactly the
+release byte `G`; EOF, read failure or a different byte yields `GATE_ERROR` and
+no exec. It closes the gate before exec. The observer must attach after READY
+and before release, and must abort on attachment or observation failure. The
+supervisor owns channel identity, lifecycle and timeout; an inherited writer,
+premature release or compromised supervisor invalidates the gate assumption.
+READY and status EOF still do not prove an exec transition or payload success.
+This opt-in primitive does not provide a launcher, containment or rollback.
+
 ### Lifecycle and acceptance tests
 
 The supervisor tracks the child and private namespace lifetime, forwards signals

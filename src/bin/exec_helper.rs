@@ -20,7 +20,24 @@ fn run() -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
 
     let mut args = std::env::args_os().skip(1);
-    let policy = args.next().ok_or("missing socket policy")?;
+    let first = args.next().ok_or("missing socket policy")?;
+    let gate_fd = if first == "--gate-fd" {
+        Some(
+            args.next()
+                .ok_or("missing gate descriptor")?
+                .to_str()
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|fd| *fd >= 3)
+                .ok_or("gate descriptor must be an integer >= 3")?,
+        )
+    } else {
+        None
+    };
+    let policy = if gate_fd.is_some() {
+        args.next().ok_or("missing socket policy")?
+    } else {
+        first
+    };
     if policy != "landlock" && policy != "offline-seccomp" {
         return Err("socket policy must be landlock or offline-seccomp".into());
     }
@@ -31,6 +48,9 @@ fn run() -> Result<(), String> {
         .and_then(|value| value.parse::<i32>().ok())
         .filter(|fd| *fd >= 3)
         .ok_or("status descriptor must be an integer >= 3")?;
+    if gate_fd == Some(status_fd) {
+        return Err("gate and status descriptors must be distinct".into());
+    }
     let executable = args.next().ok_or("missing absolute executable")?;
     if !std::path::Path::new(&executable).is_absolute() {
         return Err("executable path must be absolute".into());
@@ -72,9 +92,38 @@ fn run() -> Result<(), String> {
     if status_flags == -1 || status_flags & libc::O_ACCMODE != libc::O_WRONLY {
         return Err("status descriptor must be the writable end of a pipe".into());
     }
+    if let Some(gate) = gate_fd {
+        let flags = unsafe { libc::fcntl(gate, libc::F_GETFD) };
+        if flags == -1
+            || unsafe { libc::fcntl(gate, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1
+        {
+            return Err("cannot validate or set close-on-exec on gate descriptor".into());
+        }
+        let mut gate_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(gate, gate_stat.as_mut_ptr()) } != 0 {
+            return Err("cannot inspect gate descriptor".into());
+        }
+        let gate_stat = unsafe { gate_stat.assume_init() };
+        let gate_flags = unsafe { libc::fcntl(gate, libc::F_GETFL) };
+        if gate_stat.st_mode & libc::S_IFMT != libc::S_IFIFO
+            || gate_flags == -1
+            || gate_flags & libc::O_ACCMODE != libc::O_RDONLY
+            || gate_flags & libc::O_NONBLOCK != 0
+        {
+            return Err("gate descriptor must be a blocking readable supervisor-owned pipe".into());
+        }
+        if gate_stat.st_dev == stat.st_dev && gate_stat.st_ino == stat.st_ino {
+            return Err("gate and status must be different pipes".into());
+        }
+    }
     // SAFETY: this dedicated helper owns its descriptor table and has no other threads
-    // or descriptor-owning Rust objects; only supervisor-provided stdio/status survive.
-    unsafe { backwrap::descriptors::close_except(&[0, 1, 2, status_fd]) }
+    // or descriptor-owning Rust objects; only supervisor-provided stdio/status/gate survive.
+    let mut preserved = vec![0, 1, 2, status_fd];
+    if let Some(gate) = gate_fd {
+        preserved.push(gate);
+    }
+    preserved.sort_unstable();
+    unsafe { backwrap::descriptors::close_except(&preserved) }
         .map_err(|error| format!("descriptor closure failed: {error}"))?;
 
     let result = if policy == "landlock" {
@@ -90,6 +139,33 @@ fn run() -> Result<(), String> {
         return Err(error);
     }
     report(status_fd, b"READY\n").map_err(|error| format!("status channel failed: {error}"))?;
+    if let Some(gate) = gate_fd {
+        let mut token = [0_u8; 1];
+        loop {
+            let count = unsafe { libc::read(gate, token.as_mut_ptr().cast(), token.len()) };
+            if count == 1 {
+                break;
+            }
+            if count == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = report(status_fd, b"GATE_ERROR\n");
+                return Err(format!("gate read failed: {error}"));
+            }
+            let _ = report(status_fd, b"GATE_ERROR\n");
+            return Err("gate closed before release".into());
+        }
+        if token != [b'G'] {
+            let _ = report(status_fd, b"GATE_ERROR\n");
+            return Err("invalid gate release token".into());
+        }
+        if unsafe { libc::close(gate) } != 0 {
+            let _ = report(status_fd, b"GATE_ERROR\n");
+            return Err("cannot close gate descriptor".into());
+        }
+    }
     // SAFETY: all strings and null-terminated pointer arrays remain live until execve.
     unsafe { libc::execve(argv[0].as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()) };
     let error = std::io::Error::last_os_error();
