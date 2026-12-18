@@ -1,0 +1,185 @@
+//! Trusted OverlayFS mount setup, not a launcher or sandbox.
+//!
+//! The caller must use a dedicated single-threaded helper and trusted paths,
+//! prevent untrusted access to the layer directories, and stop all users before
+//! unmounting. This module does not validate lower filesystem objects or nested
+//! mounts, manage descendants, or prevent access to the original lower tree.
+
+use std::io;
+use std::path::Path;
+
+use rustix::fs::{self, Mode, OFlags};
+use rustix::mount::{
+    self, FsMountFlags, FsOpenFlags, MountAttrFlags, MountPropagationFlags, MoveMountFlags,
+    UnmountFlags,
+};
+use rustix::thread::{self, UnshareFlags};
+
+use crate::storage::OverlayTransaction;
+
+/// A mount namespace created and made recursively private by this helper.
+///
+/// Entering the namespace changes the calling thread permanently. No other
+/// thread may share its filesystem context; use only in a dedicated helper.
+pub struct PrivateMountNamespace {
+    _not_send_or_sync: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl PrivateMountNamespace {
+    /// Create a new mount namespace and prevent propagation in either direction.
+    /// If propagation setup fails, the caller remains in the new namespace and
+    /// must abort rather than proceed with mounting.
+    pub fn enter() -> io::Result<Self> {
+        // SAFETY: NEWNS does not request FILES, and this API requires a dedicated helper.
+        unsafe { thread::unshare_unsafe(UnshareFlags::NEWNS) }?;
+        mount::mount_change(
+            "/",
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )?;
+        Ok(Self {
+            _not_send_or_sync: std::marker::PhantomData,
+        })
+    }
+
+    /// Mount one prepared transaction over an existing trusted empty directory.
+    ///
+    /// Requires kernel OverlayFS fd-layer support (Linux 6.13 or newer). All
+    /// paths and their ancestors must remain trusted and stable until unmount.
+    /// Do not drop an active handle and discard the layer: Rust's borrow ends
+    /// on drop even though dropping does not unmount the overlay.
+    pub fn mount_overlay<'a>(
+        &'a self,
+        lower: &Path,
+        layer: &'a mut OverlayTransaction,
+        target: &Path,
+    ) -> io::Result<OverlayMount<'a>> {
+        if std::fs::read_dir(target)?.next().transpose()?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "overlay target must be empty",
+            ));
+        }
+        let open_directory = |path: &Path| {
+            fs::open(
+                path,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        };
+        let lower_fd = open_directory(lower)?;
+        let upper_fd = open_directory(&layer.upper())?;
+        let work_fd = open_directory(&layer.work())?;
+        let target_fd = open_directory(target)?;
+        let context = mount::fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)?;
+        mount::fsconfig_set_fd(&context, "lowerdir+", &lower_fd)?;
+        mount::fsconfig_set_fd(&context, "upperdir", &upper_fd)?;
+        mount::fsconfig_set_fd(&context, "workdir", &work_fd)?;
+        mount::fsconfig_create(&context)?;
+        let mounted = mount::fsmount(
+            &context,
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_NOSUID | MountAttrFlags::MOUNT_ATTR_NODEV,
+        )?;
+        mount::move_mount(
+            &mounted,
+            "",
+            &target_fd,
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        )?;
+        Ok(OverlayMount {
+            target: target.to_owned(),
+            active: true,
+            _layer: std::marker::PhantomData,
+            _not_send_or_sync: std::marker::PhantomData,
+        })
+    }
+}
+
+/// A mount in the calling thread's private namespace. Dropping does not unmount.
+#[must_use = "explicitly unmount before discarding the storage layer"]
+pub struct OverlayMount<'a> {
+    target: std::path::PathBuf,
+    active: bool,
+    _layer: std::marker::PhantomData<&'a mut OverlayTransaction>,
+    _not_send_or_sync: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl OverlayMount<'_> {
+    /// Unmount after all users have stopped. Errors preserve the handle for retry.
+    pub fn unmount(&mut self) -> io::Result<()> {
+        if self.active {
+            mount::unmount(&self.target, UnmountFlags::empty())?;
+            self.active = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{OverlayStorage, StorageBackend};
+    use std::process::Command;
+
+    #[test]
+    #[ignore = "requires unprivileged user namespaces and fd-based OverlayFS mounts"]
+    fn mount_and_discard_inside_disposable_namespace() -> io::Result<()> {
+        if std::env::var_os("BACKWRAP_FD_OVERLAY_TEST_CHILD").is_none() {
+            let status = Command::new("unshare")
+                .args(["--user", "--map-root-user", "--fork"])
+                .env("BACKWRAP_FD_OVERLAY_TEST_CHILD", "1")
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "overlay_mount::tests::mount_and_discard_inside_disposable_namespace",
+                    "--ignored",
+                ])
+                .status()?;
+            assert!(status.success(), "isolated overlay test failed");
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let lower = parent.path().join("lower");
+        let target = parent.path().join("target");
+        std::fs::create_dir(&lower)?;
+        std::fs::create_dir(&target)?;
+        std::fs::write(lower.join("file"), "before")?;
+        let mut layer = OverlayStorage.prepare(parent.path())?;
+        let namespace = PrivateMountNamespace::enter()?;
+        std::fs::write(target.join("keep"), "not empty")?;
+        assert!(
+            namespace
+                .mount_overlay(&lower, &mut layer, &target)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(target.join("keep"))?, "not empty");
+        std::fs::remove_file(target.join("keep"))?;
+        assert!(
+            namespace
+                .mount_overlay(&parent.path().join("missing"), &mut layer, &target)
+                .is_err()
+        );
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&lower, &link)?;
+        assert!(namespace.mount_overlay(&link, &mut layer, &target).is_err());
+        let mut mounted = namespace.mount_overlay(&lower, &mut layer, &target)?;
+        std::fs::write(target.join("file"), "after")?;
+        assert_eq!(std::fs::read_to_string(lower.join("file"))?, "before");
+        assert_eq!(std::fs::read_to_string(target.join("file"))?, "after");
+        let nested = target.join("nested");
+        std::fs::create_dir(&nested)?;
+        rustix::mount::mount_bind(&lower, &nested)?;
+        assert!(
+            mounted.unmount().is_err(),
+            "nested mount must prevent unmount"
+        );
+        rustix::mount::unmount(&nested, UnmountFlags::empty())?;
+        mounted.unmount()?;
+        mounted.unmount()?;
+        drop(mounted);
+        layer.discard()?;
+        assert_eq!(std::fs::read_to_string(lower.join("file"))?, "before");
+        Ok(())
+    }
+}
