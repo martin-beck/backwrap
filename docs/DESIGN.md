@@ -292,6 +292,20 @@ separately instead of asserting an unconditional guarantee.
 
 ## Proposed offline kernel-interface profile
 
+The standalone `offline_syscalls` module compiles an experimental native
+x86_64/aarch64 default-deny seccomp allowlist. It is not integrated into the
+launcher and is not the profile described below: it does not establish or
+verify namespaces, descriptor hygiene, capabilities, device or filesystem
+boundaries. It denies unknown calls, network socket creation, io_uring,
+namespace-creating clone flags, and clone3. It allows ordinary filesystem and
+process operations whose safety depends on the other layers. In particular,
+it cannot distinguish transaction files from host files, and signals require
+a verified private PID namespace. Some modern libraries use clone3 for process
+creation and will fail because this primitive intentionally returns EPERM for
+clone3. It may break normal workloads. Failing to
+compile or install the policy must prevent execution; it does not authorize a
+fallback. The complete cross-architecture guest test matrix remains pending.
+
 This is a design and test plan, not implemented enforcement. The existing
 socket filter and trusted exec helper do **not** implement this profile. The
 initial profile favors a small supported workload set over unrestricted Linux
