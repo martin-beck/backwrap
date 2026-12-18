@@ -217,6 +217,9 @@ single-threaded helper process. Its supervisor must select the policy using the
 planner and establish and verify every required namespace, mount, capability,
 process-lifetime and environment restriction. The helper neither creates nor
 attests those conditions, and by itself is not a sandbox or rollback guarantee.
+It must start single-threaded with an exclusive descriptor table and no signal
+handlers that open descriptors while closure is in progress. These assumptions
+are supervisor obligations, not properties established by the helper.
 It inherits the environment; the supervisor must provide safe stdio pipes and a
 writable setup-status pipe and control all inherited environment values. The
 offline socket filter alone is not network isolation. Setup and policy failures

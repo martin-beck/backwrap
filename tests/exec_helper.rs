@@ -87,6 +87,97 @@ fn missing_status_reader_prevents_exec() {
 }
 
 #[test]
+fn malformed_and_nonpipe_status_are_rejected_before_exec() {
+    let helper = std::env::var_os("BACKWRAP_TEST_HELPER")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into());
+    for descriptor in ["not-a-number", "1"] {
+        let output = Command::new(&helper)
+            .args(["offline-seccomp", descriptor, "/bin/echo", "must-not-run"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let fd = file.as_raw_fd();
+    let mut command = Command::new(helper);
+    command.args([
+        "offline-seccomp",
+        &fd.to_string(),
+        "/bin/echo",
+        "must-not-run",
+    ]);
+    // SAFETY: this hook only clears FD_CLOEXEC on the test descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("status descriptor must be a supervisor-owned pipe")
+    );
+}
+
+#[test]
+fn blocked_landlock_policy_reports_failure_without_exec_or_fallback() {
+    let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+        [(libc::SYS_landlock_create_ruleset, vec![])]
+            .into_iter()
+            .collect(),
+        seccompiler::SeccompAction::Allow,
+        seccompiler::SeccompAction::Errno(libc::EPERM as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let mut pipe = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let mut reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
+    let status_fd = writer.as_raw_fd();
+    let helper = std::env::var_os("BACKWRAP_TEST_HELPER")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into());
+    let mut command = Command::new(helper);
+    command
+        .args([
+            "landlock",
+            &status_fd.to_string(),
+            "/bin/echo",
+            "must-not-run",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the child owns the prepared status descriptor and immediately execs.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(status_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            seccompiler::apply_filter(&program).map_err(std::io::Error::other)
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    let mut status = String::new();
+    reader.read_to_string(&mut status).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(status, "POLICY_ERROR\n");
+}
+
+#[test]
 #[ignore = "requires enabled Linux Landlock ABI >= 9"]
 fn landlock_helper_executes_payload_and_reports_ready() {
     let (output, status) = invoke("landlock", "/bin/echo", &["payload-executed"], false);
