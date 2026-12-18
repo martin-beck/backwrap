@@ -1,4 +1,7 @@
 //! Capability discovery for the experimental backwrap runtime.
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 
 pub mod config;
 #[cfg(target_os = "linux")]
