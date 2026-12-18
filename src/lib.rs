@@ -29,3 +29,5 @@ pub mod unix_combined;
 pub mod unix_isolation;
 #[cfg(target_os = "linux")]
 pub mod workspace_inspection;
+#[cfg(target_os = "linux")]
+pub mod workspace_snapshot;

@@ -82,6 +82,24 @@ snapshot, identify remote or otherwise effectful filesystems, inspect hard-link
 semantics, or prevent mutations after inspection. It therefore is not a
 rollback guarantee and is not integrated into a launcher.
 
+## Trusted workspace copy prototype
+
+The Linux `workspace_snapshot` module copies a caller-stabilized, trusted local
+tree into a new private destination with entry, depth and byte limits. This is
+not an atomic snapshot: the caller must quiesce source writers and mount changes
+throughout copying and protect the destination for its entire lifetime, including
+from existing writable descriptors and privileged processes. The module does not
+enforce those conditions or identify remote or effectful filesystems. Its ancestry
+checks do not detect all bind-mount aliases; the caller must establish disjoint
+source and destination mounts even through aliases. It rejects nested mounts,
+symlinks and special objects, and duplicates hard-linked files. Source reads
+require `O_NOATIME` without fallback; symlinks are rejected because reading their
+targets can update atime despite an `O_PATH|O_NOATIME` descriptor. Ownership, timestamps, ACLs, xattrs, special
+mode bits and sparse layout are not retained, so this is not a faithful archive.
+Same-size concurrent modifications may remain undetected. It does not integrate with a launcher, or guarantee
+rollback. Failed copies may leave partial private directories; no recovery or
+cleanup API is supplied.
+
 ## Pathname Unix-socket primitive
 
 On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
