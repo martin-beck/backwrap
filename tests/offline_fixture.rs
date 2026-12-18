@@ -60,7 +60,12 @@ fn offline_fixture_in_disposable_guest() {
             let valid = if mode == "success" {
                 result.is_ok()
             } else {
-                result.is_err()
+                result.is_err_and(|error| {
+                    error.kind() == std::io::ErrorKind::NotFound
+                        && error
+                            .to_string()
+                            .starts_with("bubblewrap spawn after overlay mount:")
+                })
             };
             unsafe { libc::_exit(if valid { 0 } else { 1 }) };
         }

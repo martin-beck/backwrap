@@ -99,7 +99,12 @@ pub unsafe fn run_controlled_fixture(
             Ok(())
         });
     }
-    let child = command.spawn()?;
+    let child = command.spawn().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("bubblewrap spawn after overlay mount: {error}"),
+        )
+    })?;
     drop(status_writer);
     let output = child.wait_with_output()?;
     let mut status = String::new();
