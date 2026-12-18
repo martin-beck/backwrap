@@ -128,7 +128,6 @@ fn compile_native() -> Result<BpfProgram, String> {
         | libc::CLONE_PARENT_SETTID
         | libc::CLONE_CHILD_CLEARTID
         | libc::CLONE_CHILD_SETTID
-        | libc::CLONE_PARENT
         | libc::CLONE_VFORK) as u64;
     let condition = SeccompCondition::new(
         0,
@@ -194,6 +193,8 @@ fn compile_native() -> Result<BpfProgram, String> {
     #[cfg(target_arch = "x86_64")]
     let mut program = program;
     #[cfg(target_arch = "x86_64")]
+    validate_x86_prefix(&program)?;
+    #[cfg(target_arch = "x86_64")]
     program.splice(
         3..3,
         [
@@ -218,4 +219,37 @@ fn compile_native() -> Result<BpfProgram, String> {
         ],
     );
     Ok(program)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn validate_x86_prefix(program: &BpfProgram) -> Result<(), String> {
+    // Never splice into an unrecognized architecture-check layout.
+    let expected = [
+        (0x20, 0, 0, 4),
+        (0x15, 1, 0, 0xc000_003e),
+        (0x06, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+    ];
+    if program.len() < expected.len()
+        || !program
+            .iter()
+            .zip(expected)
+            .all(|(i, e)| (i.code, i.jt, i.jf, i.k) == e)
+    {
+        return Err("unrecognized seccompiler architecture guard; refusing offline policy".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_changed_or_short_architecture_prefix() {
+        let mut program = compile().unwrap();
+        assert!(validate_x86_prefix(&program).is_ok());
+        program[1].jt = 0;
+        assert!(validate_x86_prefix(&program).is_err());
+        assert!(validate_x86_prefix(&program[..2].to_vec()).is_err());
+    }
 }
