@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Durable rollback requests, not authorization to delete transaction state.
 //!
 //! This module deliberately cannot create a quiescence attestation. A future
@@ -91,18 +94,68 @@ pub fn read(path: &Path) -> io::Result<Record> {
     Ok(record)
 }
 
-/// Persist a request as a new, non-overwriting file in a trusted directory.
+/// A request publication failure, distinguishing an ambiguous directory sync.
+#[derive(Debug)]
+pub enum PublishError {
+    /// The final name was not published by this call.
+    BeforePublication(io::Error),
+    /// The complete file is visible, but its directory sync failed.
+    PublishedButNotDurable(io::Error),
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforePublication(error) => write!(f, "request not published: {error}"),
+            Self::PublishedButNotDurable(error) => write!(
+                f,
+                "request published but directory sync failed; preserve and inspect it before retrying: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::BeforePublication(error) | Self::PublishedButNotDurable(error) => error,
+        })
+    }
+}
+
+impl From<io::Error> for PublishError {
+    fn from(error: io::Error) -> Self {
+        Self::BeforePublication(error)
+    }
+}
+
+/// Publish a synced request atomically without replacing an existing file.
 ///
-/// The request file is durable after success, but does not authorize deletion.
-/// A failed write can leave a partial file which must not be interpreted as a
-/// valid request. Callers must protect the directory from concurrent writers.
-pub fn write_request(path: &Path, record: &Record) -> io::Result<()> {
+/// The caller must protect the parent directory and record from untrusted
+/// modification. Success includes syncing the parent directory; a failed sync
+/// after publication is explicitly distinguished and must not be retried
+/// blindly. A request never authorizes deletion.
+pub fn write_request(path: &Path, record: &Record) -> Result<(), PublishError> {
+    write_request_with(path, record, &mut |_| Ok(()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Write,
+    FileSync,
+    Publish,
+    DirectorySync,
+}
+
+fn write_request_with(
+    path: &Path,
+    record: &Record,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> Result<(), PublishError> {
     use std::io::Write;
     record.validate()?;
     if record.state != State::Quiescent || record.request.is_none() {
-        return Err(io::Error::other(
-            "only an explicit quiescent request can be persisted",
-        ));
+        return Err(io::Error::other("only an explicit quiescent request can be persisted").into());
     }
     let parent = path
         .parent()
@@ -110,19 +163,127 @@ pub fn write_request(path: &Path, record: &Record) -> io::Result<()> {
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "request path needs a parent")
         })?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    serde_json::to_writer(&mut file, record)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    std::fs::File::open(parent)?.sync_all()
+    let parent_dir = std::fs::File::open(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    inject(Stage::Write)?;
+    serde_json::to_writer(&mut staged, record).map_err(io::Error::other)?;
+    staged.write_all(b"\n")?;
+    inject(Stage::FileSync)?;
+    staged.as_file().sync_all()?;
+    inject(Stage::Publish)?;
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    inject(Stage::DirectorySync)
+        .and_then(|()| parent_dir.sync_all())
+        .map_err(PublishError::PublishedButNotDurable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn requested() -> Record {
+        Record {
+            version: 1,
+            transaction_id: "test".into(),
+            state: State::Quiescent,
+            request: Some(Class::All),
+        }
+    }
+
+    #[test]
+    fn prepublication_failures_never_leave_the_final_name() {
+        for fail in [Stage::Write, Stage::FileSync, Stage::Publish] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("request.json");
+            let error = write_request_with(&path, &requested(), &mut |stage| {
+                if stage == fail {
+                    Err(io::Error::other("injected failure"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(matches!(error, PublishError::BeforePublication(_)));
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn existing_request_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("request.json");
+        std::fs::write(&path, b"existing evidence").unwrap();
+        assert!(matches!(
+            write_request(&path, &requested()),
+            Err(PublishError::BeforePublication(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing evidence");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("request.json");
+        write_request(&path, &requested()).unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    #[test]
+    fn failed_directory_sync_reports_a_complete_published_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("request.json");
+        let error = write_request_with(&path, &requested(), &mut |stage| {
+            if stage == Stage::DirectorySync {
+                Err(io::Error::other("injected failure"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+        assert_eq!(read(&path).unwrap(), requested());
+        assert!(write_request(&path, &requested()).is_err());
+        assert_eq!(read(&path).unwrap(), requested());
+    }
+
+    #[test]
+    fn competing_writers_publish_exactly_one_complete_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("request.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    write_request(&path, &requested())
+                })
+            })
+            .collect();
+        let results: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .filter_map(|result| result.as_ref().err())
+                .all(|error| matches!(error, PublishError::BeforePublication(_)))
+        );
+        assert_eq!(read(&path).unwrap(), requested());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn active_and_completed_cannot_request_rollback() {
