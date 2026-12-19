@@ -134,6 +134,8 @@ fn timeout_returns_child_and_drop_never_waits() {
         let observer = unsafe { ArmedExec::attach(child, TIMEOUT) }.unwrap();
         if drop_only {
             drop(observer);
+            // SAFETY: the test retains separate ownership of this child.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         } else {
             let failure = match observer.wait_for_exec(Duration::from_millis(20)) {
                 Err(failure) => failure,
@@ -170,6 +172,38 @@ fn timeout_returns_child_and_drop_never_waits() {
             Some(libc::ECHILD)
         );
     }
+}
+
+#[test]
+fn lost_wait_ownership_fails_closed_before_signaling() {
+    let child = gated("exec", None);
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: the test owns the child and controls its tracing state.
+    let observer = unsafe { ArmedExec::attach(child, TIMEOUT) }.unwrap();
+    let mut recovery = observer.into_child().unwrap();
+    // Intentionally violate the documented wait-ownership contract to check
+    // that an already-reaped child is rejected without another signal.
+    // SAFETY: this test is the only waiter and owns the test child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let start = std::time::Instant::now();
+    let mut status = 0;
+    loop {
+        // SAFETY: this test exclusively waits for its own traced child.
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+        if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            break;
+        }
+        assert!(result >= 0 && start.elapsed() < TIMEOUT);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        recovery
+            .terminate_and_reap(TIMEOUT)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    drop(recovery);
 }
 
 #[test]

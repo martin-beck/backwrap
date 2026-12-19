@@ -5,13 +5,14 @@
 //! This is not a launcher, sandbox, liveness probe, or proof of policy setup.
 
 use std::io;
+use std::os::fd::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// Owns the child until detach or explicit recovery. Drop sends SIGKILL but
-/// does not wait; callers must retain recovery authority and reap explicitly.
+/// Owns the child until detach or explicit recovery. Drop does not signal or
+/// wait; callers must retain recovery authority and reap explicitly.
 /// Dropping is not proof of termination or descendant quiescence.
 #[must_use]
 pub struct ArmedExec {
@@ -50,6 +51,7 @@ pub struct RecoverableError {
 }
 
 /// Same-thread ownership of a child that may still be ptrace-attached or stopped.
+/// Dropping this handle does not signal or reap the child.
 ///
 /// ```compile_fail
 /// fn cannot_move_to_another_thread(child: backwrap::exec_observation::RecoveryChild) {
@@ -72,7 +74,8 @@ impl RecoveryChild {
             .id()
     }
 
-    /// Request termination and wait up to the supplied duration for terminal status.
+    /// Request termination through a pidfd and wait up to the supplied duration
+    /// for terminal status. Unsupported pidfds or lost wait ownership fail closed.
     /// On failure, this handle remains owned by the caller and can be retried.
     /// This does not terminate or establish quiescence of descendants.
     pub fn terminate_and_reap(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
@@ -81,7 +84,31 @@ impl RecoveryChild {
             .as_mut()
             .ok_or_else(|| io::Error::other("child already reaped"))?;
         let pid = pid(child)?;
-        match child.kill() {
+        // Check wait ownership before opening the pidfd. The safety contract
+        // excludes concurrent reaping; a violated contract must not signal.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: info points to writable memory and WNOWAIT preserves status.
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // A pidfd cannot be redirected to a later process even if wait ownership
+        // is lost after it is opened. The attachment contract protects the open.
+        // SAFETY: pid is a direct child PID; pidfd_open takes only scalar arguments.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just returned as an owned descriptor by pidfd_open.
+        let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+        match pidfd_signal(&pidfd) {
             Ok(()) => {}
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
             Err(error) => return Err(error),
@@ -104,14 +131,6 @@ impl RecoveryChild {
     }
 }
 
-impl Drop for RecoveryChild {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-        }
-    }
-}
-
 impl From<io::Error> for ObservationError {
     fn from(error: io::Error) -> Self {
         Self::Failed(error)
@@ -128,13 +147,14 @@ impl ArmedExec {
     /// On failure ownership is returned unless terminal status was consumed.
     /// A returned child can still be traced or stopped. The caller must perform
     /// bounded termination, reaping and process-tree quiescence checks. Dropping
-    /// an observer sends SIGKILL but neither waits nor proves termination.
+    /// an observer neither signals nor waits and does not prove termination.
     ///
     /// # Safety
     /// The caller must prevent SIGCHLD auto-reaping from before the child is
-    /// spawned until ownership is returned or terminal status consumed, and
-    /// enforce exclusive ownership, wait, signal, and gate requirements
-    /// throughout observation. Passing an already reaped child is forbidden.
+    /// spawned until successful detach or terminal status is consumed, including
+    /// the entire lifetime of any recovery handle. No other thread or handler
+    /// may wait for, reap, signal, or change tracing state during this period.
+    /// Passing an already reaped child is forbidden.
     /// A supervisor must independently retain identity and cleanup authority.
     pub unsafe fn attach(child: Child, timeout: Duration) -> Result<Self, RecoverableError> {
         let mut armed = Self {
@@ -216,12 +236,26 @@ impl ArmedExec {
 
 impl Drop for ArmedExec {
     fn drop(&mut self) {
-        if self.active {
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.kill();
-            }
-            self.active = false;
-        }
+        self.active = false;
+    }
+}
+
+fn pidfd_signal(fd: &std::os::fd::OwnedFd) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the owned pidfd is valid and the optional siginfo pointer is null.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } < 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

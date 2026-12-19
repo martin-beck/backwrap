@@ -276,10 +276,11 @@ semantics, and can fail under kernel security policy or namespace restrictions;
 the caller must treat failure as ambiguous and abort. It is not integrated into
 the helper or launcher. A future supervisor must decide explicitly whether the
 tracing tradeoff is acceptable and handle consumed exit statuses, timeouts,
-tracer loss, process lifetime, and teardown independently. Observer drop requests
-termination without waiting; an independent owner must reap the direct child and
-establish descendant quiescence. Error recovery retains same-thread ownership of
-a potentially traced child, and bounded reap failure must preserve that ownership.
+tracer loss, process lifetime, and teardown independently. Dropping the observer
+or recovery handle neither signals nor waits; an independent owner must terminate
+and reap the direct child and establish descendant quiescence. Error recovery
+retains same-thread ownership of a potentially traced child; termination requires
+pidfd support and bounded reap failure must preserve that ownership.
 
 An experimental `backwrap-exec-helper` implements descriptor closure, the selected
 socket policy, and a shell-free absolute-path `execve` in an already prepared
