@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Landlock abstract Unix-socket scoping, not a complete isolation policy.
 //!
 //! This applies only to the calling thread and its future descendants. It does

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# SPDX-License-Identifier: MIT
+
 """Probe Landlock Unix-socket isolation on an isolated Linux test machine.
 
 This is a kernel capability probe, not proof that backwrap applies this policy.

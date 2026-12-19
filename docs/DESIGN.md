@@ -32,6 +32,31 @@ claiming a complete general-purpose rollback system.
 - Machine-readable evidence distinguishing supported, unavailable and
   unverified guarantees.
 
+## Lifecycle requests and future export
+
+The versioned configuration defaults to retention and can request automatic
+rollback, select all supported transaction-owned state classes or filesystem
+state, and specify a result-export destination and selection. Export is requested
+by default, includes all filesystem changes, and uses a newly generated unique
+independent destination if none was specified. `lifecycle-plan` only displays
+these requests; no transaction store, export, rollback command, or execution
+backend exists. The destination is neither checked nor created by preview.
+
+A future backend must make transitions explicit: active, quiescing, quiescent,
+exporting, retained or rollback-in-progress, and rolled-back or failed. It must
+confirm the launched process and all owned descendants have exited and mounts
+are quiescent before inspecting or removing state; the initial process exit alone
+is not sufficient. It must durably complete export before automatic rollback;
+failed cleanup is not a successful rollback. An exported filesystem result must
+be independently retained outside transaction-owned storage, fully materialized
+and verified before rollback starts, and never silently overwritten. A failed
+or partial export must not trigger automatic deletion. The default export
+includes all transaction filesystem changes; narrowing the selection is an
+explicit future option. A backend must reject
+unsupported classes, unsafe or overlapping destinations, and unverified state
+rather than expanding scope or guessing. None of this reverses information
+disclosure, network effects, external services, or other non-owned changes.
+
 ## Validation
 
 Each supported guarantee requires positive and adversarial tests. Tests should
@@ -284,6 +309,51 @@ READY and status EOF still do not prove an exec transition or payload success.
 This opt-in primitive does not provide a launcher, containment or rollback.
 
 ### Lifecycle and acceptance tests
+
+#### Gated cgroup supervisor design (not implemented)
+
+A supervisor must create a dedicated empty delegated cgroup and retain exclusive
+control over its parent, migration interfaces and directory lifetime. It starts
+only a trusted gated helper, waits for its READY marker, places the still-gated
+helper in the cgroup, verifies membership through the kernel and attaches the
+exec observer before releasing the gate. The helper is outside the cgroup while
+initializing, so it must be trusted, single-threaded, and unable to fork during
+that interval. A payload must never run until membership and observation are
+established. A private PID namespace or equivalent independent containment is
+still needed to prevent host-process interaction; the cgroup is not a sandbox.
+
+Before spawn, the recovery owner must hold the only gate writer and establish
+an independently retained pidfd while the child remains an exclusively owned
+unreaped child. Every failure before verified cgroup placement must revoke the
+gate, signal that exact pidfd, and confirm the direct child was reaped; cgroup
+cleanup alone cannot reach a helper that has not entered the cgroup. The owner
+must keep a stable cgroup directory handle and bind membership verification to
+the pidfd-identified live process. Numeric PID checks without exclusive reaping
+and migration exclusion do not establish that binding. Exclude both external
+migration and payload access to cgroup management before releasing the gate.
+
+The watchdog and supervisor must use an acknowledged, exclusive transfer of
+gate-release authority; the watchdog retains independent pidfd and cgroup
+cleanup authority. If transfer, acknowledgement or owner liveness is ambiguous,
+the watchdog revokes release and terminates the child. Gate revocation must be
+serialized against the release write, with a recorded terminal decision: a
+watchdog cannot assume closing its copy revokes another writer or a byte already
+in the pipe. A post-release ambiguity requires full cgroup teardown, not a
+claim that the payload never ran. No such protocol exists yet.
+
+Each stage uses a single monotonic deadline. The owner retains an independently
+usable child identity and cgroup handle throughout every transition; errors,
+timeout, cancellation or observer failure kill the cgroup, confirm `populated 0`,
+and reap the direct child before reporting clean termination. A kernel wait or
+filesystem operation can block past a deadline, so an external watchdog must
+own recovery rather than relying on an in-process timer. Drop-based cleanup
+that swallows errors is not sufficient. Failed or ambiguous cleanup must retain
+the cgroup and storage and must not be reported as a successful run or rollback.
+Crash and host-reboot recovery need separate durable ownership. Tests must cover
+failed attachment, placement and gate release; stalled and failed exec; killed
+observer; surviving and reparented descendants; timeout; and cleanup failures.
+The current observer consumes its Child and may block in Drop; a production
+supervisor must resolve those ownership and bounded-cleanup concerns first.
 
 The supervisor tracks the child and private namespace lifetime, forwards signals
 deliberately, and waits for termination; exiting the initial payload is
