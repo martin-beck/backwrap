@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 #![cfg(target_os = "linux")]
-// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-// SPDX-License-Identifier: MIT
 
 use backwrap::exec_observation::{ArmedExec, ObservationError, RecoverableError, StartEvidence};
 use std::io::{Read, Write};
@@ -83,6 +81,35 @@ fn failure_or_exit_before_exec_is_not_a_transition() {
             Err(error) => panic!("unexpected error for {mode}: {error:?}"),
             Ok(_) => panic!("unexpected exec for {mode}"),
         }
+    }
+}
+
+#[test]
+#[allow(clippy::zombie_processes)] // The bounded __WALL wait below reaps the traced child.
+fn failed_attach_returns_child_to_caller() {
+    let child = gated("exec", None);
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: this test is the sole tracer and retains sole wait ownership.
+    assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, 0) }, 0);
+    // SAFETY: this test exclusively owns the gated child and tracing state.
+    let failure = match unsafe { ArmedExec::attach(child, TIMEOUT) } {
+        Ok(_) => panic!("a second attach must fail"),
+        Err(failure) => failure,
+    };
+    assert!(matches!(failure.error, ObservationError::Failed(_)));
+    let mut child = failure.child.expect("child ownership returned");
+    assert_eq!(child.id() as libc::pid_t, pid);
+    child.kill().unwrap();
+    let start = std::time::Instant::now();
+    let mut status = 0;
+    loop {
+        // SAFETY: this test exclusively owns the traced child.
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+        if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            break;
+        }
+        assert!(result >= 0 && start.elapsed() < TIMEOUT);
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
