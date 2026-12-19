@@ -85,7 +85,6 @@ fn failure_or_exit_before_exec_is_not_a_transition() {
 }
 
 #[test]
-#[allow(clippy::zombie_processes)] // The bounded __WALL wait below reaps the traced child.
 fn failed_attach_returns_child_to_caller() {
     let child = gated("exec", None);
     let pid = child.id() as libc::pid_t;
@@ -99,18 +98,30 @@ fn failed_attach_returns_child_to_caller() {
     assert!(matches!(failure.error, ObservationError::Failed(_)));
     let mut child = failure.child.expect("child ownership returned");
     assert_eq!(child.id() as libc::pid_t, pid);
-    child.kill().unwrap();
-    let start = std::time::Instant::now();
-    let mut status = 0;
-    loop {
-        // SAFETY: this test exclusively owns the traced child.
-        let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
-        if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
-            break;
-        }
-        assert!(result >= 0 && start.elapsed() < TIMEOUT);
-        std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        child.terminate_and_reap(TIMEOUT).unwrap().signal(),
+        Some(libc::SIGKILL)
+    );
+    assert!(child.terminate_and_reap(TIMEOUT).is_err());
+}
+
+#[test]
+fn recovery_timeout_preserves_ownership_for_retry() {
+    let child = gated("exec", None);
+    let pid = child.id();
+    // SAFETY: this test exclusively owns the gated child and tracing state.
+    let observer = unsafe { ArmedExec::attach(child, TIMEOUT) }.unwrap();
+    let mut recovery = observer.into_child().unwrap();
+    let result = recovery.terminate_and_reap(Duration::ZERO);
+    if let Err(error) = result {
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(recovery.id(), pid);
+        assert_eq!(
+            recovery.terminate_and_reap(TIMEOUT).unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
     }
+    assert!(recovery.terminate_and_reap(TIMEOUT).is_err());
 }
 
 #[test]
@@ -132,7 +143,11 @@ fn timeout_returns_child_and_drop_never_waits() {
                 matches!(failure.error, ObservationError::Failed(error) if error.kind() == std::io::ErrorKind::TimedOut)
             );
             let mut child = failure.child.expect("child ownership returned");
-            child.kill().unwrap();
+            assert_eq!(
+                child.terminate_and_reap(TIMEOUT).unwrap().signal(),
+                Some(libc::SIGKILL)
+            );
+            continue;
         }
         let mut status = 0;
         // SAFETY: this test exclusively owns the traced child and waits only for it.
@@ -172,22 +187,13 @@ fn signal_before_exec_is_not_a_transition() {
         }) => assert_eq!(status.signal(), Some(libc::SIGKILL)),
         Err(RecoverableError {
             error: ObservationError::Failed(_),
-            child: Some(child),
+            child: Some(mut child),
         }) => {
             assert_eq!(child.id() as libc::pid_t, pid);
-            let start = std::time::Instant::now();
-            let mut status = 0;
-            loop {
-                // SAFETY: this test exclusively owns the traced child.
-                let result =
-                    unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
-                if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
-                    assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
-                    break;
-                }
-                assert!(result >= 0 && start.elapsed() < TIMEOUT);
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            assert_eq!(
+                child.terminate_and_reap(TIMEOUT).unwrap().signal(),
+                Some(libc::SIGKILL)
+            );
         }
         Err(error) => panic!("unexpected recoverable error: {error:?}"),
         Ok(_) => panic!("a signal is not an exec event"),

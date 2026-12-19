@@ -46,7 +46,70 @@ pub enum ObservationError {
 #[must_use = "recover or terminate and reap the returned child"]
 pub struct RecoverableError {
     pub error: ObservationError,
-    pub child: Option<Child>,
+    pub child: Option<RecoveryChild>,
+}
+
+/// Same-thread ownership of a child that may still be ptrace-attached or stopped.
+///
+/// ```compile_fail
+/// fn cannot_move_to_another_thread(child: backwrap::exec_observation::RecoveryChild) {
+///     std::thread::spawn(move || drop(child));
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "terminate and reap the child or retain independent cleanup authority"]
+pub struct RecoveryChild {
+    child: Option<Child>,
+    _same_tracer_thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl RecoveryChild {
+    /// Return the direct child PID; this is not a process-tree identity.
+    pub fn id(&self) -> u32 {
+        self.child
+            .as_ref()
+            .expect("recovery handle already reaped")
+            .id()
+    }
+
+    /// Request termination and wait up to the supplied duration for terminal status.
+    /// On failure, this handle remains owned by the caller and can be retried.
+    /// This does not terminate or establish quiescence of descendants.
+    pub fn terminate_and_reap(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("child already reaped"))?;
+        let pid = pid(child)?;
+        match child.kill() {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(error) => return Err(error),
+        }
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let status = wait_event(pid, remaining)?;
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.child.take();
+                return Ok(ExitStatus::from_raw(status));
+            }
+            if start.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out reaping traced child",
+                ));
+            }
+        }
+    }
+}
+
+impl Drop for RecoveryChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
 }
 
 impl From<io::Error> for ObservationError {
@@ -129,10 +192,13 @@ impl ArmedExec {
         Ok(())
     }
 
-    /// Return the child for explicit termination and reaping, without detaching.
-    pub fn into_child(mut self) -> Option<Child> {
+    /// Return same-thread recovery ownership without detaching the tracee.
+    pub fn into_child(mut self) -> Option<RecoveryChild> {
         self.active = false;
-        self.child.take()
+        self.child.take().map(|child| RecoveryChild {
+            child: Some(child),
+            _same_tracer_thread: std::marker::PhantomData,
+        })
     }
 
     fn recover(self, error: ObservationError) -> RecoverableError {
