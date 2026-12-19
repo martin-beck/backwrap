@@ -157,12 +157,14 @@ fn write_request_with(
     if record.state != State::Quiescent || record.request.is_none() {
         return Err(io::Error::other("only an explicit quiescent request can be persisted").into());
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "request path needs a parent")
-        })?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "request path needs a parent")
+    })?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let parent_dir = std::fs::File::open(parent)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     inject(Stage::Write)?;
@@ -226,6 +228,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn existing_final_symlink_is_never_followed_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("request.json");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, b"existing evidence").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(matches!(
+            write_request(&path, &requested()),
+            Err(PublishError::BeforePublication(_))
+        ));
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing evidence");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn request_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -253,6 +276,39 @@ mod tests {
         assert_eq!(read(&path).unwrap(), requested());
         assert!(write_request(&path, &requested()).is_err());
         assert_eq!(read(&path).unwrap(), requested());
+    }
+
+    #[test]
+    fn interrupted_publication_preserves_only_complete_final_requests() {
+        const CHILD_PATH: &str = "BACKWRAP_ROLLBACK_CRASH_TEST_PATH";
+        const CHILD_STAGE: &str = "BACKWRAP_ROLLBACK_CRASH_TEST_STAGE";
+        if let (Ok(path), Ok(stage)) = (std::env::var(CHILD_PATH), std::env::var(CHILD_STAGE)) {
+            let _ = write_request_with(Path::new(&path), &requested(), &mut |point| {
+                if (stage == "before" && point == Stage::Publish)
+                    || (stage == "after" && point == Stage::DirectorySync)
+                {
+                    std::process::exit(86);
+                }
+                Ok(())
+            });
+            panic!("expected interruption");
+        }
+        for stage in ["before", "after"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("request.json");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "durable_rollback::tests::interrupted_publication_preserves_only_complete_final_requests"])
+                .env(CHILD_PATH, &path)
+                .env(CHILD_STAGE, stage)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(86));
+            if stage == "before" {
+                assert!(!path.exists());
+            } else {
+                assert_eq!(read(&path).unwrap(), requested());
+            }
+        }
     }
 
     #[test]

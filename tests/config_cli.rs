@@ -126,6 +126,32 @@ fn rollback_request_persists_without_deleting_export_or_overwriting() {
 }
 
 #[test]
+fn rollback_request_accepts_a_filename_in_the_current_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("record.json"),
+        r#"{"version":1,"transaction_id":"t-1","state":"quiescent","request":null}"#,
+    )
+    .unwrap();
+    let output = command()
+        .current_dir(dir.path())
+        .args([
+            "rollback-request",
+            "record.json",
+            "--request-file",
+            "request.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.path().join("request.json").is_file());
+}
+
+#[test]
 fn rollback_request_rejects_active_and_unknown_state() {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("record.json");
