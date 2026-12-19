@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Kernel exec-transition observation for a trusted, gated child.
 //! This is not a launcher, sandbox, liveness probe, or proof of policy setup.
 

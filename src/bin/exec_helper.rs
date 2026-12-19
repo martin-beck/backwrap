@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Internal trusted launcher helper. This is not a sandbox or rollback runtime.
 
 #[cfg(target_os = "linux")]

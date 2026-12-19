@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Bounded inspection of a trusted, stable workspace, not a security boundary.
 //!
 //! The caller must prevent modification, mount changes and path replacement from

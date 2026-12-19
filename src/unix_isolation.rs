@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Narrow pathname Unix-socket isolation primitives, not a sandbox.
 //!
 //! The Landlock rule affects the calling thread and its future descendants. It

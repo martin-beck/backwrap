@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Trusted OverlayFS mount setup, not a launcher or sandbox.
 //!
 //! The caller must use a dedicated single-threaded helper and trusted paths,
