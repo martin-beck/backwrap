@@ -12,7 +12,6 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
 use std::time::{Duration, Instant};
@@ -143,6 +142,20 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     )?;
+    let parent_fs = fs::fstatfs(&parent)?;
+    if parent_fs.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot destination must be on Btrfs",
+        ));
+    }
+    inspect_open_subvolume(&source)?;
+    if btrfs_filesystem_id(&source)? != btrfs_filesystem_id(&parent)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot destination must share the source Btrfs filesystem",
+        ));
+    }
     if is_ancestor(&source, &parent)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -161,14 +174,6 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
         Err(rustix::io::Errno::NOENT) => {}
         Err(error) => return Err(error.into()),
     }
-    let parent_fs = fs::fstatfs(&parent)?;
-    if parent_fs.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "snapshot destination must be on Btrfs",
-        ));
-    }
-    inspect_open_subvolume(&source)?;
     let source_fd = std::fs::File::from(source);
     let parent_fd = std::fs::File::from(parent);
     let child = Command::new(btrfs)
@@ -234,53 +239,124 @@ fn wait_bounded(
 
 fn stop_and_reap(mut child: std::process::Child, timeout: Duration) -> io::Result<()> {
     let kill = child.kill();
-    let (sender, receiver) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = sender.send(child.wait());
-    });
-    wait_reaper(receiver, timeout, kill)
-}
-
-fn wait_reaper(
-    receiver: mpsc::Receiver<io::Result<std::process::ExitStatus>>,
-    timeout: Duration,
-    kill: io::Result<()>,
-) -> io::Result<()> {
-    match receiver.recv_timeout(timeout) {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(io::Error::other(format!(
-            "child remains owned by reaper thread; kill result: {kill:?}"
-        ))),
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(io::Error::other(format!(
+                    "child remains owned by reaper thread; kill result: {kill:?}"
+                )));
+            }
+            Err(error) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(io::Error::other(format!(
+                    "child observation failed: {error}; child retained by reaper thread"
+                )));
+            }
+        }
     }
 }
 
 fn is_ancestor(ancestor: &impl AsFd, candidate: &impl AsFd) -> io::Result<bool> {
     let root = fs::fstat(ancestor)?;
+    let root_tree = btrfs_tree_id(ancestor)?;
+    let root_filesystem = btrfs_filesystem_id(ancestor)?;
     let mut current = fs::openat(
         candidate,
         ".",
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     for _ in 0..4096 {
         let here = fs::fstat(&current)?;
-        if (here.st_dev, here.st_ino) == (root.st_dev, root.st_ino) {
+        if btrfs_filesystem_id(&current)? == root_filesystem
+            && here.st_ino == root.st_ino
+            && btrfs_tree_id(&current)? == root_tree
+        {
             return Ok(true);
         }
         let above = fs::openat(
             &current,
             "..",
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
         let parent = fs::fstat(&above)?;
-        if (here.st_dev, here.st_ino) == (parent.st_dev, parent.st_ino) {
+        if fs::fstatfs(&above)?.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64
+            || btrfs_filesystem_id(&above)? != root_filesystem
+        {
+            return Ok(false);
+        }
+        if btrfs_filesystem_id(&current)? == btrfs_filesystem_id(&above)?
+            && here.st_ino == parent.st_ino
+            && btrfs_tree_id(&current)? == btrfs_tree_id(&above)?
+        {
             return Ok(false);
         }
         current = above;
     }
     Err(io::Error::other("ancestor chain exceeds supported depth"))
+}
+
+fn btrfs_tree_id(fd: &impl AsFd) -> io::Result<u64> {
+    #[repr(C)]
+    struct Lookup {
+        tree_id: u64,
+        object_id: u64,
+        name: [u8; 4080],
+    }
+    let mut lookup = Lookup {
+        tree_id: 0,
+        object_id: 256,
+        name: [0; 4080],
+    };
+    // SAFETY: BTRFS_IOC_INO_LOOKUP writes exactly this kernel ABI structure.
+    let result = unsafe {
+        libc::ioctl(
+            fd.as_fd().as_raw_fd(),
+            0xd000_9412_u64 as libc::c_ulong,
+            &mut lookup,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lookup.tree_id)
+}
+
+fn btrfs_filesystem_id(fd: &impl AsFd) -> io::Result<[u8; 16]> {
+    #[repr(C)]
+    struct Info {
+        max_id: u64,
+        devices: u64,
+        fsid: [u8; 16],
+        rest: [u8; 992],
+    }
+    let mut info = Info {
+        max_id: 0,
+        devices: 0,
+        fsid: [0; 16],
+        rest: [0; 992],
+    };
+    // SAFETY: BTRFS_IOC_FS_INFO writes this fixed 1024-byte kernel ABI buffer.
+    if unsafe {
+        libc::ioctl(
+            fd.as_fd().as_raw_fd(),
+            0x8400_941f_u64 as libc::c_ulong,
+            &mut info,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.fsid)
 }
 
 #[cfg(test)]
@@ -297,7 +373,7 @@ mod tests {
         let error =
             unsafe { create_baseline(Path::new("/usr/bin/false"), source.path(), parent.path()) }
                 .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         Ok(())
     }
 
@@ -319,10 +395,9 @@ mod tests {
 
     #[test]
     fn unreaped_child_does_not_make_stop_unbounded() -> io::Result<()> {
-        let (_sender, receiver) = mpsc::sync_channel(1);
+        let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
         let start = Instant::now();
-        let error = wait_reaper(receiver, Duration::ZERO, Ok(())).unwrap_err();
-        assert!(error.to_string().contains("reaper thread"));
+        let _result = stop_and_reap(child, Duration::ZERO);
         assert!(start.elapsed() < Duration::from_secs(2));
         Ok(())
     }
@@ -340,6 +415,21 @@ mod tests {
             .arg(&source)
             .status()?;
         assert!(status.success());
+        let sibling = parent.join("sibling");
+        let status = Command::new("/usr/bin/btrfs")
+            .args(["subvolume", "create"])
+            .arg(&sibling)
+            .status()?;
+        assert!(status.success());
+        std::fs::create_dir(sibling.join("child"))?;
+        // SAFETY: this test owns and quiesces its disposable filesystem.
+        unsafe {
+            create_baseline(
+                Path::new("/usr/bin/btrfs"),
+                &source,
+                &sibling.join("child/snapshot"),
+            )?;
+        }
         // SAFETY: this test owns and quiesces the disposable source and parent.
         let failed = unsafe { create_baseline(Path::new("/usr/bin/false"), &source, &baseline) };
         assert!(failed.unwrap_err().to_string().contains("snapshot failed"));
