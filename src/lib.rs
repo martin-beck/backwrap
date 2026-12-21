@@ -34,6 +34,8 @@ pub mod supervisor;
 #[cfg(target_os = "linux")]
 pub mod supervisor_gate;
 #[cfg(target_os = "linux")]
+pub mod supervisor_recovery;
+#[cfg(target_os = "linux")]
 pub mod unix_abstract;
 #[cfg(target_os = "linux")]
 pub mod unix_combined;

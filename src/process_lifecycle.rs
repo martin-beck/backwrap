@@ -22,6 +22,16 @@ pub struct Cgroup {
 }
 
 impl Cgroup {
+    /// Duplicate the held directory descriptor for an independent owner.
+    ///
+    /// The caller must coordinate exclusive lifecycle authority between owners;
+    /// duplicating a handle does not establish a safe ownership protocol.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            directory: self.directory.try_clone()?,
+        })
+    }
+
     /// Open a dedicated cgroup directory.
     ///
     /// The caller must ensure this is a cgroup-v2 directory exclusively owned

@@ -15,5 +15,9 @@ if [ "$result" -eq 0 ]; then
     /test-binary --ignored --test-threads=1 supervisor::tests::
     result=$?
 fi
+if [ "$result" -eq 0 ]; then
+    /test-binary --ignored --test-threads=1 supervisor_recovery::tests::
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f
