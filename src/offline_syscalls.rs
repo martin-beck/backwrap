@@ -3,7 +3,8 @@
 
 //! Experimental default-deny syscall policy for an offline workload.
 //!
-//! This is not a sandbox and is not connected to the launcher. Before use, a
+//! This is not a sandbox. The helper offers this as an explicit restricted
+//! mode, but it does not establish the other required layers. Before use, a
 //! trusted launcher must close untrusted descriptors, drop capabilities, and
 //! enforce the mount, process, network, device and namespace prerequisites in
 //! `docs/DESIGN.md`. Even allowed file operations can affect external state.

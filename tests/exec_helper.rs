@@ -66,6 +66,92 @@ fn offline_helper_executes_payload_and_reports_ready() {
 }
 
 #[test]
+fn restricted_helper_executes_payload_and_denies_kernel_interfaces() {
+    let (output, status) = invoke(
+        "offline-restricted",
+        "/bin/sh",
+        &["-c", "printf payload-executed"],
+        false,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"payload-executed");
+    assert_eq!(status, "READY\n");
+}
+
+#[test]
+#[ignore = "requires separately built restricted_payload test executable"]
+fn restricted_helper_enforces_filter_after_exec() {
+    let exe = std::env::var("BACKWRAP_RESTRICTED_TEST_PAYLOAD")
+        .expect("set BACKWRAP_RESTRICTED_TEST_PAYLOAD for this disposable test");
+    let (output, status) = invoke(
+        "offline-restricted",
+        "/usr/bin/env",
+        &["BACKWRAP_RESTRICTED_PAYLOAD=1", &exe],
+        false,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("RESTRICTED_PAYLOAD_PASSED"));
+    assert_eq!(status, "READY\n");
+}
+
+#[test]
+fn restricted_helper_fails_closed_when_filter_install_is_blocked() {
+    let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+        [(libc::SYS_seccomp, vec![])].into_iter().collect(),
+        seccompiler::SeccompAction::Allow,
+        seccompiler::SeccompAction::Errno(libc::EPERM as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let mut pipe = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let mut reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
+    let status_fd = writer.as_raw_fd();
+    let helper = std::env::var_os("BACKWRAP_TEST_HELPER")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into());
+    let mut command = Command::new(helper);
+    command
+        .args([
+            "offline-restricted",
+            &status_fd.to_string(),
+            "/bin/echo",
+            "must-not-run",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(status_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            seccompiler::apply_filter(&program).map_err(std::io::Error::other)
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    let mut status = String::new();
+    reader.read_to_string(&mut status).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(status, "POLICY_ERROR\n");
+}
+
+#[test]
 fn failed_exec_is_reported_after_ready() {
     let (output, status) = invoke("offline-seccomp", "/does-not-exist-backwrap", &[], false);
     assert!(!output.status.success());

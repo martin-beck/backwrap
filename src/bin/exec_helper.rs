@@ -41,8 +41,8 @@ fn run() -> Result<(), String> {
     } else {
         first
     };
-    if policy != "landlock" && policy != "offline-seccomp" {
-        return Err("socket policy must be landlock or offline-seccomp".into());
+    if policy != "landlock" && policy != "offline-seccomp" && policy != "offline-restricted" {
+        return Err("policy must be landlock, offline-seccomp or offline-restricted".into());
     }
     let status_fd = args
         .next()
@@ -131,6 +131,11 @@ fn run() -> Result<(), String> {
 
     let result = if policy == "landlock" {
         backwrap::unix_combined::enforce()
+    } else if policy == "offline-restricted" {
+        backwrap::offline_syscalls::compile().and_then(|program| {
+            seccompiler::apply_filter(&program)
+                .map_err(|error| format!("offline syscall filter failed: {error}"))
+        })
     } else {
         backwrap::socket_filter::compile().and_then(|program| {
             seccompiler::apply_filter(&program)

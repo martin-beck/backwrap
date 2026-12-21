@@ -593,10 +593,10 @@ attribute that denial to Landlock. Same-network-namespace abstract isolation
 is tested separately. The fixture is not a general launcher or security proof.
 
 The unsafe `offline_fixture` test harness exercises a fixed benign command with
-OverlayFS, bubblewrap namespaces, the socket-only exec helper and cleanup in a
-disposable guest. It is not a supervisor for arbitrary commands: it has no
+OverlayFS, bubblewrap namespaces, the restricted offline exec helper and cleanup
+in a disposable guest. It is not a supervisor for arbitrary commands: it has no
 atomic cgroup placement, timeout, interruption recovery, lower-tree inspection,
-kernel-interface allowlist, complete descriptor audit, or crash recovery. It
+validated kernel-interface allowlist, complete descriptor audit, or crash recovery. It
 does not validate security or rollback and must not run untrusted workloads. It
 requires a dedicated single-threaded disposable process with an unshared fs
 context. On failure it may retain mounted state without a recovery handle; the
