@@ -21,6 +21,104 @@ pub struct Gate<W: Write> {
     decision: GateDecision,
 }
 
+/// A pre-release decision made by the process holding the only gate writer.
+/// Peer death wins over a simultaneous release request.
+pub fn decide_release<W: Write>(
+    gate: &mut Gate<W>,
+    peer: &std::os::unix::net::UnixStream,
+    prerequisites: ReleasePrerequisites,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+    if let Err(error) = peer.set_nonblocking(true) {
+        gate.revoke()?;
+        return Err(error);
+    }
+    let started = Instant::now();
+    loop {
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            gate.revoke()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "release request timed out",
+            ));
+        }
+        let mut poll = libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll points to one initialized descriptor entry.
+        let result = unsafe { libc::poll(&mut poll, 1, left.as_millis().clamp(1, 50) as i32) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            gate.revoke()?;
+            return Err(error);
+        }
+        if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            gate.revoke()?;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "release peer disconnected",
+            ));
+        }
+        if poll.revents & libc::POLLIN != 0 {
+            let mut byte = [0];
+            match (&*peer).read(&mut byte) {
+                Ok(1) if byte == *b"R" => {
+                    // Recheck HUP before writing, but peer death can race the
+                    // write: a separate watchdog must clean up either way.
+                    poll.revents = 0;
+                    if unsafe { libc::poll(&mut poll, 1, 0) } < 0 {
+                        gate.revoke()?;
+                        return Err(io::Error::last_os_error());
+                    }
+                    if poll.revents
+                        & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)
+                        != 0
+                    {
+                        gate.revoke()?;
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "release peer disconnected or sent extra data",
+                        ));
+                    }
+                    let result = gate.release(prerequisites);
+                    if result.is_err() && gate.decision() == GateDecision::Pending {
+                        gate.revoke()?;
+                    }
+                    return result;
+                }
+                Ok(_) => {
+                    gate.revoke()?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid release request",
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    gate.revoke()?;
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
 /// Prerequisites established by the trusted owner before requesting release.
 /// These are assertions by the caller, not independently verified evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,5 +316,46 @@ mod tests {
         drop(Gate::new(writer));
         let mut byte = [0];
         assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn peer_loss_or_timeout_revokes_gate() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        for disconnect in [true, false] {
+            let (owner, peer) = UnixStream::pair().unwrap();
+            let mut bytes = Vec::new();
+            let mut gate = Gate::new(&mut bytes);
+            let _retained_peer = if disconnect { None } else { Some(peer) };
+            assert!(decide_release(&mut gate, &owner, READY, Duration::from_millis(10)).is_err());
+            assert_eq!(gate.decision(), GateDecision::Revoked);
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn live_peer_can_request_exactly_one_release() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"R").unwrap();
+        let mut bytes = Vec::new();
+        let mut gate = Gate::new(&mut bytes);
+        decide_release(&mut gate, &owner, READY, Duration::from_secs(1)).unwrap();
+        assert_eq!(gate.decision(), GateDecision::Released);
+        assert_eq!(bytes, b"G");
+    }
+
+    #[test]
+    fn extra_request_bytes_revoke_gate() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"RX").unwrap();
+        let mut bytes = Vec::new();
+        let mut gate = Gate::new(&mut bytes);
+        assert!(decide_release(&mut gate, &owner, READY, Duration::from_secs(1)).is_err());
+        assert_eq!(gate.decision(), GateDecision::Revoked);
+        assert!(bytes.is_empty());
     }
 }
