@@ -141,6 +141,7 @@ pub fn receive_kernel_sender(socket: &UnixDatagram) -> io::Result<libc::ucred> {
 /// A pidfd explicitly supplied by a trusted, gated helper.
 /// This retains a process identity, but not wait ownership, tracing rights,
 /// cgroup placement, executable identity or gate-release authorization.
+/// Retaining a pidfd does not prevent reuse of its numeric PID after reaping.
 #[must_use]
 pub struct RetainedHelper {
     pidfd: OwnedFd,
@@ -151,6 +152,13 @@ impl RetainedHelper {
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.pidfd.as_fd()
     }
+
+    /// Return the numeric PID observed at receipt, not a stable identity.
+    ///
+    /// The PID can be reused after the process is reaped, even while the
+    /// pidfd remains open. Do not use it for PID-based operations unless
+    /// independent exclusive child ownership prevents reaping and reuse for
+    /// the entire operation. Prefer operations performed through the pidfd.
     pub fn outer_pid(&self) -> u32 {
         self.outer_pid
     }
