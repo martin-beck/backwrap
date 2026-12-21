@@ -401,6 +401,17 @@ identity and containment handles, a serialized release protocol, and a
 defined parent/subreaper relationship if it is expected to reap. The exact
 handoff and crash semantics are not implemented or validated yet.
 
+One possible topology makes the external recovery owner the parent and
+subreaper, with the tracing worker as its child and the gated helper spawned by
+that worker. The worker must pass a stable pidfd to the owner before allowing
+release; if the worker dies, the owner must establish adoption and tracer loss
+before it attempts to reap. The owner alone holds the gate writer. If the owner
+dies, closing that sole writer prevents an unreleased helper from proceeding;
+after release, an independently managed cgroup lifetime and crash recovery
+record are still required. This is a design candidate, not an implemented
+protocol: descriptor transfer, adoption, thread-level ptrace ownership, races
+with worker exit, and blocked kernel calls all require adversarial guest tests.
+
 A supervisor must create a dedicated empty delegated cgroup and retain exclusive
 control over its parent, migration interfaces and directory lifetime. It starts
 only a trusted gated helper, waits for its READY marker, places the still-gated
