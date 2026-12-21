@@ -139,7 +139,8 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("descriptor closure failed: {error}"))?;
 
     if capability_drop {
-        if let Err(error) = backwrap::capabilities::drop_all() {
+        // SAFETY: this dedicated helper is single-threaded and exits on error.
+        if let Err(error) = unsafe { backwrap::capabilities::drop_all() } {
             let _ = report(status_fd, b"POLICY_ERROR\n");
             return Err(format!("capability reduction failed: {error}"));
         }

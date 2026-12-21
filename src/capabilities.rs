@@ -33,7 +33,11 @@ struct CapabilityData {
 /// abort the helper; it must never proceed with a partially applied policy.
 /// This function mutates only the calling thread: callers must ensure there are
 /// no other threads or signal handlers capable of creating one.
-pub fn drop_all() -> io::Result<()> {
+///
+/// # Safety
+/// The caller must be a dedicated single-threaded helper and must abort on
+/// failure. No other thread or signal handler may create threads or capabilities.
+pub unsafe fn drop_all() -> io::Result<()> {
     for capability in 0..=MAX_CAPABILITY {
         match bounding(capability) {
             Ok(0) => {}
@@ -112,7 +116,8 @@ mod tests {
     #[test]
     fn reduction_clears_all_sets_or_reports_missing_authority() {
         if std::env::var_os("BACKWRAP_CAP_TEST_CHILD").is_some() {
-            match drop_all() {
+            // SAFETY: this test runs in a disposable subprocess.
+            match unsafe { drop_all() } {
                 Ok(()) => {
                     // Exec must not regain capabilities when the caller is uid 0.
                     let output = Command::new("/bin/sh")
@@ -140,6 +145,49 @@ mod tests {
                 "capabilities::tests::reduction_clears_all_sets_or_reports_missing_authority",
             ])
             .env("BACKWRAP_CAP_TEST_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn missing_setpcap_with_nonempty_bounding_set_fails_closed() {
+        if std::env::var_os("BACKWRAP_NO_SETCAP_CHILD").is_some() {
+            let mut header = Header {
+                version: VERSION_3,
+                pid: 0,
+            };
+            let mut data = [CapabilityData::default(); 2];
+            assert_eq!(
+                unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) },
+                0
+            );
+            let bit = 1u32 << 8; // Linux CAP_SETPCAP.
+            data[0].effective &= !bit;
+            data[0].permitted &= !bit;
+            data[0].inheritable &= !bit;
+            assert_eq!(
+                unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_mut_ptr()) },
+                0
+            );
+            assert_eq!(bounding(0).unwrap(), 1); // Linux CAP_CHOWN.
+            // SAFETY: this test is running in a dedicated subprocess.
+            assert_eq!(
+                unsafe { drop_all() }.unwrap_err().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "capabilities::tests::missing_setpcap_with_nonempty_bounding_set_fails_closed",
+            ])
+            .env("BACKWRAP_NO_SETCAP_CHILD", "1")
             .output()
             .unwrap();
         assert!(
