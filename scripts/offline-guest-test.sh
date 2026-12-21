@@ -10,6 +10,7 @@ helper=${3:?provide absolute path to the execution helper}
 kernel=${4:?provide absolute path to the x86_64 kernel}
 identity_test=${5:?provide absolute path to the library test binary}
 disk=${6:-}
+helper_gate_test=${7:-}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-offline-guest.XXXXXX")
 root=$work_dir/root
 mkdir -p "$root/bin" "$root/usr/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
@@ -41,6 +42,9 @@ cp "$test_binary" "$root/offline-fixture-test"
 cp "$fixture_child" "$root/offline-fixture-child"
 cp "$helper" "$root/backwrap-exec-helper"
 cp "$identity_test" "$root/identity-test"
+if [ -n "$helper_gate_test" ]; then
+    cp "$helper_gate_test" "$root/helper-gate-test"
+fi
 cp scripts/offline-guest-init.sh "$root/init"
 chmod +x "$root/init"
 cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \

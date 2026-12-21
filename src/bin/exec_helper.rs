@@ -30,6 +30,23 @@ fn run() -> Result<(), String> {
     } else {
         first
     };
+    let identity_fd = if first == "--identity-fd" {
+        Some(
+            args.next()
+                .ok_or("missing identity descriptor")?
+                .to_str()
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|fd| *fd >= 3)
+                .ok_or("identity descriptor must be an integer >= 3")?,
+        )
+    } else {
+        None
+    };
+    let first = if identity_fd.is_some() {
+        args.next().ok_or("missing gate descriptor")?
+    } else {
+        first
+    };
     let gate_fd = if first == "--gate-fd" {
         Some(
             args.next()
@@ -42,6 +59,9 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
+    if identity_fd.is_some() && gate_fd.is_none() {
+        return Err("identity descriptor requires a gate descriptor".into());
+    }
     let policy = if gate_fd.is_some() {
         args.next().ok_or("missing socket policy")?
     } else {
@@ -62,6 +82,9 @@ fn run() -> Result<(), String> {
         .ok_or("status descriptor must be an integer >= 3")?;
     if gate_fd == Some(status_fd) {
         return Err("gate and status descriptors must be distinct".into());
+    }
+    if identity_fd == Some(status_fd) || identity_fd == gate_fd && identity_fd.is_some() {
+        return Err("identity, gate and status descriptors must be distinct".into());
     }
     let executable = args.next().ok_or("missing absolute executable")?;
     if !std::path::Path::new(&executable).is_absolute() {
@@ -134,9 +157,21 @@ fn run() -> Result<(), String> {
     if let Some(gate) = gate_fd {
         preserved.push(gate);
     }
+    if let Some(identity) = identity_fd {
+        preserved.push(identity);
+    }
     preserved.sort_unstable();
     unsafe { backwrap::descriptors::close_except(&preserved) }
         .map_err(|error| format!("descriptor closure failed: {error}"))?;
+
+    if let Some(identity) = identity_fd {
+        transfer_self_pidfd(identity)
+            .map_err(|error| format!("identity transfer failed: {error}"))?;
+        // SAFETY: this dedicated helper owns the inherited descriptor.
+        if unsafe { libc::close(identity) } != 0 {
+            return Err("cannot close identity descriptor".into());
+        }
+    }
 
     if capability_drop {
         // SAFETY: this dedicated helper is single-threaded and exits on error.
@@ -195,6 +230,69 @@ fn run() -> Result<(), String> {
     let error = std::io::Error::last_os_error();
     let _ = report(status_fd, b"EXEC_ERROR\n");
     Err(format!("exec failed: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn transfer_self_pidfd(fd: i32) -> std::io::Result<()> {
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Duration;
+
+    let mut socket_type = 0_i32;
+    let mut socket_type_size = std::mem::size_of_val(&socket_type) as libc::socklen_t;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_NONBLOCK != 0 {
+        return Err(std::io::Error::other(
+            "identity descriptor must be blocking",
+        ));
+    }
+    // SAFETY: socket_type and socket_type_size are valid writable buffers.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut socket_type as *mut i32).cast(),
+            &mut socket_type_size,
+        )
+    } < 0
+        || socket_type != libc::SOCK_DGRAM
+    {
+        return Err(std::io::Error::other(
+            "identity descriptor must be a datagram socket",
+        ));
+    }
+    let mut address = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut address_size = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: address and address_size provide a writable socket-address buffer.
+    if unsafe { libc::getsockname(fd, address.as_mut_ptr().cast(), &mut address_size) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: getsockname initialized the address on success.
+    if address_size < std::mem::size_of::<libc::sa_family_t>() as libc::socklen_t
+        || unsafe { address.assume_init() }.ss_family != libc::AF_UNIX as libc::sa_family_t
+    {
+        return Err(std::io::Error::other(
+            "identity descriptor must be a Unix socket",
+        ));
+    }
+    // SAFETY: F_DUPFD_CLOEXEC creates a distinct descriptor owned by the helper.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a new descriptor owned by this helper.
+    let socket = unsafe { UnixDatagram::from_raw_fd(duplicate) };
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    // SAFETY: pidfd_open on the caller PID creates a new owned descriptor.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: pidfd_open succeeded and returned a new descriptor.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    backwrap::supervisor_transfer::send_and_wait(&socket, pidfd.as_fd())
 }
 
 #[cfg(target_os = "linux")]
