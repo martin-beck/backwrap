@@ -38,6 +38,8 @@ pub enum State {
     Retained,
     RollbackPending,
     RolledBack,
+    /// Legacy version-one failure without a recorded phase; never infer one.
+    Failed,
     PreparingFailed,
     ActiveFailed,
     FinalizingFailed,
@@ -359,5 +361,21 @@ mod tests {
             // SAFETY: this tests rejection before any real operation.
             assert!(unsafe { value.recover(State::RolledBack) }.is_err());
         }
+    }
+
+    #[test]
+    fn legacy_failed_record_remains_readable_but_cannot_resume() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("record.json");
+        std::fs::write(
+            &path,
+            br#"{"version":1,"transaction_id":"t","backend":"btrfs","state":"failed"}"#,
+        )?;
+        let value = read(&path)?;
+        assert_eq!(value.state, State::Failed);
+        assert!(value.transition(State::Preparing).is_err());
+        // SAFETY: this tests rejection before any real recovery operation.
+        assert!(unsafe { value.recover(State::Preparing) }.is_err());
+        Ok(())
     }
 }
