@@ -6,9 +6,6 @@ fn main() {
     if std::env::var_os("BACKWRAP_RESTRICTED_PAYLOAD").is_none() {
         return;
     }
-    if std::env::var_os("BACKWRAP_RESTRICTED_PAYLOAD").is_none() {
-        return;
-    }
     for syscall in [
         libc::SYS_unshare,
         libc::SYS_ptrace,

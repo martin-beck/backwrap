@@ -84,6 +84,7 @@ fn run() -> std::io::Result<()> {
                     .to_string()
                     .starts_with("bubblewrap spawn after overlay mount:")
         }) && std::fs::read(merged.join("file")).is_ok_and(|content| content == b"before")
+            && std::fs::read(lower.join("file")).is_ok_and(|content| content == b"before")
     };
     if valid {
         Ok(())
