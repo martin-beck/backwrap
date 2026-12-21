@@ -473,6 +473,12 @@ arbitrary adopted child belongs to a transaction if it can have unrelated
 descendants. This requires a dedicated watchdog process per transaction or an
 equivalent independently verified ownership mechanism.
 
+Even in that topology, a watchdog killed after release cannot perform cleanup.
+The initial implementation must therefore expose an explicit external-owner
+contract and refuse to claim crash recovery until a durable service or operator
+can locate the transaction and verify its cgroup and process identities. A
+watchdog process is not itself a durable recovery service.
+
 Before choosing either topology, run a small disposable-guest experiment that
 uses the real helper and kernel interfaces. It must observe which thread owns
 the ptrace relationship, what happens when that thread or its process exits,
