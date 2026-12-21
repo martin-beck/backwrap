@@ -71,6 +71,9 @@ fn run() -> std::io::Result<()> {
             &merged,
         )
     };
+    if let Err(error) = &result {
+        eprintln!("fixture operation failed: {error}");
+    }
     let valid = if mode == "success" {
         result.is_ok()
             && std::fs::read_dir(&merged).is_ok_and(|mut entries| entries.next().is_none())
