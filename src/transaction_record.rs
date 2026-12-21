@@ -47,6 +47,37 @@ impl JournalLock {
     pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.0.as_fd()
     }
+
+    /// Validate and append a normal transition while this lock is held.
+    ///
+    /// # Safety
+    /// The caller must protect the stable lock and journal paths, ensure all
+    /// writers use this lock, provide the actual latest durable head, and
+    /// independently establish that the represented operation occurred.
+    pub unsafe fn publish_next(
+        &self,
+        path: &Path,
+        previous: &Record,
+        next: State,
+    ) -> Result<Record, PublishError> {
+        // SAFETY: the caller accepts all publication and evidence obligations.
+        unsafe { publish_next(path, previous, next) }
+    }
+
+    /// Validate and append a recovery transition while this lock is held.
+    ///
+    /// # Safety
+    /// The caller must meet `publish_next` requirements and independently
+    /// verify recovery ownership, quiescence and failed-phase prerequisites.
+    pub unsafe fn publish_recovery(
+        &self,
+        path: &Path,
+        previous: &Record,
+        next: State,
+    ) -> Result<Record, PublishError> {
+        // SAFETY: the caller accepts all recovery and publication obligations.
+        unsafe { publish_recovery(path, previous, next) }
+    }
 }
 
 /// A durable description of transaction-owned storage.
@@ -352,6 +383,25 @@ mod tests {
             .env(CHILD, &path)
             .status()?;
         assert!(status.success());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_guard_can_publish_without_replacing_existing_entry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let lock_path = directory.path().join("lock");
+        let entry = directory.path().join("entry.json");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        let initial = record();
+        // SAFETY: the test exclusively owns the lock and journal.
+        let active = unsafe { lock.publish_next(&entry, &initial, State::Active) }?;
+        assert_eq!(read(&entry)?, active);
+        // SAFETY: the same sole writer verifies no replacement occurs.
+        assert!(unsafe { lock.publish_next(&entry, &initial, State::Active) }.is_err());
+        assert_eq!(read(&entry)?, active);
         Ok(())
     }
 
