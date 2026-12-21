@@ -59,6 +59,29 @@ impl Record {
         }
         Ok(())
     }
+
+    /// Validate a requested lifecycle transition without modifying durable state.
+    /// This does not attest that any process, mount or storage operation occurred.
+    pub fn transition(&self, next: State) -> io::Result<Self> {
+        self.validate()?;
+        let permitted = matches!(
+            (self.state, next),
+            (State::Preparing, State::Active | State::Failed)
+                | (State::Active, State::Finalizing | State::Failed)
+                | (State::Finalizing, State::Retained | State::Failed)
+                | (State::Retained, State::RollbackPending)
+                | (State::RollbackPending, State::RolledBack | State::Failed)
+        );
+        if !permitted {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid transaction inventory transition",
+            ));
+        }
+        let mut result = self.clone();
+        result.state = next;
+        Ok(result)
+    }
 }
 
 /// Load a bounded record from a caller-protected path.
@@ -238,6 +261,47 @@ mod tests {
             } else {
                 assert!(matches!(error, PublishError::BeforePublication(_)));
                 assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn lifecycle_transition_graph_rejects_skips_and_terminal_reuse() {
+        let states = [
+            State::Preparing,
+            State::Active,
+            State::Finalizing,
+            State::Retained,
+            State::RollbackPending,
+            State::RolledBack,
+            State::Failed,
+        ];
+        let allowed = [
+            (State::Preparing, State::Active),
+            (State::Preparing, State::Failed),
+            (State::Active, State::Finalizing),
+            (State::Active, State::Failed),
+            (State::Finalizing, State::Retained),
+            (State::Finalizing, State::Failed),
+            (State::Retained, State::RollbackPending),
+            (State::RollbackPending, State::RolledBack),
+            (State::RollbackPending, State::Failed),
+        ];
+        for from in states {
+            for to in states {
+                let mut value = record();
+                value.state = from;
+                let result = value.transition(to);
+                assert_eq!(
+                    result.is_ok(),
+                    allowed.contains(&(from, to)),
+                    "{from:?} -> {to:?}"
+                );
+                if let Ok(updated) = result {
+                    assert_eq!(updated.state, to);
+                    assert_eq!(updated.transaction_id, value.transaction_id);
+                    assert_eq!(updated.backend, value.backend);
+                }
             }
         }
     }

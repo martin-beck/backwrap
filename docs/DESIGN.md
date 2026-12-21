@@ -157,8 +157,10 @@ The strict `transaction_record` format can durably publish a bounded initial
 inventory without overwriting an existing name. It distinguishes publication
 failure from a visible record whose directory sync failed. The caller must
 protect the parent and record; this inventory does not identify a filesystem
-object, verify ownership or quiescence, update lifecycle state, recover a
-transaction, or authorize cleanup. Those operations remain unimplemented.
+object, verify ownership or quiescence, durably update lifecycle state, recover
+a transaction, or authorize cleanup. A pure transition validator rejects
+invalid stage changes but does not attest or persist any operation. Those
+runtime operations remain unimplemented.
 
 ## Pathname Unix-socket primitive
 
