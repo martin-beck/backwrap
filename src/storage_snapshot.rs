@@ -163,8 +163,7 @@ pub unsafe fn create_baseline(source: &Path, destination: &Path) -> io::Result<(
             "snapshot destination must be outside the source",
         ));
     }
-    // The utility interprets an existing directory as a parent and creates a
-    // nested snapshot there. Reject every existing target before invoking it.
+    // Never overwrite or reuse an existing destination.
     match fs::statat(&parent, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => {
             return Err(io::Error::new(
@@ -357,6 +356,14 @@ mod tests {
             .status()?;
         assert!(status.success());
         std::fs::create_dir(sibling.join("child"))?;
+        if let Some(other) = std::env::var_os("BACKWRAP_BTRFS_TEST_OTHER") {
+            // SAFETY: the test owns both disposable filesystems.
+            let error = unsafe {
+                create_baseline(&source, &std::path::PathBuf::from(other).join("snapshot"))
+            }
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
         // SAFETY: this test owns and quiesces its disposable filesystem.
         let denied = unsafe { create_baseline(&source, &parent.join("missing/snapshot")) };
         assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::NotFound);
