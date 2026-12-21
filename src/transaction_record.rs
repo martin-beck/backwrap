@@ -4,11 +4,46 @@
 //! Durable transaction inventory. Records do not authorize cleanup or imply quiescence.
 
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 const MAX_RECORD_SIZE: u64 = 16_384;
+
+/// Exclusive advisory lock on a caller-protected journal lock file.
+/// This coordinates cooperating writers only; it is not an ownership proof.
+pub struct JournalLock(std::fs::File);
+
+impl JournalLock {
+    /// Acquire a nonblocking exclusive lock on a pre-existing regular file.
+    /// The caller must protect its path and prevent replacement for the lock
+    /// lifetime. Uncooperative writers are not fenced.
+    pub fn acquire(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal lock must be a regular file",
+            ));
+        }
+        rustix::fs::flock(
+            file.as_fd(),
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )?;
+        Ok(Self(file))
+    }
+
+    /// Return the held descriptor for integration with a trusted supervisor.
+    pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 /// A durable description of transaction-owned storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +310,22 @@ fn publish_record_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_excludes_other_cooperating_writers_and_rejects_symlink() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("lock");
+        std::fs::write(&path, b"")?;
+        let first = JournalLock::acquire(&path)?;
+        assert!(JournalLock::acquire(&path).is_err());
+        let alias = directory.path().join("alias");
+        symlink(&path, &alias)?;
+        assert!(JournalLock::acquire(&alias).is_err());
+        drop(first);
+        let _second = JournalLock::acquire(&path)?;
+        Ok(())
+    }
 
     fn record() -> Record {
         Record {
