@@ -106,22 +106,31 @@ fn failed_attach_returns_child_to_caller() {
 }
 
 #[test]
-fn recovery_timeout_preserves_ownership_for_retry() {
-    let child = gated("exec", None);
-    let pid = child.id();
-    // SAFETY: this test exclusively owns the gated child and tracing state.
+fn detach_failure_returns_child_for_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let mut child = gated("exec", Some(&marker));
+    let pid = child.id() as libc::pid_t;
+    let mut gate = child.stdin.take().unwrap();
+    // SAFETY: this test exclusively owns the gated, single-threaded shell.
     let observer = unsafe { ArmedExec::attach(child, TIMEOUT) }.unwrap();
-    let mut recovery = observer.into_child().unwrap();
-    let result = recovery.terminate_and_reap(Duration::ZERO);
-    if let Err(error) = result {
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert_eq!(recovery.id(), pid);
-        assert_eq!(
-            recovery.terminate_and_reap(TIMEOUT).unwrap().signal(),
-            Some(libc::SIGKILL)
-        );
-    }
-    assert!(recovery.terminate_and_reap(TIMEOUT).is_err());
+    gate.write_all(b"g\n").unwrap();
+    let event = observer.wait_for_exec(TIMEOUT).unwrap();
+    // Deliberately violate tracing ownership to force the subsequent detach
+    // to fail while the child remains under this test control.
+    // SAFETY: the tracee is stopped and this test owns its tracing state.
+    assert_eq!(unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) }, 0);
+    let failure = match event.resume() {
+        Ok(_) => panic!("detaching twice must fail"),
+        Err(failure) => failure,
+    };
+    assert!(matches!(failure.error, ObservationError::Failed(_)));
+    let mut recovery = failure.child.expect("child ownership returned");
+    assert_eq!(recovery.id(), pid as u32);
+    assert_eq!(
+        recovery.terminate_and_reap(TIMEOUT).unwrap().signal(),
+        Some(libc::SIGKILL)
+    );
 }
 
 #[test]

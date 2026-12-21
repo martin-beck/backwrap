@@ -113,6 +113,15 @@ impl RecoveryChild {
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
             Err(error) => return Err(error),
         }
+        self.reap_with_timeout(timeout)
+    }
+
+    fn reap_with_timeout(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
+        let child = self
+            .child
+            .as_ref()
+            .ok_or_else(|| io::Error::other("child already reaped"))?;
+        let pid = pid(child)?;
         let start = Instant::now();
         loop {
             let remaining = timeout.saturating_sub(start.elapsed());
@@ -316,4 +325,37 @@ fn wait_event(pid: libc::pid_t, timeout: Duration) -> io::Result<libc::c_int> {
 
 fn is_event(status: libc::c_int, event: libc::c_int) -> bool {
     libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTRAP && status >> 16 == event
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn reap_timeout_preserves_child_for_termination_and_retry() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut recovery = RecoveryChild {
+            child: Some(child),
+            _same_tracer_thread: std::marker::PhantomData,
+        };
+        let error = recovery.reap_with_timeout(Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(recovery.id(), pid);
+        assert_eq!(
+            recovery
+                .terminate_and_reap(Duration::from_secs(5))
+                .unwrap()
+                .signal(),
+            Some(libc::SIGKILL)
+        );
+        assert!(recovery.terminate_and_reap(Duration::ZERO).is_err());
+    }
 }

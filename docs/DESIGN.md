@@ -287,6 +287,9 @@ or recovery handle neither signals nor waits; an independent owner must terminat
 and reap the direct child and establish descendant quiescence. Error recovery
 retains same-thread ownership of a potentially traced child; termination requires
 pidfd support and bounded reap failure must preserve that ownership.
+The tests cover loss of wait ownership before signaling and an injected
+detach failure. They do not force actual PID reuse; avoiding a stale PID
+depends on the documented exclusive wait-ownership contract and pidfd use.
 
 An experimental `backwrap-exec-helper` implements descriptor closure, the selected
 socket policy, and a shell-free absolute-path `execve` in an already prepared
