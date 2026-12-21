@@ -164,7 +164,9 @@ states retain the failed phase; resuming a phase requires a trusted caller to
 revalidate its prerequisites. Actual evidence verification and runtime recovery
 remain unimplemented. A trusted single writer can publish validated successive
 records without overwriting prior entries, but must verify the latest entry and
-actual operation itself; journal discovery and locking are not yet provided.
+actual operation itself. A separate advisory lock can coordinate cooperating
+writers on a trusted stable lock file; it does not fence uncooperative writers
+and is not yet integrated with publication. Journal discovery is not provided.
 
 ## Pathname Unix-socket primitive
 
