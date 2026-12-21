@@ -7,7 +7,9 @@
 //! caller must create a dedicated process before spawning the worker, retain
 //! its cgroup independently, and call cleanup after worker failure.
 
-use std::io;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use crate::process_lifecycle::Cgroup;
@@ -41,6 +43,97 @@ impl Subreaper {
         let tree = cgroup.terminate_and_wait(timeout);
         let reaped = self.reap_all(timeout.saturating_sub(started.elapsed()));
         tree.and(reaped)
+    }
+
+    /// Watch an exclusively owned worker and clean its cgroup on EOF or death.
+    ///
+    /// Any input is a protocol failure. This is a recovery monitor, not a
+    /// release-authorization protocol: it must not be used to authorize exec.
+    /// The caller must ensure the worker and all transaction descendants are
+    /// already placed in the cgroup before they can execute untrusted code.
+    /// A separate retained recovery authority is needed if this monitor dies.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the live, unreaped direct worker from
+    /// before spawn, prevent SIGCHLD auto-reaping and competing waiters, and
+    /// satisfy the process-wide constraints of `Subreaper::enable`.
+    pub unsafe fn monitor_worker(
+        &self,
+        cgroup: &Cgroup,
+        worker: &mut Child,
+        channel: &mut std::os::unix::net::UnixStream,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let started = Instant::now();
+        let channel_setup = channel.set_nonblocking(true);
+        // SAFETY: this dedicated process exclusively owns this live child and
+        // prevents automatic or competing reaping before pidfd acquisition.
+        let direct = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(worker) };
+        let monitoring = if let Err(error) = channel_setup {
+            Err(error)
+        } else {
+            loop {
+                match worker.try_wait() {
+                    Ok(Some(_)) => break Ok(()),
+                    Ok(None) => {}
+                    Err(error) => break Err(error),
+                }
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "worker monitor timed out",
+                    ));
+                }
+                let mut fd = libc::pollfd {
+                    fd: channel.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: fd points to one valid poll entry.
+                let result =
+                    unsafe { libc::poll(&mut fd, 1, remaining.as_millis().min(50) as i32) };
+                if result < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break Err(error);
+                }
+                if result > 0 && fd.revents & libc::POLLNVAL != 0 {
+                    break Err(io::Error::other("invalid watchdog channel"));
+                }
+                if result > 0 && fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    let mut byte = [0];
+                    match channel.read(&mut byte) {
+                        Ok(0) => break Ok(()),
+                        Ok(_) => break Err(io::Error::other("unexpected watchdog input")),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => break Err(error),
+                    }
+                }
+            }
+        };
+        // The worker is a direct child and may not yet be in the cgroup when
+        // setup fails. A pidfd acquired under exclusive wait ownership gives a
+        // stable signal target even if placement never succeeded.
+        let signal = match direct {
+            Ok(identity) => match identity.kill() {
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                result => result,
+            },
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let cleanup = self.terminate_and_reap(cgroup, timeout);
+        monitoring.and(signal).and(cleanup)
     }
 
     fn reap_all(&self, timeout: Duration) -> io::Result<()> {
@@ -101,6 +194,51 @@ mod tests {
         assert!(
             output.status.success(),
             "subreaper subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn monitor_cleans_worker_on_channel_loss() {
+        const CHILD: &str = "BACKWRAP_MONITOR_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-monitor-")
+                .tempdir_in(parent)
+                .unwrap();
+            // SAFETY: this dedicated subprocess owns all children and waits.
+            let reaper = unsafe { Subreaper::enable() }.unwrap();
+            // SAFETY: this test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut worker = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            // SAFETY: this process exclusively owns worker and its wait status.
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker) }.unwrap();
+            // SAFETY: sleep does not fork, migrate, or run untrusted code.
+            unsafe { cgroup.attach_gated_child(&identity, &worker) }.unwrap();
+            let (mut owner, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(peer);
+            // SAFETY: this dedicated process exclusively owns worker and waits.
+            unsafe {
+                reaper.monitor_worker(&cgroup, &mut worker, &mut owner, Duration::from_secs(3))
+            }
+            .unwrap();
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::monitor_cleans_worker_on_channel_loss",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "monitor subprocess failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
