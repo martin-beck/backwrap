@@ -236,7 +236,27 @@ pub unsafe fn run_gated_worker(
     let (_, mut child) = event
         .resume()
         .map_err(|failure| io::Error::other(format!("exec resume failed: {:?}", failure.error)))?;
-    child.wait()
+    let status = child.wait()?;
+    // Send the native wait status only after wait has completed. The watchdog
+    // still requires a successful worker exit and successful cleanup.
+    use std::os::unix::process::ExitStatusExt;
+    channel.write_all(b"X")?;
+    channel.write_all(&status.into_raw().to_be_bytes())?;
+    Ok(status)
+}
+
+/// A completed payload and successful cleanup, reported independently of the
+/// payload exit code. Nonzero or signal exits are not successful executions.
+#[derive(Debug)]
+pub struct WatchdogOutcome {
+    pub payload_status: std::process::ExitStatus,
+    pub worker_status: std::process::ExitStatus,
+}
+
+impl WatchdogOutcome {
+    pub fn success(&self) -> bool {
+        self.payload_status.success() && self.worker_status.success()
+    }
 }
 
 /// Run a trusted worker under a dedicated ancestor subreaper. This operation
@@ -252,7 +272,7 @@ pub unsafe fn run_watchdog(
     cgroup: &Cgroup,
     command: &mut std::process::Command,
     timeout: Duration,
-) -> io::Result<()> {
+) -> io::Result<WatchdogOutcome> {
     // SAFETY: the caller supplies the dedicated process and wait ownership.
     let reaper = unsafe { Subreaper::enable() }?;
     // SAFETY: the caller supplies a trusted worker and exclusive cgroup.
@@ -308,19 +328,22 @@ pub unsafe fn run_watchdog(
     let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
     // SAFETY: placement, transfer, dedicated ownership and worker protocol are
     // established above; the release request confirms observer attachment.
-    let result = unsafe {
-        reaper.release_and_monitor(
-            cgroup,
-            &mut worker.child,
-            &mut worker.channel,
-            &mut gate,
-            crate::supervisor_gate::ReleasePrerequisites {
-                identity_retained: true,
-                placement_verified: true,
-                observer_attached: true,
-            },
-            timeout,
-        )
+    let release = crate::supervisor_gate::decide_release(
+        &mut gate,
+        &worker.channel,
+        crate::supervisor_gate::ReleasePrerequisites {
+            identity_retained: true,
+            placement_verified: true,
+            observer_attached: true,
+        },
+        timeout,
+    );
+    let result = if let Err(error) = release {
+        let cleanup = reaper.terminate_and_reap(cgroup, timeout);
+        cleanup.and(Err(error))
+    } else {
+        // SAFETY: this dedicated watchdog exclusively owns the worker.
+        unsafe { reaper.monitor_result(cgroup, &mut worker.child, &mut worker.channel, timeout) }
     };
     drop(identity);
     result
@@ -332,6 +355,90 @@ pub struct Subreaper {
 }
 
 impl Subreaper {
+    /// Collect the worker result without treating channel EOF as success.
+    /// Regardless of the result, transaction cleanup is attempted before return.
+    ///
+    /// # Safety
+    /// The caller exclusively owns the worker wait state and protected cgroup.
+    pub unsafe fn monitor_result(
+        &self,
+        cgroup: &Cgroup,
+        worker: &mut Child,
+        channel: &mut std::os::unix::net::UnixStream,
+        timeout: Duration,
+    ) -> io::Result<WatchdogOutcome> {
+        use std::os::unix::process::ExitStatusExt;
+        let started = Instant::now();
+        let mut bytes = Vec::new();
+        let mut eof = false;
+        let mut terminal = None;
+        let monitoring = channel.set_nonblocking(true).and_then(|_| {
+            loop {
+                if terminal.is_none() {
+                    terminal = worker.try_wait()?;
+                }
+                if !eof {
+                    let mut buffer = [0; 16];
+                    match channel.read(&mut buffer) {
+                        Ok(0) => eof = true,
+                        Ok(count) => {
+                            bytes.extend_from_slice(&buffer[..count]);
+                            if bytes.len() > 5 {
+                                break Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "extra worker result bytes",
+                                ));
+                            }
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(error) => break Err(error),
+                    }
+                }
+                if let Some(worker_status) = terminal {
+                    if eof {
+                        if !worker_status.success() {
+                            break Err(io::Error::other(format!("worker failed: {worker_status}")));
+                        }
+                        if bytes.len() != 5 || bytes[0] != b'X' {
+                            break Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "worker exited without a complete payload result",
+                            ));
+                        }
+                        let raw = i32::from_be_bytes(bytes[1..5].try_into().unwrap());
+                        if !libc::WIFEXITED(raw) && !libc::WIFSIGNALED(raw) {
+                            break Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "payload status is not terminal",
+                            ));
+                        }
+                        break Ok(WatchdogOutcome {
+                            payload_status: std::process::ExitStatus::from_raw(raw),
+                            worker_status,
+                        });
+                    }
+                }
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "worker result timed out",
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        });
+        let cleanup = self.terminate_and_reap(cgroup, timeout);
+        match (monitoring, cleanup) {
+            (Ok(outcome), Ok(())) => Ok(outcome),
+            (Err(error), Ok(())) | (_, Err(error)) => Err(error),
+        }
+    }
+
     /// Set process-wide subreaper state before creating transaction children.
     ///
     /// # Safety
@@ -424,7 +531,10 @@ impl Subreaper {
         } else {
             loop {
                 match worker.try_wait() {
-                    Ok(Some(_)) => break Ok(()),
+                    Ok(Some(status)) if status.success() => break Ok(()),
+                    Ok(Some(status)) => {
+                        break Err(io::Error::other(format!("worker failed: {status}")));
+                    }
                     Ok(None) => {}
                     Err(error) => break Err(error),
                 }
@@ -456,7 +566,25 @@ impl Subreaper {
                 if result > 0 && fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                     let mut byte = [0];
                     match channel.read(&mut byte) {
-                        Ok(0) => break Ok(()),
+                        Ok(0) => {
+                            // EOF can arrive before wait status. Wait for the
+                            // actual terminal result instead of accepting EOF.
+                            match worker.try_wait() {
+                                Ok(Some(status)) if status.success() => break Ok(()),
+                                Ok(Some(status)) => {
+                                    break Err(io::Error::other(format!(
+                                        "worker failed: {status}"
+                                    )));
+                                }
+                                Ok(None) => {
+                                    break Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "worker channel closed before exit",
+                                    ));
+                                }
+                                Err(error) => break Err(error),
+                            }
+                        }
                         Ok(_) => break Err(io::Error::other("unexpected watchdog input")),
                         Err(error)
                             if matches!(
@@ -831,7 +959,11 @@ mod tests {
                 command.args(["--exact", "supervisor_recovery::tests::production_watchdog_runs_real_worker_and_cleans_up", "--ignored", "--nocapture"])
                     .env(MODE, "worker").stdout(Stdio::null());
                 // SAFETY: this dedicated process exclusively owns worker waits.
-                unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) }.unwrap();
+                assert!(
+                    unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) }
+                        .unwrap()
+                        .success()
+                );
                 return;
             }
             _ => {}
@@ -867,6 +999,132 @@ mod tests {
             .read_to_string(&mut diagnostic)
             .unwrap();
         assert!(status.success(), "watchdog failed: {diagnostic}");
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn watchdog_reports_payload_and_worker_failures() {
+        use std::os::unix::process::ExitStatusExt;
+        const MODE: &str = "BACKWRAP_RESULT_TEST_MODE";
+        const CASE: &str = "BACKWRAP_RESULT_TEST_CASE";
+        let case = std::env::var(CASE).unwrap_or_default();
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                if case == "early" {
+                    std::process::exit(19);
+                }
+                if case == "signal" {
+                    // SAFETY: this dedicated subprocess signals only itself.
+                    unsafe { libc::raise(libc::SIGKILL) };
+                }
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                let (program, args): (&str, Vec<std::ffi::OsString>) = match case.as_str() {
+                    "nonzero" => ("/bin/busybox", vec!["false".into()]),
+                    "payload-signal" => (
+                        "/bin/busybox",
+                        vec!["sh".into(), "-c".into(), "kill -TERM $$".into()],
+                    ),
+                    "exec-failure" => ("/does-not-exist", vec![]),
+                    _ => ("/bin/busybox", vec!["true".into()]),
+                };
+                // SAFETY: this dedicated worker owns launcher-provided fds.
+                let result = unsafe {
+                    run_gated_worker(
+                        std::path::Path::new(&helper),
+                        "offline-seccomp",
+                        std::path::Path::new(program),
+                        &args,
+                        Duration::from_secs(3),
+                    )
+                };
+                if case == "exec-failure" {
+                    assert!(result.is_err());
+                } else {
+                    assert!(result.is_ok());
+                }
+                return;
+            }
+            Ok("watchdog") => {
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                // SAFETY: the parent exclusively owns this disposable cgroup.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "supervisor_recovery::tests::watchdog_reports_payload_and_worker_failures",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env(MODE, "worker")
+                    .stdout(Stdio::null());
+                // SAFETY: this dedicated watchdog owns all transaction children.
+                let result = unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) };
+                match case.as_str() {
+                    "nonzero" => {
+                        let outcome = result.unwrap();
+                        assert_eq!(outcome.payload_status.code(), Some(1));
+                        assert!(outcome.worker_status.success());
+                        assert!(!outcome.success());
+                    }
+                    "payload-signal" => {
+                        let outcome = result.unwrap();
+                        assert_eq!(outcome.payload_status.signal(), Some(libc::SIGTERM));
+                        assert!(!outcome.success());
+                    }
+                    "success" => assert!(result.unwrap().success()),
+                    _ => assert!(result.is_err(), "failure incorrectly accepted: {case}"),
+                }
+                cgroup.terminate_and_wait(Duration::ZERO).unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        for case in [
+            "success",
+            "nonzero",
+            "payload-signal",
+            "early",
+            "signal",
+            "exec-failure",
+        ] {
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-result-")
+                .tempdir_in(&parent)
+                .unwrap();
+            // SAFETY: the test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "supervisor_recovery::tests::watchdog_reports_payload_and_worker_failures",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(MODE, "watchdog")
+                .env(CASE, case)
+                .env("BACKWRAP_TEST_CGROUP", directory.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            // SAFETY: the outer owner retains recovery authority for this cgroup.
+            let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+            let status = watchdog.wait_and_recover(Duration::from_secs(8)).unwrap();
+            let mut diagnostic = String::new();
+            watchdog
+                .child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut diagnostic)
+                .unwrap();
+            assert!(
+                status.success(),
+                "case {case} failed: {status:?} {diagnostic}"
+            );
+            assert_eq!(status.signal(), None);
+        }
     }
 
     #[test]
@@ -1295,10 +1553,11 @@ mod tests {
             let (mut owner, peer) = std::os::unix::net::UnixStream::pair().unwrap();
             drop(peer);
             // SAFETY: this dedicated process exclusively owns worker and waits.
-            unsafe {
+            let failure = unsafe {
                 reaper.monitor_worker(&cgroup, &mut worker, &mut owner, Duration::from_secs(3))
             }
-            .unwrap();
+            .unwrap_err();
+            assert_eq!(failure.kind(), io::ErrorKind::BrokenPipe);
             return;
         }
         let output = Command::new(std::env::current_exe().unwrap())
@@ -1396,7 +1655,7 @@ mod tests {
                 observer_attached: true,
             };
             // SAFETY: this dedicated process exclusively owns worker and gate.
-            unsafe {
+            let failure = unsafe {
                 reaper.release_and_monitor(
                     &cgroup,
                     &mut worker,
@@ -1406,7 +1665,8 @@ mod tests {
                     Duration::from_secs(3),
                 )
             }
-            .unwrap();
+            .unwrap_err();
+            assert_eq!(failure.kind(), io::ErrorKind::BrokenPipe);
             thread.join().unwrap();
             assert_eq!(
                 gate.decision(),
