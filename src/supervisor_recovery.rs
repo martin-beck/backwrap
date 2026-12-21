@@ -851,20 +851,47 @@ impl WatchdogProcess {
     }
 
     /// Wait for watchdog termination and always attempt cgroup cleanup.
-    /// A failed cleanup is returned and is never evidence of quiescence.
+    /// A failed cleanup is returned and is never evidence of quiescence. If
+    /// both waiting and cleanup fail, the error message includes both errors.
+    /// The child remains owned by this value when it could not be reaped.
     pub fn wait_and_recover(&mut self, timeout: Duration) -> io::Result<std::process::ExitStatus> {
-        // SAFETY: the constructor requires exclusive child ownership and waits.
-        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&self.child) }?;
-        let status = identity.wait(&mut self.child, timeout);
-        if status.is_err() {
-            let _ = identity.kill();
-            let _ = identity.wait(&mut self.child, timeout);
+        wait_and_recover_with(
+            &mut self.child,
+            timeout,
+            |child| {
+                // SAFETY: the constructor requires exclusive child ownership and waits.
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(child) }
+            },
+            |timeout| self.cgroup.terminate_and_wait(timeout),
+        )
+    }
+}
+
+fn wait_and_recover_with(
+    child: &mut Child,
+    timeout: Duration,
+    open: impl FnOnce(&Child) -> io::Result<crate::pidfd_lifecycle::ChildIdentity>,
+    cleanup: impl FnOnce(Duration) -> io::Result<()>,
+) -> io::Result<std::process::ExitStatus> {
+    let status = match open(child) {
+        Ok(identity) => {
+            let status = identity.wait(child, timeout);
+            if status.is_err() {
+                let _ = identity.kill();
+                let _ = identity.wait(child, timeout);
+            }
+            status
         }
-        let cleanup = self.cgroup.terminate_and_wait(timeout);
-        match (status, cleanup) {
-            (Ok(status), Ok(())) => Ok(status),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        }
+        Err(error) => Err(error),
+    };
+    let cleanup = cleanup(timeout);
+    match (status, cleanup) {
+        (Ok(status), Ok(())) => Ok(status),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => Err(io::Error::new(
+            error.kind(),
+            format!("watchdog wait failed: {error}; cgroup cleanup also failed: {cleanup}"),
+        )),
     }
 }
 
@@ -872,6 +899,79 @@ impl WatchdogProcess {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn pidfd_open_failure_still_attempts_cleanup_and_retains_child() {
+        use std::cell::Cell;
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        for cleanup_fails in [false, true] {
+            let attempted = Cell::new(false);
+            let failure = wait_and_recover_with(
+                &mut child,
+                Duration::from_secs(1),
+                |_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "injected pidfd failure",
+                    ))
+                },
+                |_| {
+                    attempted.set(true);
+                    if cleanup_fails {
+                        Err(io::Error::other("injected cleanup failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+            assert!(attempted.get());
+            assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+            assert!(failure.to_string().contains("injected pidfd failure"));
+            assert_eq!(
+                failure.to_string().contains("injected cleanup failure"),
+                cleanup_fails
+            );
+            assert!(child.try_wait().unwrap().is_none());
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn pidfd_open_failure_cleans_real_cgroup() {
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-pidfd-failure-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut payload = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        // SAFETY: this test exclusively owns the live unreaped child.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&payload) }.unwrap();
+        // SAFETY: this trusted child does not fork or migrate.
+        unsafe { cgroup.attach_gated_child(&identity, &payload) }.unwrap();
+        let mut watchdog = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let failure = wait_and_recover_with(
+            &mut watchdog,
+            Duration::from_secs(3),
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected pidfd failure",
+                ))
+            },
+            |timeout| cgroup.terminate_and_wait(timeout),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!payload.wait().unwrap().success());
+        assert!(watchdog.try_wait().unwrap().is_none());
+        watchdog.kill().unwrap();
+        watchdog.wait().unwrap();
+    }
 
     #[test]
     fn outer_result_rejects_malformed_and_trailing_data() {
