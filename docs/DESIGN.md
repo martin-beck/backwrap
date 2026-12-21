@@ -335,6 +335,45 @@ This opt-in primitive does not provide a launcher, containment or rollback.
 
 #### Gated cgroup supervisor design (not implemented)
 
+##### Supervisor ownership and failure model
+
+The initial supervisor should use a dedicated watchdog process as the only
+gate writer. The supervisor requests release over a private control channel;
+the watchdog serializes that request against owner death and deadline expiry,
+records either `revoked` or `released`, and writes the gate byte only for the
+released decision. An acknowledgement lost after the write is ambiguous and
+requires full teardown. Neither duplicated writers nor a close of one duplicate
+prove revocation. The watchdog needs independent process and cgroup handles;
+the direct child remains exclusively wait-owned by the observer thread until
+ownership has been explicitly transferred or terminal status consumed.
+
+The lifecycle states are `preparing`, `gated`, `placed`, `observing`,
+`released`, `quiescing`, `quiescent`, and `cleanup-failed`. Transitions must
+carry ownership, rather than only a numeric PID: a failed setup before
+placement revokes the gate and terminates and reaps the direct child; after
+placement it additionally kills the cgroup and confirms `populated 0`. A
+successful direct-child wait alone never establishes descendant quiescence.
+Errors retain handles and transaction state until a later verified recovery;
+neither a destructor nor an expired deadline authorizes storage deletion.
+
+The containment boundary requires a trusted helper that cannot fork before
+placement, a dedicated cgroup with migration excluded, and an independent
+process boundary preventing interaction outside the transaction. A cgroup is
+not that process boundary. The watchdog must also handle supervisor death
+before and after release; abrupt watchdog or host death requires a separate
+durable recovery owner and is not solved by an in-process timer. No production
+launch or rollback guarantee should be advertised until those conditions and
+the following tests are implemented together.
+
+Qualification must use a disposable guest with a delegated cgroup-v2 parent.
+Positive tests must prove payload execution only after verified membership and
+exec observation. Negative tests must inject setup, placement, observation,
+release and teardown failures; supervisor death on both sides of release;
+stalled and uninterruptible tasks; and descendants that fork, reparent or
+outlive the direct child. Each test must verify retained ownership and actual
+kernel state, not just an error code. Host-only unit tests may exercise state
+transitions but cannot replace those integration tests.
+
 A supervisor must create a dedicated empty delegated cgroup and retain exclusive
 control over its parent, migration interfaces and directory lifetime. It starts
 only a trusted gated helper, waits for its READY marker, places the still-gated
