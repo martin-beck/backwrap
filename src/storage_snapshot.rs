@@ -1,0 +1,331 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Stable-tree snapshot backend. This module does not establish quiescence.
+//!
+//! A Btrfs snapshot is atomic for one subvolume, but does not include nested
+//! subvolumes or mount points. The caller must prevent all writers and mount or
+//! namespace changes during validation and snapshot creation, and keep the
+//! destination parent private and stable. No result or rollback is implied.
+
+use std::io;
+use std::os::fd::{AsFd, AsRawFd};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
+
+const MAX_DEPTH: usize = 128;
+const MAX_ENTRIES: usize = 1_000_000;
+
+/// Verify that an otherwise trusted and quiescent subvolume has no nested
+/// mounts, nested Btrfs subvolumes, or special filesystem objects.
+///
+/// Symlinks are not followed. This inspection is not a security boundary: the
+/// caller must prevent concurrent path, mount and tree modifications.
+pub fn inspect_subvolume(source: &Path) -> io::Result<()> {
+    let root = fs::openat2(
+        fs::CWD,
+        source,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    inspect_open_subvolume(&root)
+}
+
+fn inspect_open_subvolume(root: &impl AsFd) -> io::Result<()> {
+    let stat = fs::fstat(root)?;
+    let filesystem = fs::fstatfs(root)?;
+    if filesystem.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 || stat.st_ino != 256 {
+        return Err(io::Error::other(
+            "source must be the root of a Btrfs subvolume",
+        ));
+    }
+    let mut count = 0;
+    inspect_children(root, 0, &mut count)
+}
+
+fn inspect_children(directory: &impl AsFd, depth: usize, count: &mut usize) -> io::Result<()> {
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("entry count overflow"))?;
+        if *count > MAX_ENTRIES || depth >= MAX_DEPTH {
+            return Err(io::Error::other("snapshot inspection limit exceeded"));
+        }
+        let child = fs::openat2(
+            directory,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?;
+        let stat = fs::fstat(&child)?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile | FileType::Symlink => {}
+            FileType::Directory => {
+                if stat.st_ino == 256 {
+                    return Err(io::Error::other(
+                        "nested Btrfs subvolumes are not supported",
+                    ));
+                }
+                let opened = fs::openat2(
+                    &child,
+                    ".",
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                )?;
+                inspect_children(&opened, depth + 1, count)?;
+            }
+            _ => {
+                return Err(io::Error::other(
+                    "special filesystem objects are not supported",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Create a read-only Btrfs snapshot for a caller-stabilized subvolume.
+///
+/// The destination must be a nonexisting single child of a trusted private
+/// parent on the same Btrfs filesystem. The executable must be the trusted
+/// system or project installation of `btrfs`, not workload-controlled. The
+/// caller must protect all ancestors and prevent concurrent writers and mount
+/// changes before inspection and until snapshot creation finishes. A failed
+/// command may leave a snapshot; never delete it blindly.
+///
+/// # Safety
+/// The caller must enforce source quiescence, trusted executable and path
+/// stability, disjoint destination including bind aliases, and parent ownership
+/// as described above. The supervisor must run with a usable `/proc` and allow
+/// the snapshot utility to reopen its directory descriptors.
+pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -> io::Result<()> {
+    if !btrfs.is_absolute() || !source.is_absolute() || !destination.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot paths must be absolute",
+        ));
+    }
+    let source = fs::openat2(
+        fs::CWD,
+        source,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let parent_path = destination.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot destination needs a parent",
+        )
+    })?;
+    let name = destination.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot destination needs a name",
+        )
+    })?;
+    let parent = fs::openat2(
+        fs::CWD,
+        parent_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    if is_ancestor(&source, &parent)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot destination must be outside the source",
+        ));
+    }
+    match fs::statat(&parent, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "snapshot destination already exists",
+            ));
+        }
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let parent_fs = fs::fstatfs(&parent)?;
+    if parent_fs.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot destination must be on Btrfs",
+        ));
+    }
+    inspect_open_subvolume(&source)?;
+    let source_fd = std::fs::File::from(source);
+    let parent_fd = std::fs::File::from(parent);
+    let status = Command::new(btrfs)
+        .env_clear()
+        .args(["subvolume", "snapshot", "-r"])
+        .arg(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            source_fd.as_raw_fd()
+        ))
+        .arg(
+            std::path::PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                parent_fd.as_raw_fd()
+            ))
+            .join(name),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(
+            "Btrfs snapshot failed; preserve any partial destination and verify prerequisites",
+        ));
+    }
+    Ok(())
+}
+
+fn is_ancestor(ancestor: &impl AsFd, candidate: &impl AsFd) -> io::Result<bool> {
+    let root = fs::fstat(ancestor)?;
+    let mut current = fs::openat(
+        candidate,
+        ".",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    for _ in 0..4096 {
+        let here = fs::fstat(&current)?;
+        if (here.st_dev, here.st_ino) == (root.st_dev, root.st_ino) {
+            return Ok(true);
+        }
+        let above = fs::openat(
+            &current,
+            "..",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let parent = fs::fstat(&above)?;
+        if (here.st_dev, here.st_ino) == (parent.st_dev, parent.st_ino) {
+            return Ok(false);
+        }
+        current = above;
+    }
+    Err(io::Error::other("ancestor chain exceeds supported depth"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn refuses_ordinary_directories_and_existing_destinations() -> io::Result<()> {
+        let source = tempfile::tempdir()?;
+        let parent = tempfile::tempdir()?;
+        assert!(inspect_subvolume(source.path()).is_err());
+        // SAFETY: this test owns both trees and never reaches the executable.
+        let error =
+            unsafe { create_baseline(Path::new("/usr/bin/false"), source.path(), parent.path()) }
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_relative_arguments_before_running_a_command() {
+        // SAFETY: validation rejects the paths before any command runs.
+        let result =
+            unsafe { create_baseline(Path::new("btrfs"), Path::new("source"), Path::new("dest")) };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "requires a disposable mounted Btrfs filesystem and privilege to create subvolumes"]
+    fn btrfs_snapshot_retains_tree_and_rejects_nested_subvolume() -> io::Result<()> {
+        let parent = std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| io::Error::other("BACKWRAP_BTRFS_TEST_PARENT is required"))?;
+        let source = parent.join("source");
+        let baseline = parent.join("baseline");
+        let status = Command::new("/usr/bin/btrfs")
+            .args(["subvolume", "create"])
+            .arg(&source)
+            .status()?;
+        assert!(status.success());
+        // SAFETY: this test owns and quiesces its disposable filesystem.
+        let nested_destination = unsafe {
+            create_baseline(
+                Path::new("/usr/bin/btrfs"),
+                &source,
+                &source.join("invalid"),
+            )
+        };
+        assert_eq!(
+            nested_destination.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::write(source.join("file"), b"baseline")?;
+        std::fs::hard_link(source.join("file"), source.join("hard"))?;
+        symlink("file", source.join("link"))?;
+        let file = std::fs::File::open(source.join("file"))?;
+        fs::fsetxattr(
+            &file,
+            "user.backwrap",
+            b"attribute",
+            fs::XattrFlags::empty(),
+        )?;
+        drop(file);
+        // SAFETY: this test owns and quiesces its disposable filesystem.
+        unsafe {
+            create_baseline(Path::new("/usr/bin/btrfs"), &source, &baseline)?;
+        }
+        std::fs::write(source.join("file"), b"changed")?;
+        assert_eq!(std::fs::read(baseline.join("file"))?, b"baseline");
+        assert_eq!(
+            std::fs::read_link(baseline.join("link"))?,
+            Path::new("file")
+        );
+        assert_eq!(
+            std::fs::metadata(baseline.join("file"))?.ino(),
+            std::fs::metadata(baseline.join("hard"))?.ino()
+        );
+        assert!(std::fs::write(baseline.join("file"), b"no").is_err());
+        // SAFETY: this test owns and quiesces its disposable filesystem.
+        let error = unsafe { create_baseline(Path::new("/usr/bin/btrfs"), &source, &baseline) }
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        let file = std::fs::File::open(baseline.join("file"))?;
+        let mut value = [0; 32];
+        let length = fs::fgetxattr(&file, "user.backwrap", &mut value[..])?;
+        assert_eq!(&value[..length], b"attribute");
+        let nested = source.join("nested");
+        let mount_target = source.join("mount");
+        std::fs::create_dir(&mount_target)?;
+        rustix::mount::mount_bind(&parent, &mount_target)?;
+        assert!(inspect_subvolume(&source).is_err());
+        rustix::mount::unmount(&mount_target, rustix::mount::UnmountFlags::empty())?;
+        std::fs::remove_dir(&mount_target)?;
+        let status = Command::new("/usr/bin/btrfs")
+            .args(["subvolume", "create"])
+            .arg(&nested)
+            .status()?;
+        assert!(status.success());
+        assert!(
+            inspect_subvolume(&source)
+                .unwrap_err()
+                .to_string()
+                .contains("nested")
+        );
+        Ok(())
+    }
+}
