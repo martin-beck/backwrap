@@ -133,6 +133,120 @@ fn supervisor_spawns_real_helper_and_observes_exec() {
 }
 
 #[test]
+fn ancestor_created_gate_controls_helper_exec() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (reader, mut ancestor_writer) = backwrap::supervisor::create_gate().unwrap();
+    let args = vec![
+        "-c".into(),
+        format!("printf ran > {}", marker.display()).into(),
+    ];
+    // SAFETY: this test is the sole child waiter and retains the only writer.
+    let child = match unsafe {
+        backwrap::supervisor::spawn_helper_with_gate(
+            std::path::Path::new(&helper()),
+            "offline-seccomp",
+            std::path::Path::new("/bin/sh"),
+            &args,
+            reader,
+            Duration::from_secs(5),
+        )
+    } {
+        Ok(child) => child,
+        Err(_) => panic!("helper readiness failed"),
+    };
+    assert!(!marker.exists());
+    // SAFETY: this test exclusively owns the gated child and tracing state.
+    let observer = unsafe { ArmedExec::attach(child, Duration::from_secs(5)) }.unwrap();
+    ancestor_writer.write_all(b"G").unwrap();
+    drop(ancestor_writer);
+    let event = observer.wait_for_exec(Duration::from_secs(5)).unwrap();
+    assert!(!marker.exists());
+    let (_, mut child) = event.resume().unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(std::fs::read(marker).unwrap(), b"ran");
+}
+
+#[test]
+fn ancestor_gate_writer_is_not_inherited_by_worker() {
+    const WORKER: &str = "BACKWRAP_TEST_WORKER_GATE";
+    const WRITER: &str = "BACKWRAP_TEST_PARENT_WRITER_INODE";
+    if let Ok(value) = std::env::var(WORKER) {
+        use std::os::fd::FromRawFd;
+        let reader = unsafe { std::fs::File::from_raw_fd(value.parse().unwrap()) };
+        let expected = format!("pipe:[{}]", std::env::var(WRITER).unwrap());
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            if std::fs::read_link(entry.path()).ok().as_deref()
+                != Some(std::path::Path::new(&expected))
+            {
+                continue;
+            }
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert_ne!(flags & libc::O_ACCMODE, libc::O_WRONLY);
+            assert_ne!(flags & libc::O_ACCMODE, libc::O_RDWR);
+        }
+        // SAFETY: this dedicated worker exclusively owns helper and child waits.
+        let mut child = match unsafe {
+            backwrap::supervisor::spawn_helper_with_gate(
+                std::path::Path::new(&helper()),
+                "offline-seccomp",
+                std::path::Path::new("/bin/true"),
+                &[],
+                reader,
+                Duration::from_secs(5),
+            )
+        } {
+            Ok(child) => child,
+            Err(_) => panic!("helper readiness failed"),
+        };
+        eprint!("R");
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let (reader, mut writer) = backwrap::supervisor::create_gate().unwrap();
+    let fd = reader.as_raw_fd();
+    use std::os::unix::fs::MetadataExt;
+    let writer_inode = writer.metadata().unwrap().ino();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "ancestor_gate_writer_is_not_inherited_by_worker",
+            "--nocapture",
+        ])
+        .env(WORKER, fd.to_string())
+        .env(WRITER, writer_inode.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: only the reader descriptor is made inheritable in the worker.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut worker = command.spawn().unwrap();
+    drop(reader);
+    let mut ready = [0];
+    worker
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(ready, *b"R");
+    writer.write_all(b"G").unwrap();
+    drop(writer);
+    assert!(worker.wait().unwrap().success());
+}
+
+#[test]
 fn supervisor_retains_child_when_helper_policy_fails() {
     // SAFETY: this test exclusively owns the helper and child wait state.
     let result = unsafe {

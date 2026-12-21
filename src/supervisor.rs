@@ -62,6 +62,24 @@ pub struct HelperFailure {
     pub child: Child,
 }
 
+/// Create a close-on-exec gate before starting the worker or helper. The
+/// ancestor must retain the only writer and pass only the reader to the worker.
+pub fn create_gate() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: fds contains two writable slots.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pipe2 returned distinct owned descriptors.
+    Ok(unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    })
+}
+
 /// Spawn the actual helper with separate close-on-exec status and gate pipes.
 /// The returned child has only reported policy setup; no exec is implied.
 /// The caller must retain independent cleanup authority before releasing it.
@@ -76,6 +94,32 @@ pub unsafe fn spawn_helper(
     args: &[std::ffi::OsString],
     timeout: Duration,
 ) -> Result<GatedHelper, HelperSpawnError> {
+    let (reader, writer) = create_gate().map_err(HelperSpawnError::BeforeSpawn)?;
+    // SAFETY: the caller supplies the same child ownership guarantees.
+    match unsafe { spawn_helper_with_gate(helper, policy, executable, args, reader, timeout) } {
+        Ok(child) => Ok(GatedHelper {
+            child,
+            gate: writer,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Spawn a helper using a gate reader created by its ancestor. The worker
+/// never needs a copy of the gate writer.
+///
+/// # Safety
+/// The caller must exclusively own child waits and prevent SIGCHLD auto-reaping
+/// before spawning, retain the child on readiness failure, and ensure the
+/// ancestor retains sole ownership of the matching gate writer.
+pub unsafe fn spawn_helper_with_gate(
+    helper: &std::path::Path,
+    policy: &str,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    gate_reader: std::fs::File,
+    timeout: Duration,
+) -> Result<Child, HelperSpawnError> {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
@@ -95,7 +139,6 @@ pub unsafe fn spawn_helper(
         })
     }
     let (mut status_reader, status_writer) = pipe().map_err(HelperSpawnError::BeforeSpawn)?;
-    let (gate_reader, gate_writer) = pipe().map_err(HelperSpawnError::BeforeSpawn)?;
     let status_fd = status_writer.as_raw_fd();
     let gate_fd = gate_reader.as_raw_fd();
     let mut command = Command::new(helper);
@@ -175,13 +218,9 @@ pub unsafe fn spawn_helper(
         }
     };
     if let Err(error) = result {
-        drop(gate_writer);
         return Err(HelperSpawnError::AfterSpawn(HelperFailure { error, child }));
     }
-    Ok(GatedHelper {
-        child,
-        gate: gate_writer,
-    })
+    Ok(child)
 }
 
 #[must_use = "recover any child retained in the failure"]

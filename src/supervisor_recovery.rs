@@ -3,9 +3,8 @@
 
 //! Recovery primitives for a dedicated ancestor subreaper process.
 //!
-//! These primitives do not create the ancestor relationship or watchdog. A
-//! caller must create a dedicated process before spawning the worker, retain
-//! its cgroup independently, and call cleanup after worker failure.
+//! The caller creates a dedicated watchdog process before spawning the worker
+//! and retains an independent cgroup recovery authority outside that process.
 
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -13,6 +12,319 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use crate::process_lifecycle::Cgroup;
+
+/// A worker blocked before it can create a helper. The ancestor retains the
+/// only execution-gate writer and must explicitly resolve the worker launch.
+#[must_use = "retain the worker and clean it up before discarding recovery state"]
+pub struct GatedWorker {
+    pub child: Child,
+    pub gate: std::fs::File,
+    pub channel: std::os::unix::net::UnixStream,
+    pub transfer: std::os::unix::net::UnixDatagram,
+    identity: Option<crate::pidfd_lifecycle::ChildIdentity>,
+}
+
+/// A launch failure which retains a spawned worker and its gate when present.
+#[must_use = "terminate and reap any retained worker"]
+pub enum WorkerLaunchError {
+    BeforeSpawn(io::Error),
+    AfterSpawn {
+        error: io::Error,
+        worker: GatedWorker,
+    },
+}
+
+/// Spawn a trusted worker with a gate reader and a private control channel.
+/// Before returning from this function the worker is placed in the cgroup;
+/// the worker must wait for the control byte before creating any helper.
+/// The returned gate writer is never inherited across the worker exec.
+///
+/// # Safety
+/// The caller must exclusively own the worker and its wait state and use a
+/// trusted worker executable which waits for the control byte before forking
+/// or executing payloads. The cgroup must satisfy `Cgroup::open`; independent
+/// recovery authority must remain available if this ancestor dies.
+pub unsafe fn spawn_gated_worker(
+    cgroup: &Cgroup,
+    command: &mut std::process::Command,
+) -> Result<GatedWorker, WorkerLaunchError> {
+    use std::os::unix::process::CommandExt;
+    let (reader, writer) =
+        crate::supervisor::create_gate().map_err(WorkerLaunchError::BeforeSpawn)?;
+    let (parent, child_channel) =
+        std::os::unix::net::UnixStream::pair().map_err(WorkerLaunchError::BeforeSpawn)?;
+    let (transfer, child_transfer) =
+        std::os::unix::net::UnixDatagram::pair().map_err(WorkerLaunchError::BeforeSpawn)?;
+    let reader_fd = reader.as_raw_fd();
+    let channel_fd = child_channel.as_raw_fd();
+    let transfer_fd = child_transfer.as_raw_fd();
+    command
+        .env("BACKWRAP_WORKER_GATE_FD", reader_fd.to_string())
+        .env("BACKWRAP_WORKER_CONTROL_FD", channel_fd.to_string())
+        .env("BACKWRAP_WORKER_TRANSFER_FD", transfer_fd.to_string());
+    // SAFETY: this pre-exec closure only changes descriptor flags.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(reader_fd, libc::F_SETFD, 0) < 0
+                || libc::fcntl(channel_fd, libc::F_SETFD, 0) < 0
+                || libc::fcntl(transfer_fd, libc::F_SETFD, 0) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().map_err(WorkerLaunchError::BeforeSpawn)?;
+    drop((reader, child_channel, child_transfer));
+    let mut worker = GatedWorker {
+        child,
+        gate: writer,
+        channel: parent,
+        transfer,
+        identity: None,
+    };
+    // SAFETY: this caller owns the unreaped child and the worker is gated.
+    let identity = match unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker.child) } {
+        Ok(identity) => identity,
+        Err(error) => return Err(WorkerLaunchError::AfterSpawn { error, worker }),
+    };
+    worker.identity = Some(identity);
+    // SAFETY: the worker is blocked before creating any children.
+    if let Err(error) =
+        unsafe { cgroup.attach_gated_child(worker.identity.as_ref().unwrap(), &worker.child) }
+    {
+        return Err(WorkerLaunchError::AfterSpawn { error, worker });
+    }
+    Ok(worker)
+}
+
+/// Send the worker setup authorization after placement has been verified.
+/// This does not release the helper execution gate.
+pub fn authorize_worker_setup(worker: &mut GatedWorker) -> io::Result<()> {
+    use std::io::Write;
+    worker.channel.write_all(b"S")
+}
+
+/// Take the descriptors passed to the trusted worker and wait for placement.
+///
+/// # Safety
+/// These environment variables must be supplied only by the trusted launcher
+/// and name uniquely owned, live descriptors of the expected types. Invoke
+/// this once in the dedicated worker before spawning any descendants.
+pub unsafe fn receive_worker_setup() -> io::Result<(
+    std::fs::File,
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixDatagram,
+)> {
+    use std::os::fd::FromRawFd;
+    fn descriptor(name: &str) -> io::Result<i32> {
+        std::env::var(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "missing worker descriptor"))?
+            .parse::<i32>()
+            .ok()
+            .filter(|fd| *fd >= 3)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid worker descriptor"))
+    }
+    let gate_fd = descriptor("BACKWRAP_WORKER_GATE_FD")?;
+    let control_fd = descriptor("BACKWRAP_WORKER_CONTROL_FD")?;
+    let transfer_fd = descriptor("BACKWRAP_WORKER_TRANSFER_FD")?;
+    if gate_fd == control_fd || gate_fd == transfer_fd || control_fd == transfer_fd {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "duplicate worker descriptor",
+        ));
+    }
+    // SAFETY: the caller guarantees these are unique inherited descriptors.
+    let gate = unsafe { std::fs::File::from_raw_fd(gate_fd) };
+    // SAFETY: the caller guarantees this is the owned worker control socket.
+    let mut control = unsafe { std::os::unix::net::UnixStream::from_raw_fd(control_fd) };
+    // SAFETY: the caller guarantees this is the owned transfer socket.
+    let transfer = unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(transfer_fd) };
+    // Keep private channels out of subsequently execed helpers and payloads.
+    for fd in [gate_fd, control_fd, transfer_fd] {
+        // SAFETY: fd names an open descriptor owned by this worker.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut byte = [0];
+    control.read_exact(&mut byte)?;
+    if byte != *b"S" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker setup not authorized",
+        ));
+    }
+    Ok((gate, control, transfer))
+}
+
+/// Receive and retain the helper identity before accepting a release request.
+/// The trusted worker sends its helper PID on the control channel before
+/// transferring its pidfd, then attaches the observer before requesting release.
+///
+/// # Safety
+/// The worker and its channels must be exclusively controlled by this
+/// ancestor. The worker must retain its live unreaped helper, and all cgroup
+/// membership and tracing prerequisites must be independently established.
+pub unsafe fn receive_helper_identity(
+    worker: &mut GatedWorker,
+    timeout: Duration,
+) -> io::Result<std::os::fd::OwnedFd> {
+    worker.channel.set_read_timeout(Some(timeout))?;
+    worker.transfer.set_read_timeout(Some(timeout))?;
+    worker.transfer.set_write_timeout(Some(timeout))?;
+    let mut bytes = [0; 4];
+    worker.channel.read_exact(&mut bytes)?;
+    let target = u32::from_be_bytes(bytes);
+    if target == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid helper pid",
+        ));
+    }
+    let identity = crate::supervisor_transfer::receive(&worker.transfer)?;
+    crate::supervisor_transfer::verify_pidfd_target(&identity, target)?;
+    if worker.transfer.send(b"A")? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "helper identity acknowledgement failed",
+        ));
+    }
+    Ok(identity)
+}
+
+/// Execute the trusted worker half of the ancestor-gated start protocol.
+/// On every return the independent ancestor remains responsible for killing
+/// and reaping the complete transaction tree, including observation failures.
+///
+/// # Safety
+/// The caller must be a dedicated worker with exclusive helper wait and
+/// tracing ownership and descriptors supplied by `spawn_gated_worker`.
+pub unsafe fn run_gated_worker(
+    helper: &std::path::Path,
+    policy: &str,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    use std::io::Write;
+    // SAFETY: the caller guarantees launcher-provided unique descriptors.
+    let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }?;
+    channel.set_write_timeout(Some(timeout))?;
+    transfer.set_read_timeout(Some(timeout))?;
+    transfer.set_write_timeout(Some(timeout))?;
+    // SAFETY: the caller owns the worker and helper wait state.
+    let child = match unsafe {
+        crate::supervisor::spawn_helper_with_gate(helper, policy, executable, args, reader, timeout)
+    } {
+        Ok(child) => child,
+        Err(crate::supervisor::HelperSpawnError::BeforeSpawn(error)) => return Err(error),
+        Err(crate::supervisor::HelperSpawnError::AfterSpawn(failure)) => return Err(failure.error),
+    };
+    // SAFETY: this dedicated worker exclusively owns the helper child.
+    let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }?;
+    channel.write_all(&child.id().to_be_bytes())?;
+    crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd())?;
+    // SAFETY: the caller owns the child and tracing state on this thread.
+    let observer = unsafe { crate::exec_observation::ArmedExec::attach(child, timeout) }.map_err(
+        |failure| io::Error::other(format!("observer attach failed: {:?}", failure.error)),
+    )?;
+    channel.write_all(b"R")?;
+    let event = observer.wait_for_exec(timeout).map_err(|failure| {
+        io::Error::other(format!("exec observation failed: {:?}", failure.error))
+    })?;
+    let (_, mut child) = event
+        .resume()
+        .map_err(|failure| io::Error::other(format!("exec resume failed: {:?}", failure.error)))?;
+    child.wait()
+}
+
+/// Run a trusted worker under a dedicated ancestor subreaper. This operation
+/// always attempts cgroup termination and child reaping, including after a
+/// successful payload. The caller must retain an outer watchdog that can
+/// clean the cgroup if this process dies.
+///
+/// # Safety
+/// The caller must be a dedicated process satisfying `Subreaper::enable`, own
+/// the protected cgroup and all children exclusively, and provide a trusted
+/// worker which uses the protocol above without leaking its private channels.
+pub unsafe fn run_watchdog(
+    cgroup: &Cgroup,
+    command: &mut std::process::Command,
+    timeout: Duration,
+) -> io::Result<()> {
+    // SAFETY: the caller supplies the dedicated process and wait ownership.
+    let reaper = unsafe { Subreaper::enable() }?;
+    // SAFETY: the caller supplies a trusted worker and exclusive cgroup.
+    let mut worker = match unsafe { spawn_gated_worker(cgroup, command) } {
+        Ok(worker) => worker,
+        Err(WorkerLaunchError::BeforeSpawn(error)) => return Err(error),
+        Err(WorkerLaunchError::AfterSpawn { error, mut worker }) => {
+            drop(worker.gate);
+            // SAFETY: the caller owns this live unreaped direct child.
+            let identity = match worker.identity.take() {
+                Some(identity) => identity,
+                // SAFETY: the caller owns this live unreaped direct child.
+                None => match unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker.child) }
+                {
+                    Ok(identity) => identity,
+                    Err(open_error) => {
+                        // The unreaped direct child PID cannot be reused under the
+                        // caller ownership contract. This path is needed when
+                        // pidfds are unavailable before cgroup placement.
+                        let signal =
+                            unsafe { libc::kill(worker.child.id() as libc::pid_t, libc::SIGKILL) };
+                        if signal < 0
+                            && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                        let cleanup = reaper.terminate_and_reap(cgroup, timeout);
+                        return cleanup.and(Err(open_error));
+                    }
+                },
+            };
+            match identity.kill() {
+                Ok(()) => {}
+                Err(signal) if signal.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(signal) => return Err(signal),
+            }
+            let cleanup = reaper.terminate_and_reap(cgroup, timeout);
+            let _ = worker.child.try_wait();
+            return cleanup.and(Err(error));
+        }
+    };
+    let prepared = authorize_worker_setup(&mut worker)
+        // SAFETY: the caller guarantees private channels and child ownership.
+        .and_then(|_| unsafe { receive_helper_identity(&mut worker, timeout) });
+    let identity = match prepared {
+        Ok(identity) => identity,
+        Err(error) => {
+            drop(worker.gate);
+            let cleanup = reaper.terminate_and_reap(cgroup, timeout);
+            return cleanup.and(Err(error));
+        }
+    };
+    let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+    // SAFETY: placement, transfer, dedicated ownership and worker protocol are
+    // established above; the release request confirms observer attachment.
+    let result = unsafe {
+        reaper.release_and_monitor(
+            cgroup,
+            &mut worker.child,
+            &mut worker.channel,
+            &mut gate,
+            crate::supervisor_gate::ReleasePrerequisites {
+                identity_retained: true,
+                placement_verified: true,
+                observer_attached: true,
+            },
+            timeout,
+        )
+    };
+    drop(identity);
+    result
+}
 
 /// A dedicated process that owns all children and becomes their subreaper.
 pub struct Subreaper {
@@ -297,6 +609,454 @@ impl WatchdogProcess {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn ancestor_owns_gate_before_worker_and_helper_start() {
+        use std::io::Write;
+        const WORKER: &str = "BACKWRAP_ANCESTOR_GATE_TEST";
+        if std::env::var_os(WORKER).is_some() {
+            // SAFETY: this dedicated subprocess received only launcher-owned fds.
+            let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+            // SAFETY: this worker owns helper waits and never owns the gate writer.
+            let helper = match unsafe {
+                crate::supervisor::spawn_helper_with_gate(
+                    std::path::Path::new(&helper_path),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/busybox"),
+                    &["true".into()],
+                    reader,
+                    Duration::from_secs(3),
+                )
+            } {
+                Ok(helper) => helper,
+                Err(_) => panic!("helper readiness failed"),
+            };
+            let expected = std::env::var_os("BACKWRAP_EXPECT_RELEASE").is_some();
+            // SAFETY: this worker owns the live unreaped helper exclusively.
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper) }.unwrap();
+            channel.write_all(&helper.id().to_be_bytes()).unwrap();
+            transfer
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
+            // SAFETY: this worker owns helper tracing and waits on this thread.
+            let observer = unsafe {
+                crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
+            }
+            .unwrap();
+            channel.write_all(b"R").unwrap();
+            match observer.wait_for_exec(Duration::from_secs(3)) {
+                Ok(event) if expected => {
+                    let (_, mut child) = event.resume().unwrap();
+                    assert!(child.wait().unwrap().success());
+                }
+                Err(failure) if !expected => {
+                    if let Some(mut child) = failure.child {
+                        child.terminate_and_reap(Duration::from_secs(3)).unwrap();
+                    }
+                }
+                _ => panic!("unexpected helper observation result"),
+            }
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        for release in [true, false] {
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-ancestor-gate-")
+                .tempdir_in(&parent)
+                .unwrap();
+            // SAFETY: the test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "supervisor_recovery::tests::ancestor_owns_gate_before_worker_and_helper_start",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(WORKER, "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            if release {
+                command.env("BACKWRAP_EXPECT_RELEASE", "1");
+            }
+            // SAFETY: the worker is dedicated and waits for setup authorization.
+            let mut worker = match unsafe { spawn_gated_worker(&cgroup, &mut command) } {
+                Ok(worker) => worker,
+                Err(_) => panic!("worker launch or placement failed"),
+            };
+            authorize_worker_setup(&mut worker).unwrap();
+            // SAFETY: the private channels are exclusively owned by this test.
+            let identity =
+                unsafe { receive_helper_identity(&mut worker, Duration::from_secs(3)) }.unwrap();
+            if release {
+                let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+                crate::supervisor_gate::decide_release(
+                    &mut gate,
+                    &worker.channel,
+                    crate::supervisor_gate::ReleasePrerequisites {
+                        identity_retained: true,
+                        placement_verified: true,
+                        observer_attached: true,
+                    },
+                    Duration::from_secs(3),
+                )
+                .unwrap();
+            } else {
+                let mut ready = [0];
+                worker.channel.read_exact(&mut ready).unwrap();
+                assert_eq!(ready, *b"R");
+                drop(worker.gate);
+            }
+            let status = worker.child.wait().unwrap();
+            let mut diagnostic = String::new();
+            worker
+                .child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut diagnostic)
+                .unwrap();
+            assert!(
+                status.success(),
+                "worker failed, release={release}: {diagnostic}"
+            );
+            drop(identity);
+            cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn production_worker_protocol_observes_real_helper_exec() {
+        const WORKER: &str = "BACKWRAP_PRODUCTION_WORKER_TEST";
+        if std::env::var_os(WORKER).is_some() {
+            let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+            // SAFETY: this is a dedicated worker with launcher-owned fds.
+            let status = unsafe {
+                run_gated_worker(
+                    std::path::Path::new(&helper),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/busybox"),
+                    &["true".into()],
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-production-worker-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: the test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::production_worker_protocol_observes_real_helper_exec",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(WORKER, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: this dedicated worker waits for setup before creating children.
+        let mut worker = match unsafe { spawn_gated_worker(&cgroup, &mut command) } {
+            Ok(worker) => worker,
+            Err(_) => panic!("worker launch failed"),
+        };
+        authorize_worker_setup(&mut worker).unwrap();
+        // SAFETY: this test exclusively owns the private channels.
+        let identity =
+            unsafe { receive_helper_identity(&mut worker, Duration::from_secs(3)) }.unwrap();
+        let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+        crate::supervisor_gate::decide_release(
+            &mut gate,
+            &worker.channel,
+            crate::supervisor_gate::ReleasePrerequisites {
+                identity_retained: true,
+                placement_verified: true,
+                observer_attached: true,
+            },
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let status = worker.child.wait().unwrap();
+        let mut diagnostic = String::new();
+        worker
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut diagnostic)
+            .unwrap();
+        assert!(status.success(), "worker failed: {diagnostic}");
+        drop(identity);
+        cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn production_watchdog_runs_real_worker_and_cleans_up() {
+        const MODE: &str = "BACKWRAP_FULL_WATCHDOG_TEST";
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                // SAFETY: this is a dedicated launcher-owned worker.
+                let status = unsafe {
+                    run_gated_worker(
+                        std::path::Path::new(&helper),
+                        "offline-seccomp",
+                        std::path::Path::new("/bin/busybox"),
+                        &["true".into()],
+                        Duration::from_secs(3),
+                    )
+                }
+                .unwrap();
+                assert!(status.success());
+                return;
+            }
+            Ok("watchdog") => {
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                // SAFETY: the parent exclusively owns this disposable cgroup.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", "supervisor_recovery::tests::production_watchdog_runs_real_worker_and_cleans_up", "--ignored", "--nocapture"])
+                    .env(MODE, "worker").stdout(Stdio::null());
+                // SAFETY: this dedicated process exclusively owns worker waits.
+                unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) }.unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-full-watchdog-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: the test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::production_watchdog_runs_real_worker_and_cleans_up",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(MODE, "watchdog")
+            .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: the outer owner retains recovery authority for this cgroup.
+        let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+        let status = watchdog.wait_and_recover(Duration::from_secs(5)).unwrap();
+        let mut diagnostic = String::new();
+        watchdog
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut diagnostic)
+            .unwrap();
+        assert!(status.success(), "watchdog failed: {diagnostic}");
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn production_watchdog_cleans_after_worker_death() {
+        use std::io::Write;
+        const MODE: &str = "BACKWRAP_WORKER_DEATH_TEST";
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                // SAFETY: this is a dedicated launcher-owned worker.
+                let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+                // SAFETY: the worker exclusively owns the helper child.
+                let helper = match unsafe {
+                    crate::supervisor::spawn_helper_with_gate(
+                        std::path::Path::new(&helper),
+                        "offline-seccomp",
+                        std::path::Path::new("/bin/busybox"),
+                        &["sleep".into(), "30".into()],
+                        reader,
+                        Duration::from_secs(3),
+                    )
+                } {
+                    Ok(helper) => helper,
+                    Err(_) => panic!("helper readiness failed"),
+                };
+                // SAFETY: the worker owns the live unreaped helper.
+                let identity =
+                    unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper) }.unwrap();
+                channel.write_all(&helper.id().to_be_bytes()).unwrap();
+                crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
+                // SAFETY: the worker owns helper tracing and waits.
+                let _observer = unsafe {
+                    crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
+                }
+                .unwrap();
+                channel.write_all(b"R").unwrap();
+                std::process::exit(42);
+            }
+            Ok("watchdog") => {
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                // SAFETY: the parent exclusively owns this disposable cgroup.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "supervisor_recovery::tests::production_watchdog_cleans_after_worker_death",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env(MODE, "worker")
+                    .stdout(Stdio::null());
+                // SAFETY: this dedicated watchdog owns all transaction children.
+                let _ = unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) };
+                let mut status = 0;
+                // SAFETY: this dedicated watchdog owns all its child wait state.
+                assert_eq!(unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) }, -1);
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+                cgroup.terminate_and_wait(Duration::ZERO).unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-worker-death-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: the test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::production_watchdog_cleans_after_worker_death",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(MODE, "watchdog")
+            .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: the outer owner retains recovery authority for this cgroup.
+        let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+        let status = watchdog.wait_and_recover(Duration::from_secs(5)).unwrap();
+        let mut diagnostic = String::new();
+        watchdog
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut diagnostic)
+            .unwrap();
+        assert!(status.success(), "watchdog failed: {diagnostic}");
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn production_watchdog_death_triggers_outer_recovery() {
+        use std::io::Write;
+        const MODE: &str = "BACKWRAP_PRODUCTION_WATCHDOG_DEATH";
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                // SAFETY: this dedicated worker received launcher-owned fds.
+                let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+                // SAFETY: this worker owns the helper and child wait state.
+                let helper = match unsafe {
+                    crate::supervisor::spawn_helper_with_gate(
+                        std::path::Path::new(&helper),
+                        "offline-seccomp",
+                        std::path::Path::new("/bin/busybox"),
+                        &["sleep".into(), "30".into()],
+                        reader,
+                        Duration::from_secs(3),
+                    )
+                } {
+                    Ok(helper) => helper,
+                    Err(_) => panic!("helper readiness failed"),
+                };
+                // SAFETY: this worker owns the live unreaped helper.
+                let identity =
+                    unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper) }.unwrap();
+                channel.write_all(&helper.id().to_be_bytes()).unwrap();
+                crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
+                // SAFETY: this worker owns helper tracing and waits.
+                let _observer = unsafe {
+                    crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
+                }
+                .unwrap();
+                channel.write_all(b"R").unwrap();
+                std::io::stderr().write_all(b"W").unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            Ok("watchdog") => {
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                // SAFETY: the parent exclusively owns this disposable cgroup.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", "supervisor_recovery::tests::production_watchdog_death_triggers_outer_recovery", "--ignored", "--nocapture"])
+                    .env(MODE, "worker").stdout(Stdio::null());
+                // SAFETY: this dedicated watchdog owns all transaction children.
+                let _ = unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(30)) };
+                return;
+            }
+            _ => {}
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-production-death-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: the test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::production_watchdog_death_triggers_outer_recovery",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(MODE, "watchdog")
+            .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: the outer owner retains recovery authority for this cgroup.
+        let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+        let mut ready = [0];
+        watchdog
+            .child
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(ready, *b"W");
+        watchdog.child.kill().unwrap();
+        assert!(
+            !watchdog
+                .wait_and_recover(Duration::from_secs(5))
+                .unwrap()
+                .success()
+        );
+    }
 
     #[test]
     #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
