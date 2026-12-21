@@ -38,7 +38,12 @@ pub enum State {
     Retained,
     RollbackPending,
     RolledBack,
+    /// Legacy version-one failure without a recorded phase; never infer one.
     Failed,
+    PreparingFailed,
+    ActiveFailed,
+    FinalizingFailed,
+    RollbackFailed,
 }
 
 impl Record {
@@ -58,6 +63,58 @@ impl Record {
             ));
         }
         Ok(())
+    }
+
+    /// Validate a requested lifecycle transition without modifying durable state.
+    /// This does not attest that any process, mount or storage operation occurred.
+    pub fn transition(&self, next: State) -> io::Result<Self> {
+        self.validate()?;
+        let permitted = matches!(
+            (self.state, next),
+            (State::Preparing, State::Active | State::PreparingFailed)
+                | (State::Active, State::Finalizing | State::ActiveFailed)
+                | (State::Finalizing, State::Retained | State::FinalizingFailed)
+                | (State::Retained, State::RollbackPending)
+                | (
+                    State::RollbackPending,
+                    State::RolledBack | State::RollbackFailed
+                )
+        );
+        if !permitted {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid transaction inventory transition",
+            ));
+        }
+        let mut result = self.clone();
+        result.state = next;
+        Ok(result)
+    }
+
+    /// Describe a recovery after a trusted supervisor has independently
+    /// revalidated ownership, quiescence and the failed phase. This function
+    /// cannot verify that evidence, perform recovery or persist the result.
+    ///
+    /// # Safety
+    /// The caller must establish the required checks and ensure they remain
+    /// valid for the intended recovery operation.
+    pub unsafe fn recover(&self, next: State) -> io::Result<Self> {
+        self.validate()?;
+        if !matches!(
+            (self.state, next),
+            (State::PreparingFailed, State::Preparing)
+                | (State::ActiveFailed, State::Active)
+                | (State::FinalizingFailed, State::Finalizing)
+                | (State::RollbackFailed, State::RollbackPending)
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid transaction recovery transition",
+            ));
+        }
+        let mut result = self.clone();
+        result.state = next;
+        Ok(result)
     }
 }
 
@@ -240,5 +297,85 @@ mod tests {
                 assert!(!path.exists());
             }
         }
+    }
+
+    #[test]
+    fn lifecycle_transition_graph_rejects_skips_and_terminal_reuse() {
+        let states = [
+            State::Preparing,
+            State::Active,
+            State::Finalizing,
+            State::Retained,
+            State::RollbackPending,
+            State::RolledBack,
+            State::PreparingFailed,
+            State::ActiveFailed,
+            State::FinalizingFailed,
+            State::RollbackFailed,
+        ];
+        let allowed = [
+            (State::Preparing, State::Active),
+            (State::Preparing, State::PreparingFailed),
+            (State::Active, State::Finalizing),
+            (State::Active, State::ActiveFailed),
+            (State::Finalizing, State::Retained),
+            (State::Finalizing, State::FinalizingFailed),
+            (State::Retained, State::RollbackPending),
+            (State::RollbackPending, State::RolledBack),
+            (State::RollbackPending, State::RollbackFailed),
+        ];
+        for from in states {
+            for to in states {
+                let mut value = record();
+                value.state = from;
+                let result = value.transition(to);
+                assert_eq!(
+                    result.is_ok(),
+                    allowed.contains(&(from, to)),
+                    "{from:?} -> {to:?}"
+                );
+                if let Ok(updated) = result {
+                    assert_eq!(updated.state, to);
+                    assert_eq!(updated.transaction_id, value.transaction_id);
+                    assert_eq!(updated.backend, value.backend);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_the_failed_phase_and_rejects_other_targets() {
+        let cases = [
+            (State::PreparingFailed, State::Preparing),
+            (State::ActiveFailed, State::Active),
+            (State::FinalizingFailed, State::Finalizing),
+            (State::RollbackFailed, State::RollbackPending),
+        ];
+        for (failed, resume) in cases {
+            let mut value = record();
+            value.state = failed;
+            assert!(value.transition(resume).is_err());
+            // SAFETY: this is a pure validator test, with no actual recovery.
+            let recovered = unsafe { value.recover(resume) }.unwrap();
+            assert_eq!(recovered.state, resume);
+            // SAFETY: this tests rejection before any real operation.
+            assert!(unsafe { value.recover(State::RolledBack) }.is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_failed_record_remains_readable_but_cannot_resume() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("record.json");
+        std::fs::write(
+            &path,
+            br#"{"version":1,"transaction_id":"t","backend":"btrfs","state":"failed"}"#,
+        )?;
+        let value = read(&path)?;
+        assert_eq!(value.state, State::Failed);
+        assert!(value.transition(State::Preparing).is_err());
+        // SAFETY: this tests rejection before any real recovery operation.
+        assert!(unsafe { value.recover(State::Preparing) }.is_err());
+        Ok(())
     }
 }
