@@ -62,7 +62,7 @@ impl ChildIdentity {
     /// This does not kill, reap, or otherwise account for descendants. Kernel
     /// I/O and an uninterruptible task can exceed any desired cleanup deadline;
     /// the timeout is best-effort rather than a hard wall-clock guarantee.
-    /// timeout is an error and is not proof of process-tree quiescence.
+    /// Timeout is an error and is not proof of process-tree quiescence.
     pub fn wait(&self, child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
         if child.id() != self.pid {
             return Err(io::Error::new(

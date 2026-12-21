@@ -318,9 +318,9 @@ SIGKILL. It is not integrated into a supervisor, does not own the child handle,
 and does not establish descendant containment or rollback. The caller must
 prevent competing reapers before pidfd acquisition, retain the Child separately,
 and handle errors, timeouts and uninterruptible tasks as unconfirmed cleanup.
-It does not resolve the observer's consuming Child API or blocking Drop: a
-watchdog needs a separate authority-transfer and reap protocol before use as a
-bounded supervisor. In particular, before cgroup placement, failure cleanup must
+This primitive alone does not establish an observer-to-watchdog authority-transfer
+and reap protocol or a bounded supervisor. In particular, before cgroup placement,
+failure cleanup must
 signal the independently retained pidfd and confirm direct-child exit; after
 placement it must additionally kill the cgroup and confirm `populated 0`.
 
