@@ -133,28 +133,23 @@ cleanup API is supplied.
 
 ## Btrfs baseline snapshot primitive
 
-The Linux `storage_snapshot` module can ask a trusted `btrfs` executable to
-create a read-only baseline of a caller-quiesced Btrfs subvolume. Before the
+The Linux `storage_snapshot` module can use the Btrfs snapshot ioctl to create a
+read-only baseline of a caller-quiesced Btrfs subvolume. Before the
 snapshot it rejects nested mounts, nested subvolumes and special files. It
 accepts symlinks without following them and retains native Btrfs metadata and
 hard links; the snapshot is not a portable result image. The source and
 destination must be protected from concurrent modification and mount changes,
 and the caller must establish disjointness including bind-mount aliases. The
-utility uses descriptor-backed paths through `/proc`; unavailable access fails
-instead of falling back. Its subprocess has an empty environment. A failed
-operation can leave a partial destination and must not trigger blind deletion.
-If the snapshot command times out and termination cannot be confirmed, a
-background reaper retains the child while the caller receives an error and must
-preserve the destination; this is not durable recovery after supervisor exit.
+ioctl uses retained directory descriptors and does not enumerate the source.
+A failed operation can leave a destination and must not trigger blind deletion.
+The ioctl can block in the kernel; it has no hard execution deadline.
 This primitive neither establishes quiescence nor implements recovery, final
 snapshots, export, storage ownership, runtime isolation or rollback. The
 baseline snapshot backend is Btrfs-only; other filesystems are not silently
 treated as faithful snapshots.
 
-Source-directory inspection requires `O_NOATIME` permission. Child cleanup uses
-a pidfd, but the caller must prevent competing child reaping and SIGCHLD
-auto-reaping until that identity is acquired. Failure to acquire it leaves a
-possibly running command and its destination for inspection, not deletion.
+Source-directory inspection requires `O_NOATIME` permission and fails if it is
+unavailable; filesystems with read side effects are not supported.
 
 ## Pathname Unix-socket primitive
 

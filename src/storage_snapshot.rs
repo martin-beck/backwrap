@@ -8,14 +8,12 @@
 //! namespace changes during validation and snapshot creation, and keep the
 //! destination parent private and stable. No result or rollback is implied.
 
+use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
+
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-
-use crate::pidfd_lifecycle::ChildIdentity;
-use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
-use std::time::{Duration, Instant};
 
 const MAX_DEPTH: usize = 128;
 const MAX_ENTRIES: usize = 1_000_000;
@@ -26,6 +24,7 @@ const MAX_ENTRIES: usize = 1_000_000;
 /// Symlinks are not followed. This inspection is not a security boundary: the
 /// caller must prevent concurrent path, mount and tree modifications.
 pub fn inspect_subvolume(source: &Path) -> io::Result<()> {
+    ensure_supported_architecture()?;
     let root = fs::openat2(
         fs::CWD,
         source,
@@ -99,22 +98,20 @@ fn inspect_children(directory: &impl AsFd, depth: usize, count: &mut usize) -> i
 /// Create a read-only Btrfs snapshot for a caller-stabilized subvolume.
 ///
 /// The destination must be a nonexisting single child of a trusted private
-/// parent on the same Btrfs filesystem. The executable must be the trusted
-/// system or project installation of `btrfs`, not workload-controlled. The
-/// caller must protect all ancestors and prevent concurrent writers and mount
+/// parent on the same Btrfs filesystem. The caller must protect all ancestors
+/// and prevent concurrent writers and mount
 /// changes before inspection and until snapshot creation finishes. A failed
 /// command may leave a snapshot; never delete it blindly.
 ///
 /// # Safety
-/// The caller must enforce source quiescence, trusted executable and path
+/// The caller must enforce source quiescence and path
 /// stability, disjoint destination including bind aliases, and parent ownership
-/// as described above. The supervisor must run with a usable `/proc` and allow
-/// the snapshot utility to reopen its directory descriptors. The caller must
-/// exclusively own the child wait and prevent SIGCHLD auto-reaping from before
-/// spawn through pidfd acquisition. Directory inspection requires permission to
-/// use `O_NOATIME` on every source directory.
-pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -> io::Result<()> {
-    if !btrfs.is_absolute() || !source.is_absolute() || !destination.is_absolute() {
+/// as described above. Directory inspection requires permission to use
+/// `O_NOATIME` on every source directory. Kernel filesystem operations can
+/// block and a failure may leave a snapshot whose state must be inspected.
+pub unsafe fn create_baseline(source: &Path, destination: &Path) -> io::Result<()> {
+    ensure_supported_architecture()?;
+    if !source.is_absolute() || !destination.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "snapshot paths must be absolute",
@@ -178,112 +175,44 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
         Err(rustix::io::Errno::NOENT) => {}
         Err(error) => return Err(error.into()),
     }
-    let source_fd = std::fs::File::from(source);
-    let parent_fd = std::fs::File::from(parent);
-    let child = Command::new(btrfs)
-        .env_clear()
-        .args(["subvolume", "snapshot", "-r"])
-        .arg(format!(
-            "/proc/{}/fd/{}",
-            std::process::id(),
-            source_fd.as_raw_fd()
-        ))
-        .arg(
-            std::path::PathBuf::from(format!(
-                "/proc/{}/fd/{}",
-                std::process::id(),
-                parent_fd.as_raw_fd()
-            ))
-            .join(name),
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // SAFETY: exclusive wait ownership and no auto-reaping are caller obligations.
-    let identity = match unsafe { ChildIdentity::open(&child) } {
-        Ok(identity) => identity,
-        Err(error) => {
-            // Without a stable identity, never signal a potentially reused PID.
-            std::thread::spawn(move || {
-                let mut child = child;
-                let _ = child.wait();
-            });
-            return Err(io::Error::other(format!(
-                "could not retain snapshot child identity ({error}); preserve destination"
-            )));
-        }
-    };
-    let status = wait_bounded(child, &identity, Duration::from_secs(60))?;
-    if !status.success() {
-        return Err(io::Error::other(
-            "Btrfs snapshot failed; preserve any partial destination and verify prerequisites",
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 4039 || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Btrfs snapshot name",
         ));
+    }
+    #[repr(C)]
+    struct SnapshotArgs {
+        fd: i64,
+        transid: u64,
+        flags: u64,
+        unused: [u64; 4],
+        name: [u8; 4040],
+    }
+    let mut args = SnapshotArgs {
+        fd: i64::from(source.as_raw_fd()),
+        transid: 0,
+        flags: 2,
+        unused: [0; 4],
+        name: [0; 4040],
+    };
+    args.name[..bytes.len()].copy_from_slice(bytes);
+    // SAFETY: the initialized structure is the Linux btrfs_ioctl_vol_args_v2 ABI.
+    if unsafe { libc::ioctl(parent.as_raw_fd(), 0x5000_9417_u64 as libc::c_ulong, &args) } < 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-fn wait_bounded(
-    mut child: std::process::Child,
-    identity: &ChildIdentity,
-    timeout: Duration,
-) -> io::Result<std::process::ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                return match stop_and_reap(child, identity, Duration::from_secs(2)) {
-                    Ok(_) => Err(error),
-                    Err(termination_error) => Err(io::Error::other(format!(
-                        "snapshot observation failed ({error}) and child termination was not confirmed ({termination_error}); preserve destination"
-                    ))),
-                };
-            }
-        }
-        if Instant::now() >= deadline {
-            stop_and_reap(child, identity, Duration::from_secs(2)).map_err(|error| io::Error::other(format!(
-                "snapshot timed out and child termination was not confirmed: {error}; preserve destination"
-            )))?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Btrfs snapshot timed out; preserve and inspect the destination",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    Ok(status)
-}
-
-fn stop_and_reap(
-    mut child: std::process::Child,
-    identity: &ChildIdentity,
-    timeout: Duration,
-) -> io::Result<()> {
-    let kill = identity.kill();
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-            Ok(None) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Err(io::Error::other(format!(
-                    "child remains owned by reaper thread; kill result: {kill:?}"
-                )));
-            }
-            Err(error) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Err(io::Error::other(format!(
-                    "child observation failed: {error}; child retained by reaper thread"
-                )));
-            }
-        }
+fn ensure_supported_architecture() -> io::Result<()> {
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Btrfs ioctl encoding is unsupported on this architecture",
+        ))
     }
 }
 
@@ -388,6 +317,7 @@ fn btrfs_filesystem_id(fd: &impl AsFd) -> io::Result<[u8; 16]> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, symlink};
+    use std::process::Command;
 
     #[test]
     fn refuses_ordinary_directories_and_existing_destinations() -> io::Result<()> {
@@ -395,9 +325,7 @@ mod tests {
         let parent = tempfile::tempdir()?;
         assert!(inspect_subvolume(source.path()).is_err());
         // SAFETY: this test owns both trees and never reaches the executable.
-        let error =
-            unsafe { create_baseline(Path::new("/usr/bin/false"), source.path(), parent.path()) }
-                .unwrap_err();
+        let error = unsafe { create_baseline(source.path(), parent.path()) }.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         Ok(())
     }
@@ -405,44 +333,8 @@ mod tests {
     #[test]
     fn rejects_relative_arguments_before_running_a_command() {
         // SAFETY: validation rejects the paths before any command runs.
-        let result =
-            unsafe { create_baseline(Path::new("btrfs"), Path::new("source"), Path::new("dest")) };
+        let result = unsafe { create_baseline(Path::new("source"), Path::new("dest")) };
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn snapshot_command_timeout_kills_and_reaps_direct_child() -> io::Result<()> {
-        let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
-        // SAFETY: the test exclusively owns the child and does not auto-reap.
-        let identity = unsafe { ChildIdentity::open(&child) }?;
-        let error = wait_bounded(child, &identity, Duration::ZERO).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        Ok(())
-    }
-
-    #[test]
-    fn unreaped_child_does_not_make_stop_unbounded() -> io::Result<()> {
-        let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
-        // SAFETY: the test exclusively owns the child and does not auto-reap.
-        let identity = unsafe { ChildIdentity::open(&child) }?;
-        let start = Instant::now();
-        let _result = stop_and_reap(child, &identity, Duration::ZERO);
-        assert!(start.elapsed() < Duration::from_secs(2));
-        Ok(())
-    }
-
-    #[test]
-    fn cleanup_does_not_signal_other_child_after_competing_wait() -> io::Result<()> {
-        let mut child = Command::new("/usr/bin/true").spawn()?;
-        // SAFETY: this test owns the child until the identity has been opened.
-        let identity = unsafe { ChildIdentity::open(&child) }?;
-        child.wait()?;
-        let mut other = Command::new("/usr/bin/sleep").arg("30").spawn()?;
-        let _ = stop_and_reap(child, &identity, Duration::ZERO);
-        assert!(other.try_wait()?.is_none());
-        other.kill()?;
-        other.wait()?;
-        Ok(())
     }
 
     #[test]
@@ -466,25 +358,15 @@ mod tests {
         assert!(status.success());
         std::fs::create_dir(sibling.join("child"))?;
         // SAFETY: this test owns and quiesces its disposable filesystem.
-        unsafe {
-            create_baseline(
-                Path::new("/usr/bin/btrfs"),
-                &source,
-                &sibling.join("child/snapshot"),
-            )?;
-        }
-        // SAFETY: this test owns and quiesces the disposable source and parent.
-        let failed = unsafe { create_baseline(Path::new("/usr/bin/false"), &source, &baseline) };
-        assert!(failed.unwrap_err().to_string().contains("snapshot failed"));
-        assert!(!baseline.exists());
+        let denied = unsafe { create_baseline(&source, &parent.join("missing/snapshot")) };
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!parent.join("missing").exists());
         // SAFETY: this test owns and quiesces its disposable filesystem.
-        let nested_destination = unsafe {
-            create_baseline(
-                Path::new("/usr/bin/btrfs"),
-                &source,
-                &source.join("invalid"),
-            )
-        };
+        unsafe {
+            create_baseline(&source, &sibling.join("child/snapshot"))?;
+        }
+        // SAFETY: this test owns and quiesces its disposable filesystem.
+        let nested_destination = unsafe { create_baseline(&source, &source.join("invalid")) };
         assert_eq!(
             nested_destination.unwrap_err().kind(),
             io::ErrorKind::InvalidInput
@@ -523,7 +405,7 @@ mod tests {
         }
         // SAFETY: this test owns and quiesces its disposable filesystem.
         unsafe {
-            create_baseline(Path::new("/usr/bin/btrfs"), &source, &baseline)?;
+            create_baseline(&source, &baseline)?;
         }
         for path in [&source, &source.join("directory")] {
             let metadata = std::fs::metadata(path)?;
@@ -541,8 +423,7 @@ mod tests {
         );
         assert!(std::fs::write(baseline.join("file"), b"no").is_err());
         // SAFETY: this test owns and quiesces its disposable filesystem.
-        let error = unsafe { create_baseline(Path::new("/usr/bin/btrfs"), &source, &baseline) }
-            .unwrap_err();
+        let error = unsafe { create_baseline(&source, &baseline) }.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         let file = std::fs::File::open(baseline.join("file"))?;
         let mut value = [0; 32];
