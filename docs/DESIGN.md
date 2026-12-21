@@ -454,6 +454,10 @@ and decides release in response to an authenticated private-channel request.
 No fallback may start a payload if watchdog setup or descriptor transfer fails.
 The relationship between gate authority, observer wait ownership, watchdog
 adoption, and blocked kernel calls remains subject to proof and guest tests.
+The watchdog cannot become an adoptive subreaper merely by being a sibling of
+the recovery owner: it must be an ancestor configured as a subreaper before
+the helper is spawned. Its own death is outside this two-process recovery
+boundary and must leave durable state for an external operator or service.
 
 Before choosing either topology, run a small disposable-guest experiment that
 uses the real helper and kernel interfaces. It must observe which thread owns
