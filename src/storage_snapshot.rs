@@ -337,6 +337,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires root to create a disposable permission-isolated child"]
+    fn noatime_permission_denial_is_reported() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        const MODE: &str = "BACKWRAP_NOATIME_TEST_CHILD";
+        if let Some(path) = std::env::var_os(MODE) {
+            let error = inspect_subvolume(Path::new(&path)).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        std::fs::set_permissions(
+            parent.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )?;
+        let source = parent.path().join("source");
+        std::fs::create_dir(&source)?;
+        std::fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "storage_snapshot::tests::noatime_permission_denial_is_reported",
+                "--ignored",
+            ])
+            .env(MODE, source)
+            .uid(65534)
+            .gid(65534)
+            .status()?;
+        assert!(status.success());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a disposable mounted Btrfs filesystem and privilege to create subvolumes"]
     fn btrfs_snapshot_retains_tree_and_rejects_nested_subvolume() -> io::Result<()> {
         let parent = std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
