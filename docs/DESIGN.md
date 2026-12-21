@@ -439,6 +439,19 @@ the helper is gone. Eliminating this window requires changing the spawn
 topology or obtaining the identity atomically at creation; it is not resolved
 by the proposed descriptor handoff alone.
 
+An alternative removes that transfer window by making the recovery owner the
+helper parent and obtaining a pidfd immediately after spawn, while the helper
+remains gated. The owner performs the ptrace operations on a dedicated thread
+and keeps wait ownership within that process. A separate watchdog receives a
+pidfd and cgroup handle before the owner can release the gate; it can kill
+the exact helper and cgroup if the owner dies, but must not claim to reap the
+helper unless it was established as an eligible subreaper before spawn and
+subsequently verifies adoption. The watchdog itself owns the sole gate writer
+and decides release in response to an authenticated private-channel request.
+No fallback may start a payload if watchdog setup or descriptor transfer fails.
+The relationship between gate authority, observer wait ownership, watchdog
+adoption, and blocked kernel calls remains subject to proof and guest tests.
+
 A supervisor must create a dedicated empty delegated cgroup and retain exclusive
 control over its parent, migration interfaces and directory lifetime. It starts
 only a trusted gated helper, waits for its READY marker, places the still-gated
