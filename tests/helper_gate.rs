@@ -99,6 +99,63 @@ fn gate_allows_actual_exec_observation_and_is_closed_on_exec() {
 }
 
 #[test]
+fn supervisor_spawns_real_helper_and_observes_exec() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let args = vec![
+        "-c".into(),
+        format!("printf ran > {}", marker.display()).into(),
+    ];
+    // SAFETY: this test exclusively owns the helper and child wait state.
+    let helper = match unsafe {
+        backwrap::supervisor::spawn_helper(
+            std::path::Path::new(&helper()),
+            "offline-seccomp",
+            std::path::Path::new("/bin/sh"),
+            &args,
+            Duration::from_secs(5),
+        )
+    } {
+        Ok(helper) => helper,
+        Err(_) => panic!("real helper failed to report readiness"),
+    };
+    assert!(!marker.exists());
+    // SAFETY: this test exclusively owns the gated child and tracing state.
+    let observer = unsafe { ArmedExec::attach(helper.child, Duration::from_secs(5)) }.unwrap();
+    let mut gate = helper.gate;
+    gate.write_all(b"G").unwrap();
+    drop(gate);
+    let event = observer.wait_for_exec(Duration::from_secs(5)).unwrap();
+    assert!(!marker.exists());
+    let (_, mut child) = event.resume().unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(std::fs::read(marker).unwrap(), b"ran");
+}
+
+#[test]
+fn supervisor_retains_child_when_helper_policy_fails() {
+    // SAFETY: this test exclusively owns the helper and child wait state.
+    let result = unsafe {
+        backwrap::supervisor::spawn_helper(
+            std::path::Path::new(&helper()),
+            "invalid-policy",
+            std::path::Path::new("/bin/true"),
+            &[],
+            Duration::from_secs(5),
+        )
+    };
+    match result {
+        Err(backwrap::supervisor::HelperSpawnError::AfterSpawn(mut failure)) => {
+            assert!(!failure.child.wait().unwrap().success());
+        }
+        Err(backwrap::supervisor::HelperSpawnError::BeforeSpawn(error)) => {
+            panic!("spawn failed unexpectedly: {error}")
+        }
+        Ok(_) => panic!("invalid policy must not succeed"),
+    }
+}
+
+#[test]
 fn closed_or_invalid_gate_never_executes() {
     for token in [None, Some(b'X')] {
         let temp = tempfile::tempdir().unwrap();

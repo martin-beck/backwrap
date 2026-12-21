@@ -37,6 +37,149 @@ pub struct StartFailure {
     pub supervisor: Supervised,
 }
 
+/// A helper whose policy reported readiness and whose gate remains closed.
+/// Dropping this value does not reap the child or prove tree quiescence.
+#[must_use = "retain and explicitly clean up the child"]
+pub struct GatedHelper {
+    pub child: Child,
+    pub gate: std::fs::File,
+}
+
+/// A helper readiness failure that still owns the child until cleanup.
+#[must_use = "terminate and reap the retained child or transfer ownership"]
+pub struct HelperFailure {
+    pub error: io::Error,
+    pub child: Child,
+}
+
+/// Spawn the actual helper with separate close-on-exec status and gate pipes.
+/// The returned child has only reported policy setup; no exec is implied.
+/// The caller must retain independent cleanup authority before releasing it.
+///
+/// # Safety
+/// The caller must exclusively own child waits and prevent SIGCHLD auto-reaping
+/// before spawning, and must retain the child returned on readiness failure.
+pub unsafe fn spawn_helper(
+    helper: &std::path::Path,
+    policy: &str,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+) -> Result<GatedHelper, HelperSpawnError> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    fn pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+        let mut fds = [0; 2];
+        // SAFETY: fds contains two writable slots.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe2 returned distinct owned descriptors.
+        Ok(unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        })
+    }
+    let (mut status_reader, status_writer) = pipe().map_err(HelperSpawnError::BeforeSpawn)?;
+    let (gate_reader, gate_writer) = pipe().map_err(HelperSpawnError::BeforeSpawn)?;
+    let status_fd = status_writer.as_raw_fd();
+    let gate_fd = gate_reader.as_raw_fd();
+    let mut command = Command::new(helper);
+    command
+        .args([
+            "--gate-fd",
+            &gate_fd.to_string(),
+            policy,
+            &status_fd.to_string(),
+        ])
+        .arg(executable)
+        .args(args);
+    // SAFETY: the child changes only flags on the two intended descriptors.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(status_fd, libc::F_SETFD, 0) < 0
+                || libc::fcntl(gate_fd, libc::F_SETFD, 0) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().map_err(HelperSpawnError::BeforeSpawn)?;
+    drop((status_writer, gate_reader));
+    let started = std::time::Instant::now();
+    let mut ready = [0; 6];
+    let mut offset = 0;
+    let result = loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "helper readiness timed out",
+            ));
+        }
+        let mut poll = libc::pollfd {
+            fd: status_reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll is an initialized entry and reader remains open.
+        let count = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().clamp(1, 50) as i32) };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break Err(error);
+        }
+        if poll.revents & libc::POLLIN != 0 {
+            match status_reader.read(&mut ready[offset..]) {
+                Ok(0) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "helper closed readiness channel",
+                    ));
+                }
+                Ok(count) => {
+                    offset += count;
+                    if offset == ready.len() {
+                        break if &ready == b"READY\n" {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other("helper policy setup failed"))
+                        };
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => break Err(error),
+            }
+        } else if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            break Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "helper readiness channel failed",
+            ));
+        }
+    };
+    if let Err(error) = result {
+        drop(gate_writer);
+        return Err(HelperSpawnError::AfterSpawn(HelperFailure { error, child }));
+    }
+    Ok(GatedHelper {
+        child,
+        gate: gate_writer,
+    })
+}
+
+#[must_use = "recover any child retained in the failure"]
+pub enum HelperSpawnError {
+    BeforeSpawn(io::Error),
+    AfterSpawn(HelperFailure),
+}
+
 impl Supervised {
     /// Integrate cgroup placement, ptrace observation and gate release.
     ///
