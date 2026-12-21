@@ -317,6 +317,18 @@ and before release, and must abort on attachment or observation failure. The
 supervisor owns channel identity, lifecycle and timeout; an inherited writer,
 premature release or compromised supervisor invalidates the gate assumption.
 READY and status EOF still do not prove an exec transition or payload success.
+The standalone `pidfd_lifecycle` primitive retains a kernel identity for an
+exclusively owned direct child and offers deadline-bounded polling and explicit
+SIGKILL. It is not integrated into a supervisor, does not own the child handle,
+and does not establish descendant containment or rollback. The caller must
+prevent competing reapers before pidfd acquisition, retain the Child separately,
+and handle errors, timeouts and uninterruptible tasks as unconfirmed cleanup.
+This primitive alone does not establish an observer-to-watchdog authority-transfer
+and reap protocol or a bounded supervisor. In particular, before cgroup placement,
+failure cleanup must
+signal the independently retained pidfd and confirm direct-child exit; after
+placement it must additionally kill the cgroup and confirm `populated 0`.
+
 This opt-in primitive does not provide a launcher, containment or rollback.
 
 ### Lifecycle and acceptance tests
