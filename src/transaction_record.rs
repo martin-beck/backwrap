@@ -197,6 +197,32 @@ pub unsafe fn publish_next(
     Ok(updated)
 }
 
+/// Publish recovery from the actual failed journal head as a new entry.
+///
+/// # Safety
+/// The caller must meet `publish_next` requirements and independently verify
+/// the ownership, quiescence and failed-phase prerequisites of `recover`.
+pub unsafe fn publish_recovery(
+    path: &Path,
+    previous: &Record,
+    next: State,
+) -> Result<Record, PublishError> {
+    // SAFETY: this wrapper passes through the caller recovery obligations.
+    unsafe { publish_recovery_with(path, previous, next, &mut |_| Ok(())) }
+}
+
+unsafe fn publish_recovery_with(
+    path: &Path,
+    previous: &Record,
+    next: State,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> Result<Record, PublishError> {
+    // SAFETY: the caller accepts and must enforce the recovery prerequisites.
+    let updated = unsafe { previous.recover(next) }?;
+    publish_record_with(path, &updated, inject)?;
+    Ok(updated)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Write,
@@ -432,6 +458,55 @@ mod tests {
         // SAFETY: this test remains the sole writer; existing entries cannot be replaced.
         assert!(unsafe { publish_next(&second, &initial, State::Active) }.is_err());
         assert_eq!(read(&second)?, active);
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_phase_specific_recovery_without_replacing_failed_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            (State::PreparingFailed, State::Preparing),
+            (State::ActiveFailed, State::Active),
+            (State::FinalizingFailed, State::Finalizing),
+            (State::RollbackFailed, State::RollbackPending),
+        ];
+        for (failed, resumed) in cases {
+            let directory = tempfile::tempdir()?;
+            let old = directory.path().join("failed.json");
+            let new = directory.path().join("recovered.json");
+            let mut value = record();
+            value.state = failed;
+            publish_record_with(&old, &value, &mut |_| Ok(()))?;
+            // SAFETY: test exclusively owns the journal and supplies the real head.
+            let recovered = unsafe { publish_recovery(&new, &read(&old)?, resumed) }?;
+            assert_eq!(read(&old)?, value);
+            assert_eq!(read(&new)?, recovered);
+            let ambiguous = directory.path().join("ambiguous.json");
+            // SAFETY: test exclusively owns the journal and supplies the real head.
+            let error = unsafe {
+                publish_recovery_with(&ambiguous, &value, resumed, &mut |stage| {
+                    if stage == Stage::DirectorySync {
+                        Err(io::Error::other("injected sync failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            .unwrap_err();
+            assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+            assert_eq!(read(&ambiguous)?, recovered);
+            // SAFETY: invalid recovery is rejected before publication.
+            assert!(
+                unsafe {
+                    publish_recovery(
+                        &directory.path().join("bad.json"),
+                        &value,
+                        State::RolledBack,
+                    )
+                }
+                .is_err()
+            );
+        }
         Ok(())
     }
 }
