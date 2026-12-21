@@ -71,6 +71,9 @@ fn run() -> std::io::Result<()> {
             &merged,
         )
     };
+    if let Err(error) = &result {
+        eprintln!("fixture operation failed: {error}");
+    }
     let valid = if mode == "success" {
         result.is_ok()
             && std::fs::read_dir(&merged).is_ok_and(|mut entries| entries.next().is_none())
@@ -81,6 +84,7 @@ fn run() -> std::io::Result<()> {
                     .to_string()
                     .starts_with("bubblewrap spawn after overlay mount:")
         }) && std::fs::read(merged.join("file")).is_ok_and(|content| content == b"before")
+            && std::fs::read(lower.join("file")).is_ok_and(|content| content == b"before")
     };
     if valid {
         Ok(())

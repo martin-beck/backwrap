@@ -43,7 +43,9 @@ pub unsafe fn run_controlled_fixture(
     }
     let mut layer = OverlayStorage.prepare(parent)?;
     let namespace = PrivateMountNamespace::enter()?;
-    let mut mounted = namespace.mount_overlay(lower, &mut layer, merged)?;
+    let mut mounted = namespace
+        .mount_overlay(lower, &mut layer, merged)
+        .map_err(|error| io::Error::new(error.kind(), format!("fixture overlay mount: {error}")))?;
     let mut fds = [0; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
@@ -67,6 +69,9 @@ pub unsafe fn run_controlled_fixture(
             "--ro-bind",
             "/lib",
             "/lib",
+            "--ro-bind",
+            "/lib64",
+            "/lib64",
             "--symlink",
             "usr/bin",
             "/bin",
@@ -84,7 +89,7 @@ pub unsafe fn run_controlled_fixture(
         .args([
             "--",
             "/backwrap-helper",
-            "offline-seccomp",
+            "offline-restricted",
             &fd.to_string(),
             "/bin/sh",
             "-c",

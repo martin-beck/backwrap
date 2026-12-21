@@ -1,0 +1,17 @@
+#!/bin/sh
+# Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# SPDX-License-Identifier: MIT
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+mount -t devtmpfs devtmpfs /dev
+insmod /overlay.ko
+export PATH=/bin:/usr/bin
+export BACKWRAP_FIXTURE_BWRAP=/usr/bin/bwrap
+export BACKWRAP_FIXTURE_HELPER=/backwrap-exec-helper
+export BACKWRAP_FIXTURE_RUNNER=/offline-fixture-child
+/offline-fixture-test --exact offline_fixture_in_disposable_guest --ignored --nocapture
+result=$?
+echo "BACKWRAP_GUEST_RESULT=$result"
+poweroff -f
