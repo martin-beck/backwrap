@@ -131,6 +131,26 @@ Same-size concurrent modifications may remain undetected. It does not integrate 
 rollback. Failed copies may leave partial private directories; no recovery or
 cleanup API is supplied.
 
+## Btrfs baseline snapshot primitive
+
+The Linux `storage_snapshot` module can use the Btrfs snapshot ioctl to create a
+read-only baseline of a caller-quiesced Btrfs subvolume. Before the
+snapshot it rejects nested mounts, nested subvolumes and special files. It
+accepts symlinks without following them and retains native Btrfs metadata and
+hard links; the snapshot is not a portable result image. The source and
+destination must be protected from concurrent modification and mount changes,
+and the caller must establish disjointness including bind-mount aliases. The
+ioctl uses retained directory descriptors and does not enumerate the source.
+A failed operation can leave a destination and must not trigger blind deletion.
+The ioctl can block in the kernel; it has no hard execution deadline.
+This primitive neither establishes quiescence nor implements recovery, final
+snapshots, export, storage ownership, runtime isolation or rollback. The
+baseline snapshot backend is Btrfs-only; other filesystems are not silently
+treated as faithful snapshots.
+
+Source-directory inspection requires `O_NOATIME` permission and fails if it is
+unavailable; filesystems with read side effects are not supported.
+
 ## Pathname Unix-socket primitive
 
 On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
