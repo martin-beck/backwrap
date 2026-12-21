@@ -5,12 +5,15 @@
 //! This is not a launcher, sandbox, liveness probe, or proof of policy setup.
 
 use std::io;
+use std::os::fd::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// Owns the child until a successful detach. Drop attempts to kill and wait.
+/// Owns the child until detach or explicit recovery. Drop does not signal or
+/// wait; callers must retain recovery authority and reap explicitly.
+/// Dropping is not proof of termination or descendant quiescence.
 #[must_use]
 pub struct ArmedExec {
     child: Option<Child>,
@@ -39,6 +42,104 @@ pub enum ObservationError {
     Failed(io::Error),
 }
 
+/// A failed observation with the still-owned child, if not already reaped.
+#[derive(Debug)]
+#[must_use = "recover or terminate and reap the returned child"]
+pub struct RecoverableError {
+    pub error: ObservationError,
+    pub child: Option<RecoveryChild>,
+}
+
+/// Same-thread ownership of a child that may still be ptrace-attached or stopped.
+/// Dropping this handle does not signal or reap the child.
+///
+/// ```compile_fail
+/// fn cannot_move_to_another_thread(child: backwrap::exec_observation::RecoveryChild) {
+///     std::thread::spawn(move || drop(child));
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "terminate and reap the child or retain independent cleanup authority"]
+pub struct RecoveryChild {
+    child: Option<Child>,
+    _same_tracer_thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl RecoveryChild {
+    /// Return the direct child PID; this is not a process-tree identity.
+    pub fn id(&self) -> u32 {
+        self.child
+            .as_ref()
+            .expect("recovery handle already reaped")
+            .id()
+    }
+
+    /// Request termination through a pidfd and wait up to the supplied duration
+    /// for terminal status. Unsupported pidfds or lost wait ownership fail closed.
+    /// On failure, this handle remains owned by the caller and can be retried.
+    /// This does not terminate or establish quiescence of descendants.
+    pub fn terminate_and_reap(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("child already reaped"))?;
+        let pid = pid(child)?;
+        // Check wait ownership before opening the pidfd. The safety contract
+        // excludes concurrent reaping; a violated contract must not signal.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: info points to writable memory and WNOWAIT preserves status.
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // A pidfd cannot be redirected to a later process even if wait ownership
+        // is lost after it is opened. The attachment contract protects the open.
+        // SAFETY: pid is a direct child PID; pidfd_open takes only scalar arguments.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just returned as an owned descriptor by pidfd_open.
+        let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+        match pidfd_signal(&pidfd) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(error) => return Err(error),
+        }
+        self.reap_with_timeout(timeout)
+    }
+
+    fn reap_with_timeout(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
+        let child = self
+            .child
+            .as_ref()
+            .ok_or_else(|| io::Error::other("child already reaped"))?;
+        let pid = pid(child)?;
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let status = wait_event(pid, remaining)?;
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.child.take();
+                return Ok(ExitStatus::from_raw(status));
+            }
+            if start.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out reaping traced child",
+                ));
+            }
+        }
+    }
+}
+
 impl From<io::Error> for ObservationError {
     fn from(error: io::Error) -> Self {
         Self::Failed(error)
@@ -52,26 +153,38 @@ impl ArmedExec {
     /// tracing state of the child. The child must be its single-threaded group
     /// leader, and the next exec must be the intended operation. The event does
     /// not identify the executable. Tracing may change privileged exec behavior.
-    /// On failure the observer attempts termination and waits; errors from that
-    /// cleanup cannot be reported by Drop. The caller must independently verify
-    /// process-tree quiescence before transaction teardown and treat ambiguity as
-    /// failure. The wait can block if the kernel cannot complete termination.
+    /// On failure ownership is returned unless terminal status was consumed.
+    /// A returned child can still be traced or stopped. The caller must perform
+    /// bounded termination, reaping and process-tree quiescence checks. Dropping
+    /// an observer neither signals nor waits and does not prove termination.
     ///
     /// # Safety
-    /// The caller must enforce the exclusive ownership, wait, signal, and gate
-    /// requirements throughout observation.
-    pub unsafe fn attach(child: Child, timeout: Duration) -> Result<Self, ObservationError> {
-        let pid = pid(&child)?;
+    /// The caller must prevent SIGCHLD auto-reaping from before the child is
+    /// spawned until successful detach or terminal status is consumed, including
+    /// the entire lifetime of any recovery handle. No other thread or handler
+    /// may wait for, reap, signal, or change tracing state during this period.
+    /// Passing an already reaped child is forbidden.
+    /// A supervisor must independently retain identity and cleanup authority.
+    pub unsafe fn attach(child: Child, timeout: Duration) -> Result<Self, RecoverableError> {
         let mut armed = Self {
             child: Some(child),
             active: true,
             _same_tracer_thread: std::marker::PhantomData,
         };
+        match armed.attach_inner(timeout) {
+            Ok(()) => Ok(armed),
+            Err(error) => Err(armed.recover(error)),
+        }
+    }
+
+    fn attach_inner(&mut self, timeout: Duration) -> Result<(), ObservationError> {
+        let child = self.child.as_ref().expect("observer owns child");
+        let pid = pid(child)?;
         ptrace(libc::PTRACE_SEIZE, pid, libc::PTRACE_O_TRACEEXEC as usize)?;
         ptrace(libc::PTRACE_INTERRUPT, pid, 0)?;
         let status = wait_event(pid, timeout)?;
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-            armed.reaped();
+            self.reaped();
             return Err(ObservationError::Exited(ExitStatus::from_raw(status)));
         }
         if !is_event(status, libc::PTRACE_EVENT_STOP) {
@@ -79,12 +192,19 @@ impl ArmedExec {
                 io::Error::other(format!("unexpected initial trace status: {status:#x}")).into(),
             );
         }
-        Ok(armed)
+        Ok(())
     }
 
     /// Resume the child and wait for its next kernel-reported exec transition.
     /// The caller must separately release the gate. Unexpected events fail closed.
-    pub fn wait_for_exec(mut self, timeout: Duration) -> Result<ExecEvent, ObservationError> {
+    pub fn wait_for_exec(mut self, timeout: Duration) -> Result<ExecEvent, RecoverableError> {
+        match self.wait_inner(timeout) {
+            Ok(()) => Ok(ExecEvent { armed: self }),
+            Err(error) => Err(self.recover(error)),
+        }
+    }
+
+    fn wait_inner(&mut self, timeout: Duration) -> Result<(), ObservationError> {
         let pid = pid(self.child.as_ref().expect("active observer owns child"))?;
         ptrace(libc::PTRACE_CONT, pid, 0)?;
         let status = wait_event(pid, timeout)?;
@@ -98,7 +218,23 @@ impl ArmedExec {
             ))
             .into());
         }
-        Ok(ExecEvent { armed: self })
+        Ok(())
+    }
+
+    /// Return same-thread recovery ownership without detaching the tracee.
+    pub fn into_child(mut self) -> Option<RecoveryChild> {
+        self.active = false;
+        self.child.take().map(|child| RecoveryChild {
+            child: Some(child),
+            _same_tracer_thread: std::marker::PhantomData,
+        })
+    }
+
+    fn recover(self, error: ObservationError) -> RecoverableError {
+        RecoverableError {
+            error,
+            child: self.into_child(),
+        }
     }
 
     fn reaped(&mut self) {
@@ -109,21 +245,37 @@ impl ArmedExec {
 
 impl Drop for ArmedExec {
     fn drop(&mut self) {
-        if self.active {
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            self.active = false;
-        }
+        self.active = false;
+    }
+}
+
+fn pidfd_signal(fd: &std::os::fd::OwnedFd) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the owned pidfd is valid and the optional siginfo pointer is null.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } < 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
 impl ExecEvent {
     /// Detach and return the still-owned child to its caller.
-    pub fn resume(mut self) -> io::Result<(StartEvidence, Child)> {
-        let pid = pid(self.armed.child.as_ref().expect("event owns child"))?;
-        ptrace(libc::PTRACE_DETACH, pid, 0)?;
+    pub fn resume(mut self) -> Result<(StartEvidence, Child), RecoverableError> {
+        let result = pid(self.armed.child.as_ref().expect("event owns child"))
+            .and_then(|pid| ptrace(libc::PTRACE_DETACH, pid, 0));
+        if let Err(error) = result {
+            return Err(self.armed.recover(error.into()));
+        }
         self.armed.active = false;
         Ok((
             StartEvidence::KernelExecTransition,
@@ -173,4 +325,37 @@ fn wait_event(pid: libc::pid_t, timeout: Duration) -> io::Result<libc::c_int> {
 
 fn is_event(status: libc::c_int, event: libc::c_int) -> bool {
     libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTRAP && status >> 16 == event
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn reap_timeout_preserves_child_for_termination_and_retry() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut recovery = RecoveryChild {
+            child: Some(child),
+            _same_tracer_thread: std::marker::PhantomData,
+        };
+        let error = recovery.reap_with_timeout(Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(recovery.id(), pid);
+        assert_eq!(
+            recovery
+                .terminate_and_reap(Duration::from_secs(5))
+                .unwrap()
+                .signal(),
+            Some(libc::SIGKILL)
+        );
+        assert!(recovery.terminate_and_reap(Duration::ZERO).is_err());
+    }
 }
