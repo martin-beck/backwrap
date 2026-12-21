@@ -312,6 +312,10 @@ mod tests {
             .arg(&source)
             .status()?;
         assert!(status.success());
+        // SAFETY: this test owns and quiesces the disposable source and parent.
+        let failed = unsafe { create_baseline(Path::new("/usr/bin/false"), &source, &baseline) };
+        assert!(failed.unwrap_err().to_string().contains("snapshot failed"));
+        assert!(!baseline.exists());
         // SAFETY: this test owns and quiesces its disposable filesystem.
         let nested_destination = unsafe {
             create_baseline(
