@@ -839,7 +839,8 @@ impl WatchdogProcess {
     ///
     /// # Safety
     /// The caller must exclusively own the cgroup, watchdog child and all wait
-    /// state, and ensure the watchdog itself stays outside the target cgroup.
+    /// state, prevent SIGCHLD auto-reaping and competing waiters from before
+    /// spawn through reaping, and keep the watchdog outside the target cgroup.
     /// The watchdog must not release a payload until independently established
     /// containment and recovery authority are available. This wrapper cannot
     /// reap descendants that are not its own children.
@@ -873,25 +874,84 @@ fn wait_and_recover_with(
     open: impl FnOnce(&Child) -> io::Result<crate::pidfd_lifecycle::ChildIdentity>,
     cleanup: impl FnOnce(Duration) -> io::Result<()>,
 ) -> io::Result<std::process::ExitStatus> {
-    let status = match open(child) {
-        Ok(identity) => {
-            let status = identity.wait(child, timeout);
-            if status.is_err() {
-                let _ = identity.kill();
-                let _ = identity.wait(child, timeout);
-            }
-            status
+    let mut termination_error = None;
+    let status = match child.try_wait() {
+        Ok(Some(status)) => Ok(status),
+        Err(error) => {
+            termination_error = Some(io::Error::other(format!(
+                "cannot observe watchdog termination: {error}"
+            )));
+            Err(error)
         }
-        Err(error) => Err(error),
+        Ok(None) => match open(child) {
+            Ok(identity) => {
+                let status = identity.wait(child, timeout);
+                if status.is_err() {
+                    let signal = identity.kill();
+                    let waited = identity.wait(child, timeout);
+                    if let Err(error) = waited {
+                        termination_error = Some(error);
+                    } else if let Err(error) = signal {
+                        if error.raw_os_error() != Some(libc::ESRCH) {
+                            termination_error = Some(error);
+                        }
+                    }
+                }
+                status
+            }
+            Err(error) => {
+                // The constructor guarantees this is an unreaped direct child and
+                // excludes competing waiters and SIGCHLD auto-reaping. Its PID
+                // therefore cannot be reused until this owner reaps it.
+                let signal = child.kill();
+                let started = Instant::now();
+                let waited = loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break Ok(()),
+                        Err(error) => break Err(error),
+                        Ok(None) if started.elapsed() >= timeout => {
+                            break Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "watchdog termination was not confirmed",
+                            ));
+                        }
+                        Ok(None) => std::thread::sleep(
+                            Duration::from_millis(10)
+                                .min(timeout.saturating_sub(started.elapsed())),
+                        ),
+                    }
+                };
+                if let Err(wait_error) = waited {
+                    termination_error = Some(wait_error);
+                } else if let Err(signal_error) = signal {
+                    if signal_error.raw_os_error() != Some(libc::ESRCH) {
+                        termination_error = Some(signal_error);
+                    }
+                }
+                Err(error)
+            }
+        },
     };
     let cleanup = cleanup(timeout);
-    match (status, cleanup) {
+    let result = match (status, cleanup) {
         (Ok(status), Ok(())) => Ok(status),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
         (Err(error), Err(cleanup)) => Err(io::Error::new(
             error.kind(),
             format!("watchdog wait failed: {error}; cgroup cleanup also failed: {cleanup}"),
         )),
+    };
+    match (result, termination_error) {
+        (Err(error), Some(termination)) => Err(io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; watchdog termination not confirmed: {termination}; retain cgroup for recovery"
+            ),
+        )),
+        (Ok(_), Some(termination)) => Err(io::Error::other(format!(
+            "watchdog termination not confirmed: {termination}; retain cgroup for recovery"
+        ))),
+        (result, None) => result,
     }
 }
 
@@ -901,10 +961,10 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
-    fn pidfd_open_failure_still_attempts_cleanup_and_retains_child() {
+    fn pidfd_open_failure_terminates_child_before_cleanup() {
         use std::cell::Cell;
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         for cleanup_fails in [false, true] {
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
             let attempted = Cell::new(false);
             let failure = wait_and_recover_with(
                 &mut child,
@@ -932,10 +992,22 @@ mod tests {
                 failure.to_string().contains("injected cleanup failure"),
                 cleanup_fails
             );
-            assert!(child.try_wait().unwrap().is_none());
+            assert!(!child.try_wait().unwrap().unwrap().success());
         }
-        child.kill().unwrap();
-        child.wait().unwrap();
+    }
+
+    #[test]
+    fn already_reaped_child_is_not_reopened() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let expected = child.wait().unwrap();
+        let status = wait_and_recover_with(
+            &mut child,
+            Duration::from_secs(1),
+            |_| panic!("a reaped child must not be reopened"),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(status, expected);
     }
 
     #[test]
@@ -968,9 +1040,65 @@ mod tests {
         .unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
         assert!(!payload.wait().unwrap().success());
-        assert!(watchdog.try_wait().unwrap().is_none());
-        watchdog.kill().unwrap();
-        watchdog.wait().unwrap();
+        assert!(!watchdog.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn pidfd_failure_cannot_release_paused_watchdog_after_cleanup() {
+        use std::io::{Read, Write};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-pidfd-gate-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let (reader, mut writer) = crate::supervisor::create_gate().unwrap();
+        let fd = reader.as_raw_fd();
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new("/bin/busybox");
+        command.args([
+            "sh",
+            "-c",
+            "printf R >&2; read x <&3; echo started > /tmp/backwrap-pidfd-gate-marker",
+        ]);
+        command.stderr(Stdio::piped());
+        // SAFETY: duplicate only the intended pipe reader into fd 3.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut watchdog = command.spawn().unwrap();
+        drop(reader);
+        let mut ready = [0];
+        watchdog
+            .stderr
+            .take()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"R");
+        let failure = wait_and_recover_with(
+            &mut watchdog,
+            Duration::from_secs(3),
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected pidfd failure",
+                ))
+            },
+            |timeout| cgroup.terminate_and_wait(timeout),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!watchdog.try_wait().unwrap().unwrap().success());
+        assert!(writer.write_all(b"G\n").is_err());
+        assert!(!std::path::Path::new("/tmp/backwrap-pidfd-gate-marker").exists());
     }
 
     #[test]
