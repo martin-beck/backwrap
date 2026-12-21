@@ -209,14 +209,24 @@ fn wait_bounded(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
+                return match child.kill().and_then(|()| child.wait()) {
+                    Ok(_) => Err(error),
+                    Err(termination_error) => Err(io::Error::other(format!(
+                        "snapshot observation failed ({error}) and child termination was not confirmed ({termination_error}); preserve destination"
+                    ))),
+                };
             }
         }
         if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
+            if let Err(kill_error) = child.kill() {
+                if child.try_wait()?.is_none() {
+                    return Err(io::Error::other(format!(
+                        "snapshot timed out and child termination was not confirmed: {kill_error}; preserve destination"
+                    )));
+                }
+            } else {
+                child.wait()?;
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Btrfs snapshot timed out; preserve and inspect the destination",
