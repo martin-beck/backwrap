@@ -206,6 +206,49 @@ impl Subreaper {
     }
 }
 
+/// Monitor a worker using a separately retained pidfd and cgroup handle.
+/// The caller must place the payload in the cgroup before any release and
+/// retain another recovery authority for death of this watchdog itself.
+/// This function does not reap processes that are not its children.
+pub fn monitor_owner_pidfd(
+    cgroup: &Cgroup,
+    owner_pidfd: &std::os::fd::OwnedFd,
+    timeout: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let monitored = loop {
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "owner monitoring timed out",
+            ));
+        }
+        let mut fd = libc::pollfd {
+            fd: owner_pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd is an initialized poll entry for the retained descriptor.
+        let result = unsafe { libc::poll(&mut fd, 1, left.as_millis().clamp(1, 50) as i32) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break Err(error);
+        }
+        if fd.revents & libc::POLLNVAL != 0 {
+            break Err(io::Error::other("invalid owner pidfd"));
+        }
+        if fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            break Ok(());
+        }
+    };
+    let cleanup = cgroup.terminate_and_wait(timeout);
+    monitored.and(cleanup)
+}
+
 /// A separate watchdog process and independently retained recovery cgroup.
 ///
 /// This wrapper only supervises an already implemented watchdog executable; it
@@ -347,6 +390,102 @@ mod tests {
         watchdog.kill().unwrap();
         watchdog.wait().unwrap();
         owner.terminate_and_reap(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn separate_watchdog_cleans_real_helper_after_owner_death() {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
+        const WATCHDOG: &str = "BACKWRAP_OWNER_PIDFD";
+        const OWNER: &str = "BACKWRAP_TEST_OWNER";
+        if let Ok(value) = std::env::var(WATCHDOG) {
+            let fd: i32 = value.parse().unwrap();
+            // SAFETY: this dedicated subprocess inherited the sole pidfd.
+            let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+            // SAFETY: the test exclusively owns the target cgroup.
+            let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+            std::io::stderr().write_all(b"W").unwrap();
+            monitor_owner_pidfd(&cgroup, &pidfd, Duration::from_secs(5)).unwrap();
+            return;
+        }
+        if std::env::var_os(OWNER).is_some() {
+            let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+            let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+            // SAFETY: the test exclusively owns the target cgroup.
+            let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+            // SAFETY: this dedicated process exclusively owns its helper and waits.
+            let helper = match unsafe {
+                crate::supervisor::spawn_helper(
+                    std::path::Path::new(&helper_path),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/sleep"),
+                    &["30".into()],
+                    Duration::from_secs(3),
+                )
+            } {
+                Ok(helper) => helper,
+                Err(_) => panic!("helper readiness failed"),
+            };
+            // SAFETY: this dedicated process owns the unreaped child.
+            let identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
+            // SAFETY: the real helper is gated and cannot execute the payload.
+            unsafe { cgroup.attach_gated_child(&identity, &helper.child) }.unwrap();
+            std::io::stderr().write_all(b"H").unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-owner-death-")
+            .tempdir_in(parent)
+            .unwrap();
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor_recovery::tests::separate_watchdog_cleans_real_helper_after_owner_death", "--ignored", "--nocapture"])
+            .env(OWNER, "1").env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        // SAFETY: this test exclusively owns the unreaped owner child.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let mut marker = [0];
+        owner
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut marker)
+            .unwrap();
+        assert_eq!(marker, *b"H");
+        let fd = identity.as_fd().as_raw_fd();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "supervisor_recovery::tests::separate_watchdog_cleans_real_helper_after_owner_death", "--ignored", "--nocapture"])
+            .env(WATCHDOG, fd.to_string()).env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null()).stderr(Stdio::piped());
+        // SAFETY: only the intended child descriptor flag is changed before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut watchdog = command.spawn().unwrap();
+        watchdog
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut marker)
+            .unwrap();
+        assert_eq!(marker, *b"W");
+        identity.kill().unwrap();
+        owner.wait().unwrap();
+        assert!(watchdog.wait().unwrap().success());
+        // SAFETY: this test retains ownership of the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        cgroup.terminate_and_wait(Duration::ZERO).unwrap();
     }
 
     #[test]
