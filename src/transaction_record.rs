@@ -81,6 +81,7 @@ impl JournalLock {
     /// The caller must protect the directory and all ancestors from changes,
     /// ensure this is the lock used by every writer, and handle prior ambiguous
     /// sync failures separately. Records do not prove operations occurred.
+    /// Entry count and size are bounded; filesystem calls can still block.
     pub fn discover_head(&self, directory: &Path) -> io::Result<Option<Record>> {
         discover_head(directory)
     }
@@ -251,6 +252,16 @@ fn discover_head(directory: &Path) -> io::Result<Option<Record>> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "journal sequence has a gap",
+            ));
+        }
+        let inspected = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        if !inspected.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal entry is not a regular file",
             ));
         }
         let file = std::fs::OpenOptions::new()
@@ -616,6 +627,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn discovery_rejects_nonregular_and_malformed_entries() -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
         let parent = tempfile::tempdir()?;
         let journal = parent.path().join("journal");
         std::fs::create_dir(&journal)?;
@@ -626,11 +638,48 @@ mod tests {
         std::fs::create_dir(&entry)?;
         assert!(lock.discover_head(&journal).is_err());
         std::fs::remove_dir(&entry)?;
+        let name = std::ffi::CString::new(entry.as_os_str().as_bytes()).unwrap();
+        // SAFETY: this creates a FIFO only in the private temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(lock.discover_head(&journal).is_err());
+        std::fs::remove_file(&entry)?;
         std::fs::write(&entry, vec![0_u8; MAX_RECORD_SIZE as usize + 1])?;
+        assert!(lock.discover_head(&journal).is_err());
+        std::fs::write(&entry, b"{")?;
         assert!(lock.discover_head(&journal).is_err());
         std::fs::remove_file(&entry)?;
         std::fs::write(journal.join("é0000000000000000000.json"), b"")?;
         assert!(lock.discover_head(&journal).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovery_enforces_entry_count_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let journal = parent.path().join("journal");
+        std::fs::create_dir(&journal)?;
+        let lock_path = parent.path().join("lock");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        let initial = journal.join("00000000000000000000.json");
+        publish(&initial, &record())?;
+        for index in 1..MAX_JOURNAL_ENTRIES {
+            std::fs::hard_link(&initial, journal.join(format!("{index:020}.json")))?;
+        }
+        // Ten thousand entries pass the count limit and fail the invalid edge.
+        assert_eq!(
+            lock.discover_head(&journal).unwrap_err().to_string(),
+            "invalid journal transition"
+        );
+        std::fs::hard_link(
+            &initial,
+            journal.join(format!("{MAX_JOURNAL_ENTRIES:020}.json")),
+        )?;
+        assert_eq!(
+            lock.discover_head(&journal).unwrap_err().to_string(),
+            "journal entry limit exceeded"
+        );
         Ok(())
     }
 

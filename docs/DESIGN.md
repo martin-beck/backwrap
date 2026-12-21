@@ -171,6 +171,7 @@ journal head when publishing. A separate bounded discovery operation validates
 contiguous numbered records and their structural transitions while holding the
 caller-selected lock. It assumes a stable trusted directory and the correct
 lock, and does not establish operation evidence or resolve ambiguous syncs.
+Entry sizes and counts are bounded; filesystem calls have no time bound.
 
 ## Pathname Unix-socket primitive
 
