@@ -23,7 +23,7 @@ cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \
 cp /lib64/ld-linux-x86-64.so.2 "$work_dir/root/lib64/"
 (cd "$work_dir/root" && find . -print | cpio -o -H newc > "$work_dir/initramfs.cpio")
 echo "Guest artifacts: $work_dir"
-timeout 180 qemu-system-x86_64 -machine accel=tcg -m 256 -smp 2 \
+timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 256 -smp 2 \
     -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" \
     -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
 grep -q "BACKWRAP_GUEST_RESULT=0" "$work_dir/console.log"
