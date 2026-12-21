@@ -165,8 +165,9 @@ revalidate its prerequisites. Actual evidence verification and runtime recovery
 remain unimplemented. A trusted single writer can publish validated successive
 records without overwriting prior entries, but must verify the latest entry and
 actual operation itself. A separate advisory lock can coordinate cooperating
-writers on a trusted stable lock file; it does not fence uncooperative writers
-and is not yet integrated with publication. Journal discovery is not provided.
+writers on a trusted stable lock file and exposes guarded publication methods;
+it does not fence uncooperative writers or independently verify the supplied
+journal head. Journal discovery is not provided.
 
 ## Pathname Unix-socket primitive
 

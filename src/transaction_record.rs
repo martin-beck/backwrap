@@ -15,7 +15,9 @@ const MAX_RECORD_SIZE: u64 = 16_384;
 /// Exclusive advisory lock on a caller-protected journal lock file.
 /// This coordinates cooperating writers only; it is not an ownership proof.
 #[cfg(target_os = "linux")]
-pub struct JournalLock(std::fs::File);
+pub struct JournalLock {
+    _file: std::fs::File,
+}
 
 #[cfg(target_os = "linux")]
 impl JournalLock {
@@ -39,13 +41,38 @@ impl JournalLock {
             file.as_fd(),
             rustix::fs::FlockOperation::NonBlockingLockExclusive,
         )?;
-        Ok(Self(file))
+        Ok(Self { _file: file })
     }
 
-    /// Return the held descriptor for integration with a trusted supervisor.
-    /// Duplicates share the lock and can prolong it or explicitly unlock it.
-    pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.0.as_fd()
+    /// Validate and append a normal transition while this lock is held.
+    ///
+    /// # Safety
+    /// The caller must protect the stable lock and journal paths, ensure all
+    /// writers use this lock, provide the actual latest durable head, and
+    /// independently establish that the represented operation occurred.
+    pub unsafe fn publish_next(
+        &self,
+        path: &Path,
+        previous: &Record,
+        next: State,
+    ) -> Result<Record, PublishError> {
+        // SAFETY: the caller accepts all publication and evidence obligations.
+        unsafe { publish_next(path, previous, next) }
+    }
+
+    /// Validate and append a recovery transition while this lock is held.
+    ///
+    /// # Safety
+    /// The caller must meet `publish_next` requirements and independently
+    /// verify recovery ownership, quiescence and failed-phase prerequisites.
+    pub unsafe fn publish_recovery(
+        &self,
+        path: &Path,
+        previous: &Record,
+        next: State,
+    ) -> Result<Record, PublishError> {
+        // SAFETY: the caller accepts all recovery and publication obligations.
+        unsafe { publish_recovery(path, previous, next) }
     }
 }
 
@@ -328,7 +355,21 @@ mod tests {
         symlink(&path, &alias)?;
         assert!(JournalLock::acquire(&alias).is_err());
         drop(first);
-        let _second = JournalLock::acquire(&path)?;
+        // A concurrently forked child can briefly retain the close-on-exec
+        // descriptor until exec completes, so wait boundedly for its release.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let _second = loop {
+            match JournalLock::acquire(&path) {
+                Ok(lock) => break lock,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        };
         Ok(())
     }
 
@@ -352,6 +393,52 @@ mod tests {
             .env(CHILD, &path)
             .status()?;
         assert!(status.success());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_guard_can_publish_without_replacing_existing_entry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let lock_path = directory.path().join("lock");
+        let first = directory.path().join("initial.json");
+        let entry = directory.path().join("entry.json");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        let initial = record();
+        publish(&first, &initial)?;
+        // SAFETY: the test exclusively owns the lock and journal.
+        let active = unsafe { lock.publish_next(&entry, &read(&first)?, State::Active) }?;
+        assert_eq!(read(&entry)?, active);
+        // SAFETY: the same sole writer verifies no replacement occurs.
+        assert!(unsafe { lock.publish_next(&entry, &initial, State::Active) }.is_err());
+        assert_eq!(read(&entry)?, active);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_guard_can_publish_recovery_from_failed_durable_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let lock_path = directory.path().join("lock");
+        let initial_path = directory.path().join("initial.json");
+        let failed_path = directory.path().join("failed.json");
+        let recovered_path = directory.path().join("recovered.json");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        publish(&initial_path, &record())?;
+        // SAFETY: the test owns the journal and supplies the durable head.
+        let failed = unsafe {
+            lock.publish_next(&failed_path, &read(&initial_path)?, State::PreparingFailed)
+        }?;
+        // SAFETY: no process or storage exists in this isolated validator test.
+        let recovered = unsafe {
+            lock.publish_recovery(&recovered_path, &read(&failed_path)?, State::Preparing)
+        }?;
+        assert_eq!(read(&failed_path)?, failed);
+        assert_eq!(read(&recovered_path)?, recovered);
         Ok(())
     }
 
