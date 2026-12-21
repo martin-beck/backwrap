@@ -3,7 +3,7 @@
 //! Stable child identity and bounded polling, not a sandbox or tree supervisor.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,19 @@ pub struct ChildIdentity {
 }
 
 impl ChildIdentity {
+    /// Borrow the pidfd for transfer to an independently owned watchdog.
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.pidfd.as_fd()
+    }
+    /// Return the PID associated with this identity.
+    ///
+    /// Numeric PID operations remain safe only while the caller maintains the
+    /// exclusive child ownership required by `open`; a pidfd alone does not
+    /// prevent PID reuse after the child has been reaped.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// Open a stable kernel identity for an exclusively owned live child.
     ///
     /// No other thread or signal handler may reap the child while opening or

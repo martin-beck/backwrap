@@ -1,0 +1,29 @@
+#!/bin/sh
+# Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# SPDX-License-Identifier: MIT
+
+# Run the already-built library test binary in an isolated disposable guest.
+set -eu
+test_binary=${1:?provide absolute path to the library test binary}
+kernel=${2:?provide absolute path to a cgroup-v2-capable x86_64 kernel}
+helper=${3:?provide absolute path to backwrap-exec-helper}
+work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-supervisor-guest.XXXXXX")
+mkdir -p "$work_dir/root/bin" "$work_dir/root/dev" "$work_dir/root/proc" "$work_dir/root/sys" "$work_dir/root/tmp" \
+    "$work_dir/root/lib/x86_64-linux-gnu" "$work_dir/root/lib64"
+cp /usr/bin/busybox "$work_dir/root/bin/busybox"
+for applet in sh mount mkdir sleep poweroff; do
+    ln -s busybox "$work_dir/root/bin/$applet"
+done
+cp "$test_binary" "$work_dir/root/test-binary"
+cp "$helper" "$work_dir/root/backwrap-exec-helper"
+cp scripts/supervisor-guest-init.sh "$work_dir/root/init"
+chmod +x "$work_dir/root/init"
+cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \
+    "$work_dir/root/lib/x86_64-linux-gnu/"
+cp /lib64/ld-linux-x86-64.so.2 "$work_dir/root/lib64/"
+(cd "$work_dir/root" && find . -print | cpio -o -H newc > "$work_dir/initramfs.cpio")
+echo "Guest artifacts: $work_dir"
+timeout 180 qemu-system-x86_64 -machine accel=tcg -m 256 -smp 2 \
+    -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" \
+    -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
+grep -q "BACKWRAP_GUEST_RESULT=0" "$work_dir/console.log"

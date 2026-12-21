@@ -335,6 +335,174 @@ This opt-in primitive does not provide a launcher, containment or rollback.
 
 #### Gated cgroup supervisor design (not implemented)
 
+##### Supervisor ownership and failure model
+
+The initial supervisor should use a dedicated watchdog process as the only
+gate writer. The supervisor requests release over a private control channel;
+the watchdog serializes that request against owner death and deadline expiry,
+records either `revoked` or `released`, and writes the gate byte only for the
+released decision. An acknowledgement lost after the write is ambiguous and
+requires full teardown. Neither duplicated writers nor a close of one duplicate
+prove revocation. A decision is not durable merely because it was recorded in
+memory: crash recovery needs a separately owned durable journal or must treat
+the outcome as ambiguous and retain transaction state. The watchdog needs
+independent process and cgroup handles;
+the direct child remains exclusively wait-owned by the observer thread until
+ownership has been explicitly transferred or terminal status consumed. The
+watchdog may signal a stable pidfd but cannot reap a child merely because it
+holds that pidfd. A complete design needs an actual parent or designated
+subreaper that survives observer death and can regain wait ownership after
+ptrace tracer loss; pidfd readiness alone is not reaping.
+
+The lifecycle states are `preparing`, `gated`, `placed`, `observing`,
+`released`, `quiescing`, `quiescent`, and `cleanup-failed`. Transitions must
+carry ownership, rather than only a numeric PID: a failed setup before
+placement revokes the gate and terminates and reaps the direct child; after
+placement it additionally kills the cgroup and confirms `populated 0`. A
+successful direct-child wait alone never establishes descendant quiescence.
+Errors retain handles and transaction state until a later verified recovery;
+neither a destructor nor an expired deadline authorizes storage deletion.
+
+The containment boundary requires a trusted helper that cannot fork before
+placement, a dedicated cgroup with migration excluded, and an independent
+process boundary preventing interaction outside the transaction. A cgroup is
+not that process boundary. The watchdog must also handle supervisor death
+before and after release; abrupt watchdog or host death requires a separate
+durable recovery owner and is not solved by an in-process timer. No production
+launch or rollback guarantee should be advertised until those conditions and
+the following tests are implemented together.
+
+Qualification must use a disposable guest with a delegated cgroup-v2 parent.
+Positive tests must prove payload execution only after verified membership and
+exec observation. Negative tests must inject setup, placement, observation,
+release and teardown failures; supervisor death on both sides of release;
+stalled and uninterruptible tasks; and descendants that fork, reparent or
+outlive the direct child. Each test must verify retained ownership and actual
+kernel state, not just an error code. Host-only unit tests may exercise state
+transitions but cannot replace those integration tests.
+
+##### Candidate process topology
+
+Use a long-lived recovery owner as the helper parent and sole gate writer.
+It starts a dedicated observer thread in the same process, so a failed
+observer thread does not orphan the direct child; only that thread performs
+ptrace operations and waits while tracing is active. The recovery owner owns
+the cgroup directory, a pidfd opened before any possible reap, and the gate
+writer. It never writes the release byte until it has received an explicit
+observer-attached acknowledgement and verified placement. The observer
+reports detach or terminal status back to the owner before wait ownership
+changes. Unexpected observer loss causes gate revocation if still possible,
+pidfd signaling, cgroup termination after placement, and a bounded attempt to
+reap once tracer loss is established. Ambiguous tracing or wait ownership is
+an error retaining transaction state, not permission to signal a numeric PID.
+
+This topology still needs an external recovery process for recovery-owner
+death and blocked kernel calls. It must not be reduced to `PDEATHSIG` alone:
+that signal can race setup, does not cover descendants, and does not prove a
+reap or cgroup quiescence. The external process needs independently held
+identity and containment handles, a serialized release protocol, and a
+defined parent/subreaper relationship if it is expected to reap. The exact
+handoff and crash semantics are not implemented or validated yet.
+
+One possible topology makes the external recovery owner the parent and
+subreaper, with the tracing worker as its child and the gated helper spawned by
+that worker. The worker must pass a stable pidfd to the owner before allowing
+release; if the worker dies, the owner must establish adoption and tracer loss
+before it attempts to reap. The owner alone holds the gate writer. If the owner
+dies, closing that sole writer prevents an unreleased helper from proceeding;
+after release, an independently managed cgroup lifetime and crash recovery
+record are still required. This is a design candidate, not an implemented
+protocol: descriptor transfer, adoption, thread-level ptrace ownership, races
+with worker exit, and blocked kernel calls all require adversarial guest tests.
+
+For this candidate, recovery-owner setup must precede helper spawn: enable
+subreaping, create the private control and gate channels, and establish an
+owned empty cgroup. The worker starts the gated helper, opens its pidfd while
+the child is unreaped, and transfers the descriptor and a unique launch nonce
+to the owner. The owner acknowledges receipt before the worker places the
+helper, and verifies placement against the retained cgroup handle while the
+helper remains gated. The worker then attaches the observer and acknowledges
+the stopped state. Only after both acknowledgements may the owner serialize a
+release decision against control-channel EOF, worker exit, and deadline. A
+lost acknowledgement is not proof of whether the byte was delivered.
+
+After worker death the owner first prevents any future release, signals the
+pidfd, kills the owned cgroup if placement may have succeeded, and waits for
+adoption and a terminal child status. It separately confirms cgroup
+`populated 0`. If adoption, terminal status, or cgroup emptiness cannot be
+confirmed, it reports an incomplete cleanup and retains the transaction.
+Reaping must not race a live worker or ptrace wait; worker-death and adoption
+are checked before the owner becomes the waiter. The owner must not signal a
+numeric PID as a fallback if descriptor transfer or identity is ambiguous.
+If the worker dies before successful pidfd transfer, the owner cannot identify
+and signal the helper safely from a numeric PID. It can close its sole gate
+writer, but must retain the transaction and report incomplete cleanup unless
+another independently established identity and containment mechanism proves
+the helper is gone. Eliminating this window requires changing the spawn
+topology or obtaining the identity atomically at creation; it is not resolved
+by the proposed descriptor handoff alone.
+
+An alternative removes that transfer window by making the recovery owner the
+helper parent and obtaining a pidfd immediately after spawn, while the helper
+remains gated. The owner performs the ptrace operations on a dedicated thread
+and keeps wait ownership within that process. A separate watchdog receives a
+pidfd and cgroup handle before the owner can release the gate; it can kill
+the exact helper and cgroup if the owner dies, but must not claim to reap the
+helper unless it was established as an eligible subreaper before spawn and
+subsequently verifies adoption. The watchdog itself owns the sole gate writer
+and decides release in response to an authenticated private-channel request.
+No fallback may start a payload if watchdog setup or descriptor transfer fails.
+The relationship between gate authority, observer wait ownership, watchdog
+adoption, and blocked kernel calls remains subject to proof and guest tests.
+The watchdog cannot become an adoptive subreaper merely by being a sibling of
+the recovery owner: it must be an ancestor configured as a subreaper before
+the helper is spawned. Its own death is outside this two-process recovery
+boundary and must leave durable state for an external operator or service.
+
+The ancestor watchdog should create the recovery-owner process itself, set
+`PR_SET_CHILD_SUBREAPER` before that process can spawn the helper, and own the
+only gate write descriptor. The owner must send the helper pidfd over an
+authenticated private Unix socket using descriptor passing and wait for an
+acknowledgement before requesting release. Descriptor receipt, control-channel
+EOF, owner death, and the release request must be handled by one serialized
+decision loop. On owner death before receipt, the closed gate prevents payload
+execution but does not prove that the helper exited; the watchdog must retain
+the transaction until it has independently identified and reaped adopted
+children and confirmed its dedicated cgroup empty. It must not infer that an
+arbitrary adopted child belongs to a transaction if it can have unrelated
+descendants. This requires a dedicated watchdog process per transaction or an
+equivalent independently verified ownership mechanism.
+
+For an initial bounded implementation, the owner can start the helper only
+after the watchdog has confirmed subreaper setup and exclusive gate ownership.
+The worker receives the gate read end, never a writer. The watchdog must close
+all unintended writer duplicates before acknowledging readiness. It must not
+accept a release request merely because the owner is alive: the request must
+bind the exact launch nonce, received pidfd, verified cgroup placement and
+observer-attached acknowledgement. A stale or duplicate request is rejected.
+All control frames have fixed bounds and a protocol version; malformed,
+truncated, reordered, or unexpected frames terminate the launch. The owner
+and watchdog each preserve enough information to distinguish pre-release
+failure from post-release ambiguity without treating an IPC acknowledgement
+as proof that the payload did or did not run.
+
+Even in that topology, a watchdog killed after release cannot perform cleanup.
+The initial implementation must therefore expose an explicit external-owner
+contract and refuse to claim crash recovery until a durable service or operator
+can locate the transaction and verify its cgroup and process identities. A
+watchdog process is not itself a durable recovery service.
+
+Before choosing either topology, run a small disposable-guest experiment that
+uses the real helper and kernel interfaces. It must observe which thread owns
+the ptrace relationship, what happens when that thread or its process exits,
+when a configured subreaper actually adopts the helper, and whether the
+recovery process can consume its terminal status without racing another
+waiter. Repeat at each boundary: before pidfd acquisition, during descriptor
+transfer, before gate release, and immediately after release. Record kernel
+version and exact terminal states. A successful experiment is evidence for
+the tested topology only, not proof of crash recovery or arbitrary-process
+containment.
+
 A supervisor must create a dedicated empty delegated cgroup and retain exclusive
 control over its parent, migration interfaces and directory lifetime. It starts
 only a trusted gated helper, waits for its READY marker, places the still-gated
