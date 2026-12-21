@@ -343,7 +343,10 @@ the watchdog serializes that request against owner death and deadline expiry,
 records either `revoked` or `released`, and writes the gate byte only for the
 released decision. An acknowledgement lost after the write is ambiguous and
 requires full teardown. Neither duplicated writers nor a close of one duplicate
-prove revocation. The watchdog needs independent process and cgroup handles;
+prove revocation. A decision is not durable merely because it was recorded in
+memory: crash recovery needs a separately owned durable journal or must treat
+the outcome as ambiguous and retain transaction state. The watchdog needs
+independent process and cgroup handles;
 the direct child remains exclusively wait-owned by the observer thread until
 ownership has been explicitly transferred or terminal status consumed. The
 watchdog may signal a stable pidfd but cannot reap a child merely because it
