@@ -64,9 +64,30 @@ fn spawn(marker: &std::path::Path) -> (Child, BufReader<std::fs::File>, std::fs:
 fn spawn_with_identity(
     marker: &std::path::Path,
 ) -> (Child, BufReader<std::fs::File>, std::fs::File, UnixDatagram) {
+    spawn_with_identity_queue(marker, false)
+}
+
+fn spawn_with_identity_queue(
+    marker: &std::path::Path,
+    saturate: bool,
+) -> (Child, BufReader<std::fs::File>, std::fs::File, UnixDatagram) {
     let (reader, status_writer) = pipe();
     let (gate_reader, gate_writer) = pipe();
     let (receiver, sender) = UnixDatagram::pair().unwrap();
+    if saturate {
+        sender.set_nonblocking(true).unwrap();
+        let payload = [0_u8; 1024];
+        let mut count = 0;
+        loop {
+            match sender.send(&payload) {
+                Ok(_) => count += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("queue saturation failed: {error}"),
+            }
+        }
+        assert!(count > 0);
+        sender.set_nonblocking(false).unwrap();
+    }
     receiver
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -103,6 +124,33 @@ fn spawn_with_identity(
     let child = command.spawn().unwrap();
     drop((status_writer, gate_reader, sender));
     (child, BufReader::new(reader), gate_writer, receiver)
+}
+
+#[test]
+fn saturated_identity_queue_times_out_without_executing_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (mut child, mut status, mut gate, receiver) = spawn_with_identity_queue(&marker, true);
+    let _ = gate.write_all(b"G");
+    drop(gate);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let exit = loop {
+        if let Some(exit) = child.try_wait().unwrap() {
+            break exit;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("helper hung on a saturated identity channel");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!exit.success());
+    let mut output = String::new();
+    status.read_to_string(&mut output).unwrap();
+    assert!(output.is_empty());
+    assert!(!marker.exists());
+    drop(receiver);
 }
 
 #[test]

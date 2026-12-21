@@ -284,6 +284,7 @@ fn transfer_self_pidfd(fd: i32) -> std::io::Result<()> {
     // SAFETY: fcntl returned a new descriptor owned by this helper.
     let socket = unsafe { UnixDatagram::from_raw_fd(duplicate) };
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     // SAFETY: pidfd_open on the caller PID creates a new owned descriptor.
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
     if raw < 0 {
