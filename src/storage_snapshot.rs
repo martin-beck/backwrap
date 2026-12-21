@@ -238,6 +238,14 @@ fn stop_and_reap(mut child: std::process::Child, timeout: Duration) -> io::Resul
     std::thread::spawn(move || {
         let _ = sender.send(child.wait());
     });
+    wait_reaper(receiver, timeout, kill)
+}
+
+fn wait_reaper(
+    receiver: mpsc::Receiver<io::Result<std::process::ExitStatus>>,
+    timeout: Duration,
+    kill: io::Result<()>,
+) -> io::Result<()> {
     match receiver.recv_timeout(timeout) {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(error)) => Err(error),
@@ -311,9 +319,10 @@ mod tests {
 
     #[test]
     fn unreaped_child_does_not_make_stop_unbounded() -> io::Result<()> {
-        let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
+        let (_sender, receiver) = mpsc::sync_channel(1);
         let start = Instant::now();
-        let _ = stop_and_reap(child, Duration::ZERO);
+        let error = wait_reaper(receiver, Duration::ZERO, Ok(())).unwrap_err();
+        assert!(error.to_string().contains("reaper thread"));
         assert!(start.elapsed() < Duration::from_secs(2));
         Ok(())
     }
