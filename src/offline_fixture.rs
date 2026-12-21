@@ -6,8 +6,9 @@
 //! This module has no security or rollback guarantee and must never run untrusted
 //! commands. It exists solely to exercise the existing primitives together.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -53,6 +54,12 @@ pub unsafe fn run_controlled_fixture(
     let status_reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
     let status_writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
     let fd = status_writer.as_raw_fd();
+    let (gate_reader, mut gate_writer) = crate::supervisor::create_gate()?;
+    let gate_fd = gate_reader.as_raw_fd();
+    let (receiver, sender) = UnixDatagram::pair()?;
+    receiver.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    receiver.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let identity_fd = sender.as_raw_fd();
     let mut command = Command::new(bwrap);
     command
         .args([
@@ -90,6 +97,10 @@ pub unsafe fn run_controlled_fixture(
             "--",
             "/backwrap-helper",
             "--drop-capabilities",
+            "--identity-fd",
+            &identity_fd.to_string(),
+            "--gate-fd",
+            &gate_fd.to_string(),
             "offline-restricted",
             &fd.to_string(),
             "/bin/sh",
@@ -99,11 +110,13 @@ pub unsafe fn run_controlled_fixture(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: only the dedicated status fd is altered in the child before exec.
+    // SAFETY: only the dedicated fixture descriptors are altered before exec.
     unsafe {
         command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
+            for descriptor in [fd, gate_fd, identity_fd] {
+                if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -114,9 +127,21 @@ pub unsafe fn run_controlled_fixture(
             format!("bubblewrap spawn after overlay mount: {error}"),
         )
     })?;
-    drop(status_writer);
+    drop((status_writer, gate_reader, sender));
+    // SAFETY: the disposable fixture owns the channel and trusts bubblewrap
+    // and the fixed helper. This is not a production sender authentication.
+    let identity = unsafe { crate::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }?;
+    let mut status_reader = status_reader;
+    let mut ready = [0; 6];
+    status_reader.read_exact(&mut ready)?;
+    if ready != *b"READY\n" {
+        return Err(io::Error::other("fixture helper failed before readiness"));
+    }
+    gate_writer.write_all(b"G")?;
+    drop(gate_writer);
     let output = child.wait_with_output()?;
-    let mut status = String::new();
+    drop(identity);
+    let mut status = String::from("READY\n");
     status_reader.take(1024).read_to_string(&mut status)?;
     if !output.status.success() || status != "READY\n" || output.stdout != b"payload-ran" {
         return Err(io::Error::other(format!(
