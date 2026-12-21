@@ -473,6 +473,19 @@ arbitrary adopted child belongs to a transaction if it can have unrelated
 descendants. This requires a dedicated watchdog process per transaction or an
 equivalent independently verified ownership mechanism.
 
+For an initial bounded implementation, the owner can start the helper only
+after the watchdog has confirmed subreaper setup and exclusive gate ownership.
+The worker receives the gate read end, never a writer. The watchdog must close
+all unintended writer duplicates before acknowledging readiness. It must not
+accept a release request merely because the owner is alive: the request must
+bind the exact launch nonce, received pidfd, verified cgroup placement and
+observer-attached acknowledgement. A stale or duplicate request is rejected.
+All control frames have fixed bounds and a protocol version; malformed,
+truncated, reordered, or unexpected frames terminate the launch. The owner
+and watchdog each preserve enough information to distinguish pre-release
+failure from post-release ambiguity without treating an IPC acknowledgement
+as proof that the payload did or did not run.
+
 Even in that topology, a watchdog killed after release cannot perform cleanup.
 The initial implementation must therefore expose an explicit external-owner
 contract and refuse to claim crash recovery until a durable service or operator
