@@ -259,6 +259,82 @@ impl WatchdogOutcome {
     }
 }
 
+/// Send a terminal watchdog result to the independently retained outer owner.
+pub fn send_watchdog_outcome(
+    channel: &mut std::os::unix::net::UnixStream,
+    outcome: &WatchdogOutcome,
+) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+    channel.write_all(b"BW1")?;
+    channel.write_all(&outcome.payload_status.into_raw().to_be_bytes())?;
+    channel.write_all(&outcome.worker_status.into_raw().to_be_bytes())
+}
+
+/// Read the terminal result only after the watchdog has exited and outer
+/// cleanup has succeeded. Missing or malformed results are failures.
+pub fn receive_watchdog_outcome(
+    channel: &mut std::os::unix::net::UnixStream,
+    timeout: Duration,
+) -> io::Result<WatchdogOutcome> {
+    use std::os::unix::process::ExitStatusExt;
+    channel.set_read_timeout(Some(timeout))?;
+    let mut bytes = [0; 11];
+    channel.read_exact(&mut bytes)?;
+    if &bytes[..3] != b"BW1" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid watchdog result marker",
+        ));
+    }
+    let payload = i32::from_be_bytes(bytes[3..7].try_into().unwrap());
+    let worker = i32::from_be_bytes(bytes[7..11].try_into().unwrap());
+    if (!libc::WIFEXITED(payload) && !libc::WIFSIGNALED(payload))
+        || (!libc::WIFEXITED(worker) && !libc::WIFSIGNALED(worker))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "nonterminal watchdog result",
+        ));
+    }
+    let mut extra = [0];
+    if channel.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "extra watchdog result bytes",
+        ));
+    }
+    Ok(WatchdogOutcome {
+        payload_status: std::process::ExitStatus::from_raw(payload),
+        worker_status: std::process::ExitStatus::from_raw(worker),
+    })
+}
+
+/// Take the result channel passed by `spawn_with_result`.
+///
+/// # Safety
+/// The descriptor must be uniquely owned and supplied by the trusted launcher.
+pub unsafe fn take_watchdog_result_channel() -> io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::FromRawFd;
+    let fd = std::env::var("BACKWRAP_WATCHDOG_RESULT_FD")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|fd| *fd >= 3)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing watchdog result descriptor",
+            )
+        })?;
+    // SAFETY: caller guarantees unique ownership of the inherited socket.
+    let channel = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    // SAFETY: fd is an open descriptor owned by channel.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(channel)
+}
+
 /// Run a trusted worker under a dedicated ancestor subreaper. This operation
 /// always attempts cgroup termination and child reaping, including after a
 /// successful payload. The caller must retain an outer watchdog that can
@@ -371,11 +447,26 @@ impl Subreaper {
         let started = Instant::now();
         let mut bytes = Vec::new();
         let mut eof = false;
-        let mut terminal = None;
+        let mut terminal = false;
         let monitoring = channel.set_nonblocking(true).and_then(|_| {
             loop {
-                if terminal.is_none() {
-                    terminal = worker.try_wait()?;
+                if !terminal {
+                    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                    // SAFETY: this dedicated process exclusively owns this
+                    // unreaped direct child; WNOWAIT preserves its status.
+                    if unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            worker.id() as libc::id_t,
+                            info.as_mut_ptr(),
+                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                        )
+                    } < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // SAFETY: waitid initialized the zeroed siginfo.
+                    terminal = unsafe { info.assume_init().si_pid() != 0 };
                 }
                 if !eof {
                     let mut buffer = [0; 16];
@@ -398,29 +489,21 @@ impl Subreaper {
                         Err(error) => break Err(error),
                     }
                 }
-                if let Some(worker_status) = terminal {
-                    if eof {
-                        if !worker_status.success() {
-                            break Err(io::Error::other(format!("worker failed: {worker_status}")));
-                        }
-                        if bytes.len() != 5 || bytes[0] != b'X' {
-                            break Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "worker exited without a complete payload result",
-                            ));
-                        }
-                        let raw = i32::from_be_bytes(bytes[1..5].try_into().unwrap());
-                        if !libc::WIFEXITED(raw) && !libc::WIFSIGNALED(raw) {
-                            break Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "payload status is not terminal",
-                            ));
-                        }
-                        break Ok(WatchdogOutcome {
-                            payload_status: std::process::ExitStatus::from_raw(raw),
-                            worker_status,
-                        });
+                if terminal {
+                    if bytes.len() != 5 || bytes[0] != b'X' {
+                        break Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "worker exited without a complete payload result",
+                        ));
                     }
+                    let raw = i32::from_be_bytes(bytes[1..5].try_into().unwrap());
+                    if !libc::WIFEXITED(raw) && !libc::WIFSIGNALED(raw) {
+                        break Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "payload status is not terminal",
+                        ));
+                    }
+                    break Ok(std::process::ExitStatus::from_raw(raw));
                 }
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
@@ -432,11 +515,18 @@ impl Subreaper {
                 std::thread::sleep(remaining.min(Duration::from_millis(10)));
             }
         });
-        let cleanup = self.terminate_and_reap(cgroup, timeout);
-        match (monitoring, cleanup) {
-            (Ok(outcome), Ok(())) => Ok(outcome),
-            (Err(error), Ok(())) | (_, Err(error)) => Err(error),
+        // Keep the worker unreaped until the entire cgroup is quiescent.
+        cgroup.terminate_and_wait(timeout)?;
+        let worker_status = worker.wait()?;
+        self.reap_all(timeout)?;
+        let payload_status = monitoring?;
+        if !worker_status.success() {
+            return Err(io::Error::other(format!("worker failed: {worker_status}")));
         }
+        Ok(WatchdogOutcome {
+            payload_status,
+            worker_status,
+        })
     }
 
     /// Set process-wide subreaper state before creating transaction children.
@@ -700,6 +790,47 @@ pub struct WatchdogProcess {
 }
 
 impl WatchdogProcess {
+    /// Spawn a watchdog with a private result channel inherited by that process.
+    ///
+    /// # Safety
+    /// The caller must meet `spawn` requirements and invoke only a trusted
+    /// watchdog that sends one result and does not leak the result descriptor.
+    pub unsafe fn spawn_with_result(
+        command: &mut std::process::Command,
+        cgroup: Cgroup,
+    ) -> io::Result<(Self, std::os::unix::net::UnixStream)> {
+        use std::os::unix::process::CommandExt;
+        let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+        let fd = child.as_raw_fd();
+        command.env("BACKWRAP_WATCHDOG_RESULT_FD", fd.to_string());
+        // SAFETY: this pre-exec closure only changes the result descriptor.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        // SAFETY: the caller provides the required watchdog ownership.
+        let watchdog = unsafe { Self::spawn(command, cgroup) }?;
+        drop(child);
+        Ok((watchdog, parent))
+    }
+
+    /// Verify watchdog termination and cgroup cleanup before reading its result.
+    pub fn wait_result_and_recover(
+        &mut self,
+        channel: &mut std::os::unix::net::UnixStream,
+        timeout: Duration,
+    ) -> io::Result<WatchdogOutcome> {
+        let status = self.wait_and_recover(timeout)?;
+        if !status.success() {
+            return Err(io::Error::other(format!("watchdog failed: {status}")));
+        }
+        receive_watchdog_outcome(channel, timeout)
+    }
+
     /// Spawn a trusted watchdog executable as a separate process.
     ///
     /// # Safety
@@ -737,6 +868,21 @@ impl WatchdogProcess {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn outer_result_rejects_malformed_and_trailing_data() {
+        use std::io::Write;
+        for bytes in [
+            &b"bad"[..],
+            &b"BW1\0\0\0\0\0\0\0\0extra"[..],
+            &b"BW1\0\0\0\x7f\0\0\0\0"[..],
+        ] {
+            let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            writer.write_all(bytes).unwrap();
+            drop(writer);
+            assert!(receive_watchdog_outcome(&mut reader, Duration::from_secs(1)).is_err());
+        }
+    }
 
     #[test]
     #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
@@ -952,6 +1098,8 @@ mod tests {
                 return;
             }
             Ok("watchdog") => {
+                // SAFETY: this dedicated watchdog inherited the result socket.
+                let mut outer = unsafe { take_watchdog_result_channel() }.unwrap();
                 let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
                 // SAFETY: the parent exclusively owns this disposable cgroup.
                 let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
@@ -959,11 +1107,9 @@ mod tests {
                 command.args(["--exact", "supervisor_recovery::tests::production_watchdog_runs_real_worker_and_cleans_up", "--ignored", "--nocapture"])
                     .env(MODE, "worker").stdout(Stdio::null());
                 // SAFETY: this dedicated process exclusively owns worker waits.
-                assert!(
-                    unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) }
-                        .unwrap()
-                        .success()
-                );
+                let outcome =
+                    unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) }.unwrap();
+                send_watchdog_outcome(&mut outer, &outcome).unwrap();
                 return;
             }
             _ => {}
@@ -988,8 +1134,11 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: the outer owner retains recovery authority for this cgroup.
-        let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
-        let status = watchdog.wait_and_recover(Duration::from_secs(5)).unwrap();
+        let (mut watchdog, mut result) =
+            unsafe { WatchdogProcess::spawn_with_result(&mut command, cgroup) }.unwrap();
+        let outcome = watchdog
+            .wait_result_and_recover(&mut result, Duration::from_secs(5))
+            .unwrap();
         let mut diagnostic = String::new();
         watchdog
             .child
@@ -998,7 +1147,7 @@ mod tests {
             .unwrap()
             .read_to_string(&mut diagnostic)
             .unwrap();
-        assert!(status.success(), "watchdog failed: {diagnostic}");
+        assert!(outcome.success(), "watchdog failed: {diagnostic}");
     }
 
     #[test]
@@ -1060,6 +1209,11 @@ mod tests {
                     .stdout(Stdio::null());
                 // SAFETY: this dedicated watchdog owns all transaction children.
                 let result = unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) };
+                if matches!(case.as_str(), "nonzero" | "success" | "payload-signal") {
+                    // SAFETY: this dedicated watchdog inherited the result socket.
+                    let mut outer = unsafe { take_watchdog_result_channel() }.unwrap();
+                    send_watchdog_outcome(&mut outer, result.as_ref().unwrap()).unwrap();
+                }
                 match case.as_str() {
                     "nonzero" => {
                         let outcome = result.unwrap();
@@ -1109,8 +1263,9 @@ mod tests {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
             // SAFETY: the outer owner retains recovery authority for this cgroup.
-            let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
-            let status = watchdog.wait_and_recover(Duration::from_secs(8)).unwrap();
+            let (mut watchdog, mut result) =
+                unsafe { WatchdogProcess::spawn_with_result(&mut command, cgroup) }.unwrap();
+            let outer = watchdog.wait_result_and_recover(&mut result, Duration::from_secs(8));
             let mut diagnostic = String::new();
             watchdog
                 .child
@@ -1119,12 +1274,101 @@ mod tests {
                 .unwrap()
                 .read_to_string(&mut diagnostic)
                 .unwrap();
-            assert!(
-                status.success(),
-                "case {case} failed: {status:?} {diagnostic}"
-            );
-            assert_eq!(status.signal(), None);
+            match case {
+                "success" => assert!(outer.unwrap().success()),
+                "nonzero" => assert_eq!(outer.unwrap().payload_status.code(), Some(1)),
+                "payload-signal" => {
+                    assert_eq!(outer.unwrap().payload_status.signal(), Some(libc::SIGTERM))
+                }
+                _ => assert!(
+                    outer.is_err(),
+                    "case {case} unexpectedly succeeded: {diagnostic}"
+                ),
+            }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn exited_worker_is_not_reaped_before_descendant_cleanup() {
+        use std::io::Write;
+        const MODE: &str = "BACKWRAP_UNREAPED_WORKER_TEST";
+        if std::env::var_os(MODE).is_some() && std::env::var_os("BACKWRAP_UNREAPED_INNER").is_none()
+        {
+            let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-unreaped-")
+                .tempdir_in(parent)
+                .unwrap();
+            // SAFETY: this dedicated subprocess owns all children and waits.
+            let reaper = unsafe { Subreaper::enable() }.unwrap();
+            // SAFETY: this test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let (mut owner, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let fd = peer.as_raw_fd();
+            use std::os::unix::process::CommandExt;
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "supervisor_recovery::tests::exited_worker_is_not_reaped_before_descendant_cleanup", "--ignored", "--nocapture"])
+                .env("BACKWRAP_UNREAPED_INNER", fd.to_string()).stdout(Stdio::null());
+            // SAFETY: only the intended test descriptor is made inheritable.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut worker = command.spawn().unwrap();
+            drop(peer);
+            // SAFETY: the test exclusively owns this live direct child.
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker) }.unwrap();
+            // SAFETY: this trusted worker has not yet started its descendant.
+            unsafe { cgroup.attach_gated_child(&identity, &worker) }.unwrap();
+            owner.write_all(b"S").unwrap();
+            // SAFETY: this dedicated subprocess owns the worker and cgroup.
+            let outcome = unsafe {
+                reaper.monitor_result(&cgroup, &mut worker, &mut owner, Duration::from_secs(3))
+            }
+            .unwrap();
+            assert!(outcome.success());
+            let mut status = 0;
+            // SAFETY: all transaction children belong to this subprocess.
+            assert_eq!(unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) }, -1);
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            return;
+        }
+        if let Ok(value) = std::env::var("BACKWRAP_UNREAPED_INNER") {
+            use std::os::fd::FromRawFd;
+            let mut channel =
+                unsafe { std::os::unix::net::UnixStream::from_raw_fd(value.parse().unwrap()) };
+            let mut start = [0];
+            channel.read_exact(&mut start).unwrap();
+            assert_eq!(start, *b"S");
+            // This child is deliberately adopted and reaped by the subreaper.
+            #[allow(clippy::zombie_processes)]
+            let _descendant = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            channel.write_all(b"X\0\0\0\0").unwrap();
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::exited_worker_is_not_reaped_before_descendant_cleanup",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(MODE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
