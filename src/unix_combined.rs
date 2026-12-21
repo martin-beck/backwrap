@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Combined pathname and abstract Unix-socket scoping, not a sandbox.
 //!
 //! One ruleset creates one Landlock domain for both rights. This does not

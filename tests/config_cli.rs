@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 use std::fs;
 use std::process::Command;
 
@@ -55,6 +58,145 @@ fn invalid_configuration_does_not_echo_input() {
         .unwrap();
     assert!(!result.status.success());
     assert!(!String::from_utf8_lossy(&result.stderr).contains("sensitive-fixture"));
+}
+
+#[test]
+fn lifecycle_preview_defaults_to_retain_and_does_not_create_export() {
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("result");
+    let result = command()
+        .args([
+            "lifecycle-plan",
+            "--rollback",
+            "filesystem",
+            "--export-result",
+        ])
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains("disabled (retain)"));
+    assert!(output.contains("transaction-owned filesystem state"));
+    assert!(output.contains("Result export selection: all filesystem changes"));
+    assert!(output.contains("not implemented"));
+    assert!(output.contains("External effects cannot be undone"));
+    assert!(!destination.exists());
+}
+
+#[test]
+fn lifecycle_preview_defaults_to_generated_result_without_creating_it() {
+    let result = command().arg("lifecycle-plan").output().unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains("generate independent destination at execution time"));
+    assert!(output.contains("Result export selection: all filesystem changes"));
+    assert!(output.contains("no state was changed"));
+}
+
+#[test]
+fn rollback_request_persists_without_deleting_export_or_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("record.json");
+    let request = dir.path().join("request.json");
+    let result = dir.path().join("result.ext4");
+    fs::write(
+        &record,
+        r#"{"version":1,"transaction_id":"t-1","state":"quiescent","request":null}"#,
+    )
+    .unwrap();
+    fs::write(&result, "preserve").unwrap();
+    let run = || {
+        command()
+            .arg("rollback-request")
+            .arg(&record)
+            .arg("--request-file")
+            .arg(&request)
+            .args(["--class", "filesystem"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no data was deleted"));
+    assert_eq!(fs::read_to_string(&result).unwrap(), "preserve");
+    let saved = fs::read(&request).unwrap();
+    assert!(!run().status.success());
+    assert_eq!(fs::read(&request).unwrap(), saved);
+}
+
+#[test]
+fn rollback_request_accepts_a_filename_in_the_current_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("record.json"),
+        r#"{"version":1,"transaction_id":"t-1","state":"quiescent","request":null}"#,
+    )
+    .unwrap();
+    let output = command()
+        .current_dir(dir.path())
+        .args([
+            "rollback-request",
+            "record.json",
+            "--request-file",
+            "request.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.path().join("request.json").is_file());
+}
+
+#[test]
+fn rollback_request_rejects_active_and_unknown_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("record.json");
+    let request = dir.path().join("request.json");
+    for state in ["active", "unknown"] {
+        fs::write(
+            &record,
+            format!(r#"{{"version":1,"transaction_id":"t-1","state":"{state}","request":null}}"#),
+        )
+        .unwrap();
+        let output = command()
+            .arg("rollback-request")
+            .arg(&record)
+            .arg("--request-file")
+            .arg(&request)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!request.exists());
+    }
+}
+
+#[test]
+fn lifecycle_preview_loads_settings_and_rejects_unknown_classes() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("backwrap.toml");
+    fs::write(
+        &file,
+        "version = 1\n[lifecycle]\nauto_rollback = true\nrollback = 'all'\n",
+    )
+    .unwrap();
+    let result = command()
+        .args(["lifecycle-plan", "--config"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains("Automatic rollback: requested"));
+    assert!(output.contains("all supported transaction-owned classes"));
+    let invalid = command()
+        .args(["lifecycle-plan", "--rollback", "network"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
 }
 
 #[cfg(target_os = "linux")]

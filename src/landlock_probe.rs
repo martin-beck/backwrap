@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Non-mutating Landlock ABI detection, not an enforcement guarantee.
 
 use crate::isolation_plan::LandlockProbe;

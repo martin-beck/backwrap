@@ -1,3 +1,6 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Kernel-observed cgroup-v2 teardown, not a process launcher or sandbox.
 //!
 //! The caller must establish and retain exclusive ownership of a dedicated

@@ -4,11 +4,16 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Rollback-aware process execution framework"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [[bin]]
 name = "backwrap-exec-helper"
 path = "src/bin/exec_helper.rs"
+
+[[test]]
+name = "landlock_fixture_child"
+path = "tests/support/landlock_fixture_child.rs"
+harness = false
 
 [[test]]
 name = "offline_fixture_child"
@@ -19,6 +24,7 @@ harness = false
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tempfile = "3.27.0"
 toml = "1.1.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -26,7 +32,6 @@ landlock = "0.4.8"
 libc = "0.2"
 seccompiler = "0.5.0"
 rustix = { version = "1.1.6", features = ["fs", "mount", "thread"] }
-tempfile = "3.27.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
