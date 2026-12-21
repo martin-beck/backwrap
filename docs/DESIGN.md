@@ -143,6 +143,9 @@ and the caller must establish disjointness including bind-mount aliases. The
 utility uses descriptor-backed paths through `/proc`; unavailable access fails
 instead of falling back. Its subprocess has an empty environment. A failed
 operation can leave a partial destination and must not trigger blind deletion.
+If the snapshot command times out and termination cannot be confirmed, a
+background reaper retains the child while the caller receives an error and must
+preserve the destination; this is not durable recovery after supervisor exit.
 This primitive neither establishes quiescence nor implements recovery, final
 snapshots, export, storage ownership, runtime isolation or rollback. The
 baseline snapshot backend is Btrfs-only; other filesystems are not silently

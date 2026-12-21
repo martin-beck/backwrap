@@ -12,6 +12,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
 use std::time::{Duration, Instant};
@@ -209,7 +210,7 @@ fn wait_bounded(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
-                return match child.kill().and_then(|()| child.wait()) {
+                return match stop_and_reap(child, Duration::from_secs(2)) {
                     Ok(_) => Err(error),
                     Err(termination_error) => Err(io::Error::other(format!(
                         "snapshot observation failed ({error}) and child termination was not confirmed ({termination_error}); preserve destination"
@@ -218,15 +219,9 @@ fn wait_bounded(
             }
         }
         if Instant::now() >= deadline {
-            if let Err(kill_error) = child.kill() {
-                if child.try_wait()?.is_none() {
-                    return Err(io::Error::other(format!(
-                        "snapshot timed out and child termination was not confirmed: {kill_error}; preserve destination"
-                    )));
-                }
-            } else {
-                child.wait()?;
-            }
+            stop_and_reap(child, Duration::from_secs(2)).map_err(|error| io::Error::other(format!(
+                "snapshot timed out and child termination was not confirmed: {error}; preserve destination"
+            )))?;
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Btrfs snapshot timed out; preserve and inspect the destination",
@@ -235,6 +230,21 @@ fn wait_bounded(
         std::thread::sleep(Duration::from_millis(25));
     };
     Ok(status)
+}
+
+fn stop_and_reap(mut child: std::process::Child, timeout: Duration) -> io::Result<()> {
+    let kill = child.kill();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sender.send(child.wait());
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(io::Error::other(format!(
+            "child remains owned by reaper thread; kill result: {kill:?}"
+        ))),
+    }
 }
 
 fn is_ancestor(ancestor: &impl AsFd, candidate: &impl AsFd) -> io::Result<bool> {
@@ -296,6 +306,15 @@ mod tests {
         let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
         let error = wait_bounded(child, Duration::ZERO).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn unreaped_child_does_not_make_stop_unbounded() -> io::Result<()> {
+        let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
+        let start = Instant::now();
+        let _ = stop_and_reap(child, Duration::ZERO);
+        assert!(start.elapsed() < Duration::from_secs(2));
         Ok(())
     }
 
