@@ -13,6 +13,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Explore the change inventory in a backwrap result image.
+    View {
+        /// Filesystem image containing a backwrap changes inventory.
+        image: PathBuf,
+    },
     /// Inspect local prerequisites without claiming isolation is enforced.
     Doctor {
         /// Emit a versioned machine-readable report.
@@ -92,6 +97,16 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
+        Command::View { image } => {
+            #[cfg(target_os = "linux")]
+            backwrap::result_viewer::open(&image)?;
+            #[cfg(not(target_os = "linux"))]
+            return Err(format!(
+                "result image viewing is only supported on Linux: {}",
+                image.display()
+            )
+            .into());
+        }
         Command::Doctor { json } => {
             let report = backwrap::doctor::inspect();
             if json {

@@ -24,6 +24,8 @@ pub mod overlay_mount;
 #[cfg(target_os = "linux")]
 pub mod process_lifecycle;
 #[cfg(target_os = "linux")]
+pub mod result_viewer;
+#[cfg(target_os = "linux")]
 pub mod socket_filter;
 #[cfg(target_os = "linux")]
 pub mod storage;
