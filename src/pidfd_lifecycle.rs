@@ -1,6 +1,6 @@
-//! Stable child identity and bounded polling, not a sandbox or tree supervisor.
 // Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // SPDX-License-Identifier: MIT
+//! Stable child identity and bounded polling, not a sandbox or tree supervisor.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -25,7 +25,9 @@ impl ChildIdentity {
     /// # Safety
     /// The caller must exclusively own waits for this child until identity is
     /// opened, prevent SIGCHLD auto-reaping from before spawn until acquisition,
-    /// and ensure no other reaper can race subsequent operations.
+    /// ensure no other reaper can race subsequent operations, and only call this
+    /// for a child that has not already been reaped. A `Child` retains its PID
+    /// after a successful wait, when that PID can refer to an unrelated process.
     pub unsafe fn open(child: &Child) -> io::Result<Self> {
         let pid = child.id();
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
