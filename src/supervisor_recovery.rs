@@ -489,7 +489,7 @@ impl Subreaper {
                         Err(error) => break Err(error),
                     }
                 }
-                if terminal {
+                if terminal && eof {
                     if bytes.len() != 5 || bytes[0] != b'X' {
                         break Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -516,9 +516,13 @@ impl Subreaper {
             }
         });
         // Keep the worker unreaped until the entire cgroup is quiescent.
+        let cleanup_started = Instant::now();
         cgroup.terminate_and_wait(timeout)?;
-        let worker_status = worker.wait()?;
-        self.reap_all(timeout)?;
+        // SAFETY: WNOWAIT preserved the caller-owned direct child until now.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(worker) }?;
+        let worker_status =
+            identity.wait(worker, timeout.saturating_sub(cleanup_started.elapsed()))?;
+        self.reap_all(timeout.saturating_sub(cleanup_started.elapsed()))?;
         let payload_status = monitoring?;
         if !worker_status.success() {
             return Err(io::Error::other(format!("worker failed: {worker_status}")));
@@ -882,6 +886,125 @@ mod tests {
             drop(writer);
             assert!(receive_watchdog_outcome(&mut reader, Duration::from_secs(1)).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn monitor_drains_split_results_and_rejects_extra_bytes() {
+        use std::io::Write;
+        const MODE: &str = "BACKWRAP_SPLIT_RESULT_TEST";
+        if std::env::var_os(MODE).is_some() {
+            let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-split-result-")
+                .tempdir_in(parent)
+                .unwrap();
+            // SAFETY: this dedicated subprocess owns all children and waits.
+            let reaper = unsafe { Subreaper::enable() }.unwrap();
+            // SAFETY: the test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            for extra in [false, true] {
+                let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut worker = Command::new("/bin/busybox").arg("true").spawn().unwrap();
+                // Wait without consuming status, ensuring terminal-before-drain.
+                loop {
+                    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                    assert_eq!(
+                        unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                worker.id() as libc::id_t,
+                                info.as_mut_ptr(),
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        },
+                        0
+                    );
+                    if unsafe { info.assume_init().si_pid() } != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let thread = std::thread::spawn(move || {
+                    peer.write_all(b"X").unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    peer.write_all(&[0, 0, 0, 0]).unwrap();
+                    if extra {
+                        peer.write_all(b"!").unwrap();
+                    }
+                });
+                // SAFETY: this process exclusively owns worker and cgroup.
+                let result = unsafe {
+                    reaper.monitor_result(&cgroup, &mut worker, &mut owner, Duration::from_secs(2))
+                };
+                thread.join().unwrap();
+                if extra {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                } else {
+                    assert!(result.unwrap().success());
+                }
+            }
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::monitor_drains_split_results_and_rejects_extra_bytes",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(MODE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn monitor_bounds_wait_for_worker_outside_cgroup() {
+        const MODE: &str = "BACKWRAP_ESCAPED_WORKER_TEST";
+        if std::env::var_os(MODE).is_some() {
+            let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-unplaced-")
+                .tempdir_in(parent)
+                .unwrap();
+            // SAFETY: this dedicated subprocess owns all children and waits.
+            let reaper = unsafe { Subreaper::enable() }.unwrap();
+            // SAFETY: the test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut worker = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let (mut owner, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(peer);
+            // SAFETY: this test owns the worker, even though it is unplaced.
+            let failure = unsafe {
+                reaper.monitor_result(&cgroup, &mut worker, &mut owner, Duration::from_millis(100))
+            }
+            .unwrap_err();
+            assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
+            worker.kill().unwrap();
+            worker.wait().unwrap();
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::monitor_bounds_wait_for_worker_outside_cgroup",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(MODE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -1345,6 +1468,11 @@ mod tests {
             use std::os::fd::FromRawFd;
             let mut channel =
                 unsafe { std::os::unix::net::UnixStream::from_raw_fd(value.parse().unwrap()) };
+            // SAFETY: this worker owns the control channel; descendants must not inherit it.
+            assert_eq!(
+                unsafe { libc::fcntl(channel.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
             let mut start = [0];
             channel.read_exact(&mut start).unwrap();
             assert_eq!(start, *b"S");
