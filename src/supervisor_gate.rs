@@ -152,4 +152,20 @@ mod tests {
         assert_eq!(gate.release().unwrap_err().kind(), io::ErrorKind::WriteZero);
         assert_eq!(gate.decision(), GateDecision::Ambiguous);
     }
+
+    #[test]
+    fn dropping_pending_gate_closes_writer_without_release() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [0; 2];
+        // SAFETY: fds points to two writable descriptor slots.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: pipe2 returned two distinct owned descriptors.
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        drop(Gate::new(writer));
+        let mut byte = [0];
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    }
 }
