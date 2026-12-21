@@ -1,0 +1,244 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Durable transaction inventory. Records do not authorize cleanup or imply quiescence.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+const MAX_RECORD_SIZE: u64 = 16_384;
+
+/// A durable description of transaction-owned storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub version: u32,
+    pub transaction_id: String,
+    pub backend: Backend,
+    pub state: State,
+}
+
+/// The storage provider responsible for the transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Backend {
+    Btrfs,
+    Overlay,
+}
+
+/// Recorded progress, not an attestation that processes or mounts are stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    Preparing,
+    Active,
+    Finalizing,
+    Retained,
+    RollbackPending,
+    RolledBack,
+    Failed,
+}
+
+impl Record {
+    /// Validate the stable format and bounded identifier.
+    pub fn validate(&self) -> io::Result<()> {
+        if self.version != 1
+            || self.transaction_id.is_empty()
+            || self.transaction_id.len() > 128
+            || !self
+                .transaction_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid transaction inventory record",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Load a bounded record from a caller-protected path.
+pub fn read(path: &Path) -> io::Result<Record> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_RECORD_SIZE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "transaction inventory exceeds size limit",
+        ));
+    }
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid transaction inventory record",
+        )
+    })?;
+    record.validate()?;
+    Ok(record)
+}
+
+/// A publication failure distinguishes an ambiguous post-publication sync.
+#[derive(Debug)]
+pub enum PublishError {
+    BeforePublication(io::Error),
+    PublishedButNotDurable(io::Error),
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforePublication(error) => write!(f, "inventory not published: {error}"),
+            Self::PublishedButNotDurable(error) => write!(
+                f,
+                "inventory published but directory sync failed; preserve it: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {}
+
+impl From<io::Error> for PublishError {
+    fn from(error: io::Error) -> Self {
+        Self::BeforePublication(error)
+    }
+}
+
+/// Publish an initial inventory without replacing an existing name.
+///
+/// The caller must protect the parent and record from untrusted changes. A
+/// failure after publication may leave a visible but not durably synced file;
+/// callers must inspect it instead of blindly retrying. This function does not
+/// create storage or authorize deletion.
+pub fn publish(path: &Path, record: &Record) -> Result<(), PublishError> {
+    publish_with(path, record, &mut |_| Ok(()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Write,
+    FileSync,
+    Publish,
+    DirectorySync,
+}
+
+fn publish_with(
+    path: &Path,
+    record: &Record,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> Result<(), PublishError> {
+    record.validate()?;
+    if record.state != State::Preparing {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "initial inventory must be preparing",
+        )
+        .into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent_dir = std::fs::File::open(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    inject(Stage::Write)?;
+    serde_json::to_writer(&mut staged, record).map_err(io::Error::other)?;
+    staged.write_all(b"\n")?;
+    inject(Stage::FileSync)?;
+    staged.as_file().sync_all()?;
+    inject(Stage::Publish)?;
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    inject(Stage::DirectorySync)
+        .and_then(|()| parent_dir.sync_all())
+        .map_err(PublishError::PublishedButNotDurable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> Record {
+        Record {
+            version: 1,
+            transaction_id: "tx-1".into(),
+            backend: Backend::Btrfs,
+            state: State::Preparing,
+        }
+    }
+
+    #[test]
+    fn publish_and_read_without_overwriting() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("record.json");
+        publish(&path, &record())?;
+        assert_eq!(read(&path)?, record());
+        assert!(
+            matches!(publish(&path, &record()), Err(PublishError::BeforePublication(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(read(&path)?, record());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_and_noninitial_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("record.json");
+        for id in ["", "../bad", &"x".repeat(129)] {
+            let mut value = record();
+            value.transaction_id = id.into();
+            assert!(publish(&path, &value).is_err());
+            assert!(!path.exists());
+        }
+        let mut value = record();
+        value.state = State::Active;
+        assert!(publish(&path, &value).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_oversized_input() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("record.json");
+        std::fs::write(&path, br#"{"version":1,"transaction_id":"t","backend":"btrfs","state":"preparing","extra":true}"#)?;
+        assert_eq!(read(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        std::fs::write(&path, vec![b'x'; MAX_RECORD_SIZE as usize + 1])?;
+        assert_eq!(read(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        Ok(())
+    }
+
+    #[test]
+    fn failures_distinguish_publication_from_durability() {
+        for fail in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("record.json");
+            let error = publish_with(&path, &record(), &mut |stage| {
+                if stage == fail {
+                    Err(io::Error::other("injected failure"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            if fail == Stage::DirectorySync {
+                assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+                assert_eq!(read(&path).unwrap(), record());
+            } else {
+                assert!(matches!(error, PublishError::BeforePublication(_)));
+                assert!(!path.exists());
+            }
+        }
+    }
+}

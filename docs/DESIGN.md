@@ -151,6 +151,15 @@ treated as faithful snapshots.
 Source-directory inspection requires `O_NOATIME` permission and fails if it is
 unavailable; filesystems with read side effects are not supported.
 
+## Transaction inventory primitive
+
+The strict `transaction_record` format can durably publish a bounded initial
+inventory without overwriting an existing name. It distinguishes publication
+failure from a visible record whose directory sync failed. The caller must
+protect the parent and record; this inventory does not identify a filesystem
+object, verify ownership or quiescence, update lifecycle state, recover a
+transaction, or authorize cleanup. Those operations remain unimplemented.
+
 ## Pathname Unix-socket primitive
 
 On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
