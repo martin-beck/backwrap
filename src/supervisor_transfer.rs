@@ -9,12 +9,10 @@ use std::mem;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 
-/// Receive a single private-channel readiness marker and kernel credentials.
+/// Enable kernel-validated credentials on a private readiness channel.
 ///
-/// Credential translation is performed by the kernel for the receiver PID
-/// namespace. The returned PID is not ownership, cgroup placement, executable
-/// identity, or authorization to release a gate. The caller must exclusively
-/// control the sender endpoint and independently retain the live child identity.
+/// Credentials can be explicitly supplied by a privileged sender and must not
+/// be treated as proof of the actual sender or as authority to release a gate.
 pub fn enable_kernel_sender_credentials(socket: &UnixDatagram) -> io::Result<()> {
     let enabled: libc::c_int = 1;
     // SAFETY: the socket and scalar option buffer remain live for setsockopt.
@@ -33,8 +31,9 @@ pub fn enable_kernel_sender_credentials(socket: &UnixDatagram) -> io::Result<()>
     Ok(())
 }
 
-/// Receive a single readiness marker after enabling credentials before launch.
-/// The returned credentials are only an observation, not release authority.
+/// Receive a readiness marker with kernel-validated, potentially supplied credentials.
+/// A sufficiently privileged sender can nominate another PID. These credentials
+/// alone do not authenticate the sender or authorize a gate release.
 pub fn receive_kernel_sender(socket: &UnixDatagram) -> io::Result<libc::ucred> {
     let mut enabled: libc::c_int = 0;
     let mut option_len = mem::size_of_val(&enabled) as libc::socklen_t;
@@ -412,6 +411,81 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let credentials = receive_kernel_sender(&receiver).unwrap();
         assert_eq!(credentials.pid as u32, child.id());
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires CAP_SYS_ADMIN in a disposable guest"]
+    fn privileged_sender_can_nominate_another_pid() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        const CHILD: &str = "BACKWRAP_SPOOF_CREDENTIALS_CHILD";
+        if let Some(fd) = std::env::var_os(CHILD) {
+            let fd: i32 = fd.to_str().unwrap().parse().unwrap();
+            let nominated: libc::pid_t = std::env::var("BACKWRAP_NOMINATED_PID")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut byte = b"R"[0];
+            let mut iov = libc::iovec {
+                iov_base: (&mut byte as *mut u8).cast(),
+                iov_len: 1,
+            };
+            let mut control = [0usize; 16];
+            let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen =
+                unsafe { libc::CMSG_SPACE(mem::size_of::<libc::ucred>() as u32) } as usize;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_CREDENTIALS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::ucred>() as u32) as usize;
+                libc::CMSG_DATA(cmsg)
+                    .cast::<libc::ucred>()
+                    .write_unaligned(libc::ucred {
+                        pid: nominated,
+                        uid: libc::getuid(),
+                        gid: libc::getgid(),
+                    });
+                assert_eq!(
+                    libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL),
+                    1,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+            }
+            return;
+        }
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        enable_kernel_sender_credentials(&receiver).unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let fd = sender.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_transfer::tests::privileged_sender_can_nominate_another_pid",
+                "--ignored",
+            ])
+            .env(CHILD, fd.to_string())
+            .env("BACKWRAP_NOMINATED_PID", std::process::id().to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let credentials = receive_kernel_sender(&receiver).unwrap();
+        assert_eq!(credentials.pid as u32, std::process::id());
+        assert_ne!(credentials.pid as u32, child.id());
         assert!(child.wait().unwrap().success());
     }
 
