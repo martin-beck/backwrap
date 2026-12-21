@@ -207,6 +207,41 @@ pub unsafe fn run_gated_worker(
     args: &[std::ffi::OsString],
     timeout: Duration,
 ) -> io::Result<std::process::ExitStatus> {
+    // SAFETY: this caller owns the worker and helper wait state.
+    unsafe { run_gated_worker_inner(helper, policy, executable, args, timeout, false) }
+}
+
+/// Run a gated restricted helper with mandatory capability reduction.
+///
+/// # Safety
+/// The caller must satisfy all requirements of `run_gated_worker`.
+pub unsafe fn run_restricted_gated_worker(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    // SAFETY: this caller owns the worker and helper wait state.
+    unsafe {
+        run_gated_worker_inner(
+            helper,
+            "offline-restricted",
+            executable,
+            args,
+            timeout,
+            true,
+        )
+    }
+}
+
+unsafe fn run_gated_worker_inner(
+    helper: &std::path::Path,
+    policy: &str,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+    reduce_capabilities: bool,
+) -> io::Result<std::process::ExitStatus> {
     use std::io::Write;
     // SAFETY: the caller guarantees launcher-provided unique descriptors.
     let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }?;
@@ -214,8 +249,20 @@ pub unsafe fn run_gated_worker(
     transfer.set_read_timeout(Some(timeout))?;
     transfer.set_write_timeout(Some(timeout))?;
     // SAFETY: the caller owns the worker and helper wait state.
-    let child = match unsafe {
-        crate::supervisor::spawn_helper_with_gate(helper, policy, executable, args, reader, timeout)
+    let child = match if reduce_capabilities {
+        // SAFETY: the caller owns the worker and helper wait state.
+        unsafe {
+            crate::supervisor::spawn_restricted_helper_with_gate(
+                helper, executable, args, reader, timeout,
+            )
+        }
+    } else {
+        // SAFETY: the caller owns the worker and helper wait state.
+        unsafe {
+            crate::supervisor::spawn_helper_with_gate(
+                helper, policy, executable, args, reader, timeout,
+            )
+        }
     } {
         Ok(child) => child,
         Err(crate::supervisor::HelperSpawnError::BeforeSpawn(error)) => return Err(error),
@@ -1499,6 +1546,105 @@ mod tests {
             .read_to_string(&mut diagnostic)
             .unwrap();
         assert!(outcome.success(), "watchdog failed: {diagnostic}");
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup, CAP_SETPCAP and BACKWRAP_TEST_HELPER"]
+    fn restricted_watchdog_reduces_capabilities_before_payload() {
+        const MODE: &str = "BACKWRAP_RESTRICTED_WATCHDOG_TEST";
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                if std::env::var_os("BACKWRAP_INJECT_CAP_DENIAL").is_some() {
+                    // This denial is inherited by the helper and prevents capset.
+                    let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+                        [(libc::SYS_capset, vec![])].into_iter().collect(),
+                        seccompiler::SeccompAction::Allow,
+                        seccompiler::SeccompAction::Errno(libc::EPERM as u32),
+                        std::env::consts::ARCH.try_into().unwrap(),
+                    )
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                    seccompiler::apply_filter(&program).unwrap();
+                }
+                // SAFETY: this is a dedicated launcher-owned worker.
+                let status = unsafe {
+                    run_restricted_gated_worker(
+                        std::path::Path::new(&helper),
+                        std::path::Path::new("/bin/busybox"),
+                        &["true".into()],
+                        Duration::from_secs(3),
+                    )
+                };
+                if std::env::var_os("BACKWRAP_INJECT_CAP_DENIAL").is_some() {
+                    assert!(status.is_err());
+                    return;
+                }
+                let status = status.unwrap();
+                assert!(status.success());
+                return;
+            }
+            Ok("watchdog") => {
+                // SAFETY: this watchdog inherited its private result channel.
+                let mut outer = unsafe { take_watchdog_result_channel() }.unwrap();
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                // SAFETY: the parent exclusively owns this disposable cgroup.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", "supervisor_recovery::tests::restricted_watchdog_reduces_capabilities_before_payload", "--ignored", "--nocapture"])
+                    .env(MODE, "worker").stdout(Stdio::null());
+                // SAFETY: this dedicated watchdog exclusively owns worker waits.
+                let outcome =
+                    unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) };
+                if std::env::var_os("BACKWRAP_INJECT_CAP_DENIAL").is_some() {
+                    assert!(outcome.is_err());
+                    return;
+                }
+                let outcome = outcome.unwrap();
+                send_watchdog_outcome(&mut outer, &outcome).unwrap();
+                return;
+            }
+            _ => {}
+        }
+        if std::env::var_os("BACKWRAP_INJECT_CAP_DENIAL").is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "supervisor_recovery::tests::restricted_watchdog_reduces_capabilities_before_payload", "--ignored", "--nocapture"])
+                .env("BACKWRAP_INJECT_CAP_DENIAL", "1").status().unwrap();
+            assert!(status.success());
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-restricted-watchdog-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: the test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "supervisor_recovery::tests::restricted_watchdog_reduces_capabilities_before_payload", "--ignored", "--nocapture"])
+            .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null()).stderr(Stdio::piped());
+        // SAFETY: the outer owner retains recovery authority for this cgroup.
+        let (mut watchdog, mut result) =
+            unsafe { WatchdogProcess::spawn_with_result(&mut command, cgroup) }.unwrap();
+        let outcome = watchdog.wait_result_and_recover(&mut result, Duration::from_secs(8));
+        let mut diagnostic = String::new();
+        watchdog
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut diagnostic)
+            .unwrap();
+        if std::env::var_os("BACKWRAP_INJECT_CAP_DENIAL").is_some() {
+            assert!(outcome.is_err(), "injected capability failure was accepted");
+        } else {
+            assert!(
+                outcome
+                    .unwrap_or_else(|error| panic!("{error}: {diagnostic}"))
+                    .success()
+            );
+        }
     }
 
     #[test]

@@ -120,6 +120,55 @@ pub unsafe fn spawn_helper_with_gate(
     gate_reader: std::fs::File,
     timeout: Duration,
 ) -> Result<Child, HelperSpawnError> {
+    // SAFETY: the caller supplies the same ownership guarantees.
+    unsafe {
+        spawn_helper_with_options(
+            helper,
+            policy,
+            executable,
+            args,
+            gate_reader,
+            timeout,
+            false,
+        )
+    }
+}
+
+/// Spawn a gated helper with explicit capability reduction before policy setup.
+///
+/// # Safety
+/// The caller must meet `spawn_helper_with_gate` requirements. This opts into
+/// an irreversible capability change only in the dedicated helper process.
+pub unsafe fn spawn_restricted_helper_with_gate(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    gate_reader: std::fs::File,
+    timeout: Duration,
+) -> Result<Child, HelperSpawnError> {
+    // SAFETY: the caller supplies the same ownership guarantees.
+    unsafe {
+        spawn_helper_with_options(
+            helper,
+            "offline-restricted",
+            executable,
+            args,
+            gate_reader,
+            timeout,
+            true,
+        )
+    }
+}
+
+unsafe fn spawn_helper_with_options(
+    helper: &std::path::Path,
+    policy: &str,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    gate_reader: std::fs::File,
+    timeout: Duration,
+    reduce_capabilities: bool,
+) -> Result<Child, HelperSpawnError> {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
@@ -142,6 +191,9 @@ pub unsafe fn spawn_helper_with_gate(
     let status_fd = status_writer.as_raw_fd();
     let gate_fd = gate_reader.as_raw_fd();
     let mut command = Command::new(helper);
+    if reduce_capabilities {
+        command.arg("--drop-capabilities");
+    }
     command
         .args([
             "--gate-fd",
