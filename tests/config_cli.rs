@@ -95,6 +95,86 @@ fn lifecycle_preview_defaults_to_generated_result_without_creating_it() {
 }
 
 #[test]
+fn rollback_request_persists_without_deleting_export_or_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("record.json");
+    let request = dir.path().join("request.json");
+    let result = dir.path().join("result.ext4");
+    fs::write(
+        &record,
+        r#"{"version":1,"transaction_id":"t-1","state":"quiescent","request":null}"#,
+    )
+    .unwrap();
+    fs::write(&result, "preserve").unwrap();
+    let run = || {
+        command()
+            .arg("rollback-request")
+            .arg(&record)
+            .arg("--request-file")
+            .arg(&request)
+            .args(["--class", "filesystem"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no data was deleted"));
+    assert_eq!(fs::read_to_string(&result).unwrap(), "preserve");
+    let saved = fs::read(&request).unwrap();
+    assert!(!run().status.success());
+    assert_eq!(fs::read(&request).unwrap(), saved);
+}
+
+#[test]
+fn rollback_request_accepts_a_filename_in_the_current_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("record.json"),
+        r#"{"version":1,"transaction_id":"t-1","state":"quiescent","request":null}"#,
+    )
+    .unwrap();
+    let output = command()
+        .current_dir(dir.path())
+        .args([
+            "rollback-request",
+            "record.json",
+            "--request-file",
+            "request.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.path().join("request.json").is_file());
+}
+
+#[test]
+fn rollback_request_rejects_active_and_unknown_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("record.json");
+    let request = dir.path().join("request.json");
+    for state in ["active", "unknown"] {
+        fs::write(
+            &record,
+            format!(r#"{{"version":1,"transaction_id":"t-1","state":"{state}","request":null}}"#),
+        )
+        .unwrap();
+        let output = command()
+            .arg("rollback-request")
+            .arg(&record)
+            .arg("--request-file")
+            .arg(&request)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!request.exists());
+    }
+}
+
+#[test]
 fn lifecycle_preview_loads_settings_and_rejects_unknown_classes() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("backwrap.toml");
