@@ -147,6 +147,12 @@ impl From<io::Error> for ObservationError {
 }
 
 impl ArmedExec {
+    /// Return same-thread recovery ownership without requiring an exec event.
+    /// The caller remains responsible for terminating and reaping the child.
+    pub fn abort(self) -> Option<RecoveryChild> {
+        self.into_child()
+    }
+
     /// Attach to a supervisor-owned child gated before its intended next exec.
     ///
     /// No other thread or signal handler may wait for, signal, or change the

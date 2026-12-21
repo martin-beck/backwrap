@@ -25,14 +25,14 @@ pub struct Gate<W: Write> {
 /// These are assertions by the caller, not independently verified evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleasePrerequisites {
-    pub identity_transferred: bool,
+    pub identity_retained: bool,
     pub placement_verified: bool,
     pub observer_attached: bool,
 }
 
 impl ReleasePrerequisites {
     fn complete(self) -> bool {
-        self.identity_transferred && self.placement_verified && self.observer_attached
+        self.identity_retained && self.placement_verified && self.observer_attached
     }
 }
 
@@ -84,7 +84,7 @@ mod tests {
     use super::*;
 
     const READY: ReleasePrerequisites = ReleasePrerequisites {
-        identity_transferred: true,
+        identity_retained: true,
         placement_verified: true,
         observer_attached: true,
     };
@@ -117,7 +117,7 @@ mod tests {
             let mut gate = Gate::new(&mut bytes);
             let mut prerequisites = READY;
             match missing {
-                0 => prerequisites.identity_transferred = false,
+                0 => prerequisites.identity_retained = false,
                 1 => prerequisites.placement_verified = false,
                 _ => prerequisites.observer_attached = false,
             }

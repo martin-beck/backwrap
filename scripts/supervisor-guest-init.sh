@@ -11,5 +11,9 @@ mkdir /sys/fs/cgroup/backwrap-test-parent
 export BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent
 /test-binary --ignored --test-threads=1 process_lifecycle::tests::
 result=$?
+if [ "$result" -eq 0 ]; then
+    /test-binary --ignored --test-threads=1 supervisor::tests::
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f
