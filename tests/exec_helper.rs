@@ -83,6 +83,54 @@ fn restricted_helper_executes_payload_and_denies_kernel_interfaces() {
 }
 
 #[test]
+fn capability_reduction_failure_prevents_payload_execution() {
+    let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+        [(libc::SYS_capset, vec![])].into_iter().collect(),
+        seccompiler::SeccompAction::Allow,
+        seccompiler::SeccompAction::Errno(libc::EPERM as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let mut pipe = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let mut reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
+    let fd = writer.as_raw_fd();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_backwrap-exec-helper"));
+    command
+        .args([
+            "--drop-capabilities",
+            "offline-restricted",
+            &fd.to_string(),
+            "/bin/echo",
+            "must-not-run",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            seccompiler::apply_filter(&program).map_err(std::io::Error::other)
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    let mut status = String::new();
+    reader.read_to_string(&mut status).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(status, "POLICY_ERROR\n");
+}
+
+#[test]
 #[ignore = "requires separately built restricted_payload test executable"]
 fn restricted_helper_enforces_filter_after_exec() {
     let exe = std::env::var("BACKWRAP_RESTRICTED_TEST_PAYLOAD")
