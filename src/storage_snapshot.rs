@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
+use std::time::{Duration, Instant};
 
 const MAX_DEPTH: usize = 128;
 const MAX_ENTRIES: usize = 1_000_000;
@@ -167,7 +168,7 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
     inspect_open_subvolume(&source)?;
     let source_fd = std::fs::File::from(source);
     let parent_fd = std::fs::File::from(parent);
-    let status = Command::new(btrfs)
+    let child = Command::new(btrfs)
         .env_clear()
         .args(["subvolume", "snapshot", "-r"])
         .arg(format!(
@@ -186,13 +187,42 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
+        .spawn()?;
+    let status = wait_bounded(child, Duration::from_secs(60))?;
     if !status.success() {
         return Err(io::Error::other(
             "Btrfs snapshot failed; preserve any partial destination and verify prerequisites",
         ));
     }
     Ok(())
+}
+
+fn wait_bounded(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Btrfs snapshot timed out; preserve and inspect the destination",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    Ok(status)
 }
 
 fn is_ancestor(ancestor: &impl AsFd, candidate: &impl AsFd) -> io::Result<bool> {
@@ -247,6 +277,14 @@ mod tests {
         let result =
             unsafe { create_baseline(Path::new("btrfs"), Path::new("source"), Path::new("dest")) };
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn snapshot_command_timeout_kills_and_reaps_direct_child() -> io::Result<()> {
+        let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
+        let error = wait_bounded(child, Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        Ok(())
     }
 
     #[test]
