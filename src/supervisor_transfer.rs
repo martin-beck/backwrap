@@ -6,7 +6,7 @@
 
 use std::io;
 use std::mem;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 
 /// Enable kernel-validated credentials on a private readiness channel.
@@ -136,6 +136,47 @@ pub fn receive_kernel_sender(socket: &UnixDatagram) -> io::Result<libc::ucred> {
         ));
     }
     Ok(credentials)
+}
+
+/// A pidfd explicitly supplied by a trusted, gated helper.
+/// This retains a process identity, but not wait ownership, tracing rights,
+/// cgroup placement, executable identity or gate-release authorization.
+#[must_use]
+pub struct RetainedHelper {
+    pidfd: OwnedFd,
+    outer_pid: u32,
+}
+
+impl RetainedHelper {
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.pidfd.as_fd()
+    }
+    pub fn outer_pid(&self) -> u32 {
+        self.outer_pid
+    }
+}
+
+/// Retain a transferred helper pidfd and acknowledge receipt.
+///
+/// # Safety
+/// The caller must exclusively control the private sender endpoint and know
+/// that only its trusted helper can send the descriptor. The helper must be
+/// blocked and live until acknowledgement. The caller must retain independent
+/// recovery and verify process containment and exec separately; this operation
+/// does not authenticate SCM_CREDENTIALS or authorize execution.
+pub unsafe fn receive_helper_pidfd_and_ack(socket: &UnixDatagram) -> io::Result<RetainedHelper> {
+    let pidfd = receive(socket)?;
+    let pid = pidfd_target(&pidfd)?;
+    if socket.send(b"A")? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "helper pidfd acknowledgement failed",
+        ));
+    }
+    Ok(RetainedHelper {
+        pidfd,
+        outer_pid: pid,
+    })
 }
 
 /// Send one pidfd and a one-byte protocol marker over a connected datagram.
@@ -341,6 +382,16 @@ pub fn verify_peer(
 /// The caller must exclusively own the unreaped child so its PID cannot be
 /// reused. Missing procfs, an exited target, and ambiguous entries fail closed.
 pub fn verify_pidfd_target(pidfd: &OwnedFd, expected_pid: u32) -> io::Result<()> {
+    if pidfd_target(pidfd)? != expected_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pidfd target does not match expected child",
+        ));
+    }
+    Ok(())
+}
+
+fn pidfd_target(pidfd: &OwnedFd) -> io::Result<u32> {
     use std::io::Read;
     let path = format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd());
     let mut contents = String::new();
@@ -362,13 +413,12 @@ pub fn verify_pidfd_target(pidfd: &OwnedFd, expected_pid: u32) -> io::Result<()>
             }
         }
     }
-    if found != Some(expected_pid) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "pidfd target does not match expected child",
-        ));
-    }
-    Ok(())
+    found.filter(|pid| *pid != 0).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pidfd target is missing or not visible",
+        )
+    })
 }
 
 #[cfg(test)]
@@ -505,6 +555,91 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn trusted_pidfd_transfer_retains_actual_process_identity() {
+        use std::process::Command;
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        // SAFETY: this test exclusively owns the live unreaped child.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        sender
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let sender_thread = std::thread::spawn(move || send_and_wait(&sender, identity.as_fd()));
+        // SAFETY: only the test-owned sender can use the private endpoint.
+        let retained = unsafe { receive_helper_pidfd_and_ack(&receiver) }.unwrap();
+        assert_eq!(retained.outer_pid(), child.id());
+        assert!(sender_thread.join().unwrap().is_ok());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn malformed_helper_pidfd_is_not_acknowledged() {
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        sender
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        sender.send(b"R").unwrap();
+        // SAFETY: this test exclusively owns both endpoints.
+        assert!(unsafe { receive_helper_pidfd_and_ack(&receiver) }.is_err());
+        let mut reply = [0];
+        assert!(sender.recv(&mut reply).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable guest with user and PID namespaces"]
+    fn helper_pidfd_crosses_nested_pid_namespace() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        const CHILD: &str = "BACKWRAP_NESTED_PIDFD_CHILD";
+        if let Some(fd) = std::env::var_os(CHILD) {
+            let fd: i32 = fd.to_str().unwrap().parse().unwrap();
+            // SAFETY: this test process owns the inherited private endpoint.
+            let socket = unsafe { UnixDatagram::from_raw_fd(fd) };
+            // SAFETY: zero selects the current process and pidfd_open returns a new fd.
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+            assert!(raw >= 0, "{}", io::Error::last_os_error());
+            let identity = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            send_and_wait(&socket, identity.as_fd()).unwrap();
+            return;
+        }
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let fd = sender.as_raw_fd();
+        let mut command = Command::new("/usr/bin/unshare");
+        command
+            .args(["--user", "--map-root-user", "--pid", "--fork"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor_transfer::tests::helper_pidfd_crosses_nested_pid_namespace",
+                "--ignored",
+            ])
+            .env(CHILD, fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut wrapper = command.spawn().unwrap();
+        // SAFETY: this test exclusively owns the channel and trusted child.
+        let retained = unsafe { receive_helper_pidfd_and_ack(&receiver) }.unwrap();
+        assert_ne!(retained.outer_pid(), wrapper.id());
+        assert!(wrapper.wait().unwrap().success());
     }
 
     #[test]
