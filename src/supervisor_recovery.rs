@@ -45,6 +45,44 @@ impl Subreaper {
         tree.and(reaped)
     }
 
+    /// Process a gated release request and then monitor the worker for loss.
+    /// This is not a self-contained launcher: the caller must establish the
+    /// separate watchdog process, child identity transfer, cgroup placement and
+    /// tracing before calling it, and retain a recovery owner if this process dies.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the live worker and its wait state,
+    /// enforce sole gate-writer ownership, and satisfy `Subreaper::enable`.
+    /// Every declared prerequisite must be independently established; a false
+    /// declaration can release uncontained code.
+    pub unsafe fn release_and_monitor<W: std::io::Write>(
+        &self,
+        cgroup: &Cgroup,
+        worker: &mut Child,
+        channel: &mut std::os::unix::net::UnixStream,
+        gate: &mut crate::supervisor_gate::Gate<W>,
+        prerequisites: crate::supervisor_gate::ReleasePrerequisites,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let release = crate::supervisor_gate::decide_release(gate, channel, prerequisites, timeout);
+        if release.is_err() {
+            // SAFETY: caller provides exclusive direct-child ownership.
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(worker) };
+            let signal = match identity {
+                Ok(identity) => match identity.kill() {
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                    result => result,
+                },
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                Err(error) => Err(error),
+            };
+            let cleanup = self.terminate_and_reap(cgroup, timeout);
+            return release.and(signal).and(cleanup);
+        }
+        // SAFETY: caller provides the required dedicated-process ownership.
+        unsafe { self.monitor_worker(cgroup, worker, channel, timeout) }
+    }
+
     /// Watch an exclusively owned worker and clean its cgroup on EOF or death.
     ///
     /// Any input is a protocol failure. This is a recovery monitor, not a
@@ -239,6 +277,87 @@ mod tests {
         assert!(
             output.status.success(),
             "monitor subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn release_then_peer_loss_kills_worker_and_tree() {
+        const CHILD: &str = "BACKWRAP_RELEASE_MONITOR_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            use std::io::Write;
+            use std::os::unix::net::UnixStream;
+            let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-release-monitor-")
+                .tempdir_in(parent)
+                .unwrap();
+            // SAFETY: this dedicated subprocess owns all children and waits.
+            let reaper = unsafe { Subreaper::enable() }.unwrap();
+            // SAFETY: this test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut worker = Command::new("/bin/sh")
+                .args(["-c", "read x; /bin/sleep 30 & wait"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let writer = worker.stdin.take().unwrap();
+            // SAFETY: this process exclusively owns worker and its wait status.
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker) }.unwrap();
+            // SAFETY: worker is blocked reading stdin and cannot yet fork.
+            unsafe { cgroup.attach_gated_child(&identity, &worker) }.unwrap();
+            let (mut owner, mut peer) = UnixStream::pair().unwrap();
+            let thread = std::thread::spawn(move || {
+                peer.write_all(b"R").unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                drop(peer);
+            });
+            let mut gate = crate::supervisor_gate::Gate::new(writer);
+            let ready = crate::supervisor_gate::ReleasePrerequisites {
+                identity_retained: true,
+                placement_verified: true,
+                observer_attached: true,
+            };
+            // SAFETY: this dedicated process exclusively owns worker and gate.
+            unsafe {
+                reaper.release_and_monitor(
+                    &cgroup,
+                    &mut worker,
+                    &mut owner,
+                    &mut gate,
+                    ready,
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap();
+            thread.join().unwrap();
+            assert_eq!(
+                gate.decision(),
+                crate::supervisor_gate::GateDecision::Released
+            );
+            let mut status = 0;
+            // SAFETY: this dedicated process owns all child waits.
+            assert_eq!(unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) }, -1);
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::release_then_peer_loss_kills_worker_and_tree",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "release monitor subprocess failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
