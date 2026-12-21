@@ -412,6 +412,33 @@ record are still required. This is a design candidate, not an implemented
 protocol: descriptor transfer, adoption, thread-level ptrace ownership, races
 with worker exit, and blocked kernel calls all require adversarial guest tests.
 
+For this candidate, recovery-owner setup must precede helper spawn: enable
+subreaping, create the private control and gate channels, and establish an
+owned empty cgroup. The worker starts the gated helper, opens its pidfd while
+the child is unreaped, and transfers the descriptor and a unique launch nonce
+to the owner. The owner acknowledges receipt before the worker places the
+helper, and verifies placement against the retained cgroup handle while the
+helper remains gated. The worker then attaches the observer and acknowledges
+the stopped state. Only after both acknowledgements may the owner serialize a
+release decision against control-channel EOF, worker exit, and deadline. A
+lost acknowledgement is not proof of whether the byte was delivered.
+
+After worker death the owner first prevents any future release, signals the
+pidfd, kills the owned cgroup if placement may have succeeded, and waits for
+adoption and a terminal child status. It separately confirms cgroup
+`populated 0`. If adoption, terminal status, or cgroup emptiness cannot be
+confirmed, it reports an incomplete cleanup and retains the transaction.
+Reaping must not race a live worker or ptrace wait; worker-death and adoption
+are checked before the owner becomes the waiter. The owner must not signal a
+numeric PID as a fallback if descriptor transfer or identity is ambiguous.
+If the worker dies before successful pidfd transfer, the owner cannot identify
+and signal the helper safely from a numeric PID. It can close its sole gate
+writer, but must retain the transaction and report incomplete cleanup unless
+another independently established identity and containment mechanism proves
+the helper is gone. Eliminating this window requires changing the spawn
+topology or obtaining the identity atomically at creation; it is not resolved
+by the proposed descriptor handoff alone.
+
 A supervisor must create a dedicated empty delegated cgroup and retain exclusive
 control over its parent, migration interfaces and directory lifetime. It starts
 only a trusted gated helper, waits for its READY marker, places the still-gated
