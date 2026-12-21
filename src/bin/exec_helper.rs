@@ -24,6 +24,12 @@ fn run() -> Result<(), String> {
 
     let mut args = std::env::args_os().skip(1);
     let first = args.next().ok_or("missing socket policy")?;
+    let capability_drop = first == "--drop-capabilities";
+    let first = if capability_drop {
+        args.next().ok_or("missing socket policy")?
+    } else {
+        first
+    };
     let gate_fd = if first == "--gate-fd" {
         Some(
             args.next()
@@ -41,6 +47,9 @@ fn run() -> Result<(), String> {
     } else {
         first
     };
+    if capability_drop && policy != "offline-restricted" {
+        return Err("capability reduction is available only for offline-restricted mode".into());
+    }
     if policy != "landlock" && policy != "offline-seccomp" && policy != "offline-restricted" {
         return Err("policy must be landlock, offline-seccomp or offline-restricted".into());
     }
@@ -129,6 +138,12 @@ fn run() -> Result<(), String> {
     unsafe { backwrap::descriptors::close_except(&preserved) }
         .map_err(|error| format!("descriptor closure failed: {error}"))?;
 
+    if capability_drop {
+        if let Err(error) = backwrap::capabilities::drop_all() {
+            let _ = report(status_fd, b"POLICY_ERROR\n");
+            return Err(format!("capability reduction failed: {error}"));
+        }
+    }
     let result = if policy == "landlock" {
         backwrap::unix_combined::enforce()
     } else if policy == "offline-restricted" {

@@ -89,6 +89,7 @@ pub unsafe fn run_controlled_fixture(
         .args([
             "--",
             "/backwrap-helper",
+            "--drop-capabilities",
             "offline-restricted",
             &fd.to_string(),
             "/bin/sh",

@@ -621,6 +621,15 @@ clone3. It may break normal workloads. Failing to
 compile or install the policy must prevent execution; it does not authorize a
 fallback. The complete cross-architecture guest test matrix remains pending.
 
+The dedicated helper also has an explicit, opt-in capability reduction step
+for the experimental offline-restricted policy. It clears and verifies the
+bounding, effective, permitted, inheritable and ambient capability sets and
+sets `no_new_privs` before installing the syscall filter; any failure aborts
+before payload execution. Clearing a nonempty bounding set requires suitable
+authority such as CAP_SETPCAP in the owning user namespace, so callers must
+arrange it or accept a fail-closed error. This step does not itself isolate the
+filesystem, processes, devices or network and is not a production launcher.
+
 This is a design and test plan, not implemented enforcement. The existing
 socket filter and trusted exec helper do **not** implement this profile. The
 initial profile favors a small supported workload set over unrestricted Linux

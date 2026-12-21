@@ -3,6 +3,8 @@
 
 //! Capability discovery for the experimental backwrap runtime.
 
+#[cfg(target_os = "linux")]
+pub mod capabilities;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod descriptors;
