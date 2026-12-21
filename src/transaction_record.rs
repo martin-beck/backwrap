@@ -4,6 +4,7 @@
 //! Durable transaction inventory. Records do not authorize cleanup or imply quiescence.
 
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 use std::path::Path;
 
@@ -13,8 +14,10 @@ const MAX_RECORD_SIZE: u64 = 16_384;
 
 /// Exclusive advisory lock on a caller-protected journal lock file.
 /// This coordinates cooperating writers only; it is not an ownership proof.
+#[cfg(target_os = "linux")]
 pub struct JournalLock(std::fs::File);
 
+#[cfg(target_os = "linux")]
 impl JournalLock {
     /// Acquire a nonblocking exclusive lock on a pre-existing regular file.
     /// The caller must protect its path and prevent replacement for the lock
@@ -40,6 +43,7 @@ impl JournalLock {
     }
 
     /// Return the held descriptor for integration with a trusted supervisor.
+    /// Duplicates share the lock and can prolong it or explicitly unlock it.
     pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.0.as_fd()
     }
@@ -311,6 +315,7 @@ fn publish_record_with(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn lock_excludes_other_cooperating_writers_and_rejects_symlink() -> io::Result<()> {
         use std::os::unix::fs::symlink;
@@ -324,6 +329,29 @@ mod tests {
         assert!(JournalLock::acquire(&alias).is_err());
         drop(first);
         let _second = JournalLock::acquire(&path)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_excludes_another_process() -> io::Result<()> {
+        const CHILD: &str = "BACKWRAP_JOURNAL_LOCK_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            assert!(JournalLock::acquire(Path::new(&path)).is_err());
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("lock");
+        std::fs::write(&path, b"")?;
+        let _held = JournalLock::acquire(&path)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "transaction_record::tests::lock_excludes_another_process",
+            ])
+            .env(CHILD, &path)
+            .status()?;
+        assert!(status.success());
         Ok(())
     }
 
