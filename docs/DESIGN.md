@@ -459,6 +459,20 @@ the recovery owner: it must be an ancestor configured as a subreaper before
 the helper is spawned. Its own death is outside this two-process recovery
 boundary and must leave durable state for an external operator or service.
 
+The ancestor watchdog should create the recovery-owner process itself, set
+`PR_SET_CHILD_SUBREAPER` before that process can spawn the helper, and own the
+only gate write descriptor. The owner must send the helper pidfd over an
+authenticated private Unix socket using descriptor passing and wait for an
+acknowledgement before requesting release. Descriptor receipt, control-channel
+EOF, owner death, and the release request must be handled by one serialized
+decision loop. On owner death before receipt, the closed gate prevents payload
+execution but does not prove that the helper exited; the watchdog must retain
+the transaction until it has independently identified and reaped adopted
+children and confirmed its dedicated cgroup empty. It must not infer that an
+arbitrary adopted child belongs to a transaction if it can have unrelated
+descendants. This requires a dedicated watchdog process per transaction or an
+equivalent independently verified ownership mechanism.
+
 Before choosing either topology, run a small disposable-guest experiment that
 uses the real helper and kernel interfaces. It must observe which thread owns
 the ptrace relationship, what happens when that thread or its process exits,
