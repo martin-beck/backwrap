@@ -14,6 +14,15 @@ pub struct ChildIdentity {
 }
 
 impl ChildIdentity {
+    /// Return the PID associated with this identity.
+    ///
+    /// Numeric PID operations remain safe only while the caller maintains the
+    /// exclusive child ownership required by `open`; a pidfd alone does not
+    /// prevent PID reuse after the child has been reaped.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// Open a stable kernel identity for an exclusively owned live child.
     ///
     /// No other thread or signal handler may reap the child while opening or

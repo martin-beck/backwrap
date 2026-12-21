@@ -4,8 +4,8 @@
 //! Kernel-observed cgroup-v2 teardown, not a process launcher or sandbox.
 //!
 //! The caller must establish and retain exclusive ownership of a dedicated
-//! cgroup before starting untrusted processes. This primitive does not attach
-//! tasks, prevent migration, reap children, or protect the cgroup hierarchy.
+//! cgroup before starting untrusted processes. This primitive does not prevent
+//! migration, reap children, or protect the cgroup hierarchy.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -13,6 +13,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{self, Mode, OFlags};
+
+use crate::pidfd_lifecycle::ChildIdentity;
 
 /// A trusted, already established cgroup-v2 ownership boundary.
 pub struct Cgroup {
@@ -69,6 +71,54 @@ impl Cgroup {
         Ok(Self { directory })
     }
 
+    /// Place a gated direct child in this cgroup and verify its membership.
+    ///
+    /// Failure can occur after placement; the caller must retain and clean up
+    /// both the child and cgroup even when this method returns an error.
+    ///
+    /// # Safety
+    /// The caller must keep the matching child alive, unreaped and exclusively
+    /// owned throughout this operation, prevent it from running untrusted code
+    /// or forking, and ensure no other actor can move it between cgroups. A
+    /// pidfd alone does not prevent PID reuse after reaping. The cgroup must be
+    /// exclusively owned and protected as required by `open`.
+    pub unsafe fn attach_gated_child(
+        &self,
+        identity: &ChildIdentity,
+        child: &std::process::Child,
+    ) -> io::Result<()> {
+        if identity.pid() != child.id() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "child does not match pidfd",
+            ));
+        }
+        let fd = fs::openat(
+            &self.directory,
+            "cgroup.procs",
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        write!(std::fs::File::from(fd), "{}", identity.pid())?;
+        let fd = fs::openat(
+            &self.directory,
+            "cgroup.procs",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut content = String::new();
+        std::fs::File::from(fd)
+            .take(65537)
+            .read_to_string(&mut content)?;
+        if content.len() > 65536 {
+            return Err(io::Error::other("cgroup.procs exceeds expected size"));
+        }
+        if !contains_process(&content, identity.pid())? {
+            return Err(io::Error::other("gated child not found in cgroup.procs"));
+        }
+        Ok(())
+    }
+
     /// Kill the cgroup subtree and wait for the kernel to report no live tasks.
     ///
     /// An error or timeout is not proof of quiescence. The owner must retain the
@@ -103,6 +153,17 @@ impl Cgroup {
         }
         parse_populated(&content)
     }
+}
+
+fn contains_process(content: &str, pid: u32) -> io::Result<bool> {
+    let mut found = false;
+    for line in content.lines() {
+        let candidate: u32 = line
+            .parse()
+            .map_err(|_| io::Error::other("invalid PID in cgroup.procs"))?;
+        found |= candidate == pid;
+    }
+    Ok(found)
 }
 
 fn wait_until_empty(
@@ -146,6 +207,14 @@ fn parse_populated(content: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_requires_a_complete_valid_pid() {
+        assert!(contains_process("12\n123\n", 12).unwrap());
+        assert!(!contains_process("123\n", 12).unwrap());
+        assert!(!contains_process("", 12).unwrap());
+        assert!(contains_process("12\ninvalid\n", 12).is_err());
+    }
 
     #[test]
     fn parses_only_unambiguous_kernel_population_values() {
@@ -202,6 +271,44 @@ mod tests {
     fn rejects_non_cgroup_filesystems() {
         let directory = tempfile::tempdir().unwrap();
         assert!(unsafe { Cgroup::open(directory.path()) }.is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn places_and_verifies_a_gated_child() {
+        use std::process::{Command, Stdio};
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+            .expect("set a delegated disposable cgroup parent");
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-place-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the newly created child cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildGuard(
+            Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // SAFETY: this test owns the child and does not permit another reaper.
+        let identity = unsafe { ChildIdentity::open(&child.0) }.unwrap();
+        // SAFETY: sleep does not fork or migrate itself and is exclusively owned.
+        let result = unsafe { cgroup.attach_gated_child(&identity, &child.0) };
+        let cleanup = cgroup.terminate_and_wait(Duration::from_secs(3));
+        let reap = identity.wait(&mut child.0, Duration::from_secs(3));
+        result.unwrap();
+        cleanup.unwrap();
+        reap.unwrap();
     }
 
     #[test]
