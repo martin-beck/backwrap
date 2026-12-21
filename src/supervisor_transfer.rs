@@ -108,6 +108,49 @@ pub fn receive(socket: &UnixDatagram) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Send a pidfd and wait for confirmation that the receiving process retained it.
+/// The connected socket must be private to the intended peers, and its read
+/// and write deadlines must be set by the caller. An acknowledgement does not
+/// prove placement, tracing, or permission to release the execution gate.
+pub fn send_and_wait(socket: &UnixDatagram, pidfd: BorrowedFd<'_>) -> io::Result<()> {
+    send(socket, pidfd)?;
+    let mut reply = [0; 1];
+    // MSG_TRUNC returns the full datagram length so a valid prefix with extra
+    // bytes cannot be mistaken for an exact acknowledgement.
+    let length = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            reply.as_mut_ptr().cast(),
+            reply.len(),
+            libc::MSG_TRUNC,
+        )
+    };
+    if length < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length != 1 || reply[0] != b'A' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pidfd acknowledgement",
+        ));
+    }
+    Ok(())
+}
+
+/// Retain a transferred pidfd and acknowledge receipt to the sender.
+/// The caller must exclusively own the channel and retain the result until
+/// cleanup is complete. A failed acknowledgement must not authorize release.
+pub fn receive_and_ack(socket: &UnixDatagram) -> io::Result<OwnedFd> {
+    let pidfd = receive(socket)?;
+    if socket.send(b"A")? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "pidfd acknowledgement failed",
+        ));
+    }
+    Ok(pidfd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +200,59 @@ mod tests {
         let file = std::fs::File::open("/dev/null").unwrap();
         send(&sender, file.as_fd()).unwrap();
         assert!(receive(&receiver).is_err());
+    }
+
+    #[test]
+    fn acknowledged_transfer_retains_pidfd_until_receiver_drops_it() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        // SAFETY: this test is the sole owner and waiter for the child.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let thread = std::thread::spawn(move || receive_and_ack(&receiver).unwrap());
+        send_and_wait(&sender, identity.as_fd()).unwrap();
+        let received = thread.join().unwrap();
+        drop(identity);
+        // SAFETY: this is the transferred pidfd retained by the receiver.
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    received.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            },
+            0
+        );
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn invalid_acknowledgement_is_rejected() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        // SAFETY: this test is the sole owner and waiter for the child.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let thread = std::thread::spawn(move || {
+            let _fd = receive(&receiver).unwrap();
+            receiver.send(b"no").unwrap();
+        });
+        assert_eq!(
+            send_and_wait(&sender, identity.as_fd()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        thread.join().unwrap();
+        identity.kill().unwrap();
+        child.wait().unwrap();
     }
 }
