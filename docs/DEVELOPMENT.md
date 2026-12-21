@@ -43,6 +43,8 @@ Use Rust and established open-source tools. Source files carry the Huawei
 copyright and MIT SPDX header enforced in CI; the project uses the MIT license.
 Keep credentials, sensitive output and private user data out of source, logs and
 coordination records. Never make system-wide changes without explicit approval.
+The local coordination backup and offline recovery procedure is documented in
+[`COORDINATION_RECOVERY.md`](COORDINATION_RECOVERY.md).
 Use disposable guests for hostile execution and preserve user data. Do not claim
 rollback of external network effects, charges, disclosure or unsupported
 operations; report actual enforced guarantees and fail closed when required.
