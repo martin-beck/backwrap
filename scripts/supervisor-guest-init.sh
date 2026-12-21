@@ -9,6 +9,7 @@ mount -t sysfs sysfs /sys
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mkdir /sys/fs/cgroup/backwrap-test-parent
 export BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent
+export BACKWRAP_TEST_HELPER=/backwrap-exec-helper
 /test-binary --ignored --test-threads=1 process_lifecycle::tests::
 result=$?
 if [ "$result" -eq 0 ]; then

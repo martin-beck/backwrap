@@ -256,6 +256,100 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn real_helper_identity_transfer_to_separate_process() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixDatagram;
+        use std::os::unix::process::CommandExt;
+        const RECEIVER: &str = "BACKWRAP_WATCHDOG_RECEIVER_FD";
+        if let Ok(value) = std::env::var(RECEIVER) {
+            use std::os::fd::FromRawFd;
+            let fd: i32 = value.parse().unwrap();
+            // SAFETY: this dedicated subprocess inherited the sole receiver fd.
+            let socket = unsafe { UnixDatagram::from_raw_fd(fd) };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let pidfd = crate::supervisor_transfer::receive_and_ack(&socket).unwrap();
+            std::io::stderr().write_all(b"A").unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            drop(pidfd);
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-real-helper-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        // SAFETY: this test exclusively owns child waits and prevents competing reapers.
+        let helper = match unsafe {
+            crate::supervisor::spawn_helper(
+                std::path::Path::new(&helper_path),
+                "offline-seccomp",
+                std::path::Path::new("/bin/sleep"),
+                &["30".into()],
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(helper) => helper,
+            Err(_) => panic!("helper readiness failed"),
+        };
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        let fd = receiver.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::real_helper_identity_transfer_to_separate_process",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(RECEIVER, fd.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: only the intended child descriptor flag is changed before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut watchdog = command.spawn().unwrap();
+        drop(receiver);
+        // SAFETY: this test owns helper, gate, cgroup and transfer channel.
+        let result = unsafe {
+            crate::supervisor::Supervised::start_with_identity_transfer(
+                cgroup,
+                helper,
+                &sender,
+                Duration::from_secs(3),
+            )
+        };
+        let mut owner = match result {
+            Ok((owner, crate::exec_observation::StartEvidence::KernelExecTransition)) => owner,
+            Err(_) => panic!("real helper transferred start failed"),
+        };
+        let mut acknowledgment = [0];
+        watchdog
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut acknowledgment)
+            .unwrap();
+        assert_eq!(acknowledgment, *b"A");
+        watchdog.kill().unwrap();
+        watchdog.wait().unwrap();
+        owner.terminate_and_reap(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
     fn reaps_adopted_descendant_after_worker_death() {
         const CHILD: &str = "BACKWRAP_SUBREAPER_TEST_CHILD";
