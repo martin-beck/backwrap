@@ -13,6 +13,19 @@ export BACKWRAP_FIXTURE_HELPER=/backwrap-exec-helper
 export BACKWRAP_FIXTURE_RUNNER=/offline-fixture-child
 /offline-fixture-test --exact offline_fixture_in_disposable_guest --ignored --nocapture
 result=$?
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    for module in libblake2b raid6_pq xor btrfs; do
+        insmod "/$module.ko" || result=$?
+    done
+    mkdir /btrfs
+    if [ "$result" -eq 0 ]; then
+        mount -t btrfs /dev/vda /btrfs || result=$?
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs /offline-fixture-test --exact btrfs_baseline_offline_fixture_in_disposable_guest --ignored --nocapture
+        result=$?
+    fi
+fi
 if [ "$result" -eq 0 ]; then
     /identity-test --ignored --test-threads=1 supervisor_transfer::tests::kernel_sender_reports_outer_pid_for_nested_pid_namespace
     result=$?
