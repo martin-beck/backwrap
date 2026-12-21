@@ -6,6 +6,7 @@
 use backwrap::exec_observation::{ArmedExec, StartEvidence};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -60,6 +61,188 @@ fn spawn(marker: &std::path::Path) -> (Child, BufReader<std::fs::File>, std::fs:
     (child, BufReader::new(reader), gate_writer, gate_fd)
 }
 
+fn spawn_with_identity(
+    marker: &std::path::Path,
+) -> (Child, BufReader<std::fs::File>, std::fs::File, UnixDatagram) {
+    let (reader, status_writer) = pipe();
+    let (gate_reader, gate_writer) = pipe();
+    let (receiver, sender) = UnixDatagram::pair().unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let status_fd = status_writer.as_raw_fd();
+    let gate_fd = gate_reader.as_raw_fd();
+    let identity_fd = sender.as_raw_fd();
+    let mut command = Command::new(helper());
+    command
+        .args([
+            "--identity-fd",
+            &identity_fd.to_string(),
+            "--gate-fd",
+            &gate_fd.to_string(),
+            "offline-seccomp",
+            &status_fd.to_string(),
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "payload", "--nocapture"])
+        .env("BACKWRAP_GATE_MARKER", marker)
+        .env("BACKWRAP_GATE_FD", gate_fd.to_string())
+        .env("BACKWRAP_IDENTITY_FD", identity_fd.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [status_fd, gate_fd, identity_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop((status_writer, gate_reader, sender));
+    (child, BufReader::new(reader), gate_writer, receiver)
+}
+
+#[test]
+fn helper_transfers_own_pidfd_before_policy_and_waits_for_gate() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (mut child, mut status, mut gate, receiver) = spawn_with_identity(&marker);
+    // SAFETY: this test exclusively owns the channel, its child and all waits.
+    let retained =
+        unsafe { backwrap::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }.unwrap();
+    assert_eq!(retained.outer_pid(), child.id());
+    let mut ready = String::new();
+    status.read_line(&mut ready).unwrap();
+    assert_eq!(ready, "READY\n");
+    assert!(!marker.exists());
+    gate.write_all(b"G").unwrap();
+    drop(gate);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(std::fs::read(marker).unwrap(), b"payload");
+}
+
+#[test]
+#[ignore = "requires user and PID namespaces in a disposable guest"]
+fn helper_transfers_pidfd_from_nested_pid_namespace() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (reader, status_writer) = pipe();
+    let (gate_reader, gate_writer) = pipe();
+    let (receiver, sender) = UnixDatagram::pair().unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let status_fd = status_writer.as_raw_fd();
+    let gate_fd = gate_reader.as_raw_fd();
+    let identity_fd = sender.as_raw_fd();
+    let mut command = Command::new("/usr/bin/unshare");
+    command
+        .args(["--user", "--map-root-user", "--pid", "--fork"])
+        .arg(helper())
+        .args([
+            "--identity-fd",
+            &identity_fd.to_string(),
+            "--gate-fd",
+            &gate_fd.to_string(),
+            "offline-seccomp",
+            &status_fd.to_string(),
+            "/bin/sh",
+            "-c",
+            &format!("printf ran > {}", marker.display()),
+        ]);
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [status_fd, gate_fd, identity_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut wrapper = command.spawn().unwrap();
+    drop((status_writer, gate_reader, sender));
+    // SAFETY: this disposable guest test owns the only sending endpoint.
+    let retained =
+        unsafe { backwrap::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }.unwrap();
+    assert_ne!(retained.outer_pid(), wrapper.id());
+    let mut status = BufReader::new(reader);
+    let mut ready = String::new();
+    status.read_line(&mut ready).unwrap();
+    assert_eq!(ready, "READY\n");
+    assert!(!marker.exists());
+    let mut gate = gate_writer;
+    gate.write_all(b"G").unwrap();
+    drop(gate);
+    assert!(wrapper.wait().unwrap().success());
+    assert_eq!(std::fs::read(marker).unwrap(), b"ran");
+}
+
+#[test]
+fn helper_never_executes_when_identity_acknowledgement_is_invalid() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (mut child, mut status, mut gate, receiver) = spawn_with_identity(&marker);
+    let pidfd = backwrap::supervisor_transfer::receive(&receiver).unwrap();
+    assert!(!marker.exists());
+    receiver.send(b"X").unwrap();
+    drop((receiver, pidfd));
+    let _ = gate.write_all(b"G");
+    drop(gate);
+    assert!(!child.wait().unwrap().success());
+    let mut output = String::new();
+    status.read_to_string(&mut output).unwrap();
+    assert!(output.is_empty());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn helper_rejects_identity_descriptor_without_gate() {
+    let output = Command::new(helper())
+        .args(["--identity-fd", "3", "offline-seccomp", "4", "/bin/true"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a gate descriptor"));
+}
+
+#[test]
+fn helper_rejects_non_unix_identity_socket() {
+    let (reader, status_writer) = pipe();
+    let (gate_reader, gate_writer) = pipe();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let status_fd = status_writer.as_raw_fd();
+    let gate_fd = gate_reader.as_raw_fd();
+    let identity_fd = socket.as_raw_fd();
+    let mut command = Command::new(helper());
+    command.args([
+        "--identity-fd",
+        &identity_fd.to_string(),
+        "--gate-fd",
+        &gate_fd.to_string(),
+        "offline-seccomp",
+        &status_fd.to_string(),
+        "/bin/true",
+    ]);
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [status_fd, gate_fd, identity_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    drop((reader, status_writer, gate_reader, gate_writer, socket));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be a Unix socket"));
+}
+
 #[test]
 fn payload() {
     let Ok(marker) = std::env::var("BACKWRAP_GATE_MARKER") else {
@@ -71,6 +254,14 @@ fn payload() {
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::EBADF)
     );
+    if let Ok(identity) = std::env::var("BACKWRAP_IDENTITY_FD") {
+        let identity: i32 = identity.parse().unwrap();
+        assert_eq!(unsafe { libc::fcntl(identity, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+    }
     std::fs::write(marker, b"payload").unwrap();
 }
 

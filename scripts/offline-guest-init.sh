@@ -38,5 +38,9 @@ if [ "$result" -eq 0 ]; then
     /identity-test --ignored --test-threads=1 supervisor_transfer::tests::helper_pidfd_crosses_nested_pid_namespace
     result=$?
 fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact helper_transfers_pidfd_from_nested_pid_namespace
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f

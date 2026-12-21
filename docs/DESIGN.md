@@ -506,6 +506,15 @@ arbitrary adopted child belongs to a transaction if it can have unrelated
 descendants. This requires a dedicated watchdog process per transaction or an
 equivalent independently verified ownership mechanism.
 
+The execution helper also has an opt-in identity transport for a trusted
+private Unix datagram channel. Before policy setup it transfers its own pidfd
+and waits for acknowledgement, then closes the channel and stays gated. The
+transport does not establish sender authenticity, cgroup placement, ptrace
+ownership, executable identity or gate-release authority. A missing or invalid
+acknowledgement prevents execution; the independent owner must still recover
+the process and retain the transaction on uncertain cleanup. The runtime has
+not yet integrated this transport or established channel provenance.
+
 For an initial bounded implementation, the owner can start the helper only
 after the watchdog has confirmed subreaper setup and exclusive gate ownership.
 The worker receives the gate read end, never a writer. The watchdog must close
