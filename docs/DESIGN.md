@@ -452,6 +452,17 @@ No fallback may start a payload if watchdog setup or descriptor transfer fails.
 The relationship between gate authority, observer wait ownership, watchdog
 adoption, and blocked kernel calls remains subject to proof and guest tests.
 
+Before choosing either topology, run a small disposable-guest experiment that
+uses the real helper and kernel interfaces. It must observe which thread owns
+the ptrace relationship, what happens when that thread or its process exits,
+when a configured subreaper actually adopts the helper, and whether the
+recovery process can consume its terminal status without racing another
+waiter. Repeat at each boundary: before pidfd acquisition, during descriptor
+transfer, before gate release, and immediately after release. Record kernel
+version and exact terminal states. A successful experiment is evidence for
+the tested topology only, not proof of crash recovery or arbitrary-process
+containment.
+
 A supervisor must create a dedicated empty delegated cgroup and retain exclusive
 control over its parent, migration interfaces and directory lifetime. It starts
 only a trusted gated helper, waits for its READY marker, places the still-gated
