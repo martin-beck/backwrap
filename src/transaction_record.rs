@@ -177,6 +177,26 @@ pub fn publish(path: &Path, record: &Record) -> Result<(), PublishError> {
     publish_with(path, record, &mut |_| Ok(()))
 }
 
+/// Publish a separate immutable lifecycle entry after a validated transition.
+///
+/// The caller must exclusively own the trusted journal directory and must
+/// verify that `previous` is the latest durable entry. These records do not
+/// prove that the reported operation occurred or authorize storage deletion.
+/// A pre-existing name is never replaced.
+///
+/// # Safety
+/// The caller must prevent competing writers and ensure that any operation
+/// represented by `next` has actually completed and its evidence is valid.
+pub unsafe fn publish_next(
+    path: &Path,
+    previous: &Record,
+    next: State,
+) -> Result<Record, PublishError> {
+    let updated = previous.transition(next)?;
+    publish_record_with(path, &updated, &mut |_| Ok(()))?;
+    Ok(updated)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Write,
@@ -198,6 +218,14 @@ fn publish_with(
         )
         .into());
     }
+    publish_record_with(path, record, inject)
+}
+
+fn publish_record_with(
+    path: &Path,
+    record: &Record,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> Result<(), PublishError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -376,6 +404,34 @@ mod tests {
         assert!(value.transition(State::Preparing).is_err());
         // SAFETY: this tests rejection before any real recovery operation.
         assert!(unsafe { value.recover(State::Preparing) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_next_entry_without_mutating_previous() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("0001.json");
+        let second = directory.path().join("0002.json");
+        let initial = record();
+        publish(&first, &initial)?;
+        // SAFETY: this test is the only writer and verifies the previous entry.
+        let active = unsafe { publish_next(&second, &read(&first)?, State::Active) }?;
+        assert_eq!(read(&first)?, initial);
+        assert_eq!(read(&second)?, active);
+        // SAFETY: validation rejects the invalid jump before publication.
+        assert!(
+            unsafe {
+                publish_next(
+                    &directory.path().join("0003.json"),
+                    &active,
+                    State::RolledBack,
+                )
+            }
+            .is_err()
+        );
+        // SAFETY: this test remains the sole writer; existing entries cannot be replaced.
+        assert!(unsafe { publish_next(&second, &initial, State::Active) }.is_err());
+        assert_eq!(read(&second)?, active);
         Ok(())
     }
 }
