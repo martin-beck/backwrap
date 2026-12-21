@@ -37,6 +37,16 @@ pub struct StartFailure {
     pub supervisor: Supervised,
 }
 
+#[must_use = "recover the retained child and cgroup"]
+pub enum TransferredStartFailure {
+    Identity {
+        error: io::Error,
+        cgroup: Cgroup,
+        child: Child,
+    },
+    Started(StartFailure),
+}
+
 /// A helper whose policy reported readiness and whose gate remains closed.
 /// Dropping this value does not reap the child or prove tree quiescence.
 #[must_use = "retain and explicitly clean up the child"]
@@ -181,6 +191,63 @@ pub enum HelperSpawnError {
 }
 
 impl Supervised {
+    /// Begin observing an actual gated helper only after its pidfd has been
+    /// acknowledged by an independent receiver. This is not a complete
+    /// watchdog protocol: the caller still owns the gate and must retain an
+    /// independent process to perform cleanup on owner death.
+    ///
+    /// # Safety
+    /// The caller must exclusively own child waits and tracing, the cgroup and
+    /// gate, and must ensure the transfer channel is private to the intended
+    /// independently running receiver. All `start` safety requirements apply.
+    pub unsafe fn start_with_identity_transfer(
+        cgroup: Cgroup,
+        helper: GatedHelper,
+        transfer: &std::os::unix::net::UnixDatagram,
+        timeout: Duration,
+    ) -> Result<(Self, StartEvidence), TransferredStartFailure> {
+        // SAFETY: caller provides exclusive live-child ownership.
+        let identity = match unsafe { ChildIdentity::open(&helper.child) } {
+            Ok(identity) => identity,
+            Err(error) => {
+                // Without a pidfd there is no safe numeric-PID recovery if the
+                // ownership contract was violated. Keep the child unexecuted.
+                drop(helper.gate);
+                return Err(TransferredStartFailure::Identity {
+                    error,
+                    cgroup,
+                    child: helper.child,
+                });
+            }
+        };
+        let transfer_result = transfer
+            .set_nonblocking(false)
+            .and_then(|_| transfer.set_read_timeout(Some(timeout)))
+            .and_then(|_| transfer.set_write_timeout(Some(timeout)))
+            .and_then(|_| crate::supervisor_transfer::send_and_wait(transfer, identity.as_fd()));
+        if let Err(error) = transfer_result {
+            drop(helper.gate);
+            return Err(TransferredStartFailure::Started(StartFailure {
+                error,
+                supervisor: Self {
+                    cgroup,
+                    identity,
+                    child: ChildOwner::Untraced(helper.child),
+                },
+            }));
+        }
+        // SAFETY: caller provides the required gated-child ownership contract.
+        unsafe {
+            Self::start(
+                cgroup,
+                identity,
+                helper.child,
+                Gate::new(helper.gate),
+                timeout,
+            )
+        }
+        .map_err(TransferredStartFailure::Started)
+    }
     /// Integrate cgroup placement, ptrace observation and gate release.
     ///
     /// The gate must be the only writer to the already gated helper. A failure
@@ -381,5 +448,63 @@ mod tests {
             };
             owner.terminate_and_reap(Duration::from_secs(3)).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn identity_transfer_precedes_cgroup_and_exec_observation() {
+        use std::os::unix::net::UnixDatagram;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-transfer-start-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf r >&2; IFS= read -r -n 1 token; exec /bin/sleep 30",
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        child
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(ready, *b"r");
+        let writer = child.stdin.take().unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        let target = child.id();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: these getters have no preconditions.
+            let (peer, uid) = unsafe { (libc::getpid(), libc::geteuid()) };
+            crate::supervisor_transfer::receive_verified_and_ack(&receiver, peer, uid, target)
+                .unwrap()
+        });
+        // SAFETY: this test owns child, gate, cgroup and the private channel.
+        let result = unsafe {
+            Supervised::start_with_identity_transfer(
+                cgroup,
+                GatedHelper {
+                    child,
+                    gate: std::fs::File::from(std::os::fd::OwnedFd::from(writer)),
+                },
+                &sender,
+                Duration::from_secs(3),
+            )
+        };
+        let retained = thread.join().unwrap();
+        let mut owner = match result {
+            Ok((owner, StartEvidence::KernelExecTransition)) => owner,
+            Err(_) => panic!("transferred gated start failed"),
+        };
+        assert!(crate::supervisor_transfer::verify_pidfd_target(&retained, target).is_ok());
+        owner.terminate_and_reap(Duration::from_secs(3)).unwrap();
     }
 }
