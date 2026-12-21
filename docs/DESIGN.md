@@ -282,9 +282,14 @@ semantics, and can fail under kernel security policy or namespace restrictions;
 the caller must treat failure as ambiguous and abort. It is not integrated into
 the helper or launcher. A future supervisor must decide explicitly whether the
 tracing tradeoff is acceptable and handle consumed exit statuses, timeouts,
-tracer loss, process lifetime, and teardown independently. Observer drop requests
-termination and waits for the direct child; this can block and does not establish
-descendant termination.
+tracer loss, process lifetime, and teardown independently. Dropping the observer
+or recovery handle neither signals nor waits; an independent owner must terminate
+and reap the direct child and establish descendant quiescence. Error recovery
+retains same-thread ownership of a potentially traced child; termination requires
+pidfd support and bounded reap failure must preserve that ownership.
+The tests cover loss of wait ownership before signaling and an injected
+detach failure. They do not force actual PID reuse; avoiding a stale PID
+depends on the documented exclusive wait-ownership contract and pidfd use.
 
 An experimental `backwrap-exec-helper` implements descriptor closure, the selected
 socket policy, and a shell-free absolute-path `execve` in an already prepared
@@ -358,8 +363,9 @@ the cgroup and storage and must not be reported as a successful run or rollback.
 Crash and host-reboot recovery need separate durable ownership. Tests must cover
 failed attachment, placement and gate release; stalled and failed exec; killed
 observer; surviving and reparented descendants; timeout; and cleanup failures.
-The current observer consumes its Child and may block in Drop; a production
-supervisor must resolve those ownership and bounded-cleanup concerns first.
+The current observer does not itself supervise descendants or guarantee bounded
+kernel termination; a production supervisor must retain independent cleanup
+authority and resolve those concerns first.
 
 The supervisor tracks the child and private namespace lifetime, forwards signals
 deliberately, and waits for termination; exiting the initial payload is
