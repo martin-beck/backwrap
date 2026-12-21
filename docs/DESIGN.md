@@ -151,6 +151,11 @@ snapshots, export, storage ownership, runtime isolation or rollback. The
 baseline snapshot backend is Btrfs-only; other filesystems are not silently
 treated as faithful snapshots.
 
+Source-directory inspection requires `O_NOATIME` permission. Child cleanup uses
+a pidfd, but the caller must prevent competing child reaping and SIGCHLD
+auto-reaping until that identity is acquired. Failure to acquire it leaves a
+possibly running command and its destination for inspection, not deletion.
+
 ## Pathname Unix-socket primitive
 
 On Linux with Landlock ABI 9 or later, the pathname primitive denies connection

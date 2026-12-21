@@ -13,6 +13,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::pidfd_lifecycle::ChildIdentity;
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ pub fn inspect_subvolume(source: &Path) -> io::Result<()> {
     let root = fs::openat2(
         fs::CWD,
         source,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NOATIME,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     )?;
@@ -79,7 +80,7 @@ fn inspect_children(directory: &impl AsFd, depth: usize, count: &mut usize) -> i
                 let opened = fs::openat2(
                     &child,
                     ".",
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOATIME,
                     Mode::empty(),
                     ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
                 )?;
@@ -108,7 +109,10 @@ fn inspect_children(directory: &impl AsFd, depth: usize, count: &mut usize) -> i
 /// The caller must enforce source quiescence, trusted executable and path
 /// stability, disjoint destination including bind aliases, and parent ownership
 /// as described above. The supervisor must run with a usable `/proc` and allow
-/// the snapshot utility to reopen its directory descriptors.
+/// the snapshot utility to reopen its directory descriptors. The caller must
+/// exclusively own the child wait and prevent SIGCHLD auto-reaping from before
+/// spawn through pidfd acquisition. Directory inspection requires permission to
+/// use `O_NOATIME` on every source directory.
 pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -> io::Result<()> {
     if !btrfs.is_absolute() || !source.is_absolute() || !destination.is_absolute() {
         return Err(io::Error::new(
@@ -119,7 +123,7 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
     let source = fs::openat2(
         fs::CWD,
         source,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NOATIME,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     )?;
@@ -196,7 +200,21 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let status = wait_bounded(child, Duration::from_secs(60))?;
+    // SAFETY: exclusive wait ownership and no auto-reaping are caller obligations.
+    let identity = match unsafe { ChildIdentity::open(&child) } {
+        Ok(identity) => identity,
+        Err(error) => {
+            // Without a stable identity, never signal a potentially reused PID.
+            std::thread::spawn(move || {
+                let mut child = child;
+                let _ = child.wait();
+            });
+            return Err(io::Error::other(format!(
+                "could not retain snapshot child identity ({error}); preserve destination"
+            )));
+        }
+    };
+    let status = wait_bounded(child, &identity, Duration::from_secs(60))?;
     if !status.success() {
         return Err(io::Error::other(
             "Btrfs snapshot failed; preserve any partial destination and verify prerequisites",
@@ -207,6 +225,7 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
 
 fn wait_bounded(
     mut child: std::process::Child,
+    identity: &ChildIdentity,
     timeout: Duration,
 ) -> io::Result<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
@@ -215,7 +234,7 @@ fn wait_bounded(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
-                return match stop_and_reap(child, Duration::from_secs(2)) {
+                return match stop_and_reap(child, identity, Duration::from_secs(2)) {
                     Ok(_) => Err(error),
                     Err(termination_error) => Err(io::Error::other(format!(
                         "snapshot observation failed ({error}) and child termination was not confirmed ({termination_error}); preserve destination"
@@ -224,7 +243,7 @@ fn wait_bounded(
             }
         }
         if Instant::now() >= deadline {
-            stop_and_reap(child, Duration::from_secs(2)).map_err(|error| io::Error::other(format!(
+            stop_and_reap(child, identity, Duration::from_secs(2)).map_err(|error| io::Error::other(format!(
                 "snapshot timed out and child termination was not confirmed: {error}; preserve destination"
             )))?;
             return Err(io::Error::new(
@@ -237,8 +256,12 @@ fn wait_bounded(
     Ok(status)
 }
 
-fn stop_and_reap(mut child: std::process::Child, timeout: Duration) -> io::Result<()> {
-    let kill = child.kill();
+fn stop_and_reap(
+    mut child: std::process::Child,
+    identity: &ChildIdentity,
+    timeout: Duration,
+) -> io::Result<()> {
+    let kill = identity.kill();
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -317,6 +340,7 @@ fn btrfs_tree_id(fd: &impl AsFd) -> io::Result<u64> {
         object_id: 256,
         name: [0; 4080],
     };
+    // Linux UAPI _IOWR(0x94, 18, struct btrfs_ioctl_ino_lookup_args).
     // SAFETY: BTRFS_IOC_INO_LOOKUP writes exactly this kernel ABI structure.
     let result = unsafe {
         libc::ioctl(
@@ -345,6 +369,7 @@ fn btrfs_filesystem_id(fd: &impl AsFd) -> io::Result<[u8; 16]> {
         fsid: [0; 16],
         rest: [0; 992],
     };
+    // Linux UAPI _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args).
     // SAFETY: BTRFS_IOC_FS_INFO writes this fixed 1024-byte kernel ABI buffer.
     if unsafe {
         libc::ioctl(
@@ -388,7 +413,9 @@ mod tests {
     #[test]
     fn snapshot_command_timeout_kills_and_reaps_direct_child() -> io::Result<()> {
         let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
-        let error = wait_bounded(child, Duration::ZERO).unwrap_err();
+        // SAFETY: the test exclusively owns the child and does not auto-reap.
+        let identity = unsafe { ChildIdentity::open(&child) }?;
+        let error = wait_bounded(child, &identity, Duration::ZERO).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         Ok(())
     }
@@ -396,9 +423,25 @@ mod tests {
     #[test]
     fn unreaped_child_does_not_make_stop_unbounded() -> io::Result<()> {
         let child = Command::new("/usr/bin/sleep").arg("30").spawn()?;
+        // SAFETY: the test exclusively owns the child and does not auto-reap.
+        let identity = unsafe { ChildIdentity::open(&child) }?;
         let start = Instant::now();
-        let _result = stop_and_reap(child, Duration::ZERO);
+        let _result = stop_and_reap(child, &identity, Duration::ZERO);
         assert!(start.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_does_not_signal_other_child_after_competing_wait() -> io::Result<()> {
+        let mut child = Command::new("/usr/bin/true").spawn()?;
+        // SAFETY: this test owns the child until the identity has been opened.
+        let identity = unsafe { ChildIdentity::open(&child) }?;
+        child.wait()?;
+        let mut other = Command::new("/usr/bin/sleep").arg("30").spawn()?;
+        let _ = stop_and_reap(child, &identity, Duration::ZERO);
+        assert!(other.try_wait()?.is_none());
+        other.kill()?;
+        other.wait()?;
         Ok(())
     }
 
@@ -447,6 +490,7 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         std::fs::write(source.join("file"), b"baseline")?;
+        std::fs::create_dir(source.join("directory"))?;
         std::fs::hard_link(source.join("file"), source.join("hard"))?;
         symlink("file", source.join("link"))?;
         let file = std::fs::File::open(source.join("file"))?;
@@ -457,9 +501,33 @@ mod tests {
             fs::XattrFlags::empty(),
         )?;
         drop(file);
+        for path in [&source, &source.join("directory")] {
+            let file = std::fs::File::open(path)?;
+            let times = [
+                rustix::fs::Timespec {
+                    tv_sec: 1,
+                    tv_nsec: 0,
+                },
+                rustix::fs::Timespec {
+                    tv_sec: 2,
+                    tv_nsec: 0,
+                },
+            ];
+            rustix::fs::futimens(
+                &file,
+                &rustix::fs::Timestamps {
+                    last_access: times[0],
+                    last_modification: times[1],
+                },
+            )?;
+        }
         // SAFETY: this test owns and quiesces its disposable filesystem.
         unsafe {
             create_baseline(Path::new("/usr/bin/btrfs"), &source, &baseline)?;
+        }
+        for path in [&source, &source.join("directory")] {
+            let metadata = std::fs::metadata(path)?;
+            assert_eq!((metadata.atime(), metadata.atime_nsec()), (1, 0));
         }
         std::fs::write(source.join("file"), b"changed")?;
         assert_eq!(std::fs::read(baseline.join("file"))?, b"baseline");
