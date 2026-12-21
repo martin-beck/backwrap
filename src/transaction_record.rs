@@ -11,6 +11,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 const MAX_RECORD_SIZE: u64 = 16_384;
+const MAX_JOURNAL_ENTRIES: usize = 10_000;
 
 /// Exclusive advisory lock on a caller-protected journal lock file.
 /// This coordinates cooperating writers only; it is not an ownership proof.
@@ -73,6 +74,15 @@ impl JournalLock {
     ) -> Result<Record, PublishError> {
         // SAFETY: the caller accepts all recovery and publication obligations.
         unsafe { publish_recovery(path, previous, next) }
+    }
+
+    /// Validate a protected journal and return its final entry, if present.
+    ///
+    /// The caller must protect the directory and all ancestors from changes,
+    /// ensure this is the lock used by every writer, and handle prior ambiguous
+    /// sync failures separately. Records do not prove operations occurred.
+    pub fn discover_head(&self, directory: &Path) -> io::Result<Option<Record>> {
+        discover_head(directory)
     }
 }
 
@@ -204,6 +214,95 @@ pub fn read(path: &Path) -> io::Result<Record> {
     })?;
     record.validate()?;
     Ok(record)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_head(directory: &Path) -> io::Result<Option<Record>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if paths.len() == MAX_JOURNAL_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal entry limit exceeded",
+            ));
+        }
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid journal name"))?;
+        if name.len() != 25
+            || !name.ends_with(".json")
+            || !name.as_bytes()[..20].iter().all(u8::is_ascii_digit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected journal entry",
+            ));
+        }
+        paths.push((name.to_owned(), entry.path()));
+    }
+    paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut head: Option<Record> = None;
+    for (index, (name, path)) in paths.iter().enumerate() {
+        if *name != format!("{index:020}.json") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal sequence has a gap",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal entry is not a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal entry exceeds size limit",
+            ));
+        }
+        let current: Record = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid journal record"))?;
+        current.validate()?;
+        if let Some(previous) = &head {
+            let normal = previous
+                .transition(current.state)
+                .is_ok_and(|value| value == current);
+            // This only checks the format of a recovery edge; it does not authorize recovery.
+            let recovery = matches!(
+                (previous.state, current.state),
+                (State::PreparingFailed, State::Preparing)
+                    | (State::ActiveFailed, State::Active)
+                    | (State::FinalizingFailed, State::Finalizing)
+                    | (State::RollbackFailed, State::RollbackPending)
+            ) && previous.version == current.version
+                && previous.transaction_id == current.transaction_id
+                && previous.backend == current.backend;
+            if !normal && !recovery {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid journal transition",
+                ));
+            }
+        } else if current.state != State::Preparing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal must start with preparing",
+            ));
+        }
+        head = Some(current);
+    }
+    Ok(head)
 }
 
 /// A publication failure distinguishes an ambiguous post-publication sync.
@@ -449,6 +548,90 @@ mod tests {
             backend: Backend::Btrfs,
             state: State::Preparing,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovers_only_contiguous_valid_protected_journals() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir()?;
+        let journal = parent.path().join("journal");
+        std::fs::create_dir(&journal)?;
+        let lock_path = parent.path().join("lock");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        assert_eq!(lock.discover_head(&journal)?, None);
+        let initial_path = journal.join("00000000000000000000.json");
+        let next_path = journal.join("00000000000000000001.json");
+        publish(&initial_path, &record())?;
+        assert_eq!(lock.discover_head(&journal)?, Some(record()));
+        // SAFETY: this test owns the journal and supplies its actual head.
+        let active = unsafe { lock.publish_next(&next_path, &record(), State::Active) }?;
+        assert_eq!(lock.discover_head(&journal)?, Some(active));
+        std::fs::rename(&next_path, journal.join("00000000000000000002.json"))?;
+        assert!(lock.discover_head(&journal).is_err());
+        std::fs::remove_file(journal.join("00000000000000000002.json"))?;
+        symlink(&initial_path, &next_path)?;
+        assert!(lock.discover_head(&journal).is_err());
+        std::fs::remove_file(&next_path)?;
+        std::fs::write(
+            &next_path,
+            br#"{"version":1,"transaction_id":"other","backend":"btrfs","state":"active"}"#,
+        )?;
+        assert!(lock.discover_head(&journal).is_err());
+        std::fs::remove_file(&next_path)?;
+        std::fs::write(journal.join("unexpected"), b"")?;
+        assert!(lock.discover_head(&journal).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovery_validates_recovery_edges_without_authorizing_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let journal = parent.path().join("journal");
+        std::fs::create_dir(&journal)?;
+        let lock_path = parent.path().join("lock");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        let initial = journal.join("00000000000000000000.json");
+        let failed = journal.join("00000000000000000001.json");
+        let recovered = journal.join("00000000000000000002.json");
+        publish(&initial, &record())?;
+        // SAFETY: this test owns the journal and creates no real storage.
+        let failure = unsafe { lock.publish_next(&failed, &record(), State::PreparingFailed) }?;
+        // SAFETY: this only exercises the format on a test-owned journal.
+        let head = unsafe { lock.publish_recovery(&recovered, &failure, State::Preparing) }?;
+        assert_eq!(lock.discover_head(&journal)?, Some(head));
+        std::fs::write(
+            &recovered,
+            br#"{"version":1,"transaction_id":"tx-1","backend":"overlay","state":"preparing"}"#,
+        )?;
+        assert!(lock.discover_head(&journal).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovery_rejects_nonregular_and_malformed_entries() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let journal = parent.path().join("journal");
+        std::fs::create_dir(&journal)?;
+        let lock_path = parent.path().join("lock");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        let entry = journal.join("00000000000000000000.json");
+        std::fs::create_dir(&entry)?;
+        assert!(lock.discover_head(&journal).is_err());
+        std::fs::remove_dir(&entry)?;
+        std::fs::write(&entry, vec![0_u8; MAX_RECORD_SIZE as usize + 1])?;
+        assert!(lock.discover_head(&journal).is_err());
+        std::fs::remove_file(&entry)?;
+        std::fs::write(journal.join("é0000000000000000000.json"), b"")?;
+        assert!(lock.discover_head(&journal).is_err());
+        Ok(())
     }
 
     #[test]
