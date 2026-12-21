@@ -151,6 +151,97 @@ pub fn receive_and_ack(socket: &UnixDatagram) -> io::Result<OwnedFd> {
     Ok(pidfd)
 }
 
+/// Verify peer credentials and target identity before acknowledging transfer.
+/// Socket-pair inheritance and PID reuse restrictions of the verification
+/// functions still apply; this is not by itself release authorization.
+pub fn receive_verified_and_ack(
+    socket: &UnixDatagram,
+    peer_pid: libc::pid_t,
+    peer_uid: libc::uid_t,
+    target_pid: u32,
+) -> io::Result<OwnedFd> {
+    verify_peer(socket, peer_pid, peer_uid)?;
+    let pidfd = receive(socket)?;
+    verify_pidfd_target(&pidfd, target_pid)?;
+    if socket.send(b"A")? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "pidfd acknowledgement failed",
+        ));
+    }
+    Ok(pidfd)
+}
+
+/// Verify the credentials recorded when the peer endpoint was connected.
+/// For socket pairs created before fork, these are the creating process, not
+/// necessarily the process currently holding the peer. The caller must ensure
+/// the endpoint was not inherited or passed to another process after connection.
+pub fn verify_peer(
+    socket: &UnixDatagram,
+    expected_pid: libc::pid_t,
+    expected_uid: libc::uid_t,
+) -> io::Result<()> {
+    let mut credentials: libc::ucred = unsafe { mem::zeroed() };
+    let mut length = mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: credentials and length point to valid writable storage.
+    if unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != mem::size_of::<libc::ucred>()
+        || credentials.pid != expected_pid
+        || credentials.uid != expected_uid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "watchdog peer credentials do not match",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that a received pidfd names the expected live PID in this namespace.
+/// The caller must exclusively own the unreaped child so its PID cannot be
+/// reused. Missing procfs, an exited target, and ambiguous entries fail closed.
+pub fn verify_pidfd_target(pidfd: &OwnedFd, expected_pid: u32) -> io::Result<()> {
+    use std::io::Read;
+    let path = format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd());
+    let mut contents = String::new();
+    std::fs::File::open(path)?
+        .take(4097)
+        .read_to_string(&mut contents)?;
+    if contents.len() > 4096 {
+        return Err(io::Error::other("pidfd metadata too large"));
+    }
+    let mut found = None;
+    for line in contents.lines() {
+        if let Some(value) = line.strip_prefix("Pid:") {
+            if found.is_some() {
+                return Err(io::Error::other("ambiguous pidfd target"));
+            }
+            found = value.trim().parse::<u32>().ok();
+            if found.is_none() {
+                return Err(io::Error::other("invalid pidfd target"));
+            }
+        }
+    }
+    if found != Some(expected_pid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pidfd target does not match expected child",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +259,13 @@ mod tests {
             .unwrap();
         send(&sender, identity.as_fd()).unwrap();
         let received = receive(&receiver).unwrap();
+        verify_pidfd_target(&received, child.id()).unwrap();
+        assert_eq!(
+            verify_pidfd_target(&received, child.id() + 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         drop(identity);
         // SAFETY: received is the pidfd transferred above.
         assert_eq!(
@@ -252,6 +350,43 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         thread.join().unwrap();
+        identity.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn peer_credentials_reject_wrong_identity() {
+        let (sender, _) = UnixDatagram::pair().unwrap();
+        // SAFETY: these getters have no preconditions.
+        let (pid, uid) = unsafe { (libc::getpid(), libc::geteuid()) };
+        verify_peer(&sender, pid, uid).unwrap();
+        assert_eq!(
+            verify_peer(&sender, pid + 1, uid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn verified_transfer_acknowledges_only_matching_target() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        // SAFETY: this test is the sole owner and waiter for the child.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let pid = child.id();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: these getters have no preconditions.
+            let (peer, uid) = unsafe { (libc::getpid(), libc::geteuid()) };
+            receive_verified_and_ack(&receiver, peer, uid, pid).unwrap()
+        });
+        send_and_wait(&sender, identity.as_fd()).unwrap();
+        let retained = thread.join().unwrap();
+        verify_pidfd_target(&retained, child.id()).unwrap();
         identity.kill().unwrap();
         child.wait().unwrap();
     }
