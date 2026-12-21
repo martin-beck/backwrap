@@ -13,5 +13,13 @@ export BACKWRAP_FIXTURE_HELPER=/backwrap-exec-helper
 export BACKWRAP_FIXTURE_RUNNER=/offline-fixture-child
 /offline-fixture-test --exact offline_fixture_in_disposable_guest --ignored --nocapture
 result=$?
+if [ "$result" -eq 0 ]; then
+    /identity-test --ignored --test-threads=1 supervisor_transfer::tests::kernel_sender_reports_outer_pid_for_nested_pid_namespace
+    result=$?
+fi
+if [ "$result" -eq 0 ]; then
+    /identity-test --ignored --test-threads=1 supervisor_transfer::tests::privileged_sender_can_nominate_another_pid
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f
