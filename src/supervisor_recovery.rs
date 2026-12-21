@@ -206,6 +206,50 @@ impl Subreaper {
     }
 }
 
+/// A separate watchdog process and independently retained recovery cgroup.
+///
+/// This wrapper only supervises an already implemented watchdog executable; it
+/// does not make an arbitrary command into a watchdog or authorize execution.
+#[must_use = "wait for the watchdog and retain recovery state on failure"]
+pub struct WatchdogProcess {
+    child: Child,
+    cgroup: Cgroup,
+}
+
+impl WatchdogProcess {
+    /// Spawn a trusted watchdog executable as a separate process.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the cgroup, watchdog child and all wait
+    /// state, and ensure the watchdog itself stays outside the target cgroup.
+    /// The watchdog must not release a payload until independently established
+    /// containment and recovery authority are available. This wrapper cannot
+    /// reap descendants that are not its own children.
+    pub unsafe fn spawn(command: &mut std::process::Command, cgroup: Cgroup) -> io::Result<Self> {
+        Ok(Self {
+            child: command.spawn()?,
+            cgroup,
+        })
+    }
+
+    /// Wait for watchdog termination and always attempt cgroup cleanup.
+    /// A failed cleanup is returned and is never evidence of quiescence.
+    pub fn wait_and_recover(&mut self, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+        // SAFETY: the constructor requires exclusive child ownership and waits.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&self.child) }?;
+        let status = identity.wait(&mut self.child, timeout);
+        if status.is_err() {
+            let _ = identity.kill();
+            let _ = identity.wait(&mut self.child, timeout);
+        }
+        let cleanup = self.cgroup.terminate_and_wait(timeout);
+        match (status, cleanup) {
+            (Ok(status), Ok(())) => Ok(status),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +323,45 @@ mod tests {
             "monitor subprocess failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn watchdog_death_triggers_independent_cgroup_cleanup() {
+        use std::io::{Read, Write};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-watchdog-death-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut payload = Command::new("/bin/sh")
+            .args(["-c", "printf r >&2; read x; exec /bin/sleep 30"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        payload
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(ready, *b"r");
+        // SAFETY: this test owns the direct payload child and its wait status.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&payload) }.unwrap();
+        // SAFETY: payload is blocked before forking or untrusted execution.
+        unsafe { cgroup.attach_gated_child(&identity, &payload) }.unwrap();
+        payload.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "kill -KILL $$"]);
+        // SAFETY: watchdog is outside the exclusively owned target cgroup.
+        let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+        let status = watchdog.wait_and_recover(Duration::from_secs(3)).unwrap();
+        assert!(!status.success());
+        assert!(!payload.wait().unwrap().success());
     }
 
     #[test]
