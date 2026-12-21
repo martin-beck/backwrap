@@ -7,7 +7,7 @@
 //! commands. It exists solely to exercise the existing primitives together.
 
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -132,12 +132,11 @@ pub unsafe fn run_controlled_fixture(
     // and the fixed helper. This is not a production sender authentication.
     let identity = unsafe { crate::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }?;
     let mut status_reader = status_reader;
-    let mut ready = [0; 6];
-    status_reader.read_exact(&mut ready)?;
-    if ready != *b"READY\n" {
-        return Err(io::Error::other("fixture helper failed before readiness"));
-    }
-    gate_writer.write_all(b"G")?;
+    release_after_readiness(
+        &mut status_reader,
+        &mut gate_writer,
+        std::time::Duration::from_secs(5),
+    )?;
     drop(gate_writer);
     let output = child.wait_with_output()?;
     drop(identity);
@@ -158,4 +157,142 @@ pub unsafe fn run_controlled_fixture(
     drop(mounted);
     layer.discard()?;
     Ok(())
+}
+
+fn release_after_readiness(
+    status: &mut std::fs::File,
+    gate: &mut std::fs::File,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    let mut ready = [0; 6];
+    let mut offset = 0;
+    while offset < ready.len() {
+        let left = timeout
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "fixture helper readiness timed out",
+                )
+            })?;
+        let mut poll = libc::pollfd {
+            fd: status.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll references one initialized descriptor while the file remains open.
+        let result = unsafe {
+            libc::poll(
+                &mut poll,
+                1,
+                left.as_millis().clamp(1, i32::MAX as u128) as i32,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if result == 0 {
+            continue;
+        }
+        let read = status.read(&mut ready[offset..])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "fixture helper closed readiness channel",
+            ));
+        }
+        offset += read;
+    }
+    if ready != *b"READY\n" {
+        return Err(io::Error::other("fixture helper failed before readiness"));
+    }
+    gate.write_all(b"G")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_readiness_does_not_release_gate() {
+        use std::os::unix::process::CommandExt;
+        let (mut status_reader, stalled_status_writer) = crate::supervisor::create_gate().unwrap();
+        let (mut gate_reader, mut gate_writer) = crate::supervisor::create_gate().unwrap();
+        let fd = stalled_status_writer.as_raw_fd();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        // SAFETY: the child changes only the test-owned descriptor flag before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut stalled_helper = command.spawn().unwrap();
+        drop(stalled_status_writer);
+        let error = release_after_readiness(
+            &mut status_reader,
+            &mut gate_writer,
+            std::time::Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let still_running = stalled_helper.try_wait().unwrap().is_none();
+        if still_running {
+            stalled_helper.kill().unwrap();
+        }
+        stalled_helper.wait().unwrap();
+        drop(gate_writer);
+        let mut byte = [0];
+        assert_eq!(gate_reader.read(&mut byte).unwrap(), 0);
+        assert!(still_running);
+    }
+
+    #[test]
+    fn fragmented_readiness_releases_once() {
+        let (mut status_reader, mut status_writer) = crate::supervisor::create_gate().unwrap();
+        let (mut gate_reader, mut gate_writer) = crate::supervisor::create_gate().unwrap();
+        let writer = std::thread::spawn(move || {
+            status_writer.write_all(b"REA").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            status_writer.write_all(b"DY\n").unwrap();
+        });
+        release_after_readiness(
+            &mut status_reader,
+            &mut gate_writer,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        drop(gate_writer);
+        let mut bytes = Vec::new();
+        gate_reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"G");
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_readiness_does_not_release_gate() {
+        let (mut status_reader, mut status_writer) = crate::supervisor::create_gate().unwrap();
+        let (mut gate_reader, mut gate_writer) = crate::supervisor::create_gate().unwrap();
+        status_writer.write_all(b"ERROR\n").unwrap();
+        assert!(
+            release_after_readiness(
+                &mut status_reader,
+                &mut gate_writer,
+                std::time::Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        drop(gate_writer);
+        let mut byte = [0];
+        assert_eq!(gate_reader.read(&mut byte).unwrap(), 0);
+    }
 }
