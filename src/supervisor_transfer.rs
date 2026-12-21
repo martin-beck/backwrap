@@ -9,6 +9,136 @@ use std::mem;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 
+/// Receive a single private-channel readiness marker and kernel credentials.
+///
+/// Credential translation is performed by the kernel for the receiver PID
+/// namespace. The returned PID is not ownership, cgroup placement, executable
+/// identity, or authorization to release a gate. The caller must exclusively
+/// control the sender endpoint and independently retain the live child identity.
+pub fn enable_kernel_sender_credentials(socket: &UnixDatagram) -> io::Result<()> {
+    let enabled: libc::c_int = 1;
+    // SAFETY: the socket and scalar option buffer remain live for setsockopt.
+    if unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&enabled as *const libc::c_int).cast(),
+            mem::size_of_val(&enabled) as _,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Receive a single readiness marker after enabling credentials before launch.
+/// The returned credentials are only an observation, not release authority.
+pub fn receive_kernel_sender(socket: &UnixDatagram) -> io::Result<libc::ucred> {
+    let mut enabled: libc::c_int = 0;
+    let mut option_len = mem::size_of_val(&enabled) as libc::socklen_t;
+    // SAFETY: the option buffer and length remain valid for getsockopt.
+    if unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&mut enabled as *mut libc::c_int).cast(),
+            &mut option_len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if option_len as usize != mem::size_of_val(&enabled) || enabled != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "enable kernel credentials before starting the sender",
+        ));
+    }
+    let mut byte = 0u8;
+    let mut iov = libc::iovec {
+        iov_base: (&mut byte as *mut u8).cast(),
+        iov_len: 1,
+    };
+    let mut control = [0usize; 32];
+    // SAFETY: zero is a valid initial msghdr; buffers remain live for recvmsg.
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = mem::size_of_val(&control);
+    // SAFETY: all message pointers and buffers are valid for this call.
+    let count = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut credentials = None;
+    let mut malformed = false;
+    let mut received_fds = Vec::new();
+    // SAFETY: recvmsg initialized ancillary data and the CMSG macros bound iteration.
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&msg);
+        while !header.is_null() {
+            let len = (*header).cmsg_len;
+            let base = libc::CMSG_LEN(0) as usize;
+            if (*header).cmsg_level != libc::SOL_SOCKET || len < base {
+                malformed = true;
+            } else if (*header).cmsg_type == libc::SCM_CREDENTIALS {
+                if len != libc::CMSG_LEN(mem::size_of::<libc::ucred>() as u32) as usize
+                    || credentials.is_some()
+                {
+                    malformed = true;
+                } else {
+                    credentials = Some(
+                        libc::CMSG_DATA(header)
+                            .cast::<libc::ucred>()
+                            .read_unaligned(),
+                    );
+                }
+            } else if (*header).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = len - base;
+                for index in 0..bytes / mem::size_of::<libc::c_int>() {
+                    received_fds.push(OwnedFd::from_raw_fd(
+                        libc::CMSG_DATA(header)
+                            .cast::<libc::c_int>()
+                            .add(index)
+                            .read_unaligned(),
+                    ));
+                }
+                malformed = true;
+            } else {
+                malformed = true;
+            }
+            header = libc::CMSG_NXTHDR(&msg, header);
+        }
+    }
+    if count != 1
+        || byte != b"R"[0]
+        || malformed
+        || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid helper readiness message",
+        ));
+    }
+    let credentials = credentials.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing kernel sender credentials",
+        )
+    })?;
+    if credentials.pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sender is not visible in receiver PID namespace",
+        ));
+    }
+    Ok(credentials)
+}
+
 /// Send one pidfd and a one-byte protocol marker over a connected datagram.
 pub fn send(socket: &UnixDatagram, pidfd: BorrowedFd<'_>) -> io::Result<()> {
     let mut byte = b'P';
@@ -245,6 +375,134 @@ pub fn verify_pidfd_target(pidfd: &OwnedFd, expected_pid: u32) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_sender_reports_actual_sender_not_socketpair_creator() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        if std::env::var_os("BACKWRAP_SENDER_TEST_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "supervisor_transfer::tests::kernel_sender_reports_actual_sender_not_socketpair_creator"])
+                .env("BACKWRAP_SENDER_TEST_CHILD", "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        enable_kernel_sender_credentials(&receiver).unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let fd = sender.as_raw_fd();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf R >&\"$BACKWRAP_TEST_FD\""])
+            .env("BACKWRAP_TEST_FD", fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let credentials = receive_kernel_sender(&receiver).unwrap();
+        assert_eq!(credentials.pid as u32, child.id());
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn kernel_sender_rejects_bad_marker_and_extra_bytes() {
+        let (receiver, _sender) = UnixDatagram::pair().unwrap();
+        assert_eq!(
+            receive_kernel_sender(&receiver).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        for message in [&b"X"[..], &b"RR"[..], &b""[..]] {
+            let (receiver, sender) = UnixDatagram::pair().unwrap();
+            enable_kernel_sender_credentials(&receiver).unwrap();
+            sender.send(message).unwrap();
+            assert_eq!(
+                receive_kernel_sender(&receiver).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable guest with user and PID namespaces"]
+    fn kernel_sender_reports_outer_pid_for_nested_pid_namespace() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        enable_kernel_sender_credentials(&receiver).unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let fd = sender.as_raw_fd();
+        let mut command = Command::new("/usr/bin/unshare");
+        command
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "/bin/sh",
+                "-c",
+                "printf R >&\"$BACKWRAP_TEST_FD\"; sleep 2",
+            ])
+            .env("BACKWRAP_TEST_FD", fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut wrapper = command.spawn().unwrap();
+        let credentials = receive_kernel_sender(&receiver).unwrap();
+        assert_ne!(credentials.pid as u32, wrapper.id());
+        let status = std::fs::read_to_string(format!("/proc/{}/status", credentials.pid)).unwrap();
+        let nspid = status
+            .lines()
+            .find(|line| line.starts_with("NSpid:"))
+            .unwrap();
+        assert_eq!(nspid.split_whitespace().last(), Some("1"));
+        assert!(wrapper.wait().unwrap().success());
+    }
+
+    #[test]
+    fn kernel_sender_rejects_and_closes_unexpected_descriptors() {
+        use std::os::fd::AsFd;
+        use std::process::Command;
+        if std::env::var_os("BACKWRAP_FD_REJECTION_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "supervisor_transfer::tests::kernel_sender_rejects_and_closes_unexpected_descriptors"])
+                .env("BACKWRAP_FD_REJECTION_CHILD", "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        enable_kernel_sender_credentials(&receiver).unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let before = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        send(&sender, file.as_fd()).unwrap();
+        assert_eq!(
+            receive_kernel_sender(&receiver).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let after = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        assert_eq!(before, after);
+    }
     use std::process::Command;
     use std::time::Duration;
 
