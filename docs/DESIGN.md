@@ -345,7 +345,11 @@ released decision. An acknowledgement lost after the write is ambiguous and
 requires full teardown. Neither duplicated writers nor a close of one duplicate
 prove revocation. The watchdog needs independent process and cgroup handles;
 the direct child remains exclusively wait-owned by the observer thread until
-ownership has been explicitly transferred or terminal status consumed.
+ownership has been explicitly transferred or terminal status consumed. The
+watchdog may signal a stable pidfd but cannot reap a child merely because it
+holds that pidfd. A complete design needs an actual parent or designated
+subreaper that survives observer death and can regain wait ownership after
+ptrace tracer loss; pidfd readiness alone is not reaping.
 
 The lifecycle states are `preparing`, `gated`, `placed`, `observing`,
 `released`, `quiescing`, `quiescent`, and `cleanup-failed`. Transitions must
@@ -373,6 +377,29 @@ stalled and uninterruptible tasks; and descendants that fork, reparent or
 outlive the direct child. Each test must verify retained ownership and actual
 kernel state, not just an error code. Host-only unit tests may exercise state
 transitions but cannot replace those integration tests.
+
+##### Candidate process topology
+
+Use a long-lived recovery owner as the helper parent and sole gate writer.
+It starts a dedicated observer thread in the same process, so a failed
+observer thread does not orphan the direct child; only that thread performs
+ptrace operations and waits while tracing is active. The recovery owner owns
+the cgroup directory, a pidfd opened before any possible reap, and the gate
+writer. It never writes the release byte until it has received an explicit
+observer-attached acknowledgement and verified placement. The observer
+reports detach or terminal status back to the owner before wait ownership
+changes. Unexpected observer loss causes gate revocation if still possible,
+pidfd signaling, cgroup termination after placement, and a bounded attempt to
+reap once tracer loss is established. Ambiguous tracing or wait ownership is
+an error retaining transaction state, not permission to signal a numeric PID.
+
+This topology still needs an external recovery process for recovery-owner
+death and blocked kernel calls. It must not be reduced to `PDEATHSIG` alone:
+that signal can race setup, does not cover descendants, and does not prove a
+reap or cgroup quiescence. The external process needs independently held
+identity and containment handles, a serialized release protocol, and a
+defined parent/subreaper relationship if it is expected to reap. The exact
+handoff and crash semantics are not implemented or validated yet.
 
 A supervisor must create a dedicated empty delegated cgroup and retain exclusive
 control over its parent, migration interfaces and directory lifetime. It starts
