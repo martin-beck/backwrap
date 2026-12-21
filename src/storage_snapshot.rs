@@ -148,6 +148,8 @@ pub unsafe fn create_baseline(btrfs: &Path, source: &Path, destination: &Path) -
             "snapshot destination must be outside the source",
         ));
     }
+    // The utility interprets an existing directory as a parent and creates a
+    // nested snapshot there. Reject every existing target before invoking it.
     match fs::statat(&parent, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => {
             return Err(io::Error::new(
