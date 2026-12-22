@@ -11,11 +11,12 @@ work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-supe
 mkdir -p "$work_dir/root/bin" "$work_dir/root/dev" "$work_dir/root/proc" "$work_dir/root/sys" "$work_dir/root/tmp" \
     "$work_dir/root/lib/x86_64-linux-gnu" "$work_dir/root/lib64"
 cp /usr/bin/busybox "$work_dir/root/bin/busybox"
-for applet in sh mount mkdir sleep poweroff; do
+for applet in sh mount mkdir sleep poweroff insmod; do
     ln -s busybox "$work_dir/root/bin/$applet"
 done
 cp "$test_binary" "$work_dir/root/test-binary"
 cp "$helper" "$work_dir/root/backwrap-exec-helper"
+zstd -dc "${BACKWRAP_OVERLAY_MODULE:?provide the matching compressed overlay module}" > "$work_dir/root/overlay.ko"
 cp scripts/supervisor-guest-init.sh "$work_dir/root/init"
 chmod +x "$work_dir/root/init"
 cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \
