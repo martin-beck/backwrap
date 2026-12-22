@@ -2110,6 +2110,65 @@ mod tests {
         assert!(evidence.cgroup_cleanup.is_ok());
     }
 
+    #[test]
+    fn recovery_evidence_keeps_timeout_after_pidfd_kill_and_reap() {
+        use super::wait_and_recover_evidence_with;
+        use std::{io, process::Command, time::Duration};
+
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let evidence = wait_and_recover_evidence_with(
+            &mut child,
+            Duration::from_secs(2),
+            |child| {
+                // SAFETY: this test exclusively owns the direct child and waits.
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(child) }
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(evidence.wait.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(evidence.termination_error.is_none());
+        assert!(evidence.cgroup_cleanup.is_ok());
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn failed_exchange_preserves_original_cgroup_cleanup_failure() {
+        use super::WatchdogProcess;
+        use crate::process_lifecycle::Cgroup;
+        use std::{io, os::unix::net::UnixStream, process::Command, time::Duration};
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-evidence-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: the isolated test owns this disposable cgroup and its children.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        // SAFETY: the test exclusively owns the watchdog and waits.
+        let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+        let (mut event, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let (mut result, result_peer) = UnixStream::pair().unwrap();
+        drop(result_peer);
+        // Removing the empty group makes its retained handle fail cleanup.
+        std::fs::remove_dir(directory.path()).unwrap();
+        let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [3; 16],
+            Duration::from_secs(2),
+            || Err(io::Error::other("must not publish")),
+        );
+        assert!(evidence.exchange.is_err());
+        assert!(evidence.recovery.wait.is_ok());
+        assert!(evidence.recovery.cgroup_cleanup.is_err());
+        assert!(evidence.watchdog_result.is_none());
+        assert!(watchdog.child.try_wait().unwrap().is_some());
+    }
+
     // Test-only adapter retains explicitly configured inputs, not inherited
     // environment or caller-defined pre-exec hooks.
     fn worker_spec(command: &std::process::Command) -> super::WorkerLaunchSpec {
