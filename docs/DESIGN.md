@@ -96,8 +96,14 @@ A separate privileged ext4 guest probe uses `setfacl` and `getfacl` to compare
 one named-user access ACL after rsync image population and read-only reopen.
 It also runs reads as that numeric user after clearing supplementary groups;
 matching, changed and missing ACL controls produce the expected access results.
-This covers only that fixture, not default ACL inheritance, ACL masks beyond
+That access-ACL fixture does not test default ACL inheritance, ACL masks beyond
 the tested entries, other identities or filesystems, or export publication.
+
+A separate controlled guest probe also compares one named-user default ACL
+after a read-only reopen, then remounts the disposable image writable and
+creates files to test inherited ACLs and actual access. Changed and absent
+default ACL controls deny the access granted by the matching fixture. This
+does not cover all ACL entries, masks, identities, or filesystem policies.
 
 The Linux `export_fidelity` qualification helper compares two caller-protected,
 quiescent local directory trees without selecting an image format. It reports

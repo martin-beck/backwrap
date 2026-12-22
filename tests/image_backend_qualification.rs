@@ -9,7 +9,7 @@ use backwrap::export_fidelity::{Limits, compare};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -262,6 +262,100 @@ fn posix_acl_image_probe() -> io::Result<()> {
     assert_ne!(actual, missing_acl);
     assert!(allowed && !changed_allowed && !missing_allowed);
     println!("POSIX_ACL_IMAGE_PROBE=passed");
+    Ok(())
+}
+
+fn create_inherited_file(directory: &Path) -> io::Result<(Vec<u8>, bool)> {
+    let path = directory.join("inherited");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(&path)?
+        .write_all(b"content")?;
+    Ok((acl(&path)?, unprivileged_read(&path)?))
+}
+
+#[test]
+#[ignore = "requires an isolated guest with a disposable ext4 scratch disk and ACL tools"]
+fn default_acl_image_probe() -> io::Result<()> {
+    let scratch = Path::new("/scratch/default-acl");
+    fs::create_dir(scratch)?;
+    fs::set_permissions(scratch, fs::Permissions::from_mode(0o755))?;
+    let source = scratch.join("source");
+    let mounted = scratch.join("mounted");
+    fs::create_dir(&source)?;
+    fs::create_dir(&mounted)?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755))?;
+    for (name, entry) in [
+        ("match", Some("d:u:65534:r--")),
+        ("changed", Some("d:u:65534:---")),
+        ("missing", None),
+    ] {
+        let directory = source.join(name);
+        fs::create_dir(&directory)?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+        if let Some(entry) = entry {
+            run(
+                "/usr/bin/setfacl",
+                &[
+                    "-m",
+                    entry,
+                    directory.to_str().ok_or_else(|| io::Error::other("path"))?,
+                ],
+            )?;
+        }
+    }
+    let expected_default = acl(&source.join("match"))?;
+    assert_ne!(expected_default, acl(&source.join("changed"))?);
+    assert_ne!(expected_default, acl(&source.join("missing"))?);
+    let image = scratch.join("candidate.img");
+    File::create(&image)?.set_len(64 * 1024 * 1024)?;
+    let image = image
+        .to_str()
+        .ok_or_else(|| io::Error::other("image path"))?;
+    let source_arg = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("source path"))?;
+    let mount = mounted
+        .to_str()
+        .ok_or_else(|| io::Error::other("mount path"))?;
+    run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image])?;
+    run("/bin/mount", &["-t", "ext4", "-o", "loop", image, mount])?;
+    let copy = run(
+        "/usr/bin/rsync",
+        &["-aHAXS", &format!("{source_arg}/"), &format!("{mount}/")],
+    );
+    finish_mounted(copy, run("/bin/umount", &[mount]))?;
+    run(
+        "/bin/mount",
+        &["-t", "ext4", "-o", "loop,ro,noload", image, mount],
+    )?;
+    let observed_defaults = (|| {
+        Ok::<_, io::Error>((
+            acl(&mounted.join("match"))?,
+            acl(&mounted.join("changed"))?,
+            acl(&mounted.join("missing"))?,
+        ))
+    })();
+    let (actual, changed, missing) =
+        finish_mounted(observed_defaults, run("/bin/umount", &[mount]))?;
+    assert_eq!(expected_default, actual);
+    assert_ne!(actual, changed);
+    assert_ne!(actual, missing);
+    run("/bin/mount", &["-t", "ext4", "-o", "loop", image, mount])?;
+    let inherited = (|| {
+        Ok::<_, io::Error>((
+            create_inherited_file(&mounted.join("match"))?,
+            create_inherited_file(&mounted.join("changed"))?,
+            create_inherited_file(&mounted.join("missing"))?,
+        ))
+    })();
+    let (matching, changed, missing) = finish_mounted(inherited, run("/bin/umount", &[mount]))?;
+    assert!(matching.1 && !changed.1 && !missing.1);
+    assert_ne!(matching.0, changed.0);
+    assert_ne!(matching.0, missing.0);
+    println!("DEFAULT_ACL_IMAGE_PROBE=passed");
     Ok(())
 }
 
