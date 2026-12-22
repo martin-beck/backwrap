@@ -238,6 +238,22 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         self.watchdog.wait_and_recover_evidence(timeout)
     }
 
+    /// Return the fixture, watchdog and both channels without cleanup.
+    ///
+    /// This does not resolve a partial exchange, terminate a process, or
+    /// authorize publication or unmount. The caller must retain and inspect
+    /// all returned recovery authority before deciding how to proceed.
+    pub fn into_parts(
+        self,
+    ) -> (
+        &'a mut MountedFixtureOwner<'mount>,
+        crate::supervisor_recovery::WatchdogProcess,
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    ) {
+        (self.fixture, self.watchdog, self.event, self.result)
+    }
+
     /// Exchange once, publish Active before acknowledging, and retain observations.
     /// A callback panic still requires independent recovery; no retry is allowed.
     pub fn exchange(&mut self, timeout: std::time::Duration) -> io::Result<()> {

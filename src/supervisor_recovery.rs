@@ -5253,8 +5253,14 @@ mod tests {
                     let events =
                         std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                     assert!(events.lines().any(|line| line == "populated 0"));
-                    drop(launch);
-                    assert!(owner.matches_merged_root(&merged_view).unwrap());
+                    let (fixture, watchdog, event, result) = launch.into_parts();
+                    assert!(fixture.matches_merged_root(&merged_view).unwrap());
+                    assert!(
+                        watchdog.unwind_recovery_evidence().is_some() == (case == "owned-panic")
+                    );
+                    drop(event);
+                    drop(result);
+                    drop(watchdog);
                     // SAFETY: guest owns the fixture and observed the failed exchange.
                     unsafe { owner.record_active_failed("task") }.unwrap();
                     drop(merged_view);
