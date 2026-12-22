@@ -159,6 +159,19 @@ unsafe fn reopen_baseline_at_states<'a>(
     journal: &'a mut ProtectedJournal,
     expected: &[State],
 ) -> io::Result<GuestBaselineView<'a>> {
+    // SAFETY: the caller accepts the protected baseline obligations.
+    let directory = unsafe { open_baseline_at_states(parent, journal, expected) }?;
+    Ok(GuestBaselineView {
+        directory,
+        _journal: journal,
+    })
+}
+
+pub(crate) unsafe fn open_baseline_at_states(
+    parent: &Path,
+    journal: &ProtectedJournal,
+    expected: &[State],
+) -> io::Result<std::os::fd::OwnedFd> {
     if !parent.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -200,10 +213,7 @@ unsafe fn reopen_baseline_at_states<'a>(
         ));
     }
     ensure_read_only(&directory)?;
-    Ok(GuestBaselineView {
-        directory,
-        _journal: journal,
-    })
+    Ok(directory)
 }
 
 pub(crate) fn ensure_read_only(directory: &impl AsFd) -> io::Result<()> {
@@ -1451,6 +1461,13 @@ mod tests {
         // SAFETY: completed retention is not an unresolved finalization state.
         assert!(unsafe { inspect_finalizing_baseline(&parent, &mut checked_journal) }.is_err());
         assert!(unsafe { inspect_failed_baseline(&parent, &mut checked_journal) }.is_err());
+        assert!(
+            unsafe { crate::storage::inspect_btrfs_pair(&parent, &mut checked_journal) }.is_err()
+        );
+        std::fs::write(
+            parent.join("checked-container/upper/pair-evidence"),
+            b"upper",
+        )?;
         for (index, states) in [
             vec![State::PreparingFailed],
             vec![State::Active, State::ActiveFailed],
@@ -1474,7 +1491,11 @@ mod tests {
             unsafe { journal.initialize(&checked_record) }.map_err(io::Error::other)?;
             let identity = checked_journal.baseline_identity()?;
             unsafe { journal.publish_baseline_identity(&identity) }.map_err(io::Error::other)?;
+            let overlay_identity = checked_journal.btrfs_identity()?;
+            unsafe { journal.publish_btrfs_identity(&overlay_identity) }
+                .map_err(io::Error::other)?;
             assert!(unsafe { inspect_failed_baseline(&parent, &mut journal) }.is_err());
+            assert!(unsafe { crate::storage::inspect_btrfs_pair(&parent, &mut journal) }.is_err());
             for state in &states {
                 unsafe { journal.append(*state) }.map_err(io::Error::other)?;
             }
@@ -1484,13 +1505,27 @@ mod tests {
             assert!(view.read_file(Path::new("file"), 7).is_err());
             assert!(view.read_file(Path::new("../file"), 8).is_err());
             drop(view);
+            let pair = unsafe { crate::storage::inspect_btrfs_pair(&parent, &mut journal) }?;
+            assert_eq!(pair.read_baseline(Path::new("file"), 8)?, b"baseline");
+            assert_eq!(pair.read_upper(Path::new("pair-evidence"), 5)?, b"upper");
+            assert!(pair.read_upper(Path::new("pair-evidence"), 4).is_err());
+            assert!(pair.read_baseline(Path::new("../file"), 8).is_err());
+            drop(pair);
             assert_eq!(journal.head()?.unwrap().state, *states.last().unwrap());
             let saved = parent.join("failed-baseline-saved");
             std::fs::rename(&baseline, &saved)?;
             std::fs::rename(&sibling, &baseline)?;
             assert!(unsafe { inspect_failed_baseline(&parent, &mut journal) }.is_err());
+            assert!(unsafe { crate::storage::inspect_btrfs_pair(&parent, &mut journal) }.is_err());
             std::fs::rename(&baseline, &sibling)?;
             std::fs::rename(&saved, &baseline)?;
+            let container = parent.join("checked-container");
+            let saved = parent.join("checked-container-saved");
+            std::fs::rename(&container, &saved)?;
+            std::fs::rename(other_parent.join("checked-container"), &container)?;
+            assert!(unsafe { crate::storage::inspect_btrfs_pair(&parent, &mut journal) }.is_err());
+            std::fs::rename(&container, other_parent.join("checked-container"))?;
+            std::fs::rename(&saved, &container)?;
         }
         for (index, states) in [
             vec![State::Active, State::Finalizing],
