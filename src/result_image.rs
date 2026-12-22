@@ -30,6 +30,93 @@ impl StagedImage {
     pub fn file_mut(&mut self) -> &mut File {
         &mut self.file
     }
+
+    /// Sync this incomplete file before closing for independent verification.
+    /// On error the caller retains this handle and path for inspection.
+    pub fn sync_for_reopen(&self) -> io::Result<()> {
+        self.sync_with(|file| file.sync_all())
+    }
+
+    fn sync_with(&self, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
+        sync(&self.file)
+    }
+}
+
+/// A reopened read-only handle; its contents have not yet been verified.
+pub struct ReopenedImage {
+    file: File,
+}
+
+impl ReopenedImage {
+    /// Access the read-only file for a separate verification step.
+    pub fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+}
+
+/// Reopen an existing staging file without following its final symlink.
+///
+/// # Safety
+/// The caller must exclusively protect the absolute directory, its ancestors,
+/// and the named file from replacement and mutation, and ensure the file is
+/// disjoint from transaction state and has no writable aliases. A successful
+/// reopen is not verification of image contents, ownership or quiescence.
+pub unsafe fn reopen_stage(directory: &Path, name: &str) -> io::Result<ReopenedImage> {
+    if !directory.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staging directory must be absolute",
+        ));
+    }
+    let name = component(name)?;
+    let dir = rustix::fs::openat2(
+        rustix::fs::CWD,
+        directory,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(io::Error::from)?;
+    let name = std::ffi::OsStr::from_bytes(name.as_bytes());
+    let inspected = File::from(
+        rustix::fs::openat(
+            &dir,
+            name,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    let prior = inspected.metadata()?;
+    if !prior.is_file() || prior.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged image must be a regular file with one link",
+        ));
+    }
+    let file = File::from(
+        rustix::fs::openat(
+            &dir,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    let actual = file.metadata()?;
+    if !actual.is_file()
+        || actual.nlink() != 1
+        || (prior.dev(), prior.ino()) != (actual.dev(), actual.ino())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged image changed during inspection",
+        ));
+    }
+    Ok(ReopenedImage { file })
 }
 
 /// Create a uniquely named private staging file without replacing any entry.
@@ -289,6 +376,61 @@ mod tests {
         assert!(unsafe { create_stage(&dir.path().join("alias")) }.is_err());
         assert!(unsafe { create_stage(&dir.path().join("missing")) }.is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn finished_stage_reopens_read_only_without_claiming_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = unsafe { create_stage(dir.path()) }.unwrap();
+        image.file_mut().write_all(b"candidate").unwrap();
+        image.sync_for_reopen().unwrap();
+        let path = image.path().to_owned();
+        drop(image);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let mut reopened = unsafe { reopen_stage(dir.path(), name) }.unwrap();
+        let mut bytes = Vec::new();
+        reopened.file_mut().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"candidate");
+        assert!(reopened.file_mut().write_all(b"changed").is_err());
+        assert_eq!(fs::read(path).unwrap(), b"candidate");
+    }
+
+    #[test]
+    fn failed_sync_retains_staging_handle_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = unsafe { create_stage(dir.path()) }.unwrap();
+        image.file_mut().write_all(b"partial").unwrap();
+        assert!(
+            image
+                .sync_with(|_| Err(io::Error::other("injected sync failure")))
+                .is_err()
+        );
+        assert_eq!(fs::read(image.path()).unwrap(), b"partial");
+        image.file_mut().write_all(b" retained").unwrap();
+        assert_eq!(fs::read(image.path()).unwrap(), b"partial retained");
+    }
+
+    #[test]
+    fn reopen_rejects_invalid_entries_without_modifying_them() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("target"), b"keep").unwrap();
+        symlink("target", dir.path().join("link")).unwrap();
+        fs::hard_link(dir.path().join("target"), dir.path().join("hardlink")).unwrap();
+        fs::create_dir(dir.path().join("directory")).unwrap();
+        for name in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "link",
+            "hardlink",
+            "directory",
+            "missing",
+        ] {
+            assert!(unsafe { reopen_stage(dir.path(), name) }.is_err());
+        }
+        assert!(unsafe { reopen_stage(Path::new("."), "target") }.is_err());
+        assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"keep");
     }
 
     #[test]
