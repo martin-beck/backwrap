@@ -973,6 +973,13 @@ container matches the same preparing journal as the checked baseline before
 mounting. This binds observed identities only: callers still protect paths,
 select the intended filesystem, establish quiescence and resolve ambiguous
 publication; cloned filesystems can duplicate identity values.
+The live fixture mount retains its mount descriptor and can compare a
+candidate directory using its mount ID, device and inode while the journal
+and mount owner remain held. A bind-mounted alias is not the same mount.
+This observation is not durable identity, ownership, quiescence, or export
+authorization. Before an unmount attempt the descriptor is released; if that
+attempt fails the owner remains available for retry, but observation fails
+closed rather than reopening a possibly replaced pathname.
 
 ## Disposable transaction integration target
 

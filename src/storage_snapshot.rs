@@ -1265,6 +1265,23 @@ mod tests {
                 &namespace, checked, &mut bound, &target,
             )
         }?;
+        let merged = std::fs::File::open(&target)?;
+        let unrelated = std::fs::File::open(&baseline)?;
+        assert!(bound_owner.matches_merged_root(&merged)?);
+        assert!(!bound_owner.matches_merged_root(&unrelated)?);
+        let child = target.join("nested-view");
+        std::fs::create_dir(&child)?;
+        let child_view = std::fs::File::open(&child)?;
+        assert!(!bound_owner.matches_merged_root(&child_view)?);
+        drop(child_view);
+        let alias = parent.join("merged-alias");
+        std::fs::create_dir(&alias)?;
+        rustix::mount::mount_bind(&target, &alias)?;
+        let alias_view = std::fs::File::open(&alias)?;
+        assert!(!bound_owner.matches_merged_root(&alias_view)?);
+        drop(alias_view);
+        rustix::mount::unmount(&alias, rustix::mount::UnmountFlags::empty())?;
+        drop(merged);
         assert_eq!(std::fs::read(target.join("file"))?, b"baseline");
         // SAFETY: this synthetic fixture owns the event and has no users.
         unsafe { bound_owner.record_exec_observed("checked-baseline") }
