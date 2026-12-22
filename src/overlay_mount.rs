@@ -75,8 +75,7 @@ impl PrivateMountNamespace {
             )
         };
         let lower_fd = open_directory(lower)?;
-        let upper_fd = open_directory(&layer.upper())?;
-        let work_fd = open_directory(&layer.work())?;
+        let (upper_fd, work_fd) = layer.open_layers()?;
         let target_fd = open_directory(target)?;
         let context = mount::fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)?;
         mount::fsconfig_set_fd(&context, "lowerdir+", &lower_fd)?;

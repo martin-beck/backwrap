@@ -57,6 +57,40 @@ impl StorageBackend for OverlayStorage {
 }
 
 impl OverlayTransaction {
+    /// Open the prepared upper and work directories relative to the retained
+    /// transaction descriptor. The caller must still keep their names and
+    /// contents protected against uncooperative mutation.
+    pub(crate) fn open_layers(&self) -> io::Result<(OwnedFd, OwnedFd)> {
+        use std::os::unix::fs::MetadataExt;
+        let current = fs::openat2(
+            fs::CWD,
+            &self.directory,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?;
+        let stored = fs::fstat(&self.handle)?;
+        let path = std::fs::metadata(&self.directory)?;
+        let opened = fs::fstat(&current)?;
+        if opened.st_dev != stored.st_dev
+            || opened.st_ino != stored.st_ino
+            || path.dev() != opened.st_dev
+            || path.ino() != opened.st_ino
+        {
+            return Err(io::Error::other("transaction directory was replaced"));
+        }
+        let open = |name| {
+            fs::openat2(
+                &current,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+        };
+        Ok((open("upper")?, open("work")?))
+    }
+
     /// Transaction directory, which the caller must keep inaccessible to the workload.
     pub fn directory(&self) -> &Path {
         &self.directory
@@ -141,6 +175,48 @@ fn clear_directory(directory: &impl AsFd) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn layer_open_rejects_replaced_symlink_and_missing_directory() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let mut transaction = OverlayStorage.prepare(parent.path())?;
+        let upper = transaction.upper();
+        let moved = transaction.directory().join("upper-saved");
+        std::fs::rename(&upper, &moved)?;
+        symlink(&moved, &upper)?;
+        assert!(transaction.open_layers().is_err());
+        std::fs::remove_file(&upper)?;
+        assert!(transaction.open_layers().is_err());
+        std::fs::rename(&moved, &upper)?;
+        assert!(transaction.open_layers().is_ok());
+        let work = transaction.work();
+        let work_saved = transaction.directory().join("work-saved");
+        std::fs::rename(&work, &work_saved)?;
+        symlink(&work_saved, &work)?;
+        assert!(transaction.open_layers().is_err());
+        std::fs::remove_file(&work)?;
+        assert!(transaction.open_layers().is_err());
+        std::fs::rename(&work_saved, &work)?;
+        transaction.discard()
+    }
+
+    #[test]
+    fn layer_open_rejects_replaced_transaction_directory() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let mut transaction = OverlayStorage.prepare(parent.path())?;
+        let original = transaction.directory().to_owned();
+        let moved = parent.path().join("original");
+        std::fs::rename(&original, &moved)?;
+        std::fs::create_dir(&original)?;
+        std::fs::create_dir(original.join("upper"))?;
+        std::fs::create_dir(original.join("work"))?;
+        assert!(transaction.open_layers().is_err());
+        std::fs::remove_dir(original.join("upper"))?;
+        std::fs::remove_dir(original.join("work"))?;
+        std::fs::remove_dir(&original)?;
+        std::fs::rename(&moved, &original)?;
+        transaction.discard()
+    }
 
     #[test]
     fn prepares_private_layers_and_discards_changes() -> io::Result<()> {
