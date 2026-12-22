@@ -193,6 +193,39 @@ impl<'a> MountedFixtureOwner<'a> {
         Ok(())
     }
 
+    /// Record a failed launch while the journal still says Preparing.
+    /// This does not imply that the payload had no side effects: an exec
+    /// event or its acknowledgement may have been lost after execution began.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the trusted fixture and journal,
+    /// confirm the launch failed, preserve the mount and any side effects,
+    /// prevent other mutations, and resolve earlier ambiguous publications.
+    /// The journal and mount are not automatically checked for correspondence.
+    pub unsafe fn record_preparing_failed(
+        &mut self,
+        transaction_id: &str,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        use crate::transaction_record::{Backend, State};
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Preparing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixture failure does not match preparing journal",
+            )
+            .into());
+        }
+        // SAFETY: the caller accepts the launch and journal obligations.
+        unsafe { self.journal.append(State::PreparingFailed) }?;
+        Ok(())
+    }
+
     /// Publish finalization, unmount, then retain the controlled layer record.
     /// Errors preserve this owner; a publication error may be indeterminate and
     /// must be resolved separately before another transition is attempted.
@@ -840,14 +873,23 @@ mod tests {
         };
         assert_eq!(owner.head()?.unwrap().state, State::Preparing);
         assert!(target.join("nested").is_dir());
+        // SAFETY: this test observed a definite pre-spawn error.
+        assert!(unsafe { owner.record_preparing_failed("other") }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        // SAFETY: the test preserves the failed fixture and its mount.
+        unsafe { owner.record_preparing_failed("task") }?;
+        assert_eq!(owner.head()?.unwrap().state, State::PreparingFailed);
+        // SAFETY: a failed preparation cannot be recorded twice.
+        assert!(unsafe { owner.record_preparing_failed("task") }.is_err());
+        assert!(target.join("nested").is_dir());
         rustix::mount::mount_bind(&nested, &nested)?;
         // SAFETY: no processes use the mount; the nested mount forces failure.
         assert!(unsafe { owner.unmount() }.is_err());
-        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        assert_eq!(owner.head()?.unwrap().state, State::PreparingFailed);
         rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
         // SAFETY: all fixture users have stopped and the nested mount is gone.
         unsafe { owner.unmount() }?;
-        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        assert_eq!(owner.head()?.unwrap().state, State::PreparingFailed);
         drop(owner);
         layer.discard()?;
 
@@ -861,6 +903,8 @@ mod tests {
         assert!(layer2.discard().is_err());
         rustix::mount::unmount(&target2, rustix::mount::UnmountFlags::empty())?;
 
+        // SAFETY: this private test knows the failed phase and no users remain.
+        unsafe { journal.append_recovery(State::Preparing) }?;
         let target3 = root.join("target3");
         let nested3 = target3.join("nested");
         std::fs::create_dir(&target3)?;
