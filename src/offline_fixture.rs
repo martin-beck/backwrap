@@ -138,17 +138,19 @@ pub struct GuestBaseline {
 ///
 /// # Safety
 /// The test harness must own the disposable Btrfs filesystem and journal,
-/// stop all source writers, prevent path, mount and source changes until this
-/// function returns, and ensure the destination is disjoint from the source
-/// including bind aliases. Earlier ambiguous journal publications must be
-/// resolved. Preserve every partial result on failure. This function cannot
-/// detect arbitrary writers or establish ownership.
+/// stop all source writers, prevent path, mount, source and new baseline
+/// changes (including its read-only flag) until this function returns, and
+/// ensure the destination is disjoint from the source including bind aliases.
+/// Earlier ambiguous journal publications must be resolved. Preserve every
+/// partial result on failure. This function cannot detect arbitrary writers or
+/// establish ownership. Syncing the journal does not establish snapshot
+/// durability or ordering across filesystems.
 pub unsafe fn prepare_guest_baseline(
     source: &Path,
     destination: &Path,
     journal: &mut crate::transaction_record::ProtectedJournal,
     transaction_id: &str,
-) -> io::Result<GuestBaseline> {
+) -> Result<GuestBaseline, crate::transaction_record::PublishError> {
     use crate::transaction_record::{Backend, State};
     let head = journal
         .head()?
@@ -160,11 +162,71 @@ pub unsafe fn prepare_guest_baseline(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "journal does not identify a preparing Btrfs overlay",
-        ));
+        )
+        .into());
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs parent"))?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs simple name"))?;
+    crate::transaction_record::BtrfsIdentityRecord {
+        version: 1,
+        transaction_id: transaction_id.into(),
+        name: name.into(),
+        filesystem_id: [1; 16],
+        tree_id: 1,
+        uuid: [1; 16],
+    }
+    .validate()?;
+    match journal.baseline_identity() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "baseline identity already exists",
+            )
+            .into());
+        }
     }
     // SAFETY: the harness accepts source quiescence and protected-path obligations.
     unsafe { crate::storage_snapshot::create_baseline(source, destination) }?;
-    let identity = crate::storage_snapshot::subvolume_identity(destination)?;
+    let root = rustix::fs::openat2(
+        rustix::fs::CWD,
+        parent,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(io::Error::from)?;
+    let directory = rustix::fs::openat2(
+        &root,
+        name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::BENEATH
+            | rustix::fs::ResolveFlags::NO_SYMLINKS
+            | rustix::fs::ResolveFlags::NO_XDEV,
+    )
+    .map_err(io::Error::from)?;
+    let identity = crate::storage_snapshot::subvolume_identity_fd(&directory)?;
+    crate::storage_snapshot::ensure_read_only(&directory)?;
+    let record = crate::transaction_record::BtrfsIdentityRecord {
+        version: 1,
+        transaction_id: transaction_id.into(),
+        name: name.into(),
+        filesystem_id: identity.filesystem_id,
+        tree_id: identity.tree_id,
+        uuid: identity.uuid,
+    };
+    // SAFETY: the harness protects the actual baseline and journal.
+    unsafe { journal.publish_baseline_identity(&record) }?;
     Ok(GuestBaseline {
         path: destination.to_owned(),
         identity,

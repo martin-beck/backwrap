@@ -798,8 +798,11 @@ a structurally valid substitute. Its journal transitions are synthetic; the
 test is not a production lifecycle or power-loss recovery demonstration.
 Its baseline preparation stage checks a preparing journal and snapshots a
 source that the disposable guest harness has already stopped and protected.
-The observed baseline identity is in-memory only; the stage neither detects
-outside writers nor establishes durable baseline ownership.
+The observed baseline identity is also published in a separate no-clobber
+journal sidecar, and a preparing journal can check the same read-only baseline
+again. The sidecar does not prove that the snapshot itself is crash-durable,
+bind a later mount to the checked descriptor, detect outside writers, or
+establish baseline ownership.
 
 ## Disposable transaction integration target
 
@@ -829,6 +832,16 @@ All bytes already buffered are validated before forwarding the event, but a
 later duplicate or malformed terminal frame can still arrive after delivery.
 The caller must treat any subsequent protocol failure as ambiguous and retain
 cleanup authority; the observation is not a successful terminal outcome.
+
+An initial fixture-only owner may exercise this ordering using injected test
+events, but must not launch a payload or substitute an in-process test event
+for the future watchdog protocol. While it remains alive, it retains the
+journal and namespace-local mount on failures. A failed or ambiguous
+publication prevents blind retry and cleanup. It may proceed from Active
+through Finalizing to Retained only after independently verified cgroup
+quiescence, worker and watchdog exit,
+required reaping, and successful unmount. An empty cgroup alone does not prove
+that a mount is gone. This fixture is not a recovery or rollback implementation.
 
 Only after verified cgroup quiescence, worker and watchdog termination, and
 the required descendant reaping may the storage owner publish Finalizing,
