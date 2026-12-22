@@ -85,6 +85,10 @@ An image inspection primitive retains the reopened image handle only when the
 bounded tree comparator reports no differences or unsupported features. The
 caller must bind the supplied read-only view to that image and prevent writes;
 neither this association nor complete filesystem fidelity is established.
+An optional inspected-image publication path compares the staged file identity
+with the retained inspection handle before no-replace publication. This does
+not detect writes through aliases, authenticate the mounted view, or establish
+full fidelity; the caller must protect and quiesce the data throughout.
 
 An opt-in disposable x86-64 guest qualification runs `mke2fs -d`, mounts its
 image read-only and compares it with a controlled source tree. With e2fsprogs

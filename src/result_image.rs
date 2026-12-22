@@ -81,6 +81,28 @@ impl InspectedImage {
     pub fn file_mut(&mut self) -> &mut File {
         self.image.file_mut()
     }
+
+    /// Publish only if the staged name still identifies this inspected file.
+    ///
+    /// # Safety
+    /// The caller must uphold `publish_verified` requirements and keep the
+    /// inspected image, its view, and all ancestors protected and quiescent
+    /// throughout inspection and publication. The inspection does not prove
+    /// full fidelity, image-view association, or absence of writable aliases.
+    pub unsafe fn publish(
+        &self,
+        directory: &Path,
+        staged_name: &str,
+        result_name: &str,
+    ) -> Result<(), PublishError> {
+        publish_with_identity(
+            directory,
+            staged_name,
+            result_name,
+            Some(&self.image.file),
+            &mut |_| Ok(()),
+        )
+    }
 }
 
 /// Compare a source tree against an image view and retain the image handle.
@@ -318,6 +340,16 @@ fn publish_with(
     result_name: &str,
     inject: &mut impl FnMut(Stage) -> io::Result<()>,
 ) -> Result<(), PublishError> {
+    publish_with_identity(directory, staged_name, result_name, None, inject)
+}
+
+fn publish_with_identity(
+    directory: &Path,
+    staged_name: &str,
+    result_name: &str,
+    expected_image: Option<&File>,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> Result<(), PublishError> {
     if !directory.is_absolute() || staged_name == result_name {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -375,6 +407,19 @@ fn publish_with(
             "staged image changed during inspection",
         )
         .into());
+    }
+    if let Some(inspected) = expected_image {
+        let expected = inspected.metadata()?;
+        if !expected.is_file()
+            || expected.nlink() != 1
+            || (expected.dev(), expected.ino()) != (actual.dev(), actual.ino())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged image does not match inspected file",
+            )
+            .into());
+        }
     }
     inject(Stage::FileSync)?;
     file.sync_all()?;
@@ -580,6 +625,38 @@ mod tests {
         }
         .unwrap();
         assert!(inspected.file_mut().write_all(b"no").is_err());
+    }
+
+    #[test]
+    fn inspected_publication_rejects_replaced_stage_and_preserves_both() {
+        let root = tempfile::tempdir().unwrap();
+        let image = unsafe { create_stage(root.path()) }.unwrap();
+        let path = image.path().to_owned();
+        drop(image);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let image = unsafe { reopen_stage(root.path(), name) }.unwrap();
+        // Synthetic same-tree comparison tests only handle identity plumbing.
+        let inspected = unsafe {
+            inspect_image_view(
+                image,
+                root.path(),
+                root.path(),
+                crate::export_fidelity::Limits::default(),
+            )
+        }
+        .unwrap();
+        let original = root.path().join("original");
+        fs::rename(&path, &original).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(unsafe { inspected.publish(root.path(), name, "result") }.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert!(original.exists());
+        assert!(!root.path().join("result").exists());
+        fs::remove_file(&path).unwrap();
+        fs::rename(&original, &path).unwrap();
+        unsafe { inspected.publish(root.path(), name, "result") }.unwrap();
+        assert!(root.path().join("result").exists());
+        assert!(!path.exists());
     }
 
     #[test]
