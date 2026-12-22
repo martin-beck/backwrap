@@ -55,6 +55,29 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     if stage.matches_writable_loop_view(&loop_device, &unrelated)? {
         return Err(io::Error::other("unrelated view matched stage loop"));
     }
+    let other_stage = unsafe { create_stage(root) }?;
+    if other_stage.matches_writable_loop_view(&loop_device, &mount_handle)? {
+        return Err(io::Error::other("unrelated stage matched loop"));
+    }
+    let remount = Command::new("/bin/mount")
+        .args(["-o", "remount,ro"])
+        .arg(&target)
+        .status()?;
+    if !remount.success() {
+        return Err(io::Error::other("read-only remount failed"));
+    }
+    if stage.matches_writable_loop_view(&loop_device, &mount_handle)? {
+        return Err(io::Error::other("read-only view matched writable stage"));
+    }
+    let remount = Command::new("/bin/mount")
+        .args(["-o", "remount,rw"])
+        .arg(&target)
+        .status()?;
+    if !remount.success() || !stage.matches_writable_loop_view(&loop_device, &mount_handle)? {
+        return Err(io::Error::other(
+            "writable remount did not restore observation",
+        ));
+    }
     let result = (|| {
         let parent = Path::new("/sys/fs/cgroup/backwrap-image-parent");
         let group = tempfile::Builder::new()
