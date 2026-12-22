@@ -1739,8 +1739,17 @@ impl TrustedCopyOwner {
     /// The caller must meet `spawn` requirements, coordinate exclusive access
     /// to the retained cgroup, and preserve storage independently. A returned
     /// owner or retained cgroup does not prove process or mount quiescence.
+    /// The consumed command must be fresh and must not already contain stale
+    /// pre-exec hooks; this call installs its own temporary descriptor hook.
+    ///
+    /// ```compile_fail
+    /// # fn example(mut command: std::process::Command, group: &backwrap::process_lifecycle::Cgroup) {
+    /// let _ = unsafe { backwrap::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(command, group) };
+    /// let _ = command.spawn();
+    /// # }
+    /// ```
     pub unsafe fn spawn_with_retained_cgroup(
-        command: &mut std::process::Command,
+        command: std::process::Command,
         cgroup: &Cgroup,
     ) -> io::Result<Self> {
         let owned = cgroup.try_clone()?;
@@ -1756,7 +1765,9 @@ impl TrustedCopyOwner {
     /// The caller must satisfy `WatchdogProcess::spawn_with_result`, protect the
     /// dedicated cgroup and all paths, prevent migration, and retain independent
     /// recovery authority if this owner or watchdog dies. This is not a sandbox.
-    pub unsafe fn spawn(command: &mut std::process::Command, cgroup: Cgroup) -> io::Result<Self> {
+    /// The consumed command must be fresh and must not already contain stale
+    /// pre-exec hooks; this call installs its own temporary descriptor hook.
+    pub unsafe fn spawn(command: std::process::Command, cgroup: Cgroup) -> io::Result<Self> {
         // SAFETY: the caller supplies the watchdog and cgroup ownership contract.
         let (watchdog, result) = unsafe { WatchdogProcess::spawn_with_result(command, cgroup) }?;
         Ok(Self {
@@ -1891,10 +1902,17 @@ impl WatchdogProcess {
     /// # Safety
     /// The caller must meet `spawn_with_result` requirements and invoke only a
     /// trusted watchdog that uniquely owns and never leaks the event channel.
-    /// The command must be fresh: failed spawn attempts leave descriptor-related
-    /// pre-exec hooks in the command and it must not be reused afterwards.
+    /// The consumed command must be fresh and must not already contain stale
+    /// pre-exec hooks; this call installs temporary descriptor hooks.
+    ///
+    /// ```compile_fail
+    /// # fn example(mut command: std::process::Command, group: backwrap::process_lifecycle::Cgroup) {
+    /// let _ = unsafe { backwrap::supervisor_recovery::WatchdogProcess::spawn_with_result_and_exec_channel(command, group) };
+    /// let _ = command.spawn();
+    /// # }
+    /// ```
     pub unsafe fn spawn_with_result_and_exec_channel(
-        command: &mut std::process::Command,
+        mut command: std::process::Command,
         cgroup: Cgroup,
     ) -> io::Result<(
         Self,
@@ -1925,8 +1943,17 @@ impl WatchdogProcess {
     /// # Safety
     /// The caller must meet `spawn` requirements and invoke only a trusted
     /// watchdog that sends one result and does not leak the result descriptor.
+    /// The consumed command must be fresh and must not already contain stale
+    /// pre-exec hooks; channel setup installs a temporary descriptor hook.
+    ///
+    /// ```compile_fail
+    /// # fn example(mut command: std::process::Command, group: backwrap::process_lifecycle::Cgroup) {
+    /// let _ = unsafe { backwrap::supervisor_recovery::WatchdogProcess::spawn_with_result(command, group) };
+    /// let _ = command.spawn();
+    /// # }
+    /// ```
     pub unsafe fn spawn_with_result(
-        command: &mut std::process::Command,
+        mut command: std::process::Command,
         cgroup: Cgroup,
     ) -> io::Result<(Self, std::os::unix::net::UnixStream)> {
         use std::os::unix::process::CommandExt;
@@ -1943,7 +1970,7 @@ impl WatchdogProcess {
             });
         }
         // SAFETY: the caller provides the required watchdog ownership.
-        let watchdog = unsafe { Self::spawn(command, cgroup) }?;
+        let watchdog = unsafe { Self::spawn(&mut command, cgroup) }?;
         drop(child);
         Ok((watchdog, parent))
     }
@@ -2224,6 +2251,56 @@ fn wait_and_recover_evidence_with(
 mod tests {
     #[test]
     #[ignore = "requires a disposable cgroup"]
+    fn failed_copy_spawn_does_not_leak_hook_into_fresh_command() {
+        use super::{Cgroup, TrustedCopyOwner};
+        use std::{
+            os::fd::AsRawFd, os::unix::process::CommandExt, process::Command, time::Duration,
+        };
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-command-reuse-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this disposable guest owns the cgroup and all child waits.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let probe = std::os::unix::net::UnixStream::pair().unwrap();
+        let expected_fd = probe.1.as_raw_fd();
+        drop(probe);
+        let missing = Command::new("/no-such-backwrap-watchdog");
+        // SAFETY: the command is fresh and the retained cgroup remains owned here.
+        let result = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(missing, &cgroup) };
+        assert!(matches!(result, Err(ref e) if e.kind() == std::io::ErrorKind::NotFound));
+
+        let reused = std::fs::File::open("/dev/null").unwrap();
+        let extra = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(
+            extra.as_raw_fd(),
+            expected_fd,
+            "test did not reuse the channel descriptor"
+        );
+        let fd = extra.as_raw_fd();
+        let mut fresh = Command::new("/bin/busybox");
+        fresh.arg("true");
+        // SAFETY: F_GETFD observes the inherited descriptor flags in the child.
+        unsafe {
+            fresh.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || flags & libc::FD_CLOEXEC == 0 {
+                    return Err(std::io::Error::other(
+                        "fresh command inherited a stale hook",
+                    ));
+                }
+                Ok(())
+            });
+        }
+        assert!(fresh.status().unwrap().success());
+        drop((reused, extra));
+        cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
     fn copy_spawn_failure_preserves_caller_cgroup() {
         use super::{Cgroup, TrustedCopyOwner};
         use std::{process::Command, time::Duration};
@@ -2234,9 +2311,9 @@ mod tests {
             .unwrap();
         // SAFETY: this test exclusively owns the disposable cgroup.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
-        let mut missing = Command::new("/no-such-backwrap-watchdog");
+        let missing = Command::new("/no-such-backwrap-watchdog");
         // SAFETY: no child can start, and the caller retains recovery authority.
-        let result = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut missing, &cgroup) };
+        let result = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(missing, &cgroup) };
         assert!(matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::NotFound));
         cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
         let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
@@ -2246,7 +2323,7 @@ mod tests {
         success.arg("true");
         // SAFETY: the caller keeps the child outside the dedicated cgroup and owns its wait.
         let mut owner =
-            unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut success, &cgroup) }.unwrap();
+            unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(success, &cgroup) }.unwrap();
         let evidence = owner.wait(Duration::from_secs(3)).unwrap();
         assert!(evidence.recovery.reaped_status.unwrap().success());
         assert!(evidence.recovery.cgroup_cleanup.is_ok());
@@ -2270,7 +2347,7 @@ mod tests {
         let mut command = Command::new("/bin/busybox");
         command.arg("true");
         // SAFETY: the child remains outside the protected disposable cgroup.
-        let copy = unsafe { TrustedCopyOwner::spawn(&mut command, cgroup) }.unwrap();
+        let copy = unsafe { TrustedCopyOwner::spawn(command, cgroup) }.unwrap();
         // SAFETY: the test retains its file and independent recovery authority.
         let mut owner = unsafe { RetainedCopyStorage::new(copy, &mut storage) };
         std::fs::remove_dir(directory.path()).unwrap();
@@ -2305,7 +2382,7 @@ mod tests {
         let mut command = Command::new("/bin/busybox");
         command.arg("true");
         // SAFETY: the test keeps the child outside its disposable cgroup.
-        let mut owner = unsafe { TrustedCopyOwner::spawn(&mut command, cgroup) }.unwrap();
+        let mut owner = unsafe { TrustedCopyOwner::spawn(command, cgroup) }.unwrap();
         let evidence = owner.wait(Duration::from_secs(3)).unwrap();
         assert!(evidence.recovery.reaped_status.unwrap().success());
         assert!(evidence.recovery.cgroup_cleanup.is_ok());
@@ -2334,7 +2411,7 @@ mod tests {
         let mut command = Command::new("/bin/busybox");
         command.arg("true");
         // SAFETY: the test owns wait state and keeps the child outside the cgroup.
-        let mut owner = unsafe { TrustedCopyOwner::spawn(&mut command, cgroup) }.unwrap();
+        let mut owner = unsafe { TrustedCopyOwner::spawn(command, cgroup) }.unwrap();
         std::fs::remove_dir(directory.path()).unwrap();
         let evidence = owner.wait(Duration::from_secs(3)).unwrap();
         assert!(evidence.recovery.reaped_status.unwrap().success());
@@ -4117,7 +4194,7 @@ mod tests {
             .stderr(Stdio::piped());
         // SAFETY: the outer owner retains recovery authority for this cgroup.
         let (mut watchdog, mut result) =
-            unsafe { WatchdogProcess::spawn_with_result(&mut command, cgroup) }.unwrap();
+            unsafe { WatchdogProcess::spawn_with_result(command, cgroup) }.unwrap();
         let outcome = watchdog
             .wait_result_and_recover(&mut result, Duration::from_secs(5))
             .unwrap();
@@ -4218,7 +4295,7 @@ mod tests {
                 command.env("BACKWRAP_RSYNC_FAIL", "1");
             }
             // SAFETY: the owner retains the child and independent cgroup recovery authority.
-            let mut owner = unsafe { TrustedCopyOwner::spawn(&mut command, cgroup) }.unwrap();
+            let mut owner = unsafe { TrustedCopyOwner::spawn(command, cgroup) }.unwrap();
             let evidence = owner.wait(Duration::from_secs(20)).unwrap();
             assert!(evidence.recovery.wait.unwrap().success());
             assert!(evidence.recovery.reaped_status.unwrap().success());
@@ -4275,8 +4352,7 @@ mod tests {
                 .stderr(Stdio::piped());
             // SAFETY: this test protects the cgroup and retains independent recovery authority.
             let mut owner =
-                unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut command, &cgroup) }
-                    .unwrap();
+                unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(command, &cgroup) }.unwrap();
             let evidence = owner.wait(Duration::from_secs(20)).unwrap();
             assert!(evidence.recovery.wait.unwrap().success());
             assert!(evidence.recovery.reaped_status.unwrap().success());
@@ -4460,10 +4536,9 @@ mod tests {
                 command.env("BACKWRAP_DROP_ACK", "1");
             }
             // SAFETY: the outer owner retains recovery authority for this cgroup.
-            let (mut watchdog, mut result, mut event) = unsafe {
-                WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
-            }
-            .unwrap();
+            let (mut watchdog, mut result, mut event) =
+                unsafe { WatchdogProcess::spawn_with_result_and_exec_channel(command, cgroup) }
+                    .unwrap();
             if case == "drop-ack" {
                 super::receive_exec_observed(&mut event, [11; 16], Duration::from_secs(5)).unwrap();
                 drop(event);
@@ -4748,10 +4823,9 @@ mod tests {
                 command.env("BACKWRAP_TEST_LOST_ACK", "1");
             }
             // SAFETY: the test retains the channels, cgroup and direct-child wait.
-            let (mut watchdog, mut result, mut event) = unsafe {
-                WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
-            }
-            .unwrap();
+            let (mut watchdog, mut result, mut event) =
+                unsafe { WatchdogProcess::spawn_with_result_and_exec_channel(command, cgroup) }
+                    .unwrap();
             // The payload is already running when its exec event is observed.
             // Rejection stops it but cannot undo its pre-acknowledgement writes.
             let id = if reject { "wrong" } else { "task" };
@@ -5006,7 +5080,7 @@ mod tests {
             .stdout(Stdio::null()).stderr(Stdio::piped());
         // SAFETY: the outer owner retains recovery authority for this cgroup.
         let (mut watchdog, mut result) =
-            unsafe { WatchdogProcess::spawn_with_result(&mut command, cgroup) }.unwrap();
+            unsafe { WatchdogProcess::spawn_with_result(command, cgroup) }.unwrap();
         let outcome = watchdog.wait_result_and_recover(&mut result, Duration::from_secs(8));
         let mut diagnostic = String::new();
         watchdog
@@ -5167,7 +5241,7 @@ mod tests {
                 .stderr(Stdio::piped());
             // SAFETY: the outer owner retains recovery authority for this cgroup.
             let (mut watchdog, mut result) =
-                unsafe { WatchdogProcess::spawn_with_result(&mut command, cgroup) }.unwrap();
+                unsafe { WatchdogProcess::spawn_with_result(command, cgroup) }.unwrap();
             let outer = watchdog.wait_result_and_recover(&mut result, Duration::from_secs(8));
             let mut diagnostic = String::new();
             watchdog
