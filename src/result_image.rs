@@ -43,6 +43,39 @@ pub struct MountedImageCopy<'a, M> {
 }
 
 impl<'a, M> MountedImageCopy<'a, M> {
+    /// Validate the stage/view association before starting a trusted copy.
+    /// On a spawn error the caller retains all borrowed storage and cgroup
+    /// handles. This only observes the loop association at one instant.
+    ///
+    /// # Safety
+    /// The caller must meet the requirements of `new_checked_loop` and
+    /// `TrustedCopyOwner::spawn_with_retained_cgroup`, protect the command and
+    /// paths, and ensure the command uses the selected view and cgroup. The
+    /// caller must independently retain recovery authority and establish
+    /// quiescence before storage cleanup or publication.
+    pub unsafe fn spawn_checked_loop(
+        command: Command,
+        cgroup: &'a crate::process_lifecycle::Cgroup,
+        stage: &'a mut StagedImage,
+        mount: &'a mut M,
+        loop_device: &File,
+        view: &File,
+    ) -> io::Result<MountedImageCopyRecovery<'a, M>> {
+        if !stage.matches_writable_loop_view(loop_device, view)? {
+            return Err(io::Error::other(
+                "staged image and writable loop view do not match",
+            ));
+        }
+        // SAFETY: the caller accepts the trusted watchdog and recovery contract.
+        let copy = unsafe {
+            crate::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(
+                command, cgroup,
+            )
+        }?;
+        // SAFETY: the caller maintains the documented association and protection.
+        Ok(unsafe { Self::new(copy, stage, mount).with_recovery_cgroup(cgroup) })
+    }
+
     /// Also borrow the caller's independent cgroup recovery authority while
     /// retaining this copy and its storage handles.
     ///
