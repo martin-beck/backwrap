@@ -82,6 +82,18 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         mkdir /btrfs/identity-test || result=$?
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs/identity-test /identity-test --exact storage_snapshot::tests::btrfs_snapshot_retains_tree_and_rejects_nested_subvolume --ignored --nocapture || result=$?
     fi
+    if [ "$result" -eq 0 ]; then
+        mount -t cgroup2 cgroup2 /sys/fs/cgroup || result=$?
+    fi
+    if [ "$result" -eq 0 ]; then
+        mkdir /sys/fs/cgroup/backwrap-test-parent || result=$?
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --exact supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary --ignored --nocapture > /tmp/btrfs-watchdog-test.log 2>&1 || result=$?
+        cat /tmp/btrfs-watchdog-test.log
+        grep -q "^test supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary ... ok$" /tmp/btrfs-watchdog-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/btrfs-watchdog-test.log || result=1
+    fi
 fi
 if [ "$result" -eq 0 ]; then
     /identity-test --ignored --exact offline_fixture::tests::mounted_fixture_owner_retains_handles_after_busy_unmount --nocapture > /tmp/owner-test.log 2>&1 || result=$?

@@ -4560,9 +4560,19 @@ mod tests {
     #[test]
     #[ignore = "requires disposable cgroup, OverlayFS and BACKWRAP_TEST_HELPER"]
     fn mounted_fixture_publication_crosses_real_watchdog_boundary() {
+        mounted_fixture_watchdog(false);
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup, OverlayFS and BACKWRAP_TEST_HELPER"]
+    fn checked_btrfs_fixture_crosses_real_watchdog_boundary() {
+        mounted_fixture_watchdog(true);
+    }
+
+    fn mounted_fixture_watchdog(btrfs: bool) {
         use crate::offline_fixture::MountedFixtureOwner;
         use crate::overlay_mount::PrivateMountNamespace;
-        use crate::storage::{OverlayStorage, StorageBackend};
+        use crate::storage::{BtrfsOverlayStorage, OverlayStorage, StorageBackend};
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
 
         const MODE: &str = "BACKWRAP_MOUNTED_WATCHDOG_TEST";
@@ -4606,7 +4616,7 @@ mod tests {
                 // SAFETY: the parent retains exclusive ownership of this test cgroup.
                 let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
                 let mut command = Command::new(std::env::current_exe().unwrap());
-                command.args(["--exact", "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary", "--ignored", "--nocapture"])
+                command.args(["--exact", if btrfs { "supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary" } else { "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary" }, "--ignored", "--nocapture"])
                     .env(MODE, "worker")
                     .env("BACKWRAP_TEST_TARGET", std::env::var_os("BACKWRAP_TEST_TARGET").unwrap());
                 if std::env::var_os("BACKWRAP_TEST_REJECT").is_some() {
@@ -4643,11 +4653,28 @@ mod tests {
         for case in ["success", "reject", "lost-ack"] {
             let reject = case == "reject";
             let lost_ack = case == "lost-ack";
-            let root = tempfile::tempdir().unwrap();
+            let root = if btrfs {
+                tempfile::tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())
+                    .unwrap()
+            } else {
+                tempfile::tempdir().unwrap()
+            };
+            let source = root.path().join("source");
             let lower = root.path().join("lower");
             let target = root.path().join("target");
             let journal_root = root.path().join("journal");
-            std::fs::create_dir(&lower).unwrap();
+            if btrfs {
+                assert!(
+                    Command::new("/usr/bin/btrfs")
+                        .args(["subvolume", "create"])
+                        .arg(&source)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            } else {
+                std::fs::create_dir(&lower).unwrap();
+            }
             std::fs::create_dir(&target).unwrap();
             std::fs::create_dir(&journal_root).unwrap();
             std::fs::create_dir(journal_root.join("entries")).unwrap();
@@ -4663,12 +4690,43 @@ mod tests {
             };
             // SAFETY: the transaction is synthetic and the journal is empty.
             unsafe { journal.initialize(&initial) }.unwrap();
-            let mut layer = OverlayStorage.prepare(root.path()).unwrap();
-            let mount = namespace
-                .mount_overlay(&lower, &mut layer, &target)
+            let mut layer = if btrfs {
+                // SAFETY: the guest protects the source, paths and journal.
+                unsafe {
+                    crate::offline_fixture::prepare_guest_baseline(
+                        &source,
+                        &lower,
+                        &mut journal,
+                        "task",
+                    )
+                }
                 .unwrap();
-            // SAFETY: this test exclusively owns both disposable fixture handles.
-            let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+                let layer =
+                    unsafe { BtrfsOverlayStorage.prepare_named(root.path(), "overlay") }.unwrap();
+                unsafe { layer.bind_btrfs_journal(&journal, "task") }.unwrap();
+                layer
+            } else {
+                OverlayStorage.prepare(root.path()).unwrap()
+            };
+            let mut owner = if btrfs {
+                // SAFETY: this guest owns the protected journal and both Btrfs identities.
+                let baseline = unsafe {
+                    crate::storage_snapshot::reopen_guest_baseline(root.path(), &mut journal)
+                }
+                .unwrap();
+                unsafe {
+                    MountedFixtureOwner::mount_checked_btrfs(
+                        &namespace, baseline, &mut layer, &target,
+                    )
+                }
+                .unwrap()
+            } else {
+                let mount = namespace
+                    .mount_overlay(&lower, &mut layer, &target)
+                    .unwrap();
+                // SAFETY: this test exclusively owns both disposable fixture handles.
+                unsafe { MountedFixtureOwner::new(&mut journal, mount) }
+            };
             let directory = tempfile::Builder::new()
                 .prefix("backwrap-mounted-")
                 .tempdir_in(&parent)
@@ -4676,7 +4734,7 @@ mod tests {
             // SAFETY: the guest test exclusively owns this cgroup and all children.
             let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
             let mut command = Command::new(std::env::current_exe().unwrap());
-            command.args(["--exact", "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary", "--ignored", "--nocapture"])
+            command.args(["--exact", if btrfs { "supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary" } else { "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary" }, "--ignored", "--nocapture"])
                 .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path())
                 .env("BACKWRAP_TEST_TARGET", &target).stdout(Stdio::null()).stderr(Stdio::piped());
             if reject {
@@ -4821,7 +4879,9 @@ mod tests {
                 assert!(std::fs::read_dir(&target).unwrap().next().is_none());
             }
             drop(owner);
-            layer.discard().unwrap();
+            if !btrfs {
+                layer.discard().unwrap();
+            }
         }
     }
 
