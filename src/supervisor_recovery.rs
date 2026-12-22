@@ -1651,6 +1651,7 @@ pub fn monitor_owner_pidfd(
 pub struct WatchdogProcess {
     child: Child,
     cgroup: Cgroup,
+    unwind_recovery_error: Option<io::Error>,
 }
 
 impl WatchdogProcess {
@@ -1731,6 +1732,60 @@ impl WatchdogProcess {
         receive_watchdog_outcome(channel, timeout)
     }
 
+    /// Complete a launch-bound publication exchange and attempt watchdog and
+    /// cgroup recovery on return or callback unwind. On failure the caller must
+    /// retain any mount and journal: publication and cleanup may be ambiguous.
+    /// The callback must be bounded and must not consume wait state; its runtime
+    /// cannot be enforced here. `timeout` is per operation, not a total deadline.
+    /// Abort-mode panics and process termination cannot be recovered here.
+    /// If the callback unwinds, the original panic resumes after recovery is
+    /// attempted. Callers must independently recover and confirm quiescence
+    /// after every unwind, even if `unwind_recovery_error` returns `None`.
+    /// A reported error does not distinguish failure to obtain the watchdog
+    /// result from failure of cgroup cleanup.
+    pub fn exchange_exec_and_wait_result(
+        &mut self,
+        event: &mut std::os::unix::net::UnixStream,
+        result: &mut std::os::unix::net::UnixStream,
+        nonce: [u8; 16],
+        timeout: Duration,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<WatchdogOutcome> {
+        let exchange = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            receive_exec_observed_and_ack(event, nonce, timeout, publish)
+        }));
+        // Closing the event channel on an ambiguous exchange wakes a watchdog
+        // waiting for an acknowledgement before recovery is attempted.
+        if !matches!(&exchange, Ok(Ok(()))) {
+            let _ = event.shutdown(std::net::Shutdown::Both);
+        }
+        let outcome = self.wait_result_and_recover(result, timeout);
+        match (exchange, outcome) {
+            (Ok(Ok(())), outcome) => outcome,
+            (Ok(Err(error)), Ok(_)) => Err(error),
+            (Ok(Err(error)), Err(recovery)) => Err(io::Error::other(format!(
+                "exec exchange failed: {error}; watchdog recovery failed: {recovery}"
+            ))),
+            (Err(panic), recovery) => {
+                if let Err(error) = recovery {
+                    self.unwind_recovery_error = Some(error);
+                }
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// Return an error reported while waiting for the watchdog or recovering
+    /// after a callback unwind. Errors persist across later exchanges, but a
+    /// subsequent unwind may replace one error with another. An error does not
+    /// distinguish watchdog-result failure from cgroup-cleanup failure. The
+    /// absence of an error is not proof of child, descendant, or mount cleanup;
+    /// callers must independently recover and confirm quiescence after every
+    /// callback unwind regardless of this value.
+    pub fn unwind_recovery_error(&self) -> Option<&io::Error> {
+        self.unwind_recovery_error.as_ref()
+    }
+
     /// Spawn a trusted watchdog executable as a separate process.
     ///
     /// # Safety
@@ -1744,6 +1799,7 @@ impl WatchdogProcess {
         Ok(Self {
             child: command.spawn()?,
             cgroup,
+            unwind_recovery_error: None,
         })
     }
 
@@ -3446,7 +3502,13 @@ mod tests {
             _ => {}
         }
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
-        for drop_ack in [false, true] {
+        for case in [
+            "success",
+            "publish-fails",
+            "publish-panics",
+            "wrong-nonce",
+            "drop-ack",
+        ] {
             let directory = tempfile::Builder::new()
                 .prefix("backwrap-ack-process-")
                 .tempdir_in(&parent)
@@ -3456,7 +3518,7 @@ mod tests {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", "supervisor_recovery::tests::acknowledged_exec_channel_crosses_watchdog_process_boundary", "--ignored", "--nocapture"])
             .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path()).stdout(Stdio::null()).stderr(Stdio::piped());
-            if drop_ack {
+            if case != "success" {
                 command.env("BACKWRAP_DROP_ACK", "1");
             }
             // SAFETY: the outer owner retains recovery authority for this cgroup.
@@ -3464,7 +3526,7 @@ mod tests {
                 WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
             }
             .unwrap();
-            if drop_ack {
+            if case == "drop-ack" {
                 super::receive_exec_observed(&mut event, [11; 16], Duration::from_secs(5)).unwrap();
                 drop(event);
                 assert!(
@@ -3474,23 +3536,64 @@ mod tests {
                 );
             } else {
                 let mut published = false;
-                super::receive_exec_observed_and_ack(
-                    &mut event,
-                    [11; 16],
-                    Duration::from_secs(5),
-                    || {
-                        published = true;
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                assert!(published);
-                assert!(
-                    watchdog
-                        .wait_result_and_recover(&mut result, Duration::from_secs(5))
-                        .unwrap()
-                        .success()
-                );
+                let expected = if case == "wrong-nonce" {
+                    [12; 16]
+                } else {
+                    [11; 16]
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    watchdog.exchange_exec_and_wait_result(
+                        &mut event,
+                        &mut result,
+                        expected,
+                        Duration::from_secs(5),
+                        || {
+                            published = true;
+                            if case == "publish-panics" {
+                                panic!("publication panic sentinel");
+                            }
+                            if case == "publish-fails" {
+                                Err(io::Error::other("publication failed"))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                }));
+                if case == "success" {
+                    assert!(published);
+                    assert!(outcome.unwrap().unwrap().success());
+                } else if case == "publish-panics" {
+                    assert!(published);
+                    let panic = outcome.unwrap_err();
+                    assert_eq!(
+                        panic.downcast_ref::<&str>(),
+                        Some(&"publication panic sentinel")
+                    );
+                    let original_error = watchdog.unwind_recovery_error().unwrap().to_string();
+                    let (mut failed_event, event_peer) =
+                        std::os::unix::net::UnixStream::pair().unwrap();
+                    drop(event_peer);
+                    assert!(
+                        watchdog
+                            .exchange_exec_and_wait_result(
+                                &mut failed_event,
+                                &mut result,
+                                [11; 16],
+                                Duration::from_secs(5),
+                                || Ok(())
+                            )
+                            .is_err()
+                    );
+                    assert_eq!(
+                        watchdog.unwind_recovery_error().unwrap().to_string(),
+                        original_error
+                    );
+                } else {
+                    assert_eq!(published, case == "publish-fails");
+                    assert!(outcome.unwrap().is_err());
+                }
+                assert!(watchdog.child.try_wait().unwrap().is_some());
             }
             let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
             assert!(events.lines().any(|line| line == "populated 0"));
