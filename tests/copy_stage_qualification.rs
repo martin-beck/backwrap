@@ -101,7 +101,30 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             let copy =
                 unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut command, &cgroup) }?;
             // SAFETY: the guest retains both objects and does not change the mount.
-            let mut owner = unsafe { MountedImageCopy::new(copy, &mut stage, &mut mount_handle) };
+            let copy = match unsafe {
+                MountedImageCopy::new_checked_loop(
+                    copy,
+                    &mut stage,
+                    &mut mount_handle,
+                    &loop_device,
+                    &unrelated,
+                )
+            } {
+                Err((copy, _)) => copy,
+                Ok(_) => return Err(io::Error::other("unrelated view accepted")),
+            };
+            // SAFETY: the guest retains both objects and does not change the mount.
+            let view = std::fs::File::open(&target)?;
+            let mut owner = unsafe {
+                MountedImageCopy::new_checked_loop(
+                    copy,
+                    &mut stage,
+                    &mut mount_handle,
+                    &loop_device,
+                    &view,
+                )
+            }
+            .map_err(|(_copy, error)| error)?;
             let evidence = owner.wait(Duration::from_secs(20))?;
             let outcome = evidence
                 .watchdog_result
@@ -121,6 +144,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
                 return Err(io::Error::other("mount descriptor was not retained"));
             }
             drop(copy);
+            drop(view);
             stage.sync_for_reopen()?;
         }
         let marker = target.join("timeout-marker");
