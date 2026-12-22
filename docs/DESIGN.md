@@ -181,6 +181,10 @@ caller to keep ancestors and the root stable and private; it is not an
 filesystem ownership or quiescence proof.
 It can initialize an empty journal without replacing existing entries; the
 caller must verify transaction identity and resolve ambiguous prior syncs.
+Protected-journal writes stage outside the entries directory on the same
+filesystem, so leftover temporary files do not masquerade as journal entries.
+Stale staging files are preserved for inspection; no automatic cleanup or
+crash-durability inference is provided.
 
 ## Pathname Unix-socket primitive
 
