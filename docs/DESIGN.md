@@ -304,7 +304,10 @@ does not simulate power loss or establish a production transaction boundary.
 
 A separate failed-overlay inspection view accepts a PreparingFailed, ActiveFailed
 or FailedRetained Btrfs overlay journal and checks the recorded container identity
-before bounded reads. It rejects unfinished FailedFinalizing records.
+before bounded reads. It rejects unfinished FailedFinalizing records. A separate
+explicitly unsafe inspection path accepts unresolved finalization states after
+the caller independently establishes quiescence. It preserves the journal and
+does not infer unmount completion or authorize recovery, retry, or deletion.
 It leaves the failure state unchanged and requires the caller to establish
 quiescence, protect the filesystem and procfs, and resolve ambiguous writes.
 It does not interpret overlay metadata or authorize cleanup, retry or rollback.
