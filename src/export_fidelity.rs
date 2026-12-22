@@ -151,6 +151,33 @@ pub unsafe fn compare_open_roots(
     compare(&left, &right, limits)
 }
 
+/// Open a descendant below a retained root without following links or crossing
+/// mountpoints, including bind mounts. This only opens directories and is not a
+/// complete tree comparator. Kernel `openat2` support is required.
+pub fn open_directory_beneath(root: &File, path: &Path) -> io::Result<File> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "relative nonempty path required",
+        ));
+    }
+    let fd = rustix::fs::openat2(
+        root,
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NOATIME
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::BENEATH
+            | rustix::fs::ResolveFlags::NO_SYMLINKS
+            | rustix::fs::ResolveFlags::NO_XDEV,
+    )
+    .map_err(io::Error::from)?;
+    Ok(File::from(fd))
+}
+
 type Inode = (u64, u64);
 struct Comparator {
     limits: Limits,
@@ -479,6 +506,20 @@ fn xattrs(file: &File) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn descendant_open_rejects_escape_and_symlink() {
+        use super::open_directory_beneath;
+        use std::{fs, fs::File, os::unix::fs::symlink, path::Path};
+        let parent = tempfile::tempdir().unwrap();
+        fs::create_dir(parent.path().join("dir")).unwrap();
+        symlink("dir", parent.path().join("link")).unwrap();
+        let root = File::open(parent.path()).unwrap();
+        assert!(open_directory_beneath(&root, Path::new("dir")).is_ok());
+        assert!(open_directory_beneath(&root, Path::new("link")).is_err());
+        assert!(open_directory_beneath(&root, Path::new("../")).is_err());
+        assert!(open_directory_beneath(&root, Path::new("/tmp")).is_err());
+        assert!(open_directory_beneath(&root, Path::new("")).is_err());
+    }
     #[test]
     fn open_root_comparison_uses_retained_directories_after_rename() {
         use super::{Limits, compare_open_roots};
