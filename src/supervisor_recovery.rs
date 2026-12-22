@@ -5212,20 +5212,8 @@ mod tests {
             assert!(evidence.recovery.termination_error.is_none());
             assert!(evidence.recovery.cgroup_cleanup.is_ok());
             assert_eq!(evidence.exchange.is_err(), reject || lost_ack);
-            let outcome = match evidence.recovery.into_result() {
-                Ok(status) if status.success() => evidence.watchdog_result.unwrap(),
-                Ok(status) => Err(io::Error::other(format!("watchdog failed: {status}"))),
-                Err(error) => Err(error),
-            };
-            let outcome = match (evidence.exchange, outcome) {
-                (Ok(()), outcome) => outcome,
-                (Err(error), Ok(_)) => Err(error),
-                (Err(error), Err(recovery)) => Err(io::Error::other(format!(
-                    "exec exchange failed: {error}; watchdog recovery failed: {recovery}"
-                ))),
-            };
             if reject || lost_ack {
-                assert!(outcome.is_err());
+                assert!(evidence.exchange.is_err());
                 assert_eq!(
                     owner.head().unwrap().unwrap().state,
                     if reject {
@@ -5239,7 +5227,9 @@ mod tests {
                 assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
                 assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
             } else {
-                assert!(outcome.unwrap().success());
+                assert!(
+                    matches!(&evidence.watchdog_result, Some(Ok(outcome)) if outcome.success())
+                );
                 assert_eq!(owner.head().unwrap().unwrap().state, State::Active);
                 assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"changed");
                 assert!(!lower.join("marker").exists());
@@ -5304,7 +5294,7 @@ mod tests {
             } else {
                 // SAFETY: the dedicated test owns all users, the watchdog exited,
                 // and the exclusively owned cgroup was independently inspected.
-                unsafe { owner.finalize_retained("task") }.unwrap();
+                unsafe { owner.finalize_retained_after_watchdog("task", &evidence) }.unwrap();
                 assert_eq!(owner.head().unwrap().unwrap().state, State::Retained);
                 assert!(std::fs::read_dir(&target).unwrap().next().is_none());
             }

@@ -142,6 +142,23 @@ pub struct MountedFixtureOwner<'a> {
 }
 
 impl<'a> MountedFixtureOwner<'a> {
+    /// Finalize a controlled successful fixture after checking watchdog observations.
+    /// These observations do not authenticate the launch or prove mount quiescence.
+    ///
+    /// # Safety
+    /// The caller must meet all requirements of [`Self::finalize_retained`],
+    /// ensure the evidence comes from this exact launch and protected cgroup,
+    /// and prevent concurrent migration, new users and mount changes. Public
+    /// evidence structures can be fabricated and are not an authorization.
+    pub unsafe fn finalize_retained_after_watchdog(
+        &mut self,
+        transaction_id: &str,
+        evidence: &crate::supervisor_recovery::WatchdogExchangeEvidence,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        validate_successful_fixture_observations(evidence)?;
+        // SAFETY: the caller independently accepts all finalization obligations.
+        unsafe { self.finalize_retained(transaction_id) }
+    }
     /// Mount a checked baseline with a journal-associated Btrfs overlay layer.
     /// The association is an identity check, not ownership authentication.
     ///
@@ -473,6 +490,24 @@ impl<'a> MountedFixtureOwner<'a> {
     pub unsafe fn unmount(&mut self) -> io::Result<()> {
         self.mount.unmount()
     }
+}
+
+fn validate_successful_fixture_observations(
+    evidence: &crate::supervisor_recovery::WatchdogExchangeEvidence,
+) -> io::Result<()> {
+    let recovery = &evidence.recovery;
+    if evidence.exchange.is_err()
+        || !matches!((&recovery.wait, &recovery.reaped_status),
+            (Ok(wait), Some(reaped)) if wait.success() && wait == reaped)
+        || recovery.termination_error.is_some()
+        || recovery.cgroup_cleanup.is_err()
+        || !matches!(&evidence.watchdog_result, Some(Ok(outcome)) if outcome.success())
+    {
+        return Err(io::Error::other(
+            "fixture watchdog observations are incomplete or unsuccessful; retain recovery authority",
+        ));
+    }
+    Ok(())
 }
 
 enum FixtureMount<'a> {
@@ -982,6 +1017,46 @@ fn release_after_readiness(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn successful_fixture_observations_reject_missing_or_inconsistent_evidence() {
+        use crate::supervisor_recovery::{
+            WatchdogExchangeEvidence, WatchdogOutcome, WatchdogRecoveryEvidence,
+        };
+        use std::{io, os::unix::process::ExitStatusExt};
+        let status = |code| std::process::ExitStatus::from_raw(code << 8);
+        let mut evidence = WatchdogExchangeEvidence {
+            exchange: Ok(()),
+            recovery: WatchdogRecoveryEvidence {
+                wait: Ok(status(0)),
+                termination_error: None,
+                reaped_status: Some(status(0)),
+                cgroup_cleanup: Ok(()),
+            },
+            watchdog_result: Some(Ok(WatchdogOutcome {
+                payload_status: status(0),
+                worker_status: status(0),
+            })),
+        };
+        assert!(super::validate_successful_fixture_observations(&evidence).is_ok());
+        evidence.recovery.reaped_status = None;
+        assert!(super::validate_successful_fixture_observations(&evidence).is_err());
+        evidence.recovery.reaped_status = Some(status(1));
+        assert!(super::validate_successful_fixture_observations(&evidence).is_err());
+        evidence.recovery.reaped_status = Some(status(0));
+        evidence.recovery.cgroup_cleanup = Err(io::Error::other("cleanup"));
+        assert!(super::validate_successful_fixture_observations(&evidence).is_err());
+        evidence.recovery.cgroup_cleanup = Ok(());
+        evidence.exchange = Err(io::Error::other("exchange"));
+        assert!(super::validate_successful_fixture_observations(&evidence).is_err());
+        evidence.exchange = Ok(());
+        evidence.watchdog_result = None;
+        assert!(super::validate_successful_fixture_observations(&evidence).is_err());
+        evidence.watchdog_result = Some(Ok(WatchdogOutcome {
+            payload_status: status(1),
+            worker_status: status(0),
+        }));
+        assert!(super::validate_successful_fixture_observations(&evidence).is_err());
+    }
     use super::*;
 
     #[test]
