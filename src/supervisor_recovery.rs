@@ -183,7 +183,7 @@ pub unsafe fn receive_helper_identity(
     cgroup: &Cgroup,
     worker: &mut GatedWorker,
     timeout: Duration,
-) -> io::Result<std::os::fd::OwnedFd> {
+) -> io::Result<(std::os::fd::OwnedFd, u32)> {
     worker.channel.set_read_timeout(Some(timeout))?;
     worker.transfer.set_read_timeout(Some(timeout))?;
     worker.transfer.set_write_timeout(Some(timeout))?;
@@ -206,7 +206,7 @@ pub unsafe fn receive_helper_identity(
             "helper identity acknowledgement failed",
         ));
     }
-    Ok(identity)
+    Ok((identity, target))
 }
 
 /// A worker failure retains any unreaped direct child, including tracing state.
@@ -346,9 +346,10 @@ unsafe fn continue_gated_worker(
         return Err(WorkerFailure::Untraced { error, child });
     }
     // SAFETY: the caller owns the child and tracing state on this thread.
+    let helper_pid = child.id();
     let observer = unsafe { crate::exec_observation::ArmedExec::attach(child, timeout) }
         .map_err(WorkerFailure::observation)?;
-    if let Err(error) = channel.write_all(b"R") {
+    if let Err(error) = crate::supervisor_gate::send_ready(channel, helper_pid) {
         return match observer.abort() {
             Some(child) => Err(WorkerFailure::Traced { error, child }),
             None => Err(WorkerFailure::BeforeOrReaped(error)),
@@ -529,7 +530,7 @@ pub unsafe fn run_watchdog(
     let prepared = authorize_worker_setup(&mut worker)
         // SAFETY: the caller guarantees private channels and child ownership.
         .and_then(|_| unsafe { receive_helper_identity(cgroup, &mut worker, timeout) });
-    let identity = match prepared {
+    let (identity, helper_pid) = match prepared {
         Ok(identity) => identity,
         Err(error) => {
             drop(worker.gate);
@@ -548,6 +549,7 @@ pub unsafe fn run_watchdog(
             placement_verified: true,
             observer_attached: true,
         },
+        helper_pid,
         timeout,
     );
     let result = if let Err(error) = release {
@@ -564,6 +566,12 @@ pub unsafe fn run_watchdog(
 /// A dedicated process that owns all children and becomes their subreaper.
 pub struct Subreaper {
     _private: (),
+}
+
+/// Caller-asserted release prerequisites and the expected helper PID.
+pub struct ReleaseRequest {
+    pub prerequisites: crate::supervisor_gate::ReleasePrerequisites,
+    pub expected_pid: u32,
 }
 
 impl Subreaper {
@@ -711,10 +719,16 @@ impl Subreaper {
         worker: &mut Child,
         channel: &mut std::os::unix::net::UnixStream,
         gate: &mut crate::supervisor_gate::Gate<W>,
-        prerequisites: crate::supervisor_gate::ReleasePrerequisites,
+        request: ReleaseRequest,
         timeout: Duration,
     ) -> io::Result<()> {
-        let release = crate::supervisor_gate::decide_release(gate, channel, prerequisites, timeout);
+        let release = crate::supervisor_gate::decide_release(
+            gate,
+            channel,
+            request.prerequisites,
+            request.expected_pid,
+            timeout,
+        );
         if release.is_err() {
             // SAFETY: caller provides exclusive direct-child ownership.
             let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(worker) };
@@ -1533,11 +1547,12 @@ mod tests {
                 .unwrap();
             crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
             // SAFETY: this worker owns helper tracing and waits on this thread.
+            let helper_pid = helper.id();
             let observer = unsafe {
                 crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
             }
             .unwrap();
-            channel.write_all(b"R").unwrap();
+            crate::supervisor_gate::send_ready(&mut channel, helper_pid).unwrap();
             match observer.wait_for_exec(Duration::from_secs(3)) {
                 Ok(event) if expected => {
                     let (_, mut child) = event.resume().unwrap();
@@ -1581,7 +1596,7 @@ mod tests {
             };
             authorize_worker_setup(&mut worker).unwrap();
             // SAFETY: the private channels are exclusively owned by this test.
-            let identity =
+            let (identity, helper_pid) =
                 unsafe { receive_helper_identity(&cgroup, &mut worker, Duration::from_secs(3)) }
                     .unwrap();
             if release {
@@ -1594,13 +1609,15 @@ mod tests {
                         placement_verified: true,
                         observer_attached: true,
                     },
+                    helper_pid,
                     Duration::from_secs(3),
                 )
                 .unwrap();
             } else {
-                let mut ready = [0];
+                let mut ready = [0; 8];
                 worker.channel.read_exact(&mut ready).unwrap();
-                assert_eq!(ready, *b"R");
+                assert_eq!(&ready[..4], b"BWR1");
+                assert_eq!(&ready[4..], &helper_pid.to_be_bytes());
                 drop(worker.gate);
             }
             let status = worker.child.wait().unwrap();
@@ -1765,7 +1782,7 @@ mod tests {
         assert_eq!(unsafe { libc::close(unexpected) }, 0);
         authorize_worker_setup(&mut worker).unwrap();
         // SAFETY: this test exclusively owns the private channels.
-        let identity =
+        let (identity, helper_pid) =
             unsafe { receive_helper_identity(&cgroup, &mut worker, Duration::from_secs(3)) }
                 .unwrap();
         let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
@@ -1777,6 +1794,7 @@ mod tests {
                 placement_verified: true,
                 observer_attached: true,
             },
+            helper_pid,
             Duration::from_secs(3),
         )
         .unwrap();
@@ -2254,11 +2272,12 @@ mod tests {
                 channel.write_all(&helper.id().to_be_bytes()).unwrap();
                 crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
                 // SAFETY: the worker owns helper tracing and waits.
+                let helper_pid = helper.id();
                 let _observer = unsafe {
                     crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
                 }
                 .unwrap();
-                channel.write_all(b"R").unwrap();
+                crate::supervisor_gate::send_ready(&mut channel, helper_pid).unwrap();
                 std::process::exit(42);
             }
             Ok("watchdog") => {
@@ -2352,11 +2371,12 @@ mod tests {
                 channel.write_all(&helper.id().to_be_bytes()).unwrap();
                 crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
                 // SAFETY: this worker owns helper tracing and waits.
+                let helper_pid = helper.id();
                 let _observer = unsafe {
                     crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
                 }
                 .unwrap();
-                channel.write_all(b"R").unwrap();
+                crate::supervisor_gate::send_ready(&mut channel, helper_pid).unwrap();
                 std::io::stderr().write_all(b"W").unwrap();
                 std::thread::sleep(Duration::from_secs(30));
                 return;
@@ -2718,7 +2738,6 @@ mod tests {
     fn release_then_peer_loss_kills_worker_and_tree() {
         const CHILD: &str = "BACKWRAP_RELEASE_MONITOR_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            use std::io::Write;
             use std::os::unix::net::UnixStream;
             let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
             let directory = tempfile::Builder::new()
@@ -2740,8 +2759,9 @@ mod tests {
             // SAFETY: worker is blocked reading stdin and cannot yet fork.
             unsafe { cgroup.attach_gated_child(&identity, &worker) }.unwrap();
             let (mut owner, mut peer) = UnixStream::pair().unwrap();
+            let worker_pid = worker.id();
             let thread = std::thread::spawn(move || {
-                peer.write_all(b"R").unwrap();
+                crate::supervisor_gate::send_ready(&mut peer, worker_pid).unwrap();
                 std::thread::sleep(Duration::from_millis(100));
                 drop(peer);
             });
@@ -2758,7 +2778,10 @@ mod tests {
                     &mut worker,
                     &mut owner,
                     &mut gate,
-                    ready,
+                    ReleaseRequest {
+                        prerequisites: ready,
+                        expected_pid: worker_pid,
+                    },
                     Duration::from_secs(3),
                 )
             }

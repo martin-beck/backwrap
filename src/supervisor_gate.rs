@@ -5,6 +5,24 @@
 
 use std::io::{self, Write};
 
+const READY_PREFIX: [u8; 4] = *b"BWR1";
+const READY_LEN: usize = 8;
+
+/// Send a versioned readiness request for the previously transferred PID.
+/// This consistency marker does not authenticate the sender or prove tracing.
+pub fn send_ready(peer: &mut std::os::unix::net::UnixStream, pid: u32) -> io::Result<()> {
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid helper pid",
+        ));
+    }
+    let mut frame = [0; READY_LEN];
+    frame[..4].copy_from_slice(&READY_PREFIX);
+    frame[4..].copy_from_slice(&pid.to_be_bytes());
+    peer.write_all(&frame)
+}
+
 /// A terminal decision on a single owned gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateDecision {
@@ -27,6 +45,7 @@ pub fn decide_release<W: Write>(
     gate: &mut Gate<W>,
     peer: &std::os::unix::net::UnixStream,
     prerequisites: ReleasePrerequisites,
+    expected_pid: u32,
     timeout: std::time::Duration,
 ) -> io::Result<()> {
     use std::io::Read;
@@ -37,6 +56,15 @@ pub fn decide_release<W: Write>(
         return Err(error);
     }
     let started = Instant::now();
+    let mut frame = [0; READY_LEN];
+    let mut received = 0;
+    if expected_pid == 0 {
+        gate.revoke()?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid helper pid",
+        ));
+    }
     loop {
         let left = timeout.saturating_sub(started.elapsed());
         if left.is_zero() {
@@ -69,9 +97,26 @@ pub fn decide_release<W: Write>(
             ));
         }
         if poll.revents & libc::POLLIN != 0 {
-            let mut byte = [0];
-            match (&*peer).read(&mut byte) {
-                Ok(1) if byte == *b"R" => {
+            match (&*peer).read(&mut frame[received..]) {
+                Ok(0) => {
+                    gate.revoke()?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "incomplete release request",
+                    ));
+                }
+                Ok(count) => {
+                    received += count;
+                    if received < READY_LEN {
+                        continue;
+                    }
+                    if frame[..4] != READY_PREFIX || frame[4..] != expected_pid.to_be_bytes() {
+                        gate.revoke()?;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "release request does not match helper identity",
+                        ));
+                    }
                     // Recheck HUP before writing, but peer death can race the
                     // write: a separate watchdog must clean up either way.
                     poll.revents = 0;
@@ -94,13 +139,6 @@ pub fn decide_release<W: Write>(
                         gate.revoke()?;
                     }
                     return result;
-                }
-                Ok(_) => {
-                    gate.revoke()?;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid release request",
-                    ));
                 }
                 Err(error)
                     if matches!(
@@ -327,7 +365,9 @@ mod tests {
             let mut bytes = Vec::new();
             let mut gate = Gate::new(&mut bytes);
             let _retained_peer = if disconnect { None } else { Some(peer) };
-            assert!(decide_release(&mut gate, &owner, READY, Duration::from_millis(10)).is_err());
+            assert!(
+                decide_release(&mut gate, &owner, READY, 42, Duration::from_millis(10)).is_err()
+            );
             assert_eq!(gate.decision(), GateDecision::Revoked);
             assert!(bytes.is_empty());
         }
@@ -338,10 +378,10 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
         let (owner, mut peer) = UnixStream::pair().unwrap();
-        peer.write_all(b"R").unwrap();
+        send_ready(&mut peer, 42).unwrap();
         let mut bytes = Vec::new();
         let mut gate = Gate::new(&mut bytes);
-        decide_release(&mut gate, &owner, READY, Duration::from_secs(1)).unwrap();
+        decide_release(&mut gate, &owner, READY, 42, Duration::from_secs(1)).unwrap();
         assert_eq!(gate.decision(), GateDecision::Released);
         assert_eq!(bytes, b"G");
     }
@@ -351,11 +391,52 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
         let (owner, mut peer) = UnixStream::pair().unwrap();
-        peer.write_all(b"RX").unwrap();
+        send_ready(&mut peer, 42).unwrap();
+        peer.write_all(b"X").unwrap();
         let mut bytes = Vec::new();
         let mut gate = Gate::new(&mut bytes);
-        assert!(decide_release(&mut gate, &owner, READY, Duration::from_secs(1)).is_err());
+        assert!(decide_release(&mut gate, &owner, READY, 42, Duration::from_secs(1)).is_err());
         assert_eq!(gate.decision(), GateDecision::Revoked);
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn wrong_version_pid_duplicate_and_truncation_revoke_gate() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        for request in [
+            &b"BWR2\0\0\0*"[..],
+            &b"BWR1\0\0\0+"[..],
+            &b"BWR1\0\0\0*BWR1\0\0\0*"[..],
+            &b"BWR1\0\0"[..],
+        ] {
+            let (owner, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(request).unwrap();
+            let mut bytes = Vec::new();
+            let mut gate = Gate::new(&mut bytes);
+            assert!(
+                decide_release(&mut gate, &owner, READY, 42, Duration::from_millis(30)).is_err()
+            );
+            assert_eq!(gate.decision(), GateDecision::Revoked);
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn fragmented_ready_frame_is_accepted() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            peer.write_all(b"BWR1").unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            peer.write_all(&42u32.to_be_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let mut bytes = Vec::new();
+        let mut gate = Gate::new(&mut bytes);
+        decide_release(&mut gate, &owner, READY, 42, Duration::from_secs(1)).unwrap();
+        assert_eq!(bytes, b"G");
+        writer.join().unwrap();
     }
 }

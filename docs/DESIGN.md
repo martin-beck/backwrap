@@ -505,6 +505,13 @@ trusted-worker, live-unreaped-child and protected-cgroup assumptions; it does
 not authenticate the sender, bind the helper to the gate, or independently
 prove ptrace attachment. It is not a general isolation boundary.
 
+The readiness request uses a fixed-size versioned frame containing the PID
+previously checked against the retained pidfd. The watchdog rejects a wrong
+version, wrong PID, incomplete frame or already-buffered extra bytes before
+releasing the gate. PID reuse, later-arriving duplicate bytes, sender
+authentication, actual observer attachment and binding the helper to the gate
+are not established by this framing; the trusted-worker assumptions remain.
+
 An alternative removes that transfer window by making the recovery owner the
 helper parent and obtaining a pidfd immediately after spawn, while the helper
 remains gated. The owner performs the ptrace operations on a dedicated thread
