@@ -158,6 +158,9 @@ parent while retaining the journal lock. The caller must bind the sidecar to
 the actual subvolume, select the intended filesystem, protect paths, establish
 quiescence and resolve ambiguous syncs. This is non-destructive identification,
 not an authenticated ownership proof, export, rollback or crash recovery.
+A disposable two-boot KVM fixture verifies reopening after a clean unmount and
+guest shutdown on the same Btrfs image, and rejects a substituted subvolume. It
+does not simulate power loss or establish a production transaction boundary.
 
 Source-directory inspection requires `O_NOATIME` permission and fails if it is
 unavailable; filesystems with read side effects are not supported.

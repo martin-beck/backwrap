@@ -20,7 +20,7 @@ ln -s usr/lib64 "$root/lib64"
 cp /usr/bin/busybox "$root/bin/busybox"
 cp /usr/bin/busybox "$root/usr/bin/busybox"
 ln -s busybox "$root/usr/bin/sh"
-for applet in sh mount mkdir sleep poweroff insmod; do
+for applet in sh mount umount mkdir sleep poweroff insmod; do
     ln -s busybox "$root/bin/$applet"
 done
 cp /usr/bin/unshare "$root/usr/bin/unshare"
@@ -59,7 +59,18 @@ if [ -n "$disk" ]; then
 else
     set --
 fi
-timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \
-    -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
-    -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
-grep -q "BACKWRAP_GUEST_RESULT=0" "$work_dir/console.log"
+if [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
+    [ -n "$disk" ] || { echo "two-boot test requires a disposable Btrfs image" >&2; exit 1; }
+    for phase in prepare verify; do
+        timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \
+            -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
+            -append "console=ttyS0 panic=-1 rdinit=/init backwrap_phase=$phase" > "$work_dir/$phase.log" 2>&1
+        grep -q "BACKWRAP_REBOOT_PHASE=$phase RESULT=0" "$work_dir/$phase.log"
+    done
+    echo "Two-boot guest passed: $work_dir"
+else
+    timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \
+        -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
+        -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
+    grep -q "BACKWRAP_GUEST_RESULT=0" "$work_dir/console.log"
+fi

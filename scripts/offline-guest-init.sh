@@ -8,6 +8,28 @@ mount -t tmpfs tmpfs /tmp
 mount -t devtmpfs devtmpfs /dev
 insmod /overlay.ko
 export PATH=/bin:/usr/bin
+phase=$(sed -n "s/.*backwrap_phase=\([^ ]*\).*/\1/p" /proc/cmdline)
+if [ -n "$phase" ]; then
+    result=0
+    for module in libblake2b raid6_pq xor btrfs; do
+        insmod "/$module.ko" || result=$?
+    done
+    mkdir /btrfs
+    if [ "$result" -eq 0 ]; then
+        mount -t btrfs /dev/vda /btrfs || result=$?
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_BTRFS_REBOOT_PHASE="$phase" /identity-test --exact storage_snapshot::tests::retained_identity_survives_guest_reboot --ignored --nocapture > /tmp/reboot-test.log 2>&1 || result=$?
+        cat /tmp/reboot-test.log
+        grep -q "^test storage_snapshot::tests::retained_identity_survives_guest_reboot ... ok$" /tmp/reboot-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/reboot-test.log || result=1
+        sync
+        umount /btrfs || result=$?
+    fi
+    sleep 1
+    echo "BACKWRAP_REBOOT_PHASE=$phase RESULT=$result"
+    poweroff -f
+fi
 export BACKWRAP_FIXTURE_BWRAP=/usr/bin/bwrap
 export BACKWRAP_FIXTURE_HELPER=/backwrap-exec-helper
 export BACKWRAP_FIXTURE_RUNNER=/offline-fixture-child
