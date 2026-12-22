@@ -65,6 +65,27 @@ disclosure, network effects, external services, or other non-owned changes.
 
 ## Validation
 
+The Linux result-image publication primitive accepts a caller-verified,
+quiescent regular file in a protected directory and atomically renames it to a
+new name without replacement. It syncs the file and then the directory; a
+post-rename sync error is reported as ambiguous and requires inspection. The
+caller must protect paths and exclude aliases, independently construct and
+verify the image, and keep it outside transaction-owned state. The primitive
+does not create or validate images, prove ownership or quiescence, authorize
+rollback, or establish power-loss durability.
+An independent staging primitive creates a unique file with mode at most 0600 in a
+caller-protected, disjoint directory and deliberately leaves it on drop. It
+does not populate, verify or publish an image, or prove that its directory is
+disjoint from transaction storage. A restrictive process umask may prevent
+later reopening; callers must report that failure rather than publish blindly.
+The separate sync and read-only reopen helpers do not themselves verify an
+image or bind a later publication to the verified bytes; callers must close
+the writable handle and prevent writes and path replacement throughout.
+An image inspection primitive retains the reopened image handle only when the
+bounded tree comparator reports no differences or unsupported features. The
+caller must bind the supplied read-only view to that image and prevent writes;
+neither this association nor complete filesystem fidelity is established.
+
 An opt-in disposable x86-64 guest qualification runs `mke2fs -d`, mounts its
 image read-only and compares it with a controlled source tree. With e2fsprogs
 1.47.0 and Linux 7.0.14, the fixture observed mtime differences and an extra
@@ -108,8 +129,10 @@ does not cover all ACL entries, masks, identities, or filesystem policies.
 A disposable guest special-object probe observed rsync preserving FIFO and
 socket inode types in one ext4 image; the comparator flags both unsupported
 without opening them. A copied socket inode is not a restored live endpoint.
-Device nodes, socket behavior and arbitrary special-object semantics remain
-unqualified.
+Another guest test observed two character/block device inode types and their
+major/minor numbers after rsync copy; both image mounts use `nodev` and no device
+is opened. The comparator still marks them unsupported. Device behavior, socket
+behavior and arbitrary special-object semantics remain unqualified.
 
 The Linux `export_fidelity` qualification helper compares two caller-protected,
 quiescent local directory trees without selecting an image format. It reports
@@ -127,6 +150,17 @@ mounts; this path-based helper is not a sandbox or race-resistant inspector.
 It does not verify ACL meaning, device contents, prior deletions, security
 policies, rollback or any actual exporter. A matching synthetic comparison is
 not evidence of an image backend preserving those properties.
+
+For a future image verifier, a detected difference takes precedence over an
+incomplete observation, and either result prevents a verified match. A match
+only means that this comparator found no differences or unsupported entries
+within its documented scope; it is not proof of ACL meaning, complete xattr
+visibility or safe publication. In particular, even identical visible symlink
+attributes leave the verdict incomplete. The verifier must report unsupported
+or denied inspection rather than treating missing visibility as absence, keep
+the source quiescent and the reopened candidate read-only, and preserve the
+staged image and transaction state on any failure. A broader guarantee requires
+separate evidence for every claimed namespace, filesystem and privilege context.
 
 Each supported guarantee requires positive and adversarial tests. Tests should
 check process descendants, host writes, inherited descriptors, network and IPC,
@@ -224,6 +258,12 @@ not an authenticated ownership proof, export, rollback or crash recovery.
 A disposable two-boot KVM fixture verifies reopening after a clean unmount and
 guest shutdown on the same Btrfs image, and rejects a substituted subvolume. It
 does not simulate power loss or establish a production transaction boundary.
+
+A separate failed-overlay inspection view accepts only an ActiveFailed Btrfs
+overlay journal and checks the recorded container identity before bounded reads.
+It leaves the failure state unchanged and requires the caller to establish
+quiescence, protect the filesystem and procfs, and resolve ambiguous writes.
+It does not interpret overlay metadata or authorize cleanup, retry or rollback.
 
 Source-directory inspection requires `O_NOATIME` permission and fails if it is
 unavailable; filesystems with read side effects are not supported.

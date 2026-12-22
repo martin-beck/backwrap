@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 
 use backwrap::export_fidelity::{Limits, compare};
+use backwrap::result_image::{InspectionFailure, create_stage, inspect_image_view, reopen_stage};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -53,6 +54,110 @@ fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
 #[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
 fn rsync_image_is_reopened_read_only_and_compared() -> io::Result<()> {
     qualify_image(true)
+}
+
+#[test]
+#[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
+fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
+    let scratch = Path::new("/scratch/staged-inspection");
+    fs::create_dir(scratch)?;
+    let source = scratch.join("source");
+    let mounted = scratch.join("mounted");
+    fs::create_dir(&source)?;
+    fs::create_dir(&mounted)?;
+    fs::write(source.join("file"), b"content")?;
+    timestamp(&source.join("file"))?;
+    timestamp(&source)?;
+    // SAFETY: this disposable guest owns the scratch disk and paths exclusively.
+    let mut image = unsafe { create_stage(scratch) }?;
+    image.file_mut().set_len(64 * 1024 * 1024)?;
+    let image_path = image.path().to_owned();
+    image.sync_for_reopen()?;
+    drop(image);
+    let image_arg = image_path
+        .to_str()
+        .ok_or_else(|| io::Error::other("image path"))?;
+    let mount_arg = mounted
+        .to_str()
+        .ok_or_else(|| io::Error::other("mount path"))?;
+    let source_arg = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("source path"))?;
+    run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image_arg])?;
+    run(
+        "/bin/mount",
+        &["-t", "ext4", "-o", "loop,nodev", image_arg, mount_arg],
+    )?;
+    let copy = (|| {
+        fs::create_dir(mounted.join("payload"))?;
+        run(
+            "/usr/bin/rsync",
+            &[
+                "-aHAXS",
+                &format!("{source_arg}/"),
+                &format!("{mount_arg}/payload/"),
+            ],
+        )
+    })();
+    finish_mounted(copy, run("/bin/umount", &[mount_arg]))?;
+    run(
+        "/bin/mount",
+        &[
+            "-t",
+            "ext4",
+            "-o",
+            "loop,ro,noload,nodev",
+            image_arg,
+            mount_arg,
+        ],
+    )?;
+    let observation = (|| {
+        match fs::write(mounted.join("denied"), b"x") {
+            Err(error) if error.raw_os_error() == Some(libc::EROFS) => {}
+            other => {
+                return Err(io::Error::other(format!(
+                    "expected read-only filesystem error: {other:?}"
+                )));
+            }
+        }
+        let name = image_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("image name"))?;
+        // SAFETY: the guest owns the stable image and mounted view.
+        let reopened = unsafe { reopen_stage(scratch, name) }?;
+        // SAFETY: the mounted payload came from this image and is read-only.
+        let inspected = unsafe {
+            inspect_image_view(
+                reopened,
+                &source,
+                &mounted.join("payload"),
+                Limits::default(),
+            )
+        };
+        if let Err(error) = inspected {
+            return Err(io::Error::other(format!(
+                "matching fixture failed inspection: {error:?}"
+            )));
+        }
+        fs::write(source.join("file"), b"different")?;
+        // SAFETY: source mutation is complete and the image remains read-only.
+        let reopened = unsafe { reopen_stage(scratch, name) }?;
+        // SAFETY: the guest owns both stable trees and the image association.
+        match unsafe {
+            inspect_image_view(
+                reopened,
+                &source,
+                &mounted.join("payload"),
+                Limits::default(),
+            )
+        } {
+            Err(InspectionFailure::Findings { report, .. }) if !report.is_match() => {}
+            _ => return Err(io::Error::other("changed source did not produce findings")),
+        }
+        Ok(())
+    })();
+    finish_mounted(observation, run("/bin/umount", &[mount_arg]))
 }
 
 fn link_xattr(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -419,6 +524,77 @@ fn special_object_image_probe() -> io::Result<()> {
     }
     assert!(!report.is_match());
     println!("SPECIAL_OBJECT_IMAGE_PROBE=passed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
+fn device_node_image_probe() -> io::Result<()> {
+    let scratch = Path::new("/scratch/devices");
+    fs::create_dir(scratch)?;
+    let source = scratch.join("source");
+    let mounted = scratch.join("mounted");
+    fs::create_dir(&source)?;
+    fs::create_dir(&mounted)?;
+    for (name, kind, major, minor) in [
+        ("character", libc::S_IFCHR, 1, 3),
+        ("block", libc::S_IFBLK, 7, 42),
+    ] {
+        let path = std::ffi::CString::new(source.join(name).as_os_str().as_encoded_bytes())?;
+        // SAFETY: path is a NUL-terminated name in the isolated guest fixture.
+        if unsafe { libc::mknod(path.as_ptr(), kind | 0o600, libc::makedev(major, minor)) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let image = scratch.join("candidate.img");
+    File::create(&image)?.set_len(64 * 1024 * 1024)?;
+    let image = image
+        .to_str()
+        .ok_or_else(|| io::Error::other("image path"))?;
+    let source_arg = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("source path"))?;
+    let mount = mounted
+        .to_str()
+        .ok_or_else(|| io::Error::other("mount path"))?;
+    run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image])?;
+    run(
+        "/bin/mount",
+        &["-t", "ext4", "-o", "loop,nodev", image, mount],
+    )?;
+    let copy = run(
+        "/usr/bin/rsync",
+        &["-aHAXS", &format!("{source_arg}/"), &format!("{mount}/")],
+    );
+    finish_mounted(copy, run("/bin/umount", &[mount]))?;
+    run(
+        "/bin/mount",
+        &["-t", "ext4", "-o", "loop,ro,noload,nodev", image, mount],
+    )?;
+    let observed = (|| {
+        Ok::<_, io::Error>((
+            fs::symlink_metadata(mounted.join("character"))?,
+            fs::symlink_metadata(mounted.join("block"))?,
+            compare(&source, &mounted, Limits::default())?,
+        ))
+    })();
+    let (character, block, report) = finish_mounted(observed, run("/bin/umount", &[mount]))?;
+    assert!(character.file_type().is_char_device());
+    assert!(block.file_type().is_block_device());
+    assert_eq!(character.rdev(), libc::makedev(1, 3));
+    assert_eq!(block.rdev(), libc::makedev(7, 42));
+    for path in ["character", "block"] {
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.path == Path::new(path)
+                    && finding.feature == "special-file"
+                    && finding.unsupported)
+        );
+    }
+    assert!(!report.is_match());
+    println!("DEVICE_NODE_IMAGE_PROBE=passed");
     Ok(())
 }
 

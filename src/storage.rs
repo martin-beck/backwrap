@@ -79,6 +79,31 @@ pub unsafe fn reopen_retained_btrfs_overlay<'a>(
     parent: &Path,
     journal: &'a mut ProtectedJournal,
 ) -> io::Result<RetainedBtrfsUpper<'a>> {
+    // SAFETY: this wrapper retains the caller's inspection obligations.
+    unsafe { reopen_btrfs_overlay_at_state(parent, journal, State::Retained) }
+}
+
+/// Inspect the upper of a failed active Btrfs overlay without changing its state.
+///
+/// # Safety
+/// The caller must meet all requirements of [`reopen_retained_btrfs_overlay`],
+/// independently establish that every process and mount user has stopped, and
+/// preserve the failed journal and storage for a separately authorized recovery.
+/// This view is not proof of quiescence and does not authorize retries, deletion,
+/// rollback, or interpretation of OverlayFS metadata.
+pub unsafe fn inspect_failed_btrfs_overlay<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+) -> io::Result<RetainedBtrfsUpper<'a>> {
+    // SAFETY: the caller accepts the same protected, quiescent inspection scope.
+    unsafe { reopen_btrfs_overlay_at_state(parent, journal, State::ActiveFailed) }
+}
+
+unsafe fn reopen_btrfs_overlay_at_state<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+    expected: State,
+) -> io::Result<RetainedBtrfsUpper<'a>> {
     if !parent.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -88,10 +113,10 @@ pub unsafe fn reopen_retained_btrfs_overlay<'a>(
     let head = journal
         .head()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
-    if head.backend != Backend::BtrfsOverlay || head.state != State::Retained {
+    if head.backend != Backend::BtrfsOverlay || head.state != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "journal does not describe a retained Btrfs overlay",
+            "journal does not describe the expected Btrfs overlay state",
         ));
     }
     let recorded = journal.btrfs_identity()?;

@@ -44,6 +44,18 @@ if [ "$result" -eq 0 ]; then
         grep -q "^test special_object_image_probe ... ok$" /tmp/special-test.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/special-test.log || result=1
     fi
+    if [ "$result" -eq 0 ]; then
+        /image-test --exact device_node_image_probe --ignored --nocapture > /tmp/device-test.log 2>&1 || result=$?
+        cat /tmp/device-test.log
+        grep -q "^test device_node_image_probe ... ok$" /tmp/device-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/device-test.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        /image-test --exact staged_image_inspection_uses_read_only_mounted_view --ignored --nocapture > /tmp/inspection-test.log 2>&1 || result=$?
+        cat /tmp/inspection-test.log
+        grep -q "^test staged_image_inspection_uses_read_only_mounted_view ... ok$" /tmp/inspection-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/inspection-test.log || result=1
+    fi
     sync
     umount /scratch || result=$?
 fi
