@@ -171,6 +171,56 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             drop(view);
             stage.sync_for_reopen()?;
         }
+        let never_started = root.join("never-started");
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("touch \"$1\"")
+            .arg("test")
+            .arg(&never_started);
+        // SAFETY: this guest owns all paths, handles and wait state.
+        let mismatch = unsafe {
+            MountedImageCopy::spawn_checked_loop(
+                command,
+                &cgroup,
+                &mut stage,
+                &mut mount_handle,
+                &loop_device,
+                &unrelated,
+            )
+        };
+        assert!(mismatch.is_err());
+        assert!(!never_started.exists());
+        let view = std::fs::File::open(&target)?;
+        let mut command = Command::new("/backwrap-copy-supervisor");
+        command
+            .arg("watchdog")
+            .arg(group.path())
+            .arg("/backwrap-exec-helper")
+            .arg("/usr/bin/rsync")
+            .args(["12000", "-a", "--"])
+            .arg(source.join("file"))
+            .arg(&target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: the guest protects the stage, cgroup and all recovery authority.
+        let mut owner = unsafe {
+            MountedImageCopy::spawn_checked_loop(
+                command,
+                &cgroup,
+                &mut stage,
+                &mut mount_handle,
+                &loop_device,
+                &view,
+            )
+        }?;
+        let evidence = owner.wait(Duration::from_secs(20))?;
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Completed);
+        assert!(!owner.populated()?);
+        let (owner, _) = owner.into_parts();
+        let (copy, _, _) = owner.into_parts();
+        drop(copy);
+        drop(view);
         let marker = target.join("timeout-marker");
         let mut command = Command::new("/backwrap-copy-supervisor");
         command
