@@ -1066,6 +1066,7 @@ mod tests {
         let mut owner = unsafe { MountedFixtureOwner::new(&mut failed_journal, failed_mount) };
         // SAFETY: this test exclusively owns the synthetic observation.
         unsafe { owner.record_exec_observed("task") }?;
+        std::fs::write(failed_target.join("marker"), b"side-effect")?;
         // SAFETY: the incorrect ID must not publish a failure.
         assert!(unsafe { owner.record_active_failed("other") }.is_err());
         assert_eq!(owner.head()?.unwrap().state, State::Active);
@@ -1074,7 +1075,8 @@ mod tests {
         assert_eq!(owner.head()?.unwrap().state, State::ActiveFailed);
         // SAFETY: a failed active phase cannot be recorded twice.
         assert!(unsafe { owner.record_active_failed("task") }.is_err());
-        assert!(target.is_dir());
+        assert_eq!(std::fs::read(failed_target.join("marker"))?, b"side-effect");
+        assert!(!lower.join("marker").exists());
         // SAFETY: the completed test sender has no access to the mount.
         unsafe { owner.unmount() }?;
         drop(owner);
