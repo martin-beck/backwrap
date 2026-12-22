@@ -3820,6 +3820,25 @@ mod tests {
                 assert_eq!(owner.head().unwrap().unwrap().state, State::PreparingFailed);
                 assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
             }
+            if lost_ack {
+                // The exec event is post-exec: the worker already wrote to the overlay.
+                let marker = std::fs::read(target.join("marker")).unwrap();
+                assert_eq!(
+                    std::str::from_utf8(&marker)
+                        .unwrap()
+                        .trim()
+                        .parse::<i32>()
+                        .unwrap(),
+                    observed_descendant.unwrap()
+                );
+                assert!(!lower.join("marker").exists());
+                // SAFETY: this test owns the fixture, observed the failed
+                // exchange and independently checked the watchdog and cgroup.
+                unsafe { owner.record_active_failed("task") }.unwrap();
+                assert_eq!(owner.head().unwrap().unwrap().state, State::ActiveFailed);
+                assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
+                assert!(!lower.join("marker").exists());
+            }
             if reject || lost_ack {
                 // SAFETY: the dedicated guest test has no other fixture users.
                 unsafe { owner.unmount() }.unwrap();
