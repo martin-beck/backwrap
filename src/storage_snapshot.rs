@@ -652,6 +652,11 @@ mod tests {
         let mut overlay_journal = unsafe { ProtectedJournal::open(&overlay_journal_root) }?;
         // SAFETY: an empty journal must fail without modifying the container.
         assert!(unsafe { container.bind_btrfs_journal(&overlay_journal, "overlay-task") }.is_err());
+        // SAFETY: empty journals cannot reopen a retained overlay.
+        assert!(
+            unsafe { crate::storage::reopen_retained_btrfs_overlay(&parent, &mut overlay_journal) }
+                .is_err()
+        );
         let overlay_record = crate::transaction_record::Record {
             version: 1,
             transaction_id: "overlay-task".into(),
@@ -726,6 +731,32 @@ mod tests {
         assert!(unsafe { container.bind_btrfs_journal(&overlay_journal, "overlay-task") }.is_err());
         // SAFETY: the snapshot-only API must reject overlay storage.
         assert!(unsafe { reopen_retained(&parent, &mut overlay_journal) }.is_err());
+        // SAFETY: this disposable guest owns and quiesces the container and journal.
+        let view = unsafe {
+            crate::storage::reopen_retained_btrfs_overlay(&parent, &mut overlay_journal)
+        }?;
+        assert_eq!(view.read_file(Path::new("evidence"), 8)?, b"preserve");
+        assert!(view.read_file(Path::new("evidence"), 7).is_err());
+        assert!(view.read_file(Path::new("../evidence"), 8).is_err());
+        drop(view);
+        std::fs::rename(container.directory(), parent.join("container-saved"))?;
+        std::fs::rename(&sibling, container.directory())?;
+        // SAFETY: substituted subvolumes must be rejected.
+        assert!(
+            unsafe { crate::storage::reopen_retained_btrfs_overlay(&parent, &mut overlay_journal) }
+                .is_err()
+        );
+        std::fs::rename(container.directory(), &sibling)?;
+        std::fs::rename(parent.join("container-saved"), container.directory())?;
+        std::fs::rename(container.upper(), container.directory().join("upper-saved"))?;
+        std::os::unix::fs::symlink("upper-saved", container.upper())?;
+        // SAFETY: a substituted upper symlink must be rejected.
+        assert!(
+            unsafe { crate::storage::reopen_retained_btrfs_overlay(&parent, &mut overlay_journal) }
+                .is_err()
+        );
+        std::fs::remove_file(container.upper())?;
+        std::fs::rename(container.directory().join("upper-saved"), container.upper())?;
         assert_eq!(
             std::fs::read(container.upper().join("evidence"))?,
             b"preserve"
