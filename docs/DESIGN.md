@@ -65,6 +65,23 @@ disclosure, network effects, external services, or other non-owned changes.
 
 ## Validation
 
+The Linux `export_fidelity` qualification helper compares two caller-protected,
+quiescent local directory trees without selecting an image format. It reports
+entry types, regular-file contents, nanosecond mtime, modes, numeric ownership,
+hard-link relationships, symlink targets, sparse extents and xattrs. A finding
+marked unsupported is not a successful match. Symlink xattrs are currently
+always unverified; special objects are not opened. Resource limits apply to
+entries, depth, file bytes, extent count and individual xattr values. The test
+fixtures use temporary trees; the helper itself does not create, delete or
+clean them. Opening files and directories requires `O_NOATIME` permission, and
+reading a symlink can still update its access time. Filesystem extent semantics,
+permissions, xattr availability and privilege constraints vary by host.
+Caller-controlled paths and mounts must remain stable and contain no nested
+mounts; this path-based helper is not a sandbox or race-resistant inspector.
+It does not verify ACL meaning, device contents, prior deletions, security
+policies, rollback or any actual exporter. A matching synthetic comparison is
+not evidence of an image backend preserving those properties.
+
 Each supported guarantee requires positive and adversarial tests. Tests should
 check process descendants, host writes, inherited descriptors, network and IPC,
 special files, rollback behavior, failures, and interrupted runs. Live AI-agent
