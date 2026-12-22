@@ -8,9 +8,13 @@ test_binary=${1:?provide absolute path to the library test binary}
 kernel=${2:?provide absolute path to a cgroup-v2-capable x86_64 kernel}
 helper=${3:?provide absolute path to backwrap-exec-helper}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-supervisor-guest.XXXXXX")
-mkdir -p "$work_dir/root/bin" "$work_dir/root/dev" "$work_dir/root/proc" "$work_dir/root/sys" "$work_dir/root/tmp" \
+mkdir -p "$work_dir/root/bin" "$work_dir/root/usr/bin" "$work_dir/root/dev" "$work_dir/root/proc" "$work_dir/root/sys" "$work_dir/root/tmp" \
     "$work_dir/root/lib/x86_64-linux-gnu" "$work_dir/root/lib64"
 cp /usr/bin/busybox "$work_dir/root/bin/busybox"
+cp /usr/bin/rsync "$work_dir/root/usr/bin/rsync"
+for lib in $(ldd /usr/bin/rsync | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'); do
+    cp "$lib" "$work_dir/root/lib/x86_64-linux-gnu/"
+done
 for applet in sh mount mkdir sleep poweroff insmod; do
     ln -s busybox "$work_dir/root/bin/$applet"
 done

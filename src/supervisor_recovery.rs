@@ -4003,6 +4003,113 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup, rsync and BACKWRAP_TEST_HELPER"]
+    fn trusted_copy_owner_runs_real_rsync() {
+        const MODE: &str = "BACKWRAP_RSYNC_OWNER_TEST";
+        const TEST: &str = "supervisor_recovery::tests::trusted_copy_owner_runs_real_rsync";
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                let source = std::env::var_os("BACKWRAP_RSYNC_SOURCE").unwrap();
+                let destination = std::env::var_os("BACKWRAP_RSYNC_DESTINATION").unwrap();
+                // SAFETY: this dedicated worker owns the supplied setup and helper wait state.
+                let status = unsafe {
+                    run_trusted_copy_worker(
+                        std::path::Path::new(&helper),
+                        std::path::Path::new("/usr/bin/rsync"),
+                        &["-a".into(), "--".into(), source, destination],
+                        Duration::from_secs(10),
+                    )
+                }
+                .unwrap();
+                assert_eq!(
+                    status.success(),
+                    std::env::var_os("BACKWRAP_RSYNC_FAIL").is_none()
+                );
+                return;
+            }
+            Ok("watchdog") => {
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                // SAFETY: the owner protects this disposable cgroup and recovery authority.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut spec = WorkerLaunchSpec::new(std::env::current_exe().unwrap()).unwrap();
+                spec.args(["--exact", TEST, "--ignored", "--nocapture"]);
+                spec.env(MODE, "worker").unwrap();
+                for name in [
+                    "BACKWRAP_TEST_HELPER",
+                    "BACKWRAP_RSYNC_SOURCE",
+                    "BACKWRAP_RSYNC_DESTINATION",
+                ] {
+                    spec.env(name, std::env::var_os(name).unwrap()).unwrap();
+                }
+                if let Some(value) = std::env::var_os("BACKWRAP_RSYNC_FAIL") {
+                    spec.env("BACKWRAP_RSYNC_FAIL", value).unwrap();
+                }
+                // SAFETY: this dedicated watchdog owns worker waits and cgroup placement.
+                let outcome =
+                    unsafe { run_watchdog(&cgroup, &spec, Duration::from_secs(12)) }.unwrap();
+                // SAFETY: the owner supplies the unique result descriptor to this watchdog.
+                let mut result = unsafe { take_watchdog_result_channel() }.unwrap();
+                send_watchdog_outcome(&mut result, &outcome).unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        for fail in [false, true] {
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-rsync-")
+                .tempdir_in(&parent)
+                .unwrap();
+            let files = tempfile::tempdir().unwrap();
+            let source = files.path().join("source");
+            let destination = files.path().join("destination");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::create_dir(&destination).unwrap();
+            std::fs::write(source.join("file"), b"supervised rsync").unwrap();
+            let input = if fail {
+                source.join("missing")
+            } else {
+                source.join("file")
+            };
+            // SAFETY: this test exclusively owns the disposable cgroup and child waits.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(MODE, "watchdog")
+                .env("BACKWRAP_TEST_CGROUP", directory.path())
+                .env("BACKWRAP_RSYNC_SOURCE", input)
+                .env("BACKWRAP_RSYNC_DESTINATION", &destination)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            if fail {
+                command.env("BACKWRAP_RSYNC_FAIL", "1");
+            }
+            // SAFETY: the owner retains the child and independent cgroup recovery authority.
+            let mut owner = unsafe { TrustedCopyOwner::spawn(&mut command, cgroup) }.unwrap();
+            let evidence = owner.wait(Duration::from_secs(20)).unwrap();
+            assert!(evidence.recovery.wait.unwrap().success());
+            assert!(evidence.recovery.reaped_status.unwrap().success());
+            assert!(evidence.recovery.termination_error.is_none());
+            assert!(evidence.recovery.cgroup_cleanup.is_ok());
+            let outcome = evidence.watchdog_result.unwrap().unwrap();
+            assert_eq!(outcome.payload_status.success(), !fail);
+            assert!(outcome.worker_status.success());
+            let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+            assert!(events.lines().any(|line| line == "populated 0"));
+            if fail {
+                assert!(!destination.join("missing").exists());
+            } else {
+                assert_eq!(
+                    std::fs::read(destination.join("file")).unwrap(),
+                    b"supervised rsync"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
     fn trusted_copy_watchdog_kills_descendant_on_timeout() {
         const MODE: &str = "BACKWRAP_COPY_WATCHDOG_TEST";
