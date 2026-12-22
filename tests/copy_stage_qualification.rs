@@ -5,7 +5,7 @@
 #![cfg(target_os = "linux")]
 
 use backwrap::process_lifecycle::Cgroup;
-use backwrap::result_image::{MountedImageCopy, create_stage};
+use backwrap::result_image::{CopyResult, MountedImageCopy, classify_copy_result, create_stage};
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
 use std::path::Path;
@@ -135,6 +135,14 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             // SAFETY: this guest retains and protects the same dedicated cgroup.
             let mut owner = unsafe { owner.with_recovery_cgroup(&cgroup) };
             let evidence = owner.wait(Duration::from_secs(20))?;
+            assert_eq!(
+                classify_copy_result(&evidence),
+                if fail {
+                    CopyResult::Failed
+                } else {
+                    CopyResult::Completed
+                }
+            );
             let outcome = evidence
                 .watchdog_result
                 .ok_or_else(|| io::Error::other("missing watchdog outcome"))??;
@@ -193,6 +201,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
         let evidence = owner.wait(Duration::from_millis(100))?;
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
         assert_eq!(
             evidence.recovery.wait.unwrap_err().kind(),
             io::ErrorKind::TimedOut
