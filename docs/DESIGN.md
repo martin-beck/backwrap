@@ -92,6 +92,13 @@ permissions or security policy can hide attribute names. These
 observations do not qualify the backend,
 ACL semantics, arbitrary metadata, hostile trees, or export publication.
 
+A separate privileged ext4 guest probe uses `setfacl` and `getfacl` to compare
+one named-user access ACL after rsync image population and read-only reopen.
+It also runs reads as that numeric user after clearing supplementary groups;
+matching, changed and missing ACL controls produce the expected access results.
+This covers only that fixture, not default ACL inheritance, ACL masks beyond
+the tested entries, other identities or filesystems, or export publication.
+
 The Linux `export_fidelity` qualification helper compares two caller-protected,
 quiescent local directory trees without selecting an image format. It reports
 entry types, regular-file contents, nanosecond mtime, modes, numeric ownership,
