@@ -383,6 +383,43 @@ impl BtrfsOverlayStorage {
 }
 
 impl OverlayTransaction {
+    pub(crate) fn check_btrfs_journal(&self, journal: &ProtectedJournal) -> io::Result<()> {
+        if !self.btrfs_container || self.mounted {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an unmounted Btrfs overlay container is required",
+            ));
+        }
+        let head = journal.head()?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "transaction journal is empty")
+        })?;
+        if head.backend != Backend::BtrfsOverlay || head.state != State::Preparing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal is not preparing a Btrfs overlay",
+            ));
+        }
+        let recorded = journal.btrfs_identity()?;
+        let name = self
+            .directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid container name"))?;
+        let _layers = self.open_layers()?;
+        let observed = crate::storage_snapshot::subvolume_identity_fd(&self.handle)?;
+        if recorded.name != name
+            || recorded.filesystem_id != observed.filesystem_id
+            || recorded.tree_id != observed.tree_id
+            || recorded.uuid != observed.uuid
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Btrfs overlay identity does not match journal",
+            ));
+        }
+        Ok(())
+    }
+
     /// Associate this actual Btrfs overlay container with a preparing journal.
     /// No-clobber publication can report an ambiguous post-publication sync
     /// failure; preserve the container and inspect the journal in that case.

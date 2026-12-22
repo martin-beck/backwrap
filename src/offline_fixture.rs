@@ -142,6 +142,27 @@ pub struct MountedFixtureOwner<'a> {
 }
 
 impl<'a> MountedFixtureOwner<'a> {
+    /// Mount a checked baseline with a journal-associated Btrfs overlay layer.
+    /// The association is an identity check, not ownership authentication.
+    ///
+    /// # Safety
+    /// The caller must meet the checked baseline and mount obligations, select
+    /// the intended filesystem, protect paths and identities against changes,
+    /// resolve ambiguous publications, and independently establish quiescence.
+    /// Cloned filesystems may duplicate identities. Dropping an active owner
+    /// does not unmount it or provide crash recovery.
+    pub unsafe fn mount_checked_btrfs(
+        namespace: &'a crate::overlay_mount::PrivateMountNamespace,
+        baseline: crate::storage_snapshot::GuestBaselineView<'a>,
+        layer: &'a mut crate::storage::OverlayTransaction,
+        target: &std::path::Path,
+    ) -> io::Result<Self> {
+        let (directory, journal) = baseline.into_parts();
+        layer.check_btrfs_journal(journal)?;
+        let mount = namespace.mount_overlay_fd(&directory, layer, target)?;
+        Ok(Self { journal, mount })
+    }
+
     /// Mount a checked guest baseline and transfer its journal into the owner.
     /// The mount pins the baseline; no payload is started by this operation.
     ///

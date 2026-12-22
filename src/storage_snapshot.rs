@@ -1196,6 +1196,75 @@ mod tests {
         assert_eq!(checked_journal.head()?.unwrap().state, State::Preparing);
         assert_eq!(std::fs::read(target.join("occupied"))?, b"preserve");
         std::fs::remove_file(target.join("occupied"))?;
+        // SAFETY: this disposable guest owns the Btrfs parent and container.
+        let mut bound = unsafe {
+            crate::storage::BtrfsOverlayStorage.prepare_named(&parent, "checked-container")
+        }?;
+        // SAFETY: a missing upper association must fail without mounting.
+        let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
+        let result = unsafe {
+            crate::offline_fixture::MountedFixtureOwner::mount_checked_btrfs(
+                &namespace, checked, &mut bound, &target,
+            )
+        };
+        assert!(result.is_err());
+        drop(result);
+        assert_eq!(checked_journal.head()?.unwrap().state, State::Preparing);
+        // SAFETY: the guest protects the actual container and its journal.
+        unsafe { bound.bind_btrfs_journal(&checked_journal, "checked-baseline") }
+            .map_err(io::Error::other)?;
+        // SAFETY: the guest owns a second, unassociated Btrfs container.
+        let mut wrong = unsafe {
+            crate::storage::BtrfsOverlayStorage.prepare_named(&parent, "wrong-container")
+        }?;
+        let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
+        // SAFETY: mismatched identity must be rejected before mounting.
+        let result = unsafe {
+            crate::offline_fixture::MountedFixtureOwner::mount_checked_btrfs(
+                &namespace, checked, &mut wrong, &target,
+            )
+        };
+        assert!(matches!(result, Err(ref e) if e.kind() == io::ErrorKind::InvalidData));
+        drop(result);
+        assert_eq!(checked_journal.head()?.unwrap().state, State::Preparing);
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+        // Btrfs cleanup is deliberately unsupported; preserve the rejected container.
+        drop(wrong);
+        // SAFETY: the real container and baseline share the protected journal.
+        let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
+        let mut bound_owner = unsafe {
+            crate::offline_fixture::MountedFixtureOwner::mount_checked_btrfs(
+                &namespace, checked, &mut bound, &target,
+            )
+        }?;
+        assert_eq!(std::fs::read(target.join("file"))?, b"baseline");
+        // SAFETY: this synthetic fixture owns the event and has no users.
+        unsafe { bound_owner.record_exec_observed("checked-baseline") }
+            .map_err(io::Error::other)?;
+        unsafe { bound_owner.finalize_retained("checked-baseline") }.map_err(io::Error::other)?;
+        assert_eq!(bound_owner.head()?.unwrap().state, State::Retained);
+        drop(bound_owner);
+        // A separate journal is needed for the pre-existing descriptor test.
+        let checked_root2 = parent.join("checked-baseline-journal-2");
+        std::fs::create_dir(&checked_root2)?;
+        std::fs::create_dir(checked_root2.join("entries"))?;
+        std::fs::create_dir(checked_root2.join("staging"))?;
+        std::fs::write(checked_root2.join("lock"), b"")?;
+        let mut checked_journal = unsafe { ProtectedJournal::open(&checked_root2) }?;
+        unsafe { checked_journal.initialize(&checked_record) }.map_err(io::Error::other)?;
+        unsafe {
+            checked_journal.publish_baseline_identity(
+                &crate::transaction_record::BtrfsIdentityRecord {
+                    version: 1,
+                    transaction_id: "checked-baseline".into(),
+                    name: "baseline".into(),
+                    filesystem_id: baseline_identity.filesystem_id,
+                    tree_id: baseline_identity.tree_id,
+                    uuid: baseline_identity.uuid,
+                },
+            )
+        }
+        .map_err(io::Error::other)?;
         // SAFETY: the guest protects the baseline and journal in this namespace.
         let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
         // The guest owns both paths; replace the name after opening to verify
