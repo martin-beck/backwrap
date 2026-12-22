@@ -30,6 +30,8 @@ pub mod pidfd_lifecycle;
 #[cfg(target_os = "linux")]
 pub mod process_lifecycle;
 #[cfg(target_os = "linux")]
+pub mod result_image;
+#[cfg(target_os = "linux")]
 pub mod socket_filter;
 #[cfg(target_os = "linux")]
 pub mod storage;
