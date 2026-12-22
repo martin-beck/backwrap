@@ -66,6 +66,15 @@ fn offline_helper_executes_payload_and_reports_ready() {
 }
 
 #[test]
+fn trusted_copy_cannot_run_without_a_gate() {
+    let (output, status) = invoke("trusted-copy", "/bin/echo", &["must-not-run"], false);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(status.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a supervisor gate"));
+}
+
+#[test]
 fn restricted_helper_executes_payload_and_denies_kernel_interfaces() {
     let (output, status) = invoke(
         "offline-restricted",

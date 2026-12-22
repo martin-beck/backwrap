@@ -70,8 +70,18 @@ fn run() -> Result<(), String> {
     if capability_drop && policy != "offline-restricted" {
         return Err("capability reduction is available only for offline-restricted mode".into());
     }
-    if policy != "landlock" && policy != "offline-seccomp" && policy != "offline-restricted" {
-        return Err("policy must be landlock, offline-seccomp or offline-restricted".into());
+    if policy == "trusted-copy" && gate_fd.is_none() {
+        return Err("trusted-copy mode requires a supervisor gate".into());
+    }
+    if policy != "landlock"
+        && policy != "offline-seccomp"
+        && policy != "offline-restricted"
+        && policy != "trusted-copy"
+    {
+        return Err(
+            "policy must be landlock, offline-seccomp, offline-restricted or gated trusted-copy"
+                .into(),
+        );
     }
     let status_fd = args
         .next()
@@ -180,7 +190,9 @@ fn run() -> Result<(), String> {
             return Err(format!("capability reduction failed: {error}"));
         }
     }
-    let result = if policy == "landlock" {
+    let result = if policy == "trusted-copy" {
+        Ok(())
+    } else if policy == "landlock" {
         backwrap::unix_combined::enforce()
     } else if policy == "offline-restricted" {
         backwrap::offline_syscalls::compile().and_then(|program| {
