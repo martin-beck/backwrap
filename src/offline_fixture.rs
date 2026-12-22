@@ -184,7 +184,7 @@ pub(crate) fn ensure_exclusive_reaping_disposition() -> io::Result<()> {
     if action.sa_sigaction != libc::SIG_DFL || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "fixture requires default SIGCHLD disposition without SA_NOCLDWAIT",
+            "child ownership requires default SIGCHLD disposition without SA_NOCLDWAIT",
         ));
     }
     Ok(())

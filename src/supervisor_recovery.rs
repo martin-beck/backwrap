@@ -1015,6 +1015,8 @@ fn wait_and_recover_with(
 
 #[cfg(test)]
 mod tests {
+    extern "C" fn test_sigchld_handler(_: libc::c_int) {}
+
     #[test]
     fn subreaper_rejects_inherited_auto_reaping() {
         const MODE: &str = "BACKWRAP_SUBREAPER_DISPOSITION_TEST";
@@ -1023,10 +1025,10 @@ mod tests {
             unsafe {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 libc::sigemptyset(&mut action.sa_mask);
-                action.sa_sigaction = if mode == "ignored" {
-                    libc::SIG_IGN
-                } else {
-                    libc::SIG_DFL
+                action.sa_sigaction = match mode.as_str() {
+                    "ignored" => libc::SIG_IGN,
+                    "handler" => test_sigchld_handler as *const () as libc::sighandler_t,
+                    _ => libc::SIG_DFL,
                 };
                 action.sa_flags = if mode == "nocldwait" {
                     libc::SA_NOCLDWAIT
@@ -1044,7 +1046,7 @@ mod tests {
             }
             return;
         }
-        for mode in ["ignored", "nocldwait"] {
+        for mode in ["ignored", "nocldwait", "handler"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
