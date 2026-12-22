@@ -4992,6 +4992,7 @@ mod tests {
                 let marker = std::path::Path::new(&target).join("marker");
                 let script = if std::env::var_os("BACKWRAP_TEST_REJECT").is_some()
                     || std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some()
+                    || std::env::var_os("BACKWRAP_TEST_OWNER_FAULT").is_some()
                 {
                     "/bin/busybox sleep 30 & echo $! > \"$1\"; wait"
                 } else {
@@ -5034,6 +5035,9 @@ mod tests {
                 if std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some() {
                     command.env("BACKWRAP_TEST_LOST_ACK", "1");
                 }
+                if std::env::var_os("BACKWRAP_TEST_OWNER_FAULT").is_some() {
+                    command.env("BACKWRAP_TEST_OWNER_FAULT", "1");
+                }
                 // SAFETY: this process exclusively owns worker waits and its channel.
                 let outcome = unsafe {
                     super::run_watchdog_with_exec_ack(
@@ -5046,6 +5050,7 @@ mod tests {
                 };
                 if std::env::var_os("BACKWRAP_TEST_REJECT").is_some()
                     || std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some()
+                    || std::env::var_os("BACKWRAP_TEST_OWNER_FAULT").is_some()
                 {
                     assert!(outcome.is_err());
                 } else {
@@ -5066,6 +5071,8 @@ mod tests {
             "owned-success",
             "owned-bad-nonce",
             "owned-busy",
+            "owned-lost-ack",
+            "owned-panic",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -5167,6 +5174,9 @@ mod tests {
             if lost_ack {
                 command.env("BACKWRAP_TEST_LOST_ACK", "1");
             }
+            if matches!(case, "owned-lost-ack" | "owned-panic") {
+                command.env("BACKWRAP_TEST_OWNER_FAULT", "1");
+            }
             if case.starts_with("owned-") {
                 // Every rejected launch leaves the original cgroup and fixture accessible.
                 for (id, nonce, program) in [
@@ -5209,6 +5219,62 @@ mod tests {
                 // SAFETY: this checks an absent exchange; no unmount is attempted.
                 assert!(unsafe { launch.finalize_retained() }.is_err());
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
+                if matches!(case, "owned-lost-ack" | "owned-panic") {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        launch.exchange_with_test_fault(Duration::from_secs(5), |event| {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while !target.join("marker").exists() {
+                                if Instant::now() >= deadline {
+                                    return Err(io::Error::other("descendant readiness timed out"));
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            if case == "owned-panic" {
+                                panic!("publication fault sentinel");
+                            }
+                            event.shutdown(std::net::Shutdown::Both)
+                        })
+                    }));
+                    if case == "owned-panic" {
+                        assert!(outcome.is_err());
+                        let unwind = launch.unwind_recovery_evidence().unwrap();
+                        assert!(unwind.recovery.cgroup_cleanup.is_ok());
+                        assert!(unwind.recovery.reaped_status.is_some());
+                    } else {
+                        assert!(outcome.unwrap().is_err());
+                        assert!(launch.evidence().unwrap().recovery.cgroup_cleanup.is_ok());
+                    }
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                    assert!(launch.exchange(Duration::from_secs(5)).is_err());
+                    // SAFETY: this tests the missing/failed evidence guard only.
+                    assert!(unsafe { launch.finalize_retained() }.is_err());
+                    let marker = std::fs::read(target.join("marker")).unwrap();
+                    assert!(!marker.is_empty());
+                    let events =
+                        std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+                    assert!(events.lines().any(|line| line == "populated 0"));
+                    drop(launch);
+                    assert!(owner.matches_merged_root(&merged_view).unwrap());
+                    // SAFETY: guest owns the fixture and observed the failed exchange.
+                    unsafe { owner.record_active_failed("task") }.unwrap();
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    // SAFETY: guest owns the stopped processes and all mount users.
+                    unsafe { owner.finalize_failed_retained("task") }.unwrap();
+                    drop(owner);
+                    // SAFETY: guest protects this retained failed container.
+                    let upper = unsafe {
+                        crate::storage::inspect_failed_btrfs_overlay(root.path(), &mut journal)
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        upper
+                            .read_file(std::path::Path::new("marker"), 128)
+                            .unwrap(),
+                        marker
+                    );
+                    continue;
+                }
                 let exchanged = launch.exchange(Duration::from_secs(5));
                 assert!(launch.evidence().is_some());
                 assert!(launch.exchange(Duration::from_secs(5)).is_err());
