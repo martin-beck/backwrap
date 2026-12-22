@@ -18,7 +18,9 @@ cp /usr/bin/busybox "$root/bin/busybox"
 for applet in sh mount umount mkdir poweroff; do ln -s busybox "$root/bin/$applet"; done
 cp /usr/sbin/mke2fs "$root/usr/sbin/mke2fs"
 cp /usr/bin/rsync "$root/usr/bin/rsync"
-for executable in /usr/sbin/mke2fs /usr/bin/rsync "$test_binary"; do
+cp /usr/bin/setfacl "$root/usr/bin/setfacl"
+cp /usr/bin/getfacl "$root/usr/bin/getfacl"
+for executable in /usr/sbin/mke2fs /usr/bin/rsync /usr/bin/setfacl /usr/bin/getfacl "$test_binary"; do
     for lib in $(ldd "$executable" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'); do
         [ -e "$root/usr/lib/x86_64-linux-gnu/${lib##*/}" ] || cp "$lib" "$root/usr/lib/x86_64-linux-gnu/"
     done
@@ -29,7 +31,7 @@ cp scripts/image-guest-init.sh "$root/init"
 chmod +x "$root/init"
 (cd "$root" && find . -print | cpio -o -H newc > "$work_dir/initramfs.cpio")
 echo "Guest artifacts: $work_dir"
-timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \
+timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m "${BACKWRAP_GUEST_MEMORY_MIB:-1024}" -smp 2 \
     -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" \
     -drive "file=$disk,format=raw,if=virtio" -append "console=ttyS0 panic=-1 rdinit=/init" > "$work_dir/console.log" 2>&1
 grep -q "^BACKWRAP_IMAGE_GUEST_RESULT=0" "$work_dir/console.log"

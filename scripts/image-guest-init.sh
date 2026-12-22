@@ -26,6 +26,12 @@ if [ "$result" -eq 0 ]; then
         grep -q "^test trusted_symlink_xattr_copy_probe ... ok$" /tmp/symlink-test.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/symlink-test.log || result=1
     fi
+    if [ "$result" -eq 0 ]; then
+        /image-test --exact posix_acl_image_probe --ignored --nocapture > /tmp/acl-test.log 2>&1 || result=$?
+        cat /tmp/acl-test.log
+        grep -q "^test posix_acl_image_probe ... ok$" /tmp/acl-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/acl-test.log || result=1
+    fi
     sync
     umount /scratch || result=$?
 fi

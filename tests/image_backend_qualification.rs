@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -118,6 +119,133 @@ fn mounted_probe_reports_observation_and_cleanup_failures() {
     assert!(finish_mounted::<()>(Ok(()), Err(io::Error::other("cleanup error"))).is_err());
     assert!(finish_mounted::<()>(Err(io::Error::other("read error")), Ok(())).is_err());
     assert!(finish_mounted(Ok(7), Ok(())).is_ok_and(|value| value == 7));
+}
+
+fn acl(path: &Path) -> io::Result<Vec<u8>> {
+    let output = Command::new("/usr/bin/getfacl")
+        .args(["--numeric", "--omit-header", "--absolute-names"])
+        .arg(path)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "getfacl failed: {}",
+            output.status
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn unprivileged_read(path: &Path) -> io::Result<bool> {
+    let mut command = Command::new("/bin/busybox");
+    command
+        .args(["cat"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: this child-only hook calls async-signal-safe credential syscalls
+    // before exec and does not access shared Rust state.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setgid(65534) != 0
+                || libc::setuid(65534) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let status = command.status()?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(io::Error::other(format!("access probe failed: {status}"))),
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated guest with a disposable ext4 scratch disk and ACL tools"]
+fn posix_acl_image_probe() -> io::Result<()> {
+    let scratch = Path::new("/scratch/acl");
+    fs::create_dir(scratch)?;
+    let source = scratch.join("source");
+    let mounted = scratch.join("mounted");
+    fs::create_dir(&source)?;
+    fs::create_dir(&mounted)?;
+    fs::set_permissions(scratch, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&mounted, fs::Permissions::from_mode(0o755))?;
+    fs::write(source.join("file"), b"content")?;
+    fs::set_permissions(source.join("file"), fs::Permissions::from_mode(0o600))?;
+    let file = source.join("file");
+    run(
+        "/usr/bin/setfacl",
+        &[
+            "-m",
+            "u:65534:r--,m::r--",
+            file.to_str().ok_or_else(|| io::Error::other("path"))?,
+        ],
+    )?;
+    let expected = acl(&file)?;
+    assert!(unprivileged_read(&file)?);
+    let changed = source.join("changed");
+    fs::write(&changed, b"content")?;
+    fs::set_permissions(&changed, fs::Permissions::from_mode(0o600))?;
+    run(
+        "/usr/bin/setfacl",
+        &[
+            "-m",
+            "u:65534:---,m::r--",
+            changed.to_str().ok_or_else(|| io::Error::other("path"))?,
+        ],
+    )?;
+    let missing = source.join("missing");
+    fs::write(&missing, b"content")?;
+    fs::set_permissions(&missing, fs::Permissions::from_mode(0o640))?;
+    assert_ne!(expected, acl(&changed)?);
+    assert_ne!(expected, acl(&missing)?);
+    assert!(!unprivileged_read(&changed)?);
+    assert!(!unprivileged_read(&missing)?);
+    let image = scratch.join("candidate.img");
+    File::create(&image)?.set_len(64 * 1024 * 1024)?;
+    let image = image
+        .to_str()
+        .ok_or_else(|| io::Error::other("image path"))?;
+    let source_arg = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("source path"))?;
+    let mount = mounted
+        .to_str()
+        .ok_or_else(|| io::Error::other("mount path"))?;
+    run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image])?;
+    run("/bin/mount", &["-t", "ext4", "-o", "loop", image, mount])?;
+    let copy = run(
+        "/usr/bin/rsync",
+        &["-aHAXS", &format!("{source_arg}/"), &format!("{mount}/")],
+    );
+    finish_mounted(copy, run("/bin/umount", &[mount]))?;
+    run(
+        "/bin/mount",
+        &["-t", "ext4", "-o", "loop,ro,noload", image, mount],
+    )?;
+    let observation = (|| {
+        Ok::<_, io::Error>((
+            acl(&mounted.join("file"))?,
+            acl(&mounted.join("changed"))?,
+            acl(&mounted.join("missing"))?,
+            unprivileged_read(&mounted.join("file"))?,
+            unprivileged_read(&mounted.join("changed"))?,
+            unprivileged_read(&mounted.join("missing"))?,
+        ))
+    })();
+    let (actual, changed_acl, missing_acl, allowed, changed_allowed, missing_allowed) =
+        finish_mounted(observation, run("/bin/umount", &[mount]))?;
+    assert_eq!(expected, actual);
+    assert_ne!(actual, changed_acl);
+    assert_ne!(actual, missing_acl);
+    assert!(allowed && !changed_allowed && !missing_allowed);
+    println!("POSIX_ACL_IMAGE_PROBE=passed");
+    Ok(())
 }
 
 #[test]
