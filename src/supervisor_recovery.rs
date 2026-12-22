@@ -38,6 +38,8 @@ pub enum WorkerLaunchError {
 /// Before returning from this function the worker is placed in the cgroup;
 /// the worker must wait for the control byte before creating any helper.
 /// The returned gate writer is never inherited across the worker exec.
+/// The caller must keep descriptors 0, 1 and 2 open during channel creation;
+/// the launcher rejects any private channel allocated as a standard descriptor.
 ///
 /// # Safety
 /// The caller must exclusively own the worker and its wait state and use a
@@ -58,6 +60,22 @@ pub unsafe fn spawn_gated_worker(
     let reader_fd = reader.as_raw_fd();
     let channel_fd = child_channel.as_raw_fd();
     let transfer_fd = child_transfer.as_raw_fd();
+    if [
+        reader_fd,
+        writer.as_raw_fd(),
+        parent.as_raw_fd(),
+        channel_fd,
+        transfer.as_raw_fd(),
+        transfer_fd,
+    ]
+    .iter()
+    .any(|fd| *fd < 3)
+    {
+        return Err(WorkerLaunchError::BeforeSpawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "standard descriptors must be open before creating worker channels",
+        )));
+    }
     command
         .env("BACKWRAP_WORKER_GATE_FD", reader_fd.to_string())
         .env("BACKWRAP_WORKER_CONTROL_FD", channel_fd.to_string())
@@ -1720,6 +1738,51 @@ mod tests {
         outside.kill().unwrap();
         outside.wait().unwrap();
         cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn closed_standard_descriptor_fails_before_worker_spawn() {
+        const CHILD: &str = "BACKWRAP_CLOSED_STANDARD_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let closed: libc::c_int = std::env::var("BACKWRAP_CLOSED_STANDARD_FD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-closed-standard-")
+                .tempdir_in(parent)
+                .unwrap();
+            // SAFETY: this test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut command = Command::new("/bin/busybox");
+            command.arg("true");
+            // SAFETY: this is a dedicated subprocess with no stream owners.
+            assert_eq!(unsafe { libc::close(closed) }, 0);
+            // SAFETY: this dedicated subprocess owns the disposable cgroup.
+            match unsafe { spawn_gated_worker(&cgroup, &mut command) } {
+                Err(WorkerLaunchError::BeforeSpawn(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput)
+                }
+                _ => panic!("expected a pre-spawn standard descriptor failure"),
+            }
+            return;
+        }
+        for fd in 0..=2 {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "supervisor_recovery::tests::closed_standard_descriptor_fails_before_worker_spawn", "--ignored", "--nocapture"])
+                .env(CHILD, "1")
+                .env("BACKWRAP_CLOSED_STANDARD_FD", fd.to_string())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "fd {fd}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
