@@ -543,6 +543,14 @@ helper in the expected PID namespace and a stable, unshared descriptor table.
 It does not prove that the helper will read that descriptor, that no other
 reader or writer exists, or that a hostile worker cannot substitute it.
 
+In the gated-worker path, the tracing worker stops the helper at a
+kernel-reported syscall entry and checks that it is a one-byte read from the
+gate descriptor before requesting release. Unexpected stops, unsupported or
+short syscall observations and other syscalls fail closed. This requires a
+trusted single-threaded helper, stable descriptors and exclusive tracing and
+wait ownership; it does not independently authenticate the worker or prove
+that tracing remains intact after the acknowledgement.
+
 Before release, the watchdog also reads the helper procfs tracer identifier
 and verifies that the reported tracer thread belongs to the retained worker
 process. This is a point-in-time consistency check under exclusive unreaped

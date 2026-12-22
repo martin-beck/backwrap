@@ -27,6 +27,49 @@ fn helper() -> std::ffi::OsString {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into())
 }
 
+#[test]
+fn gate_rendezvous_rejects_wrong_descriptor_and_retains_child() {
+    let (reader, _writer) = backwrap::supervisor::create_gate().unwrap();
+    let gate_fd = reader.as_raw_fd();
+    // SAFETY: this test owns the helper and its gate exclusively.
+    let helper = match unsafe {
+        backwrap::supervisor::spawn_helper_with_gate(
+            std::path::Path::new(&helper()),
+            "offline-seccomp",
+            std::path::Path::new("/bin/true"),
+            &[],
+            reader,
+            Duration::from_secs(3),
+        )
+    } {
+        Ok(child) => child,
+        Err(backwrap::supervisor::HelperSpawnError::BeforeSpawn(error)) => {
+            panic!("helper spawn failed: {error}")
+        }
+        Err(backwrap::supervisor::HelperSpawnError::AfterSpawn(mut failure)) => {
+            let error = failure.error;
+            failure.child.kill().unwrap();
+            failure.child.wait().unwrap();
+            panic!("helper readiness failed: {error}");
+        }
+    };
+    // SAFETY: this test owns the helper wait and tracing state.
+    let failure =
+        match unsafe { ArmedExec::attach_at_gate(helper, gate_fd + 1, Duration::from_secs(3)) } {
+            Err(error) => error,
+            Ok(_) => panic!("wrong gate accepted"),
+        };
+    assert!(matches!(
+        failure.error,
+        backwrap::exec_observation::ObservationError::Failed(_)
+    ));
+    failure
+        .child
+        .expect("child retained for cleanup")
+        .terminate_and_reap(Duration::from_secs(3))
+        .unwrap();
+}
+
 fn spawn(marker: &std::path::Path) -> (Child, BufReader<std::fs::File>, std::fs::File, i32) {
     let (reader, status_writer) = pipe();
     let (gate_reader, gate_writer) = pipe();
