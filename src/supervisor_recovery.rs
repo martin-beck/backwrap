@@ -62,9 +62,19 @@ pub unsafe fn spawn_gated_worker(
         .env("BACKWRAP_WORKER_GATE_FD", reader_fd.to_string())
         .env("BACKWRAP_WORKER_CONTROL_FD", channel_fd.to_string())
         .env("BACKWRAP_WORKER_TRANSFER_FD", transfer_fd.to_string());
-    // SAFETY: this pre-exec closure only changes descriptor flags.
+    // SAFETY: the child changes descriptor flags before exec, without closing
+    // descriptors owned by Command or interfering with its exec-error pipe.
     unsafe {
         command.pre_exec(move || {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             if libc::fcntl(reader_fd, libc::F_SETFD, 0) < 0
                 || libc::fcntl(channel_fd, libc::F_SETFD, 0) < 0
                 || libc::fcntl(transfer_fd, libc::F_SETFD, 0) < 0
@@ -1406,6 +1416,13 @@ mod tests {
     fn production_worker_protocol_observes_real_helper_exec() {
         const WORKER: &str = "BACKWRAP_PRODUCTION_WORKER_TEST";
         if std::env::var_os(WORKER).is_some() {
+            let unexpected: i32 = std::env::var("BACKWRAP_UNEXPECTED_FD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // SAFETY: F_GETFD only inspects the inherited test descriptor.
+            assert_eq!(unsafe { libc::fcntl(unexpected, libc::F_GETFD) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
             let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
             // SAFETY: this is a dedicated worker with launcher-owned fds.
             let status = unsafe {
@@ -1428,6 +1445,11 @@ mod tests {
             .unwrap();
         // SAFETY: the test exclusively owns the disposable cgroup.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        use std::os::fd::AsRawFd;
+        let sentinel = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: duplicate creates a test-owned descriptor deliberately inheritable across exec.
+        let unexpected = unsafe { libc::fcntl(sentinel.as_raw_fd(), libc::F_DUPFD, 200) };
+        assert!(unexpected >= 200);
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -1437,6 +1459,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(WORKER, "1")
+            .env("BACKWRAP_UNEXPECTED_FD", unexpected.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: this dedicated worker waits for setup before creating children.
@@ -1444,6 +1467,8 @@ mod tests {
             Ok(worker) => worker,
             Err(_) => panic!("worker launch failed"),
         };
+        // SAFETY: the parent owns this duplicate and no longer needs it.
+        assert_eq!(unsafe { libc::close(unexpected) }, 0);
         authorize_worker_setup(&mut worker).unwrap();
         // SAFETY: this test exclusively owns the private channels.
         let identity =

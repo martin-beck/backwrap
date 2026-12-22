@@ -545,6 +545,13 @@ not proof that an arbitrary namespace launch has exclusive channel provenance,
 and the fixture does not establish ptrace ownership, cgroup containment or
 crash-safe teardown.
 
+The gated-worker launcher marks inherited descriptors close-on-exec before
+explicitly retaining its three worker channels. This reduces accidental
+descriptor leakage, but does not authenticate the trusted worker, constrain
+standard streams, prevent descriptor duplication before exec, or establish
+exclusive channel ownership after exec. The launcher fails if close_range is
+unavailable; independent descriptor and capability isolation remains required.
+
 For an initial bounded implementation, the owner can start the helper only
 after the watchdog has confirmed subreaper setup and exclusive gate ownership.
 The worker receives the gate read end, never a writer. The watchdog must close
