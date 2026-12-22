@@ -1011,12 +1011,20 @@ mod tests {
         };
         assert_eq!(owner.head()?.unwrap().state, State::Preparing);
         assert!(target.join("nested").is_dir());
+        // Model a write before an ambiguous launch acknowledgement; this is
+        // not an actual watchdog or lost-ack protocol exercise.
+        std::fs::write(target.join("preparing-evidence"), b"preserve")?;
         // SAFETY: this test observed a definite pre-spawn error.
         assert!(unsafe { owner.record_preparing_failed("other") }.is_err());
         assert_eq!(owner.head()?.unwrap().state, State::Preparing);
         // SAFETY: the test preserves the failed fixture and its mount.
         unsafe { owner.record_preparing_failed("task") }?;
         assert_eq!(owner.head()?.unwrap().state, State::PreparingFailed);
+        assert_eq!(
+            std::fs::read(target.join("preparing-evidence"))?,
+            b"preserve"
+        );
+        assert!(!lower.join("preparing-evidence").exists());
         // SAFETY: a failed preparation cannot be recorded twice.
         assert!(unsafe { owner.record_preparing_failed("task") }.is_err());
         assert!(target.join("nested").is_dir());
@@ -1034,6 +1042,10 @@ mod tests {
         unsafe { owner.retry_failed_retained_after_unmount_error("task") }?;
         assert_eq!(owner.head()?.unwrap().state, State::FailedRetained);
         drop(owner);
+        assert_eq!(
+            std::fs::read(layer.upper().join("preparing-evidence"))?,
+            b"preserve"
+        );
         layer.discard()?;
 
         let target2 = root.join("target2");
