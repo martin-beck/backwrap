@@ -1,0 +1,529 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Read-only qualification of two trusted, stable filesystem trees.
+//!
+//! This compares mounted directory trees, not image formats or exporter output.
+//! The caller must prevent all modifications, mount and path changes until the
+//! comparison ends. Path-based traversal and metadata checks are not a security
+//! boundary. Symlink reads can update atime; use disposable local filesystems.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Resource ceilings for untrusted sizes in otherwise trusted test trees.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub entries: usize,
+    pub depth: usize,
+    pub bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            entries: 100_000,
+            depth: 128,
+            bytes: 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// A difference or an explicitly unverified feature at a relative path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub path: PathBuf,
+    pub feature: &'static str,
+    pub unsupported: bool,
+}
+
+/// A report with unsupported findings is not a successful qualification.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub findings: Vec<Finding>,
+}
+
+impl Report {
+    pub fn is_match(&self) -> bool {
+        self.findings.is_empty()
+    }
+
+    fn add(&mut self, path: &Path, feature: &'static str, unsupported: bool) {
+        self.findings.push(Finding {
+            path: path.to_owned(),
+            feature,
+            unsupported,
+        });
+    }
+}
+
+/// Compare all supported entries. An error is never a successful qualification.
+///
+/// Both roots must be caller-protected local directories on stable, quiescent
+/// filesystems with no nested mounts. Regular files and directories are opened
+/// with `O_NOATIME`; lack of permission is an error. Unsupported xattrs or sparse
+/// extent queries are findings, not matches. Special entries are unsupported and
+/// never opened. This does not inspect ACL semantics, devices, mount identity,
+/// security policy, deletion history or concurrent mutations.
+pub fn compare(source: &Path, candidate: &Path, limits: Limits) -> io::Result<Report> {
+    if limits.depth > 128 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "depth limit exceeds 128",
+        ));
+    }
+    let mut state = Comparator {
+        limits,
+        entries: 0,
+        bytes: 0,
+        links_left: BTreeMap::new(),
+        links_right: BTreeMap::new(),
+        report: Report::default(),
+    };
+    state.visit(source, candidate, Path::new(""), 0)?;
+    Ok(state.report)
+}
+
+type Inode = (u64, u64);
+struct Comparator {
+    limits: Limits,
+    entries: usize,
+    bytes: u64,
+    links_left: BTreeMap<Inode, Inode>,
+    links_right: BTreeMap<Inode, Inode>,
+    report: Report,
+}
+
+impl Comparator {
+    fn visit(&mut self, left: &Path, right: &Path, rel: &Path, depth: usize) -> io::Result<()> {
+        self.entries = self
+            .entries
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("entry count overflow"))?;
+        if self.entries > self.limits.entries || depth > self.limits.depth {
+            return Err(io::Error::other("comparison entry or depth limit exceeded"));
+        }
+        let a = fs::symlink_metadata(left)?;
+        let b = fs::symlink_metadata(right)?;
+        let kind_a = a.file_type();
+        let kind_b = b.file_type();
+        if (kind_a.is_file(), kind_a.is_dir(), kind_a.is_symlink())
+            != (kind_b.is_file(), kind_b.is_dir(), kind_b.is_symlink())
+        {
+            self.report.add(rel, "type", false);
+            return Ok(());
+        }
+        if !(kind_a.is_file() || kind_a.is_dir() || kind_a.is_symlink()) {
+            self.report.add(rel, "special-file", true);
+            return Ok(());
+        }
+        if a.mode() & 0o7777 != b.mode() & 0o7777 {
+            self.report.add(rel, "mode", false);
+        }
+        if (a.uid(), a.gid()) != (b.uid(), b.gid()) {
+            self.report.add(rel, "ownership", false);
+        }
+        if (a.mtime(), a.mtime_nsec()) != (b.mtime(), b.mtime_nsec()) {
+            self.report.add(rel, "mtime", false);
+        }
+        if kind_a.is_symlink() {
+            if fs::read_link(left)? != fs::read_link(right)? {
+                self.report.add(rel, "symlink-target", false);
+            }
+            self.report.add(rel, "symlink-xattrs", true);
+        } else if kind_a.is_dir() {
+            let l = open_noatime(left, true)?;
+            let r = open_noatime(right, true)?;
+            self.xattrs(&l, &r, rel)?;
+            let lnames = names(&l, self.limits.entries)?;
+            let rnames = names(&r, self.limits.entries)?;
+            for name in lnames.union(&rnames) {
+                let path = rel.join(name);
+                if !lnames.contains(name) || !rnames.contains(name) {
+                    self.report.add(&path, "entry", false);
+                    continue;
+                }
+                self.visit(&left.join(name), &right.join(name), &path, depth + 1)?;
+            }
+        } else {
+            self.compare_file(left, right, rel, &a, &b)?;
+        }
+        Ok(())
+    }
+
+    fn compare_file(
+        &mut self,
+        left: &Path,
+        right: &Path,
+        rel: &Path,
+        a: &Metadata,
+        b: &Metadata,
+    ) -> io::Result<()> {
+        let ai = (a.dev(), a.ino());
+        let bi = (b.dev(), b.ino());
+        let left_changed = self.links_left.insert(ai, bi).is_some_and(|old| old != bi);
+        let right_changed = self.links_right.insert(bi, ai).is_some_and(|old| old != ai);
+        if left_changed || right_changed {
+            self.report.add(rel, "hard-links", false);
+        }
+        let mut l = open_noatime(left, false)?;
+        let mut r = open_noatime(right, false)?;
+        self.xattrs(&l, &r, rel)?;
+        if a.len() != b.len() {
+            self.report.add(rel, "content", false);
+            return Ok(());
+        }
+        self.bytes = self
+            .bytes
+            .checked_add(a.len())
+            .ok_or_else(|| io::Error::other("byte count overflow"))?;
+        if self.bytes > self.limits.bytes {
+            return Err(io::Error::other("comparison byte limit exceeded"));
+        }
+        let mut lb = [0; 8192];
+        let mut rb = [0; 8192];
+        loop {
+            let n = l.read(&mut lb)?;
+            r.read_exact(&mut rb[..n])?;
+            if lb[..n] != rb[..n] {
+                self.report.add(rel, "content", false);
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        match (extents(&l, a.len()), extents(&r, b.len())) {
+            (Ok(Some(x)), Ok(Some(y))) if x != y => self.report.add(rel, "sparse-layout", false),
+            (Ok(Some(_)), Ok(Some(_))) => {}
+            (Ok(_), Ok(_)) => self.report.add(rel, "sparse-layout", true),
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        }
+        Ok(())
+    }
+
+    fn xattrs(&mut self, left: &File, right: &File, rel: &Path) -> io::Result<()> {
+        match (xattrs(left)?, xattrs(right)?) {
+            (Some(a), Some(b)) if a != b => self.report.add(rel, "xattrs", false),
+            (Some(_), Some(_)) => {}
+            _ => self.report.add(rel, "xattrs", true),
+        }
+        Ok(())
+    }
+}
+
+fn open_noatime(path: &Path, directory: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            libc::O_NOFOLLOW
+                | libc::O_NOATIME
+                | libc::O_CLOEXEC
+                | if directory { libc::O_DIRECTORY } else { 0 },
+        )
+        .open(path)
+}
+
+fn names(directory: &File, limit: usize) -> io::Result<BTreeSet<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut result = BTreeSet::new();
+    for entry in rustix::fs::Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        result.insert(std::ffi::OsString::from_vec(name.to_vec()));
+        if result.len() > limit {
+            return Err(io::Error::other("directory entry limit exceeded"));
+        }
+    }
+    Ok(result)
+}
+
+fn extents(file: &File, len: u64) -> io::Result<Option<Vec<(u64, u64)>>> {
+    use std::os::fd::AsRawFd;
+    if len > i64::MAX as u64 {
+        return Err(io::Error::other("file exceeds seek range"));
+    }
+    let mut result = Vec::new();
+    let mut pos = 0;
+    while pos < len {
+        let data = unsafe { libc::lseek(file.as_raw_fd(), pos as libc::off_t, libc::SEEK_DATA) };
+        if data < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+            ) {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        let hole = unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) };
+        if hole < 0 {
+            let e = io::Error::last_os_error();
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+            ) {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        if hole <= data || hole as u64 > len || data as u64 >= len {
+            return Err(io::Error::other("invalid sparse extent"));
+        }
+        result.push((data as u64, hole as u64));
+        if result.len() > 100_000 {
+            return Err(io::Error::other("sparse extent limit exceeded"));
+        }
+        pos = hole as u64;
+    }
+    Ok(Some(result))
+}
+
+fn xattrs(file: &File) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let n = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    if n > 1024 * 1024 {
+        return Err(io::Error::other("xattr list limit exceeded"));
+    }
+    let mut names = vec![0_u8; n as usize];
+    let got = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len()) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    names.truncate(got as usize);
+    let mut values = BTreeMap::new();
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let c = std::ffi::CString::new(name)?;
+        let len = unsafe { libc::fgetxattr(fd, c.as_ptr(), std::ptr::null_mut(), 0) };
+        if len < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len > 1024 * 1024 {
+            return Err(io::Error::other("xattr value limit exceeded"));
+        }
+        let mut value = vec![0_u8; len as usize];
+        let got =
+            unsafe { libc::fgetxattr(fd, c.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        value.truncate(got as usize);
+        values.insert(name.to_vec(), value);
+    }
+    Ok(Some(values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn fixture(root: &Path) -> io::Result<()> {
+        fs::create_dir(root.join("directory"))?;
+        fs::write(root.join("directory/file"), b"content")?;
+        fs::hard_link(root.join("directory/file"), root.join("hardlink"))?;
+        let mut sparse = File::create(root.join("sparse"))?;
+        sparse.seek(SeekFrom::Start(65536))?;
+        sparse.write_all(b"end")?;
+        symlink("directory/file", root.join("link"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn self_comparison_reports_unchecked_symlink_xattrs() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        fixture(root.path())?;
+        let report = compare(root.path(), root.path(), Limits::default())?;
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.feature == "symlink-xattrs" && f.unsupported)
+        );
+        assert!(!report.findings.iter().any(|f| !f.unsupported));
+        assert!(!report.is_match());
+        Ok(())
+    }
+
+    #[test]
+    fn equal_plain_tree_passes_and_modified_content_fails() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("file"), b"content")?;
+        let other = tempfile::tempdir()?;
+        fs::write(other.path().join("file"), b"content")?;
+        for path in [
+            root.path(),
+            other.path(),
+            &root.path().join("file"),
+            &other.path().join("file"),
+        ] {
+            let file = File::open(path)?;
+            use std::os::fd::AsRawFd;
+            let time = [libc::timespec {
+                tv_sec: 1_600_000_000,
+                tv_nsec: 123_456_789,
+            }; 2];
+            assert_eq!(
+                unsafe { libc::futimens(file.as_raw_fd(), time.as_ptr()) },
+                0
+            );
+        }
+        let report = compare(root.path(), other.path(), Limits::default())?;
+        assert!(report.findings.iter().all(|f| f.unsupported), "{report:?}");
+        if report.findings.is_empty() {
+            assert!(report.is_match());
+        }
+        fs::write(other.path().join("file"), b"changed")?;
+        let report = compare(root.path(), other.path(), Limits::default())?;
+        assert!(report.findings.iter().any(|f| f.feature == "content"));
+        Ok(())
+    }
+
+    #[test]
+    fn identifies_hardlink_mode_target_and_missing_entry() -> io::Result<()> {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        fixture(a.path())?;
+        fixture(b.path())?;
+        fs::remove_file(b.path().join("hardlink"))?;
+        fs::write(b.path().join("hardlink"), b"content")?;
+        fs::set_permissions(
+            b.path().join("directory/file"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+        fs::remove_file(b.path().join("link"))?;
+        symlink("other", b.path().join("link"))?;
+        fs::remove_file(b.path().join("sparse"))?;
+        let report = compare(a.path(), b.path(), Limits::default())?;
+        for feature in ["hard-links", "mode", "symlink-target", "entry"] {
+            assert!(
+                report.findings.iter().any(|f| f.feature == feature),
+                "{feature}: {report:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn limits_fail_closed_and_preserve_trees() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        fixture(root.path())?;
+        assert!(
+            compare(
+                root.path(),
+                root.path(),
+                Limits {
+                    entries: 1,
+                    ..Limits::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            compare(
+                root.path(),
+                root.path(),
+                Limits {
+                    depth: 0,
+                    ..Limits::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            compare(
+                root.path(),
+                root.path(),
+                Limits {
+                    bytes: 0,
+                    ..Limits::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root.path().join("directory/file"))?, b"content");
+        Ok(())
+    }
+
+    #[test]
+    fn reports_xattr_and_nanosecond_timestamp_differences() -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        fs::write(a.path().join("file"), b"content")?;
+        fs::write(b.path().join("file"), b"content")?;
+        let file = File::open(a.path().join("file"))?;
+        let key = c"user.backwrap-test";
+        let value = b"one";
+        let result = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                key.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        if result == 0 {
+            let report = compare(a.path(), b.path(), Limits::default())?;
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.feature == "xattrs" && !f.unsupported)
+            );
+        } else {
+            let error = io::Error::last_os_error();
+            assert!(matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP) | Some(libc::EPERM)
+            ));
+        }
+        let time = [libc::timespec {
+            tv_sec: 1_600_000_000,
+            tv_nsec: 123_456_789,
+        }; 2];
+        assert_eq!(
+            unsafe { libc::futimens(file.as_raw_fd(), time.as_ptr()) },
+            0
+        );
+        let report = compare(a.path(), b.path(), Limits::default())?;
+        assert!(report.findings.iter().any(|f| f.feature == "mtime"));
+        Ok(())
+    }
+
+    #[test]
+    fn reports_sparse_difference_when_supported() -> io::Result<()> {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let mut sparse = File::create(a.path().join("file"))?;
+        sparse.set_len(65536)?;
+        sparse.seek(SeekFrom::Start(65535))?;
+        sparse.write_all(&[1])?;
+        let mut dense = File::create(b.path().join("file"))?;
+        dense.write_all(&vec![0; 65535])?;
+        dense.write_all(&[1])?;
+        let report = compare(a.path(), b.path(), Limits::default())?;
+        assert!(report.findings.iter().any(|f| f.feature == "sparse-layout"));
+        Ok(())
+    }
+}
