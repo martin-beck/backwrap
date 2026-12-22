@@ -1675,6 +1675,55 @@ pub struct WatchdogProcess {
     unwind_recovery_evidence: Option<WatchdogUnwindRecoveryEvidence>,
 }
 
+/// Owns the watchdog and its private result channel for one trusted copy.
+/// Dropping this value does not terminate processes or unmount storage.
+#[must_use = "retain the owner until all process and storage recovery is complete"]
+pub struct TrustedCopyOwner {
+    watchdog: WatchdogProcess,
+    result: std::os::unix::net::UnixStream,
+    result_attempted: bool,
+}
+
+impl TrustedCopyOwner {
+    /// Start a trusted watchdog outside the copy cgroup. The watchdog must run
+    /// the gated trusted-copy protocol and send its outcome on the result channel.
+    /// On spawn failure no owner is returned and no copy may have been started.
+    ///
+    /// # Safety
+    /// The caller must satisfy `WatchdogProcess::spawn_with_result`, protect the
+    /// dedicated cgroup and all paths, prevent migration, and retain independent
+    /// recovery authority if this owner or watchdog dies. This is not a sandbox.
+    pub unsafe fn spawn(command: &mut std::process::Command, cgroup: Cgroup) -> io::Result<Self> {
+        // SAFETY: the caller supplies the watchdog and cgroup ownership contract.
+        let (watchdog, result) = unsafe { WatchdogProcess::spawn_with_result(command, cgroup) }?;
+        Ok(Self {
+            watchdog,
+            result,
+            result_attempted: false,
+        })
+    }
+
+    /// Wait once for result and cleanup. The returned observations are not an
+    /// unmount authorization. The owner remains live even when cleanup fails.
+    pub fn wait(&mut self, timeout: Duration) -> io::Result<WatchdogResultEvidence> {
+        if self.result_attempted {
+            return Err(io::Error::other(
+                "copy result was already attempted; retain the owner and recover",
+            ));
+        }
+        self.result_attempted = true;
+        Ok(self
+            .watchdog
+            .wait_result_and_recover_evidence(&mut self.result, timeout))
+    }
+
+    /// Retry process recovery without consuming or reinterpreting a possibly
+    /// partial result frame. An error retains the owner for a later attempt.
+    pub fn recover(&mut self, timeout: Duration) -> WatchdogRecoveryEvidence {
+        self.watchdog.wait_and_recover_evidence(timeout)
+    }
+}
+
 /// Separate observations from one watchdog wait and cgroup cleanup attempt.
 ///
 /// A successful cgroup cleanup is only a point-in-time kernel observation; it
@@ -2110,6 +2159,64 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn trusted_copy_owner_retains_recovery_after_missing_result() {
+        use super::{Cgroup, TrustedCopyOwner};
+        use std::{process::Command, time::Duration};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-owner-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test owns the cgroup and all child waits.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new("/bin/busybox");
+        command.arg("true");
+        // SAFETY: the test keeps the child outside its disposable cgroup.
+        let mut owner = unsafe { TrustedCopyOwner::spawn(&mut command, cgroup) }.unwrap();
+        let evidence = owner.wait(Duration::from_secs(3)).unwrap();
+        assert!(evidence.recovery.reaped_status.unwrap().success());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert_eq!(
+            evidence.watchdog_result.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert!(owner.wait(Duration::from_secs(3)).is_err());
+        let retry = owner.recover(Duration::from_secs(3));
+        assert!(retry.reaped_status.unwrap().success());
+        assert!(retry.cgroup_cleanup.is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn trusted_copy_owner_retains_handles_after_cleanup_failure() {
+        use super::{Cgroup, TrustedCopyOwner};
+        use std::{process::Command, time::Duration};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-owner-fail-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new("/bin/busybox");
+        command.arg("true");
+        // SAFETY: the test owns wait state and keeps the child outside the cgroup.
+        let mut owner = unsafe { TrustedCopyOwner::spawn(&mut command, cgroup) }.unwrap();
+        std::fs::remove_dir(directory.path()).unwrap();
+        let evidence = owner.wait(Duration::from_secs(3)).unwrap();
+        assert!(evidence.recovery.reaped_status.unwrap().success());
+        assert!(evidence.recovery.cgroup_cleanup.is_err());
+        assert!(evidence.watchdog_result.is_none());
+        assert!(owner.wait(Duration::from_secs(3)).is_err());
+        assert!(
+            owner
+                .recover(Duration::from_secs(3))
+                .cgroup_cleanup
+                .is_err()
+        );
+    }
     #[test]
     fn result_evidence_keeps_cleanup_and_missing_result_distinct() {
         use super::{WatchdogRecoveryEvidence, result_evidence};
