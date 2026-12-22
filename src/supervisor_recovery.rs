@@ -278,7 +278,6 @@ unsafe fn run_gated_worker_inner(
     timeout: Duration,
     reduce_capabilities: bool,
 ) -> Result<std::process::ExitStatus, WorkerFailure> {
-    use std::io::Write;
     // SAFETY: the caller guarantees launcher-provided unique descriptors.
     let (reader, mut channel, transfer) =
         unsafe { receive_worker_setup() }.map_err(WorkerFailure::BeforeOrReaped)?;
@@ -319,13 +318,24 @@ unsafe fn run_gated_worker_inner(
         }
     };
     // SAFETY: this dedicated worker exclusively owns the helper child.
+    unsafe { continue_gated_worker(child, &mut channel, &transfer, timeout) }
+}
+
+unsafe fn continue_gated_worker(
+    child: Child,
+    channel: &mut std::os::unix::net::UnixStream,
+    transfer: &std::os::unix::net::UnixDatagram,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, WorkerFailure> {
+    use std::io::Write;
+    // SAFETY: the caller exclusively owns this live unreaped child.
     let identity = match unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) } {
         Ok(identity) => identity,
         Err(error) => return Err(WorkerFailure::Untraced { error, child }),
     };
     if let Err(error) = channel
         .write_all(&child.id().to_be_bytes())
-        .and_then(|_| crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()))
+        .and_then(|_| crate::supervisor_transfer::send_and_wait(transfer, identity.as_fd()))
     {
         return Err(WorkerFailure::Untraced { error, child });
     }
@@ -341,11 +351,8 @@ unsafe fn run_gated_worker_inner(
     let event = observer
         .wait_for_exec(timeout)
         .map_err(WorkerFailure::observation)?;
-    let (_, mut child) = event.resume().map_err(WorkerFailure::observation)?;
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(error) => return Err(WorkerFailure::Untraced { error, child }),
-    };
+    let (_, child) = event.resume().map_err(WorkerFailure::observation)?;
+    let status = wait_owned_child(child, Child::wait)?;
     // Send the native wait status only after wait has completed. The watchdog
     // still requires a successful worker exit and successful cleanup.
     use std::os::unix::process::ExitStatusExt;
@@ -356,6 +363,16 @@ unsafe fn run_gated_worker_inner(
         .write_all(&status.into_raw().to_be_bytes())
         .map_err(WorkerFailure::BeforeOrReaped)?;
     Ok(status)
+}
+
+fn wait_owned_child(
+    mut child: Child,
+    wait: impl FnOnce(&mut Child) -> io::Result<std::process::ExitStatus>,
+) -> Result<std::process::ExitStatus, WorkerFailure> {
+    match wait(&mut child) {
+        Ok(status) => Ok(status),
+        Err(error) => Err(WorkerFailure::Untraced { error, child }),
+    }
 }
 
 /// A completed payload and successful cleanup, reported independently of the
@@ -1071,6 +1088,88 @@ fn wait_and_recover_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wait_failure_returns_live_untraced_child() {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let failure = super::wait_owned_child(child, |_| {
+            Err(std::io::Error::other("injected wait failure"))
+        })
+        .unwrap_err();
+        let super::WorkerFailure::Untraced { error, mut child } = failure else {
+            panic!("expected untraced child")
+        };
+        assert_eq!(error.to_string(), "injected wait failure");
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    #[test]
+    fn transfer_failure_returns_live_untraced_child() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (mut channel, _peer) = UnixStream::pair().unwrap();
+        let (transfer, other) = UnixDatagram::pair().unwrap();
+        drop(other);
+        // SAFETY: this test exclusively owns the live direct child.
+        let failure = unsafe {
+            super::continue_gated_worker(
+                child,
+                &mut channel,
+                &transfer,
+                std::time::Duration::from_secs(2),
+            )
+        }
+        .unwrap_err();
+        let super::WorkerFailure::Untraced { mut child, .. } = failure else {
+            panic!("expected untraced child")
+        };
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn ptrace_failure_returns_live_traced_recovery() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: this test exclusively traces the child to make a second attach fail.
+        assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, 0) }, 0);
+        let (mut channel, _peer) = UnixStream::pair().unwrap();
+        let (transfer, receiver) = UnixDatagram::pair().unwrap();
+        let ack = std::thread::spawn(move || {
+            crate::supervisor_transfer::receive_and_ack(&receiver).unwrap()
+        });
+        // SAFETY: the test retains exclusive child and tracing ownership on this thread.
+        let failure = unsafe {
+            super::continue_gated_worker(
+                child,
+                &mut channel,
+                &transfer,
+                std::time::Duration::from_secs(2),
+            )
+        }
+        .unwrap_err();
+        drop(ack.join().unwrap());
+        let super::WorkerFailure::Traced { mut child, .. } = failure else {
+            panic!("expected traced recovery")
+        };
+        assert_eq!(child.id(), pid as u32);
+        // SAFETY: signal zero checks existence without terminating the child.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        child
+            .terminate_and_reap(std::time::Duration::from_secs(5))
+            .unwrap();
+    }
     extern "C" fn test_sigchld_handler(_: libc::c_int) {}
 
     #[test]
@@ -1823,7 +1922,6 @@ mod tests {
                     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
                     assert_eq!(error.to_string(), "helper readiness channel failed");
                     drop(child);
-                    eprintln!("BACKWRAP_EXPECTED_POLICY_REJECTION");
                 } else if case == "exec-failure" {
                     assert!(result.is_err());
                 } else {
@@ -1926,10 +2024,6 @@ mod tests {
                 .read_to_string(&mut diagnostic)
                 .unwrap();
             if case == "setup-failure" {
-                assert!(
-                    diagnostic.contains("BACKWRAP_EXPECTED_POLICY_REJECTION"),
-                    "{diagnostic}"
-                );
                 assert!(
                     diagnostic
                         .contains("policy must be landlock, offline-seccomp or offline-restricted"),
