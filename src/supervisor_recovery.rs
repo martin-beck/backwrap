@@ -1739,7 +1739,10 @@ impl WatchdogProcess {
     /// cannot be enforced here. `timeout` is per operation, not a total deadline.
     /// Abort-mode panics and process termination cannot be recovered here.
     /// If the callback unwinds, the original panic resumes after recovery is
-    /// attempted. An error is available through `unwind_recovery_error`.
+    /// attempted. Callers must independently recover and confirm quiescence
+    /// after every unwind, even if `unwind_recovery_error` returns `None`.
+    /// A reported error does not distinguish failure to obtain the watchdog
+    /// result from failure of cgroup cleanup.
     pub fn exchange_exec_and_wait_result(
         &mut self,
         event: &mut std::os::unix::net::UnixStream,
@@ -1748,7 +1751,6 @@ impl WatchdogProcess {
         timeout: Duration,
         publish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<WatchdogOutcome> {
-        self.unwind_recovery_error = None;
         let exchange = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             receive_exec_observed_and_ack(event, nonce, timeout, publish)
         }));
@@ -1765,15 +1767,21 @@ impl WatchdogProcess {
                 "exec exchange failed: {error}; watchdog recovery failed: {recovery}"
             ))),
             (Err(panic), recovery) => {
-                self.unwind_recovery_error = recovery.err();
+                if let Err(error) = recovery {
+                    self.unwind_recovery_error = Some(error);
+                }
                 std::panic::resume_unwind(panic)
             }
         }
     }
 
     /// Return an error reported while waiting for the watchdog or recovering
-    /// after a callback unwind. The absence of an error is not independent
-    /// evidence of descendant or mount cleanup.
+    /// after a callback unwind. Errors persist across later exchanges, but a
+    /// subsequent unwind may replace one error with another. An error does not
+    /// distinguish watchdog-result failure from cgroup-cleanup failure. The
+    /// absence of an error is not proof of child, descendant, or mount cleanup;
+    /// callers must independently recover and confirm quiescence after every
+    /// callback unwind regardless of this value.
     pub fn unwind_recovery_error(&self) -> Option<&io::Error> {
         self.unwind_recovery_error.as_ref()
     }
@@ -3562,7 +3570,25 @@ mod tests {
                         panic.downcast_ref::<&str>(),
                         Some(&"publication panic sentinel")
                     );
-                    assert!(watchdog.unwind_recovery_error().is_some());
+                    let original_error = watchdog.unwind_recovery_error().unwrap().to_string();
+                    let (mut failed_event, event_peer) =
+                        std::os::unix::net::UnixStream::pair().unwrap();
+                    drop(event_peer);
+                    assert!(
+                        watchdog
+                            .exchange_exec_and_wait_result(
+                                &mut failed_event,
+                                &mut result,
+                                [11; 16],
+                                Duration::from_secs(5),
+                                || Ok(())
+                            )
+                            .is_err()
+                    );
+                    assert_eq!(
+                        watchdog.unwind_recovery_error().unwrap().to_string(),
+                        original_error
+                    );
                 } else {
                     assert_eq!(published, case == "publish-fails");
                     assert!(outcome.unwrap().is_err());
