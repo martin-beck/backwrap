@@ -44,6 +44,7 @@ fn missing_and_failing_tools_are_errors() {
 #[test]
 #[ignore = "requires an isolated guest with a disposable ext4 scratch disk"]
 fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
+    run("/usr/sbin/mke2fs", &["-V"])?;
     let scratch = Path::new("/scratch");
     let source = scratch.join("source");
     let image = scratch.join("candidate.img");
@@ -166,7 +167,9 @@ fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
             changed
                 .findings
                 .iter()
-                .any(|finding| finding.feature == "entry" && !finding.unsupported)
+                .any(|finding| finding.path == Path::new("different")
+                    && finding.feature == "entry"
+                    && !finding.unsupported)
         );
         Ok(())
     })();
