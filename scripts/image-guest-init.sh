@@ -1,0 +1,21 @@
+#!/bin/sh
+# Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# SPDX-License-Identifier: MIT
+set -u
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mkdir /scratch
+result=0
+mount -t ext4 /dev/vda /scratch || result=$?
+if [ "$result" -eq 0 ]; then
+    /image-test --exact mke2fs_image_is_reopened_read_only_and_compared --ignored --nocapture > /tmp/image-test.log 2>&1 || result=$?
+    cat /tmp/image-test.log
+    grep -q "^test mke2fs_image_is_reopened_read_only_and_compared ... ok$" /tmp/image-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/image-test.log || result=1
+    sync
+    umount /scratch || result=$?
+fi
+echo "BACKWRAP_IMAGE_GUEST_RESULT=$result"
+poweroff -f
