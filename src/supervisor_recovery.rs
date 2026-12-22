@@ -5149,6 +5149,7 @@ mod tests {
             "owned-lost-ack",
             "owned-panic",
             "owned-payload-failure",
+            "owned-real-supervisor",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -5240,10 +5241,31 @@ mod tests {
                 .unwrap();
             // SAFETY: the guest test exclusively owns this cgroup and all children.
             let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command.args(["--exact", if btrfs { "supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary" } else { "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary" }, "--ignored", "--nocapture"])
-                .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path())
-                .env("BACKWRAP_TEST_TARGET", &target).stdout(Stdio::null()).stderr(Stdio::piped());
+            let mut command = if case == "owned-real-supervisor" {
+                let mut command = Command::new("/backwrap-fixture-supervisor");
+                command
+                    .arg("watchdog")
+                    .arg(directory.path())
+                    .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap())
+                    .args([
+                        "/bin/busybox",
+                        "3000",
+                        "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+                        "sh",
+                        "-c",
+                        "printf changed > \"$1\"",
+                        "fixture",
+                    ])
+                    .arg(target.join("marker"));
+                command
+            } else {
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", if btrfs { "supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary" } else { "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary" }, "--ignored", "--nocapture"])
+                    .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path())
+                    .env("BACKWRAP_TEST_TARGET", &target);
+                command
+            };
+            command.stdout(Stdio::null()).stderr(Stdio::piped());
             if reject {
                 command.env("BACKWRAP_TEST_REJECT", "1");
             }
