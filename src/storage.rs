@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{self, AtFlags, Dir, Mode, OFlags, ResolveFlags};
 
+use crate::transaction_record::{Backend, ProtectedJournal, State};
+
 /// A provider for transaction-owned writable filesystem layers.
 pub trait StorageBackend {
     /// Prepare a new private transaction beneath a trusted parent directory.
@@ -30,6 +32,86 @@ pub struct OverlayTransaction {
     directory: PathBuf,
     handle: OwnedFd,
     mounted: bool,
+}
+
+/// A read-only view of the upper directory held with its original transaction
+/// and journal lock. This does not interpret OverlayFS whiteouts or prove that
+/// writers and mounts have stopped.
+pub struct RetainedUpper<'a> {
+    upper: OwnedFd,
+    _transaction: &'a OverlayTransaction,
+    _journal: &'a ProtectedJournal,
+}
+
+impl RetainedUpper<'_> {
+    /// Read a regular file beneath the upper directory without following
+    /// symlinks, crossing mounts or updating access time. Requires a trusted
+    /// procfs mounted at /proc and permission for O_NOATIME. Filesystems with
+    /// other read side effects are unsupported. Overlay metadata is not interpreted.
+    pub fn read_file(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+        if max_bytes > 16 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read limit exceeds 16 MiB",
+            ));
+        }
+        let inspected = fs::openat2(
+            &self.upper,
+            path,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?;
+        if fs::FileType::from_raw_mode(fs::fstat(&inspected)?.st_mode) != fs::FileType::RegularFile
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "entry is not a regular file",
+            ));
+        }
+        // Opening the already-inspected inode avoids a replacement race and
+        // ensures a FIFO or device is never opened for reading.
+        read_inspected(&inspected, Path::new("/proc/self/fd"), max_bytes)
+    }
+}
+
+fn read_inspected(inspected: &OwnedFd, proc_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let proc = fs::open(
+        proc_path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if fs::fstatfs(&proc)?.f_type as u64 != libc::PROC_SUPER_MAGIC as u64 {
+        return Err(io::Error::other(
+            "trusted procfs is required for retained inspection",
+        ));
+    }
+    let file = fs::openat(
+        &proc,
+        inspected.as_raw_fd().to_string(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOATIME | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let expected = fs::fstat(inspected)?;
+    let actual = fs::fstat(&file)?;
+    if actual.st_dev != expected.st_dev
+        || actual.st_ino != expected.st_ino
+        || fs::FileType::from_raw_mode(actual.st_mode) != fs::FileType::RegularFile
+    {
+        return Err(io::Error::other("procfs reopened a different file"));
+    }
+    let file = std::fs::File::from(file);
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds read limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 impl StorageBackend for OverlayStorage {
@@ -57,6 +139,43 @@ impl StorageBackend for OverlayStorage {
 }
 
 impl OverlayTransaction {
+    /// Open a retained upper directory while the original transaction and its
+    /// journal lock are held. No storage is modified by this method.
+    ///
+    /// # Safety
+    /// The caller must ensure this journal belongs to this transaction, resolve
+    /// ambiguous journal writes, keep all paths private and stable, and stop
+    /// all writers and mounts before interpreting the data. Procfs and its
+    /// ancestors must remain trusted and stable while reading. A journal entry
+    /// is not proof of those conditions or durable identity after owner exit.
+    pub unsafe fn inspect_retained<'a>(
+        &'a self,
+        journal: &'a ProtectedJournal,
+        transaction_id: &str,
+    ) -> io::Result<RetainedUpper<'a>> {
+        if self.mounted {
+            return Err(io::Error::other("overlay layer is still mounted"));
+        }
+        let head = journal.head()?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "transaction journal is empty")
+        })?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::Overlay
+            || head.state != State::Retained
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "transaction journal does not identify a retained overlay",
+            ));
+        }
+        let (upper, _work) = self.open_layers()?;
+        Ok(RetainedUpper {
+            upper,
+            _transaction: self,
+            _journal: journal,
+        })
+    }
+
     /// Open the prepared upper and work directories relative to the retained
     /// transaction descriptor. The caller must still keep their names and
     /// contents protected against uncooperative mutation.
@@ -174,7 +293,127 @@ fn clear_directory(directory: &impl AsFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transaction_record::Record;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn retained_inspection_requires_matching_journal_and_live_layer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the temporary paths.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let mut layer = OverlayStorage.prepare(parent.path())?;
+        std::fs::write(layer.upper().join("file"), b"changed")?;
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(layer.upper().join("file"))?;
+        file.set_times(std::fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH))?;
+        let before = std::fs::metadata(layer.upper().join("file"))?;
+        // SAFETY: the test owns both journal and layer.
+        assert!(unsafe { layer.inspect_retained(&journal, "task") }.is_err());
+        let record = Record {
+            version: 1,
+            transaction_id: "task".into(),
+            backend: Backend::Overlay,
+            state: State::Preparing,
+        };
+        // SAFETY: this is a synthetic journal, exclusively owned by the test.
+        unsafe { journal.initialize(&record) }?;
+        for state in [State::Active, State::Finalizing, State::Retained] {
+            // SAFETY: the test controls all synthetic state transitions.
+            unsafe { journal.append(state) }?;
+        }
+        // SAFETY: this test owns and has quiesced the synthetic transaction.
+        assert!(unsafe { layer.inspect_retained(&journal, "wrong") }.is_err());
+        // SAFETY: this test owns and has quiesced the synthetic transaction.
+        let view = unsafe { layer.inspect_retained(&journal, "task") }?;
+        assert_eq!(view.read_file(Path::new("file"), 7)?, b"changed");
+        let after = std::fs::metadata(layer.upper().join("file"))?;
+        assert_eq!(
+            (before.atime(), before.atime_nsec()),
+            (after.atime(), after.atime_nsec())
+        );
+        assert!(view.read_file(Path::new("file"), 6).is_err());
+        assert!(view.read_file(Path::new("../file"), 7).is_err());
+        assert!(
+            view.read_file(Path::new("file"), 16 * 1024 * 1024 + 1)
+                .is_err()
+        );
+        symlink("file", layer.upper().join("link"))?;
+        assert!(view.read_file(Path::new("link"), 7).is_err());
+        let fifo = layer.upper().join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            fs::FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        )?;
+        assert!(view.read_file(Path::new("fifo"), 7).is_err());
+        drop(view);
+        layer.set_mounted(true);
+        // SAFETY: the mounted state is only simulated in this isolated test.
+        assert!(unsafe { layer.inspect_retained(&journal, "task") }.is_err());
+        layer.set_mounted(false);
+        let upper = layer.upper();
+        let moved = layer.directory().join("saved");
+        std::fs::rename(&upper, &moved)?;
+        symlink(&moved, &upper)?;
+        // SAFETY: paths are test-owned; the symlink must be rejected.
+        assert!(unsafe { layer.inspect_retained(&journal, "task") }.is_err());
+        std::fs::remove_file(&upper)?;
+        std::fs::rename(&moved, &upper)?;
+        layer.discard()?;
+        Ok(())
+    }
+
+    #[test]
+    fn retained_read_rejects_missing_or_non_procfs() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let path = parent.path().join("file");
+        std::fs::write(&path, b"evidence")?;
+        let fd = fs::open(&path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
+        assert!(read_inspected(&fd, parent.path(), 8).is_err());
+        assert!(read_inspected(&fd, &parent.path().join("missing"), 8).is_err());
+        assert_eq!(std::fs::read(path)?, b"evidence");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires root to create a disposable permission-isolated child"]
+    fn retained_read_refuses_noatime_permission_failure() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "BACKWRAP_RETAINED_NOATIME_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let fd = fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
+            let error = read_inspected(&fd, Path::new("/proc/self/fd"), 8).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755))?;
+        let path = parent.path().join("file");
+        std::fs::write(&path, b"evidence")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "storage::tests::retained_read_refuses_noatime_permission_failure",
+                "--ignored",
+            ])
+            .env(CHILD, path)
+            .uid(65534)
+            .gid(65534)
+            .status()?;
+        assert!(status.success());
+        Ok(())
+    }
 
     #[test]
     fn layer_open_rejects_replaced_symlink_and_missing_directory() -> io::Result<()> {

@@ -187,6 +187,13 @@ Stale staging files are preserved for inspection; no automatic cleanup or
 crash-durability inference is provided. Publication syncs both entries and
 staging directories; a failure after publication remains an ambiguous outcome.
 
+While the original overlay transaction handle remains live, a trusted caller
+can inspect bounded regular-file contents from its upper layer while holding a
+protected journal whose head names a retained overlay. The caller must bind the
+journal to the actual storage, establish quiescence, and protect paths and procfs;
+the record does not prove any of these. This is not a faithful overlay view,
+does not interpret whiteouts, and cannot reopen or recover after owner exit.
+
 ## Pathname Unix-socket primitive
 
 On Linux with Landlock ABI 9 or later, the pathname primitive denies connection
