@@ -1656,6 +1656,67 @@ pub struct WatchdogProcess {
     unwind_recovery_error: Option<io::Error>,
 }
 
+/// Separate observations from one watchdog wait and cgroup cleanup attempt.
+///
+/// A successful cgroup cleanup is only a point-in-time kernel observation; it
+/// does not prove child reaping, mount quiescence, or protection from migration.
+#[must_use = "inspect both watchdog and cgroup recovery outcomes"]
+pub struct WatchdogRecoveryEvidence {
+    /// The original watchdog wait result; a timeout remains an error even if
+    /// a subsequent forced termination succeeds.
+    pub wait: io::Result<std::process::ExitStatus>,
+    /// An error while confirming termination. `None` alone does not establish
+    /// that termination was attempted or that the child was reaped.
+    pub termination_error: Option<io::Error>,
+    /// The cgroup kill and empty-observation result.
+    pub cgroup_cleanup: io::Result<()>,
+}
+
+/// Separate observations from the first exchange and recovery attempt.
+///
+/// These are diagnostic observations from trusted, exclusively owned handles,
+/// not an authorization to unmount or discard transaction state.
+#[must_use = "inspect the exchange, recovery, and watchdog-result outcomes"]
+pub struct WatchdogExchangeEvidence {
+    /// Whether the observed-exec publication and acknowledgement succeeded.
+    pub exchange: io::Result<()>,
+    /// The direct watchdog and cgroup recovery observations.
+    pub recovery: WatchdogRecoveryEvidence,
+    /// Watchdog result, present only when waiting and cleanup succeeded and the
+    /// watchdog exited successfully. A failed result is separate from cleanup.
+    pub watchdog_result: Option<io::Result<WatchdogOutcome>>,
+}
+
+impl WatchdogRecoveryEvidence {
+    fn watchdog_result_permitted(&self) -> bool {
+        matches!((&self.wait, &self.termination_error, &self.cgroup_cleanup),
+            (Ok(status), None, Ok(())) if status.success())
+    }
+
+    fn into_result(self) -> io::Result<std::process::ExitStatus> {
+        let result = match (self.wait, self.cgroup_cleanup) {
+            (Ok(status), Ok(())) => Ok(status),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(cleanup)) => Err(io::Error::new(
+                error.kind(),
+                format!("watchdog wait failed: {error}; cgroup cleanup also failed: {cleanup}"),
+            )),
+        };
+        match (result, self.termination_error) {
+            (Err(error), Some(termination)) => Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}; watchdog termination not confirmed: {termination}; retain cgroup for recovery"
+                ),
+            )),
+            (Ok(_), Some(termination)) => Err(io::Error::other(format!(
+                "watchdog termination not confirmed: {termination}; retain cgroup for recovery"
+            ))),
+            (result, None) => result,
+        }
+    }
+}
+
 impl WatchdogProcess {
     /// Spawn a trusted watchdog with separate result and exec-event channels.
     /// The caller retains the event channel and must complete its exchange
@@ -1753,6 +1814,36 @@ impl WatchdogProcess {
         timeout: Duration,
         publish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<WatchdogOutcome> {
+        let evidence =
+            self.exchange_exec_and_wait_result_evidence(event, result, nonce, timeout, publish);
+        let outcome = match evidence.recovery.into_result() {
+            Ok(status) if status.success() => evidence
+                .watchdog_result
+                .expect("successful wait reads watchdog result"),
+            Ok(status) => Err(io::Error::other(format!("watchdog failed: {status}"))),
+            Err(error) => Err(error),
+        };
+        match (evidence.exchange, outcome) {
+            (Ok(()), outcome) => outcome,
+            (Err(error), Ok(_)) => Err(error),
+            (Err(error), Err(recovery)) => Err(io::Error::other(format!(
+                "exec exchange failed: {error}; watchdog recovery failed: {recovery}"
+            ))),
+        }
+    }
+
+    /// Perform the same exchange as [`Self::exchange_exec_and_wait_result`],
+    /// preserving separate observations from its first recovery attempt.
+    /// A callback panic resumes after attempted recovery; in that case use the
+    /// existing conservative unwind contract and independently recover.
+    pub fn exchange_exec_and_wait_result_evidence(
+        &mut self,
+        event: &mut std::os::unix::net::UnixStream,
+        result: &mut std::os::unix::net::UnixStream,
+        nonce: [u8; 16],
+        timeout: Duration,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> WatchdogExchangeEvidence {
         let exchange = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             receive_exec_observed_and_ack(event, nonce, timeout, publish)
         }));
@@ -1761,15 +1852,25 @@ impl WatchdogProcess {
         if !matches!(&exchange, Ok(Ok(()))) {
             let _ = event.shutdown(std::net::Shutdown::Both);
         }
-        let outcome = self.wait_result_and_recover(result, timeout);
-        match (exchange, outcome) {
-            (Ok(Ok(())), outcome) => outcome,
-            (Ok(Err(error)), Ok(_)) => Err(error),
-            (Ok(Err(error)), Err(recovery)) => Err(io::Error::other(format!(
-                "exec exchange failed: {error}; watchdog recovery failed: {recovery}"
-            ))),
-            (Err(panic), recovery) => {
-                if let Err(error) = recovery {
+        let recovery = self.wait_and_recover_evidence(timeout);
+        let watchdog_result = recovery
+            .watchdog_result_permitted()
+            .then(|| receive_watchdog_outcome(result, timeout));
+        match exchange {
+            Ok(exchange) => WatchdogExchangeEvidence {
+                exchange,
+                recovery,
+                watchdog_result,
+            },
+            Err(panic) => {
+                let result = match recovery.into_result() {
+                    Ok(status) if status.success() => watchdog_result
+                        .expect("successful wait reads watchdog result")
+                        .map(|_| ()),
+                    Ok(status) => Err(io::Error::other(format!("watchdog failed: {status}"))),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
                     self.unwind_recovery_error = Some(error);
                 }
                 std::panic::resume_unwind(panic)
@@ -1810,7 +1911,14 @@ impl WatchdogProcess {
     /// both waiting and cleanup fail, the error message includes both errors.
     /// The child remains owned by this value when it could not be reaped.
     pub fn wait_and_recover(&mut self, timeout: Duration) -> io::Result<std::process::ExitStatus> {
-        wait_and_recover_with(
+        self.wait_and_recover_evidence(timeout).into_result()
+    }
+
+    /// Attempt watchdog waiting and cgroup cleanup, preserving both outcomes.
+    /// Callers must still retain recovery authority and establish all required
+    /// process, mount and storage conditions independently.
+    pub fn wait_and_recover_evidence(&mut self, timeout: Duration) -> WatchdogRecoveryEvidence {
+        wait_and_recover_evidence_with(
             &mut self.child,
             timeout,
             |child| {
@@ -1822,12 +1930,22 @@ impl WatchdogProcess {
     }
 }
 
+#[cfg(test)]
 fn wait_and_recover_with(
     child: &mut Child,
     timeout: Duration,
     open: impl FnOnce(&Child) -> io::Result<crate::pidfd_lifecycle::ChildIdentity>,
     cleanup: impl FnOnce(Duration) -> io::Result<()>,
 ) -> io::Result<std::process::ExitStatus> {
+    wait_and_recover_evidence_with(child, timeout, open, cleanup).into_result()
+}
+
+fn wait_and_recover_evidence_with(
+    child: &mut Child,
+    timeout: Duration,
+    open: impl FnOnce(&Child) -> io::Result<crate::pidfd_lifecycle::ChildIdentity>,
+    cleanup: impl FnOnce(Duration) -> io::Result<()>,
+) -> WatchdogRecoveryEvidence {
     let mut termination_error = None;
     let status = match child.try_wait() {
         Ok(Some(status)) => Ok(status),
@@ -1886,31 +2004,89 @@ fn wait_and_recover_with(
             }
         },
     };
-    let cleanup = cleanup(timeout);
-    let result = match (status, cleanup) {
-        (Ok(status), Ok(())) => Ok(status),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => Err(io::Error::new(
-            error.kind(),
-            format!("watchdog wait failed: {error}; cgroup cleanup also failed: {cleanup}"),
-        )),
-    };
-    match (result, termination_error) {
-        (Err(error), Some(termination)) => Err(io::Error::new(
-            error.kind(),
-            format!(
-                "{error}; watchdog termination not confirmed: {termination}; retain cgroup for recovery"
-            ),
-        )),
-        (Ok(_), Some(termination)) => Err(io::Error::other(format!(
-            "watchdog termination not confirmed: {termination}; retain cgroup for recovery"
-        ))),
-        (result, None) => result,
+    WatchdogRecoveryEvidence {
+        wait: status,
+        termination_error,
+        cgroup_cleanup: cleanup(timeout),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovery_evidence_preserves_wait_and_cleanup_failures_separately() {
+        use super::wait_and_recover_evidence_with;
+        use std::{io, process::Command, time::Duration};
+
+        for cleanup_fails in [false, true] {
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+            let evidence = wait_and_recover_evidence_with(
+                &mut child,
+                Duration::from_secs(2),
+                |_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "pidfd denied",
+                    ))
+                },
+                |_| {
+                    if cleanup_fails {
+                        Err(io::Error::other("cleanup failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(
+                evidence.wait.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(evidence.termination_error.is_none());
+            assert_eq!(evidence.cgroup_cleanup.is_err(), cleanup_fails);
+            assert!(!child.try_wait().unwrap().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn recovery_evidence_preserves_successful_wait_when_cleanup_fails() {
+        use super::wait_and_recover_evidence_with;
+        use std::{io, process::Command, time::Duration};
+
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let evidence = wait_and_recover_evidence_with(
+            &mut child,
+            Duration::from_secs(1),
+            |_| panic!("a reaped child must not be reopened"),
+            |_| Err(io::Error::other("cleanup failed")),
+        );
+        assert!(!evidence.watchdog_result_permitted());
+        assert!(evidence.wait.unwrap().success());
+        assert!(evidence.termination_error.is_none());
+        assert_eq!(
+            evidence.cgroup_cleanup.unwrap_err().to_string(),
+            "cleanup failed"
+        );
+    }
+
+    #[test]
+    fn recovery_evidence_does_not_read_watchdog_result_after_nonzero_exit() {
+        use super::wait_and_recover_evidence_with;
+        use std::{process::Command, time::Duration};
+
+        let mut child = Command::new("false").spawn().unwrap();
+        child.wait().unwrap();
+        let evidence = wait_and_recover_evidence_with(
+            &mut child,
+            Duration::from_secs(1),
+            |_| panic!("a reaped child must not be reopened"),
+            |_| Ok(()),
+        );
+        assert!(!evidence.watchdog_result_permitted());
+        assert!(!evidence.wait.unwrap().success());
+        assert!(evidence.cgroup_cleanup.is_ok());
+    }
+
     // Test-only adapter retains explicitly configured inputs, not inherited
     // environment or caller-defined pre-exec hooks.
     fn worker_spec(command: &std::process::Command) -> super::WorkerLaunchSpec {
@@ -3751,7 +3927,7 @@ mod tests {
             let id = if reject { "wrong" } else { "task" };
             let mut observed_descendant = None;
             let close_event = event.try_clone().unwrap();
-            let outcome = watchdog.exchange_exec_and_wait_result(
+            let evidence = watchdog.exchange_exec_and_wait_result_evidence(
                 &mut event,
                 &mut result,
                 [29; 16],
@@ -3790,6 +3966,22 @@ mod tests {
                     Ok(())
                 },
             );
+            assert!(evidence.recovery.wait.is_ok());
+            assert!(evidence.recovery.termination_error.is_none());
+            assert!(evidence.recovery.cgroup_cleanup.is_ok());
+            assert_eq!(evidence.exchange.is_err(), reject || lost_ack);
+            let outcome = match evidence.recovery.into_result() {
+                Ok(status) if status.success() => evidence.watchdog_result.unwrap(),
+                Ok(status) => Err(io::Error::other(format!("watchdog failed: {status}"))),
+                Err(error) => Err(error),
+            };
+            let outcome = match (evidence.exchange, outcome) {
+                (Ok(()), outcome) => outcome,
+                (Err(error), Ok(_)) => Err(error),
+                (Err(error), Err(recovery)) => Err(io::Error::other(format!(
+                    "exec exchange failed: {error}; watchdog recovery failed: {recovery}"
+                ))),
+            };
             if reject || lost_ack {
                 assert!(outcome.is_err());
                 assert_eq!(
