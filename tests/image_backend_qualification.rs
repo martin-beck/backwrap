@@ -132,6 +132,39 @@ fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
             .ok_or_else(|| io::Error::other("image name"))?;
         // SAFETY: the guest owns the stable image and mounted view.
         let reopened = unsafe { reopen_stage(scratch, name) }?;
+        let mount_metadata = fs::metadata(&mounted)?;
+        let major = libc::major(mount_metadata.dev());
+        let minor = libc::minor(mount_metadata.dev());
+        let loop_path = scratch.join("loop-device");
+        let loop_path_c = std::ffi::CString::new(loop_path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: this disposable guest owns the scratch directory and device node.
+        if unsafe {
+            libc::mknod(
+                loop_path_c.as_ptr(),
+                libc::S_IFBLK | 0o600,
+                libc::makedev(major, minor),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let loop_device = File::open(&loop_path)?;
+        if !reopened.matches_read_only_loop(&loop_device)? {
+            return Err(io::Error::other("mounted loop did not match staged image"));
+        }
+        let other = unsafe { create_stage(scratch) }?;
+        let other_name = other
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        drop(other);
+        let other = unsafe { reopen_stage(scratch, &other_name) }?;
+        if other.matches_read_only_loop(&loop_device)? {
+            return Err(io::Error::other("unrelated image matched mounted loop"));
+        }
         // SAFETY: the mounted payload came from this image and is read-only.
         let inspected = unsafe {
             inspect_image_view(
