@@ -241,6 +241,14 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
     /// Exchange once, publish Active before acknowledging, and retain observations.
     /// A callback panic still requires independent recovery; no retry is allowed.
     pub fn exchange(&mut self, timeout: std::time::Duration) -> io::Result<()> {
+        self.exchange_with(timeout, || Ok(()))
+    }
+
+    fn exchange_with(
+        &mut self,
+        timeout: std::time::Duration,
+        after_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.attempted {
             return Err(io::Error::other(
                 "fixture exchange already attempted; retain recovery authority",
@@ -254,11 +262,25 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
             &mut self.result,
             self.nonce,
             timeout,
-            || unsafe { fixture.record_exec_observed(transaction_id) }.map_err(io::Error::other),
+            || {
+                unsafe { fixture.record_exec_observed(transaction_id) }
+                    .map_err(io::Error::other)?;
+                after_publish()
+            },
         );
         let valid = validate_successful_fixture_observations(&evidence);
         self.evidence = Some(evidence);
         valid
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exchange_with_test_fault(
+        &mut self,
+        timeout: std::time::Duration,
+        after_publish: impl FnOnce(&std::os::unix::net::UnixStream) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let event = self.event.try_clone()?;
+        self.exchange_with(timeout, || after_publish(&event))
     }
 
     /// Finalize only after a successful exchange and independently verified quiescence.
