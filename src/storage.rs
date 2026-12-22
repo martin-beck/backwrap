@@ -26,12 +26,17 @@ pub trait StorageBackend {
 #[derive(Debug, Default)]
 pub struct OverlayStorage;
 
+/// Creates an overlay layer inside a dedicated Btrfs subvolume.
+#[derive(Debug, Default)]
+pub struct BtrfsOverlayStorage;
+
 /// Prepared layer paths. The transaction does not mount or unmount anything.
 #[derive(Debug)]
 pub struct OverlayTransaction {
     directory: PathBuf,
     handle: OwnedFd,
     mounted: bool,
+    btrfs_container: bool,
 }
 
 /// A read-only view of the upper directory held with its original transaction
@@ -134,6 +139,114 @@ impl StorageBackend for OverlayStorage {
             directory: temporary.keep(),
             handle,
             mounted: false,
+            btrfs_container: false,
+        })
+    }
+}
+
+impl BtrfsOverlayStorage {
+    /// Create a named, private Btrfs container and its upper/work directories.
+    ///
+    /// # Safety
+    /// The caller must exclusively protect the absolute parent and its
+    /// ancestors, select the intended filesystem and prevent mount changes.
+    /// Failure can leave a partial subvolume; preserve it for inspection. This
+    /// does not journal, mount, prove ownership or authorize deletion.
+    pub unsafe fn prepare_named(
+        &self,
+        parent: &Path,
+        name: &str,
+    ) -> io::Result<OverlayTransaction> {
+        self.prepare_named_with(parent, name, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn prepare_named_with(
+        &self,
+        parent: &Path,
+        name: &str,
+        inject: &mut impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<OverlayTransaction> {
+        use std::os::fd::AsRawFd;
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Btrfs ioctl encoding is unsupported on this architecture",
+            ));
+        }
+        if !parent.is_absolute()
+            || name.is_empty()
+            || name.len() > 255
+            || name == "."
+            || name == ".."
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Btrfs container requires an absolute parent and simple name",
+            ));
+        }
+        let parent_fd = fs::openat2(
+            fs::CWD,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?;
+        if fs::fstatfs(&parent_fd)?.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Btrfs container parent must be on Btrfs",
+            ));
+        }
+        #[repr(C)]
+        struct CreateArgs {
+            fd: i64,
+            transid: u64,
+            flags: u64,
+            unused: [u64; 4],
+            name: [u8; 4040],
+        }
+        let mut args = CreateArgs {
+            fd: 0,
+            transid: 0,
+            flags: 0,
+            unused: [0; 4],
+            name: [0; 4040],
+        };
+        args.name[..name.len()].copy_from_slice(name.as_bytes());
+        const _: () = assert!(std::mem::size_of::<CreateArgs>() == 4096);
+        // SAFETY: args is the initialized Linux BTRFS_IOC_SUBVOL_CREATE_V2 ABI.
+        if unsafe {
+            libc::ioctl(
+                parent_fd.as_raw_fd(),
+                0x5000_9418_u64 as libc::c_ulong,
+                &args,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        inject("created")?;
+        let handle = fs::openat2(
+            &parent_fd,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?;
+        crate::storage_snapshot::subvolume_identity_fd(&handle)?;
+        fs::fchmod(&handle, Mode::from_bits_truncate(0o700))?;
+        for child in ["upper", "work"] {
+            fs::mkdirat(&handle, child, Mode::from_bits_truncate(0o700))?;
+            inject(child)?;
+        }
+        Ok(OverlayTransaction {
+            directory: parent.join(name),
+            handle,
+            mounted: false,
+            btrfs_container: true,
         })
     }
 }
@@ -232,6 +345,12 @@ impl OverlayTransaction {
     /// Failure may leave partially deleted contents. The handle remains available
     /// so the caller can address the failure and retry.
     pub fn discard(&mut self) -> io::Result<()> {
+        if self.btrfs_container {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Btrfs container cleanup is not implemented; preserve it",
+            ));
+        }
         if self.mounted {
             return Err(io::Error::other(
                 "overlay mount is active; unmount before discard",
@@ -294,6 +413,19 @@ fn clear_directory(directory: &impl AsFd) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::transaction_record::Record;
+
+    #[test]
+    fn btrfs_container_rejects_bad_names_and_non_btrfs() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        for name in ["", ".", "..", "../escape", "nested/name"] {
+            // SAFETY: this test owns the temporary directory.
+            assert!(unsafe { BtrfsOverlayStorage.prepare_named(parent.path(), name) }.is_err());
+        }
+        // SAFETY: this test owns the temporary directory; non-Btrfs is rejected.
+        assert!(unsafe { BtrfsOverlayStorage.prepare_named(parent.path(), "volume") }.is_err());
+        assert!(!parent.path().join("volume").exists());
+        Ok(())
+    }
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
