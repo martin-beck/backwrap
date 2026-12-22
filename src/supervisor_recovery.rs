@@ -210,6 +210,9 @@ pub unsafe fn receive_helper_identity(
 /// # Safety
 /// The caller must be a dedicated worker with exclusive helper wait and
 /// tracing ownership and descriptors supplied by `spawn_gated_worker`.
+/// On error it must immediately exit the worker process without spawning or
+/// reaping further children, so the ancestor can recover adopted descendants.
+/// Returning an error does not itself terminate or reap the helper.
 pub unsafe fn run_gated_worker(
     helper: &std::path::Path,
     policy: &str,
@@ -1750,13 +1753,17 @@ mod tests {
                 let result = unsafe {
                     run_gated_worker(
                         std::path::Path::new(&helper),
-                        "offline-seccomp",
+                        if case == "setup-failure" {
+                            "invalid-policy"
+                        } else {
+                            "offline-seccomp"
+                        },
                         std::path::Path::new(program),
                         &args,
                         Duration::from_secs(3),
                     )
                 };
-                if case == "exec-failure" {
+                if matches!(case.as_str(), "exec-failure" | "setup-failure") {
                     assert!(result.is_err());
                 } else {
                     assert!(result.is_ok());
@@ -1812,6 +1819,7 @@ mod tests {
             "early",
             "signal",
             "exec-failure",
+            "setup-failure",
         ] {
             let directory = tempfile::Builder::new()
                 .prefix("backwrap-result-")
