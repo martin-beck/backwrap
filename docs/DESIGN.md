@@ -179,6 +179,8 @@ A protected-journal handle pairs a fixed lock and entries directory under one
 absolute caller-protected root. It rejects final-component symlinks but relies on the
 caller to keep ancestors and the root stable and private; it is not an
 filesystem ownership or quiescence proof.
+It can initialize an empty journal without replacing existing entries; the
+caller must verify transaction identity and resolve ambiguous prior syncs.
 
 ## Pathname Unix-socket primitive
 
