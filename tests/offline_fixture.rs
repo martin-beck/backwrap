@@ -6,6 +6,109 @@
 use std::process::Command;
 
 #[test]
+#[ignore = "requires two clean boots of a disposable Btrfs guest"]
+fn btrfs_overlay_retained_across_guest_reboot() {
+    use backwrap::transaction_record::{Backend, ProtectedJournal, Record, State};
+    use std::path::Path;
+    let parent = std::path::PathBuf::from(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap());
+    let root = parent.join("overlay-reboot");
+    let journal_root = root.join("journal");
+    let phase = std::env::var("BACKWRAP_BTRFS_REBOOT_PHASE").unwrap();
+    if phase == "prepare" {
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("lower")).unwrap();
+        std::fs::create_dir(root.join("merged")).unwrap();
+        std::fs::write(root.join("lower/file"), b"before").unwrap();
+        std::fs::create_dir(&journal_root).unwrap();
+        std::fs::create_dir(journal_root.join("entries")).unwrap();
+        std::fs::create_dir(journal_root.join("staging")).unwrap();
+        std::fs::write(journal_root.join("lock"), b"").unwrap();
+        // SAFETY: this test owns the isolated guest and journal.
+        let journal = unsafe { ProtectedJournal::open(&journal_root) }.unwrap();
+        let record = Record {
+            version: 1,
+            transaction_id: "reboot-task".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        // SAFETY: the test owns this synthetic journal.
+        unsafe { journal.initialize(&record) }.unwrap();
+        drop(journal);
+        let output = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--fork"])
+            .arg(std::env::var_os("BACKWRAP_FIXTURE_RUNNER").unwrap())
+            .arg("btrfs-bound")
+            .arg(std::env::var_os("BACKWRAP_FIXTURE_BWRAP").unwrap())
+            .arg(std::env::var_os("BACKWRAP_FIXTURE_HELPER").unwrap())
+            .arg(&root)
+            .arg(root.join("lower"))
+            .arg(root.join("merged"))
+            .env("BACKWRAP_FIXTURE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read(root.join("fixture-container/upper/file")).unwrap(),
+            b"changed"
+        );
+        assert_eq!(std::fs::read(root.join("lower/file")).unwrap(), b"before");
+        assert_eq!(std::fs::read_dir(root.join("merged")).unwrap().count(), 0);
+        // SAFETY: the child exited and this isolated guest owns the journal.
+        let journal = unsafe { ProtectedJournal::open(&journal_root) }.unwrap();
+        for state in [State::Active, State::Finalizing, State::Retained] {
+            // SAFETY: synthetic fixture transitions do not claim a production lifecycle.
+            unsafe { journal.append(state) }.unwrap();
+        }
+    } else if phase == "verify" {
+        // SAFETY: this isolated guest owns and quiesces its disposable filesystem.
+        let mut journal = unsafe { ProtectedJournal::open(&journal_root) }.unwrap();
+        // SAFETY: the guest protects the journal, parent and procfs.
+        let view = unsafe { backwrap::storage::reopen_retained_btrfs_overlay(&root, &mut journal) }
+            .unwrap();
+        assert_eq!(view.read_file(Path::new("file"), 7).unwrap(), b"changed");
+        drop(view);
+        assert_eq!(std::fs::read(root.join("lower/file")).unwrap(), b"before");
+        let container = root.join("fixture-container");
+        let saved = root.join("fixture-container-saved");
+        std::fs::rename(&container, &saved).unwrap();
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&container)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir(container.join("upper")).unwrap();
+        std::fs::create_dir(container.join("work")).unwrap();
+        // SAFETY: substituted identity must be rejected.
+        let error = match unsafe {
+            backwrap::storage::reopen_retained_btrfs_overlay(&root, &mut journal)
+        } {
+            Ok(_) => panic!("substituted container unexpectedly accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "Btrfs overlay identity does not match journal"
+        );
+        std::fs::rename(&container, root.join("substitute")).unwrap();
+        std::fs::rename(&saved, &container).unwrap();
+        // SAFETY: the original container is restored and remains protected.
+        let view = unsafe { backwrap::storage::reopen_retained_btrfs_overlay(&root, &mut journal) }
+            .unwrap();
+        assert_eq!(view.read_file(Path::new("file"), 7).unwrap(), b"changed");
+    } else {
+        panic!("unknown reboot phase");
+    }
+}
+
+#[test]
 #[ignore = "requires a disposable guest, bubblewrap, user namespaces and fd-based OverlayFS"]
 fn offline_fixture_in_disposable_guest() {
     let bwrap = std::env::var_os("BACKWRAP_FIXTURE_BWRAP").expect("set guest-local bubblewrap");

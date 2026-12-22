@@ -776,6 +776,10 @@ named subvolume and checks its retained upper data after unmount, while the
 baseline remains unchanged. Its spawn-failure case preserves the container and
 checks the mount disappears when the disposable child exits. This does not
 establish journal binding, ownership, durable recovery, or rollback.
+Another controlled fixture binds the actual container before mounting and
+verifies its retained upper after a clean guest reboot, including rejection of
+a structurally valid substitute. Its journal transitions are synthetic; the
+test is not a production lifecycle or power-loss recovery demonstration.
 
 The standalone `offline_syscalls` module compiles an experimental native
 x86_64/aarch64 default-deny seccomp allowlist. It is not integrated into the

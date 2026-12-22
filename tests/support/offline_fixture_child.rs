@@ -56,6 +56,7 @@ fn run() -> std::io::Result<()> {
         || (mode != "success"
             && mode != "retained"
             && mode != "btrfs-retained"
+            && mode != "btrfs-bound"
             && mode != "btrfs-failure"
             && mode != "failure"
             && mode != "handshake-failure")
@@ -65,6 +66,7 @@ fn run() -> std::io::Result<()> {
     let selected_bwrap = if mode == "success"
         || mode == "retained"
         || mode == "btrfs-retained"
+        || mode == "btrfs-bound"
         || mode == "handshake-failure"
     {
         bwrap.as_path()
@@ -79,7 +81,20 @@ fn run() -> std::io::Result<()> {
         &helper
     };
     let result = unsafe {
-        if mode == "btrfs-retained" || mode == "btrfs-failure" {
+        if mode == "btrfs-bound" {
+            let journal =
+                backwrap::transaction_record::ProtectedJournal::open(&root.join("journal"))?;
+            backwrap::offline_fixture::run_bound_btrfs_fixture(
+                selected_bwrap,
+                selected_helper,
+                &root,
+                &lower,
+                &merged,
+                &journal,
+                "reboot-task",
+            )
+            .map(Some)
+        } else if mode == "btrfs-retained" || mode == "btrfs-failure" {
             backwrap::offline_fixture::run_btrfs_retained_fixture(
                 selected_bwrap,
                 selected_helper,
@@ -111,7 +126,7 @@ fn run() -> std::io::Result<()> {
     if let Err(error) = &result {
         eprintln!("fixture operation failed: {error}");
     }
-    let valid = if mode == "retained" || mode == "btrfs-retained" {
+    let valid = if mode == "retained" || mode == "btrfs-retained" || mode == "btrfs-bound" {
         result.is_ok_and(|path| {
             path.is_some_and(|path| {
                 path.parent() == Some(root.as_path())
