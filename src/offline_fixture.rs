@@ -23,6 +23,8 @@ use crate::storage::{OverlayStorage, StorageBackend};
 /// with an unshared filesystem context, own the disposable VM and user namespace, ensure the
 /// absolute tool paths, directory ancestors and system image are trusted and
 /// stable, and ensure the fixture and all available executables are benign.
+/// No other thread, signal handler, or library may change the SIGCHLD disposition
+/// or wait for or reap the fixture child from before spawn through its reaping.
 /// The kernel-interface profile and atomic cgroup ownership are not implemented;
 /// never use this API for untrusted or general workloads. Errors may leave a
 /// mounted layer without a recoverable handle; terminate the disposable process
@@ -34,6 +36,7 @@ pub unsafe fn run_controlled_fixture(
     lower: &Path,
     merged: &Path,
 ) -> io::Result<()> {
+    ensure_exclusive_reaping_disposition()?;
     for path in [bwrap, helper, parent, lower, merged] {
         if !path.is_absolute() {
             return Err(io::Error::new(
@@ -170,6 +173,23 @@ pub unsafe fn run_controlled_fixture(
     Ok(())
 }
 
+fn ensure_exclusive_reaping_disposition() -> io::Result<()> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: sigaction initializes the supplied output on success and does not change it.
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful sigaction call initialized the output.
+    let action = unsafe { action.assume_init() };
+    if action.sa_sigaction != libc::SIG_DFL || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fixture requires default SIGCHLD disposition without SA_NOCLDWAIT",
+        ));
+    }
+    Ok(())
+}
+
 // This only owns the direct child; it does not establish descendant quiescence.
 fn cleanup_failed_handshake(child: &mut Child, error: io::Error) -> io::Error {
     let kill = child.kill();
@@ -241,6 +261,58 @@ fn release_after_readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_auto_reaping_is_rejected_before_setup() {
+        const CHILD: &str = "BACKWRAP_TEST_AUTO_REAP_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            // SAFETY: this isolated test subprocess changes only its own disposition.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                libc::sigemptyset(&mut action.sa_mask);
+                action.sa_sigaction = if mode == "ignored" {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                action.sa_flags = if mode == "nocldwait" {
+                    libc::SA_NOCLDWAIT
+                } else {
+                    0
+                };
+                assert_eq!(
+                    libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()),
+                    0
+                );
+                let error = run_controlled_fixture(
+                    Path::new("/missing-bwrap"),
+                    Path::new("/missing-helper"),
+                    Path::new("/missing-parent"),
+                    Path::new("/missing-lower"),
+                    Path::new("/missing-merged"),
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert!(error.to_string().contains("SIGCHLD"));
+            }
+            return;
+        }
+        for mode in ["ignored", "nocldwait"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "offline_fixture::tests::inherited_auto_reaping_is_rejected_before_setup",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     #[test]
     fn stalled_readiness_does_not_release_gate() {
