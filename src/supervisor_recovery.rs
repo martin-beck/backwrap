@@ -3779,8 +3779,16 @@ mod tests {
             assert!(watchdog.child.try_wait().unwrap().is_some());
             let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
             assert!(events.lines().any(|line| line == "populated 0"));
-            // SAFETY: the trusted test worker exited and this isolated cgroup is empty.
-            unsafe { owner.unmount() }.unwrap();
+            if reject {
+                // SAFETY: the dedicated guest test has no other fixture users.
+                unsafe { owner.unmount() }.unwrap();
+            } else {
+                // SAFETY: the dedicated test owns all users, the watchdog exited,
+                // and the exclusively owned cgroup was independently inspected.
+                unsafe { owner.finalize_retained("task") }.unwrap();
+                assert_eq!(owner.head().unwrap().unwrap().state, State::Retained);
+                assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+            }
             drop(owner);
             layer.discard().unwrap();
         }
