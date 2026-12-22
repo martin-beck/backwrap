@@ -36,7 +36,8 @@ impl ProtectedJournal {
     /// # Safety
     /// The caller must protect the root and ancestors against replacement or
     /// mutation by noncooperating actors throughout this handle lifetime. The
-    /// lock file and entries directory must be pre-existing, stable and private.
+    /// lock file, entries and staging directories must be pre-existing,
+    /// stable and private; staging must not alias the entries directory.
     pub unsafe fn open(root: &Path) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         if !root.is_absolute() {
@@ -70,10 +71,18 @@ impl ProtectedJournal {
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&staging)?;
         use std::os::unix::fs::MetadataExt;
-        if stage.metadata()?.dev() != opened.metadata()?.dev() {
+        let stage_metadata = stage.metadata()?;
+        let entries_metadata = opened.metadata()?;
+        if stage_metadata.dev() != entries_metadata.dev() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "journal staging must share the entries filesystem",
+            ));
+        }
+        if stage_metadata.ino() == entries_metadata.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal staging must not alias entries",
             ));
         }
         Ok(Self {
@@ -982,6 +991,43 @@ mod tests {
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("absolute"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a disposable user and mount namespace"]
+    fn protected_journal_rejects_bind_alias_staging() -> io::Result<()> {
+        use std::process::Command;
+        if std::env::var_os("BACKWRAP_JOURNAL_BIND_CHILD").is_none() {
+            let status = Command::new("unshare")
+                .args(["--user", "--map-root-user", "--mount", "--fork"])
+                .env("BACKWRAP_JOURNAL_BIND_CHILD", "1")
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "transaction_record::tests::protected_journal_rejects_bind_alias_staging",
+                    "--ignored",
+                ])
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        rustix::mount::mount_change(
+            "/",
+            rustix::mount::MountPropagationFlags::PRIVATE
+                | rustix::mount::MountPropagationFlags::REC,
+        )?;
+        rustix::mount::mount_bind(root.join("entries"), root.join("staging"))?;
+        // SAFETY: this test owns the disposable namespace and root.
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        rustix::mount::unmount(root.join("staging"), rustix::mount::UnmountFlags::empty())?;
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
