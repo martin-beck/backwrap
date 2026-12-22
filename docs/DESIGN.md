@@ -523,15 +523,20 @@ The current gated-worker prototype verifies the transferred helper PID against
 the retained pidfd and checks membership in the held cgroup before acknowledging
 the descriptor. This is a fail-closed consistency check under its existing
 trusted-worker, live-unreaped-child and protected-cgroup assumptions; it does
-not authenticate the sender, bind the helper to the gate, or independently
-prove ptrace attachment. It is not a general isolation boundary.
+not authenticate the sender or establish a general isolation boundary.
 
 The readiness request uses a fixed-size versioned frame containing the PID
-previously checked against the retained pidfd. The watchdog rejects a wrong
-version, wrong PID, incomplete frame or already-buffered extra bytes before
-releasing the gate. PID reuse, later-arriving duplicate bytes, sender
-authentication, actual observer attachment and binding the helper to the gate
-are not established by this framing; the trusted-worker assumptions remain.
+previously checked against the retained pidfd and the claimed gate descriptor.
+The watchdog rejects a wrong version, wrong PID, invalid descriptor, incomplete
+frame or already-buffered extra bytes before releasing the gate. Framing does
+not authenticate the sender or protect against later duplicate bytes.
+
+Before release, the watchdog compares the helper descriptor through procfs to
+its own gate pipe identity and requires a blocking read end. This is only a
+point-in-time consistency check: it requires trustworthy procfs, an unreaped
+helper in the expected PID namespace and a stable, unshared descriptor table.
+It does not prove that the helper will read that descriptor, that no other
+reader or writer exists, or that a hostile worker cannot substitute it.
 
 Before release, the watchdog also reads the helper procfs tracer identifier
 and verifies that the reported tracer thread belongs to the retained worker
