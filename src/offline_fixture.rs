@@ -1056,6 +1056,8 @@ mod tests {
         // SAFETY: a failed preparation cannot be recorded twice.
         assert!(unsafe { owner.record_preparing_failed("task") }.is_err());
         assert!(target.join("nested").is_dir());
+        let held_view = std::fs::File::open(&target)?;
+        assert!(owner.matches_merged_root(&held_view)?);
         rustix::mount::mount_bind(&nested, &nested)?;
         // SAFETY: no processes use the mount; the nested mount forces failure.
         assert!(unsafe { owner.finalize_failed_retained("other") }.is_err());
@@ -1069,6 +1071,14 @@ mod tests {
         assert!(unsafe { owner.retry_failed_retained_after_unmount_error("other") }.is_err());
         assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
         rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
+        // SAFETY: the retained view deliberately keeps this fixture mount busy.
+        assert!(unsafe { owner.retry_failed_retained_after_unmount_error("task") }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
+        assert_eq!(
+            std::fs::read(target.join("preparing-evidence"))?,
+            b"preserve"
+        );
+        drop(held_view);
         // SAFETY: all fixture users have stopped and the nested mount is gone.
         unsafe { owner.retry_failed_retained_after_unmount_error("task") }?;
         assert_eq!(owner.head()?.unwrap().state, State::FailedRetained);
