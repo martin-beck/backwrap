@@ -182,7 +182,9 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         // SAFETY: this guest owns the stage, cgroup and all child waits.
         let copy = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(command, &cgroup) }?;
         // SAFETY: all borrowed handles and independent recovery authority remain protected.
-        let mut owner = unsafe { MountedImageCopy::new(copy, &mut stage, &mut mount_handle) };
+        let owner = unsafe { MountedImageCopy::new(copy, &mut stage, &mut mount_handle) };
+        // SAFETY: this guest retains and protects the same dedicated cgroup.
+        let mut owner = unsafe { owner.with_recovery_cgroup(&cgroup) };
         let deadline = Instant::now() + Duration::from_secs(10);
         while !marker.exists() {
             if Instant::now() >= deadline {
@@ -203,6 +205,9 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         let recovery = owner.recover(Duration::from_secs(3));
         assert!(recovery.reaped_status.is_some());
         assert!(recovery.cgroup_cleanup.is_ok());
+        assert!(!owner.populated()?);
+        let (owner, recovery_cgroup) = owner.into_parts();
+        assert!(!recovery_cgroup.populated()?);
         let (copy, stage, mount) = owner.into_parts();
         assert_eq!(std::fs::read(&marker)?, b"started");
         assert!(stage.path().is_file());
