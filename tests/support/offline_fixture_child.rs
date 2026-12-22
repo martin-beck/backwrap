@@ -82,7 +82,7 @@ fn run() -> std::io::Result<()> {
     };
     let result = unsafe {
         if mode == "btrfs-bound" {
-            let journal =
+            let mut journal =
                 backwrap::transaction_record::ProtectedJournal::open(&root.join("journal"))?;
             backwrap::offline_fixture::run_bound_btrfs_fixture(
                 selected_bwrap,
@@ -90,7 +90,7 @@ fn run() -> std::io::Result<()> {
                 &root,
                 &lower,
                 &merged,
-                &journal,
+                &mut journal,
                 "reboot-task",
             )
             .map(Some)
