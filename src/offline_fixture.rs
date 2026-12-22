@@ -13,7 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use crate::overlay_mount::PrivateMountNamespace;
+use crate::overlay_mount::{OverlayMount, PrivateMountNamespace};
 use crate::storage::{OverlayStorage, StorageBackend};
 
 /// Execute a fixed, controlled shell fixture in a disposable guest.
@@ -132,6 +132,44 @@ enum FixtureStorage<'a> {
 pub struct GuestBaseline {
     pub path: std::path::PathBuf,
     pub identity: crate::storage_snapshot::SubvolumeIdentity,
+}
+
+/// A controlled fixture that keeps its journal and mount borrowed together.
+/// This does not verify process quiescence, ownership or durable recovery.
+pub struct MountedFixtureOwner<'a> {
+    journal: &'a mut crate::transaction_record::ProtectedJournal,
+    mount: OverlayMount<'a>,
+}
+
+impl<'a> MountedFixtureOwner<'a> {
+    /// Couple already-created fixture handles; no payload is started.
+    ///
+    /// # Safety
+    /// The caller must own a disposable fixture, protect the journal and mount
+    /// paths, prevent outside mutations and resolve earlier ambiguous writes.
+    /// The handles are not checked to refer to the same transaction. The caller
+    /// must keep the owner alive until all users have stopped and unmount succeeds.
+    pub unsafe fn new(
+        journal: &'a mut crate::transaction_record::ProtectedJournal,
+        mount: OverlayMount<'a>,
+    ) -> Self {
+        Self { journal, mount }
+    }
+
+    /// Inspect the protected journal while retaining the mount handle.
+    pub fn head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.journal.head()
+    }
+
+    /// Attempt unmount after all fixture users have stopped.
+    ///
+    /// # Safety
+    /// The caller must independently verify that every user has stopped and no
+    /// other thread or process can use, replace or remount the protected target.
+    /// An error keeps this owner and its handles available for investigation.
+    pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        self.mount.unmount()
+    }
 }
 
 /// A synthetic lifecycle exercise, not a process or mount owner.
@@ -605,6 +643,67 @@ fn release_after_readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a disposable user and mount namespace"]
+    fn mounted_fixture_owner_retains_handles_after_busy_unmount()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        if std::env::var_os("BACKWRAP_OWNER_TEST_CHILD").is_none() {
+            let status = Command::new("unshare").args(["--user", "--map-root-user", "--fork"]).env("BACKWRAP_OWNER_TEST_CHILD", "1").arg(std::env::current_exe()?).args(["--exact", "offline_fixture::tests::mounted_fixture_owner_retains_handles_after_busy_unmount", "--ignored", "--nocapture"]).status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path();
+        let lower = root.join("lower");
+        let target = root.join("target");
+        let nested = target.join("nested");
+        std::fs::create_dir(&lower)?;
+        std::fs::create_dir(lower.join("nested"))?;
+        std::fs::create_dir(&target)?;
+        let journal_root = root.join("journal");
+        std::fs::create_dir(&journal_root)?;
+        std::fs::create_dir(journal_root.join("entries"))?;
+        std::fs::create_dir(journal_root.join("staging"))?;
+        std::fs::write(journal_root.join("lock"), b"")?;
+        // SAFETY: this test owns the disposable journal and namespace.
+        let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "task".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        // SAFETY: this is a private synthetic journal.
+        unsafe { journal.initialize(&initial) }?;
+        let mut layer = OverlayStorage.prepare(root)?;
+        let namespace = PrivateMountNamespace::enter()?;
+        let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
+        // SAFETY: all paths and users are private to the disposable test.
+        let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+        rustix::mount::mount_bind(&nested, &nested)?;
+        // SAFETY: no processes use the mount; the nested mount forces failure.
+        assert!(unsafe { owner.unmount() }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
+        // SAFETY: all fixture users have stopped and the nested mount is gone.
+        unsafe { owner.unmount() }?;
+        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        drop(owner);
+        layer.discard()?;
+
+        let target2 = root.join("target2");
+        std::fs::create_dir(&target2)?;
+        let mut layer2 = OverlayStorage.prepare(root)?;
+        let mount2 = namespace.mount_overlay(&lower, &mut layer2, &target2)?;
+        // SAFETY: this test deliberately demonstrates the caller obligation.
+        let owner2 = unsafe { MountedFixtureOwner::new(&mut journal, mount2) };
+        drop(owner2);
+        assert!(layer2.discard().is_err());
+        rustix::mount::unmount(&target2, rustix::mount::UnmountFlags::empty())?;
+        Ok(())
+    }
 
     #[test]
     fn synthetic_lifecycle_orders_events_and_preserves_ambiguity()
