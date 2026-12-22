@@ -14,6 +14,12 @@ if [ "$result" -eq 0 ]; then
     cat /tmp/image-test.log
     grep -q "^test mke2fs_image_is_reopened_read_only_and_compared ... ok$" /tmp/image-test.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/image-test.log || result=1
+    if [ "$result" -eq 0 ]; then
+        /image-test --exact rsync_image_is_reopened_read_only_and_compared --ignored --nocapture > /tmp/rsync-test.log 2>&1 || result=$?
+        cat /tmp/rsync-test.log
+        grep -q "^test rsync_image_is_reopened_read_only_and_compared ... ok$" /tmp/rsync-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/rsync-test.log || result=1
+    fi
     sync
     umount /scratch || result=$?
 fi

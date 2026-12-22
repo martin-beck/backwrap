@@ -75,6 +75,14 @@ queries may be unsupported. A different-tree negative control confirms entry
 differences are detected. The script retains its scratch image and guest log;
 it is a test harness, not a result exporter or rollback mechanism.
 
+A separate candidate creates an empty ext4 image and copies the source into a
+payload directory with `rsync -aHAXS` before reopening the image read-only. In
+one Linux 7.0.14 guest with rsync 3.2.8 and e2fsprogs 1.47.0, the controlled
+fixture had no comparator findings except unverified symlink xattrs. A probe
+to set a user xattr on the source symlink returned EPERM, so preservation of
+symlink xattrs was not tested. This observation does not qualify the backend,
+ACL semantics, arbitrary metadata, hostile trees, or export publication.
+
 The Linux `export_fidelity` qualification helper compares two caller-protected,
 quiescent local directory trees without selecting an image format. It reports
 entry types, regular-file contents, nanosecond mtime, modes, numeric ownership,

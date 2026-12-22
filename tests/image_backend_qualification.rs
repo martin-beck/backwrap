@@ -44,8 +44,23 @@ fn missing_and_failing_tools_are_errors() {
 #[test]
 #[ignore = "requires an isolated guest with a disposable ext4 scratch disk"]
 fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
+    qualify_image(false)
+}
+
+#[test]
+#[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
+fn rsync_image_is_reopened_read_only_and_compared() -> io::Result<()> {
+    qualify_image(true)
+}
+
+fn qualify_image(use_rsync: bool) -> io::Result<()> {
     run("/usr/sbin/mke2fs", &["-V"])?;
-    let scratch = Path::new("/scratch");
+    let scratch = if use_rsync {
+        Path::new("/scratch/rsync")
+    } else {
+        Path::new("/scratch/mke2fs")
+    };
+    fs::create_dir(scratch)?;
     let source = scratch.join("source");
     let image = scratch.join("candidate.img");
     let mounted = scratch.join("mounted");
@@ -76,6 +91,25 @@ fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
     sparse.seek(SeekFrom::Start(65536))?;
     sparse.write_all(b"end")?;
     symlink("directory/file", source.join("link"))?;
+    // SAFETY: all pointers are valid and this probes a disposable symlink.
+    let link_path = std::ffi::CString::new(source.join("link").as_os_str().as_encoded_bytes())?;
+    let symlink_xattr = unsafe {
+        libc::lsetxattr(
+            link_path.as_ptr(),
+            c"user.fixture".as_ptr(),
+            b"value".as_ptr().cast(),
+            5,
+            0,
+        )
+    };
+    println!(
+        "SYMLINK_XATTR_PROBE={}",
+        if symlink_xattr == 0 {
+            "supported".to_owned()
+        } else {
+            io::Error::last_os_error().to_string()
+        }
+    );
     for path in [
         source.join("directory/file"),
         source.join("sparse"),
@@ -90,36 +124,57 @@ fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
         .open(&image)?;
     image_file.set_len(64 * 1024 * 1024)?;
     drop(image_file);
-    run(
-        "/usr/sbin/mke2fs",
-        &[
-            "-q",
-            "-t",
-            "ext4",
-            "-F",
-            "-d",
-            "/scratch/source",
-            "/scratch/candidate.img",
-        ],
-    )?;
+    let image_arg = image
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF8 image path"))?;
+    let mount_arg = mounted
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF8 mount path"))?;
+    let source_arg = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF8 source path"))?;
+    if use_rsync {
+        run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image_arg])?;
+        run(
+            "/bin/mount",
+            &["-t", "ext4", "-o", "loop", image_arg, mount_arg],
+        )?;
+        run("/usr/bin/rsync", &["--version"])?;
+        fs::create_dir(mounted.join("payload"))?;
+        run(
+            "/usr/bin/rsync",
+            &[
+                "-aHAXS",
+                &format!("{source_arg}/"),
+                &format!("{mount_arg}/payload/"),
+            ],
+        )?;
+        run("/bin/umount", &[mount_arg])?;
+    } else {
+        run(
+            "/usr/sbin/mke2fs",
+            &["-q", "-t", "ext4", "-F", "-d", source_arg, image_arg],
+        )?;
+    }
     run(
         "/bin/mount",
-        &[
-            "-t",
-            "ext4",
-            "-o",
-            "loop,ro,noload",
-            "/scratch/candidate.img",
-            "/scratch/mounted",
-        ],
+        &["-t", "ext4", "-o", "loop,ro,noload", image_arg, mount_arg],
     )?;
     let result = (|| {
         assert!(
             fs::write(mounted.join("must-not-write"), b"x").is_err(),
             "image must be read-only"
         );
-        let report = compare(&source, &mounted, Limits::default())?;
-        println!("MKE2FS_IMAGE_REPORT={report:?}");
+        let payload = if use_rsync {
+            mounted.join("payload")
+        } else {
+            mounted.clone()
+        };
+        let report = compare(&source, &payload, Limits::default())?;
+        println!(
+            "{}_IMAGE_REPORT={report:?}",
+            if use_rsync { "RSYNC" } else { "MKE2FS" }
+        );
         for feature in [
             "content",
             "mode",
@@ -146,15 +201,27 @@ fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
             !report.is_match(),
             "unverified symlink xattrs must prevent qualification"
         );
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.feature == "mtime" && !finding.unsupported),
-            "fixture must expose timestamp mismatch"
-        );
-        let candidate_file = fs::metadata(mounted.join("directory/file"))?;
-        let candidate_link = fs::metadata(mounted.join("hardlink"))?;
+        if use_rsync {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .all(|finding| finding.path == Path::new("link")
+                        && finding.feature == "symlink-xattrs"
+                        && finding.unsupported),
+                "unexpected finding: {report:?}"
+            );
+        } else {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.feature == "mtime" && !finding.unsupported),
+                "fixture must expose timestamp mismatch"
+            );
+        }
+        let candidate_file = fs::metadata(payload.join("directory/file"))?;
+        let candidate_link = fs::metadata(payload.join("hardlink"))?;
         assert_eq!(
             (candidate_file.dev(), candidate_file.ino()),
             (candidate_link.dev(), candidate_link.ino())
@@ -162,7 +229,7 @@ fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
         let changed_source = scratch.join("changed-source");
         fs::create_dir(&changed_source)?;
         fs::write(changed_source.join("different"), b"changed")?;
-        let changed = compare(&changed_source, &mounted, Limits::default())?;
+        let changed = compare(&changed_source, &payload, Limits::default())?;
         assert!(
             changed
                 .findings
@@ -173,6 +240,6 @@ fn mke2fs_image_is_reopened_read_only_and_compared() -> io::Result<()> {
         );
         Ok(())
     })();
-    let unmount = run("/bin/umount", &["/scratch/mounted"]);
+    let unmount = run("/bin/umount", &[mount_arg]);
     result.and(unmount)
 }

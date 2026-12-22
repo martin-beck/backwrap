@@ -17,7 +17,8 @@ ln -s usr/lib64 "$root/lib64"
 cp /usr/bin/busybox "$root/bin/busybox"
 for applet in sh mount umount mkdir poweroff; do ln -s busybox "$root/bin/$applet"; done
 cp /usr/sbin/mke2fs "$root/usr/sbin/mke2fs"
-for executable in /usr/sbin/mke2fs "$test_binary"; do
+cp /usr/bin/rsync "$root/usr/bin/rsync"
+for executable in /usr/sbin/mke2fs /usr/bin/rsync "$test_binary"; do
     for lib in $(ldd "$executable" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'); do
         [ -e "$root/usr/lib/x86_64-linux-gnu/${lib##*/}" ] || cp "$lib" "$root/usr/lib/x86_64-linux-gnu/"
     done
