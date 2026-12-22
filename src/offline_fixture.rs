@@ -290,7 +290,7 @@ impl<'a> MountedFixtureOwner<'a> {
         Ok(())
     }
 
-    /// Retain the output of a failed execution after an independently checked
+    /// Retain the output of a failed launch or execution after an independently checked
     /// unmount, without reporting the execution as successful. A publication
     /// error can be indeterminate; an unmount error leaves FailedFinalizing.
     /// Neither case permits a blind retry or implies crash recovery.
@@ -312,7 +312,7 @@ impl<'a> MountedFixtureOwner<'a> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         if head.transaction_id != transaction_id
             || head.backend != Backend::BtrfsOverlay
-            || head.state != State::ActiveFailed
+            || !matches!(head.state, State::PreparingFailed | State::ActiveFailed)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1022,12 +1022,17 @@ mod tests {
         assert!(target.join("nested").is_dir());
         rustix::mount::mount_bind(&nested, &nested)?;
         // SAFETY: no processes use the mount; the nested mount forces failure.
-        assert!(unsafe { owner.unmount() }.is_err());
+        assert!(unsafe { owner.finalize_failed_retained("other") }.is_err());
         assert_eq!(owner.head()?.unwrap().state, State::PreparingFailed);
+        // SAFETY: the nested mount forces a definite unmount error.
+        assert!(unsafe { owner.finalize_failed_retained("task") }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
+        assert!(unsafe { owner.retry_failed_retained_after_unmount_error("other") }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
         rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
         // SAFETY: all fixture users have stopped and the nested mount is gone.
-        unsafe { owner.unmount() }?;
-        assert_eq!(owner.head()?.unwrap().state, State::PreparingFailed);
+        unsafe { owner.retry_failed_retained_after_unmount_error("task") }?;
+        assert_eq!(owner.head()?.unwrap().state, State::FailedRetained);
         drop(owner);
         layer.discard()?;
 
@@ -1041,15 +1046,22 @@ mod tests {
         assert!(layer2.discard().is_err());
         rustix::mount::unmount(&target2, rustix::mount::UnmountFlags::empty())?;
 
-        // SAFETY: this private test knows the failed phase and no users remain.
-        unsafe { journal.append_recovery(State::Preparing) }?;
+        let next_journal_root = root.join("next-journal");
+        std::fs::create_dir(&next_journal_root)?;
+        std::fs::create_dir(next_journal_root.join("entries"))?;
+        std::fs::create_dir(next_journal_root.join("staging"))?;
+        std::fs::write(next_journal_root.join("lock"), b"")?;
+        // SAFETY: this private test owns the independent journal.
+        let mut next_journal = unsafe { ProtectedJournal::open(&next_journal_root) }?;
+        // SAFETY: no other writer accesses this synthetic journal.
+        unsafe { next_journal.initialize(&initial) }?;
         let target3 = root.join("target3");
         let nested3 = target3.join("nested");
         std::fs::create_dir(&target3)?;
         let mut layer3 = OverlayStorage.prepare(root)?;
         let mount3 = namespace.mount_overlay(&lower, &mut layer3, &target3)?;
         // SAFETY: this test owns the journal, namespace and synthetic launch.
-        let mut owner3 = unsafe { MountedFixtureOwner::new(&mut journal, mount3) };
+        let mut owner3 = unsafe { MountedFixtureOwner::new(&mut next_journal, mount3) };
         // SAFETY: this test exclusively owns the synthetic observation.
         unsafe { owner3.record_exec_observed("task") }?;
         rustix::mount::mount_bind(&nested3, &nested3)?;
