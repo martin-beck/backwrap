@@ -1123,6 +1123,8 @@ mod tests {
         let mut owner3 = unsafe { MountedFixtureOwner::new(&mut next_journal, mount3) };
         // SAFETY: this test exclusively owns the synthetic observation.
         unsafe { owner3.record_exec_observed("task") }?;
+        let held_success_view = std::fs::File::open(&target3)?;
+        assert!(owner3.matches_merged_root(&held_success_view)?);
         rustix::mount::mount_bind(&nested3, &nested3)?;
         // SAFETY: no processes use the mount; the nested mount forces failure.
         assert!(unsafe { owner3.finalize_retained("task") }.is_err());
@@ -1134,6 +1136,16 @@ mod tests {
         assert!(unsafe { owner3.retry_retained_after_unmount_error("task") }.is_err());
         assert_eq!(owner3.head()?.unwrap().state, State::Finalizing);
         rustix::mount::unmount(&nested3, rustix::mount::UnmountFlags::empty())?;
+        // SAFETY: this controlled retry intentionally tests a retained mount user.
+        let error = unsafe { owner3.retry_retained_after_unmount_error("task") }
+            .expect_err("held view must prevent unmount");
+        assert!(matches!(
+            error,
+            crate::transaction_record::PublishError::BeforePublication(error)
+                if error.raw_os_error() == Some(libc::EBUSY)
+        ));
+        assert_eq!(owner3.head()?.unwrap().state, State::Finalizing);
+        drop(held_success_view);
         // SAFETY: the test owns the prior error and establishes no users remain.
         unsafe { owner3.retry_retained_after_unmount_error("task") }?;
         assert_eq!(owner3.head()?.unwrap().state, State::Retained);
