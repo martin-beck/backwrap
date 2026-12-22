@@ -80,7 +80,14 @@ payload directory with `rsync -aHAXS` before reopening the image read-only. In
 one Linux 7.0.14 guest with rsync 3.2.8 and e2fsprogs 1.47.0, the controlled
 fixture had no comparator findings except unverified symlink xattrs. A probe
 to set a user xattr on the source symlink returned EPERM, so preservation of
-symlink xattrs was not tested. This observation does not qualify the backend,
+symlink xattrs was not tested by that probe. A separate privileged disposable
+guest test creates a `trusted.backwrap.fixture` attribute on an ext4 source
+symlink and checks its exact value after read-only reopen of images populated
+independently with rsync and `mke2fs -d`. Both preserved the value in that guest;
+missing and differing attribute controls were distinguishable. This is a
+single-attribute experiment, not coverage of other namespaces or values, and
+the general comparator still reports symlink xattrs as unsupported. These
+observations do not qualify the backend,
 ACL semantics, arbitrary metadata, hostile trees, or export publication.
 
 The Linux `export_fidelity` qualification helper compares two caller-protected,

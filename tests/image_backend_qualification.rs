@@ -53,6 +53,142 @@ fn rsync_image_is_reopened_read_only_and_compared() -> io::Result<()> {
     qualify_image(true)
 }
 
+fn link_xattr(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    let mut value = vec![0_u8; 256];
+    // SAFETY: path is NUL-terminated and value is writable for its length.
+    let length = unsafe {
+        libc::lgetxattr(
+            path.as_ptr(),
+            c"trusted.backwrap.fixture".as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    if length < 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENODATA) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    value.truncate(length as usize);
+    Ok(Some(value))
+}
+
+fn set_link_xattr(path: &Path, value: &[u8]) -> io::Result<()> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: path is NUL-terminated and value is readable for the supplied length.
+    if unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            c"trusted.backwrap.fixture".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn finish_mounted<T>(observation: io::Result<T>, unmount: io::Result<()>) -> io::Result<T> {
+    match (observation, unmount) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(io::Error::other(format!("unmount failed: {error}"))),
+        (Err(observation), Err(unmount)) => Err(io::Error::other(format!(
+            "observation failed: {observation}; unmount failed: {unmount}"
+        ))),
+    }
+}
+
+#[test]
+fn mounted_probe_reports_observation_and_cleanup_failures() {
+    let both = finish_mounted::<()>(
+        Err(io::Error::other("read error")),
+        Err(io::Error::other("cleanup error")),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(both.contains("read error") && both.contains("cleanup error"));
+    assert!(finish_mounted::<()>(Ok(()), Err(io::Error::other("cleanup error"))).is_err());
+    assert!(finish_mounted::<()>(Err(io::Error::other("read error")), Ok(())).is_err());
+    assert!(finish_mounted(Ok(7), Ok(())).is_ok_and(|value| value == 7));
+}
+
+#[test]
+#[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
+fn trusted_symlink_xattr_copy_probe() -> io::Result<()> {
+    let scratch = Path::new("/scratch/symlink-xattr");
+    fs::create_dir(scratch)?;
+    let source = scratch.join("source");
+    let mounted = scratch.join("mounted");
+    fs::create_dir(&source)?;
+    fs::create_dir(&mounted)?;
+    symlink("target", source.join("link"))?;
+    symlink("target", source.join("missing"))?;
+    symlink("target", source.join("different"))?;
+    set_link_xattr(&source.join("link"), b"expected")?;
+    set_link_xattr(&source.join("different"), b"different")?;
+    let expected = link_xattr(&source.join("link"))?;
+    assert_eq!(expected.as_deref(), Some(&b"expected"[..]));
+    assert_ne!(expected, link_xattr(&source.join("missing"))?);
+    assert_ne!(expected, link_xattr(&source.join("different"))?);
+    for (name, rsync) in [("rsync", true), ("mke2fs", false)] {
+        let image = scratch.join(format!("{name}.img"));
+        File::create(&image)?.set_len(64 * 1024 * 1024)?;
+        let image = image
+            .to_str()
+            .ok_or_else(|| io::Error::other("image path"))?;
+        let source = source
+            .to_str()
+            .ok_or_else(|| io::Error::other("source path"))?;
+        let mount = mounted
+            .to_str()
+            .ok_or_else(|| io::Error::other("mount path"))?;
+        if rsync {
+            run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image])?;
+            run("/bin/mount", &["-t", "ext4", "-o", "loop", image, mount])?;
+            let copy = run(
+                "/usr/bin/rsync",
+                &["-aHAXS", &format!("{source}/"), &format!("{mount}/")],
+            );
+            let unmount = run("/bin/umount", &[mount]);
+            finish_mounted(copy, unmount)?;
+        } else {
+            run(
+                "/usr/sbin/mke2fs",
+                &["-q", "-t", "ext4", "-F", "-d", source, image],
+            )?;
+        }
+        run(
+            "/bin/mount",
+            &["-t", "ext4", "-o", "loop,ro,noload", image, mount],
+        )?;
+        let observed = (|| {
+            Ok::<_, io::Error>((
+                link_xattr(&mounted.join("link"))?,
+                link_xattr(&mounted.join("missing"))?,
+                link_xattr(&mounted.join("different"))?,
+            ))
+        })();
+        let unmount = run("/bin/umount", &[mount]);
+        let (observed, missing, different) = finish_mounted(observed, unmount)?;
+        println!("TRUSTED_SYMLINK_XATTR_{name}={observed:?}");
+        assert_ne!(observed, missing);
+        assert_ne!(observed, different);
+        assert_eq!(
+            observed, expected,
+            "{name} lost the trusted symlink attribute"
+        );
+    }
+    Ok(())
+}
+
 fn qualify_image(use_rsync: bool) -> io::Result<()> {
     run("/usr/sbin/mke2fs", &["-V"])?;
     let scratch = if use_rsync {
