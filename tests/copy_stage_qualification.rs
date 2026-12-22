@@ -6,7 +6,7 @@
 
 use backwrap::process_lifecycle::Cgroup;
 use backwrap::result_image::{
-    CopyResult, MountedImageCopy, RsyncCopySpec, classify_copy_result, create_stage,
+    CopyResult, MountedImageCopy, PublishError, RsyncCopySpec, classify_copy_result, create_stage,
     inspect_open_loop_image_view,
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
@@ -357,8 +357,14 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         .map_err(|error| io::Error::other(format!("image inspection failed: {error:?}")))?;
         std::fs::write(root.join("occupied.ext4"), b"existing result")?;
         // SAFETY: this disposable guest protects both existing paths.
-        if unsafe { inspected.publish(root, &stage_name, "occupied.ext4") }.is_ok() {
-            return Err(io::Error::other("publication replaced an existing result"));
+        match unsafe { inspected.publish(root, &stage_name, "occupied.ext4") } {
+            Err(PublishError::BeforePublication(error))
+                if error.kind() == io::ErrorKind::AlreadyExists => {}
+            other => {
+                return Err(io::Error::other(format!(
+                    "expected publication collision: {other:?}"
+                )));
+            }
         }
         assert_eq!(
             std::fs::read(root.join("occupied.ext4"))?,
