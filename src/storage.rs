@@ -83,7 +83,7 @@ pub unsafe fn reopen_retained_btrfs_overlay<'a>(
     unsafe { reopen_btrfs_overlay_at_states(parent, journal, &[State::Retained]) }
 }
 
-/// Inspect the upper of a failed active or failed retained Btrfs overlay
+/// Inspect the upper of a failed preparation, active or retained Btrfs overlay
 /// without changing its state.
 ///
 /// # Safety
@@ -101,7 +101,11 @@ pub unsafe fn inspect_failed_btrfs_overlay<'a>(
         reopen_btrfs_overlay_at_states(
             parent,
             journal,
-            &[State::ActiveFailed, State::FailedRetained],
+            &[
+                State::PreparingFailed,
+                State::ActiveFailed,
+                State::FailedRetained,
+            ],
         )
     }
 }

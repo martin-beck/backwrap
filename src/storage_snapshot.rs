@@ -850,8 +850,46 @@ mod tests {
             }
             .is_err()
         );
+        let preparing_root = parent.join("inspection-preparing-failed-journal");
+        std::fs::create_dir(&preparing_root)?;
+        std::fs::create_dir(preparing_root.join("entries"))?;
+        std::fs::create_dir(preparing_root.join("staging"))?;
+        std::fs::write(preparing_root.join("lock"), b"")?;
+        // SAFETY: this disposable guest owns the journal and container.
+        let mut preparing_journal = unsafe { ProtectedJournal::open(&preparing_root) }?;
+        unsafe { preparing_journal.initialize(&overlay_record) }.map_err(io::Error::other)?;
+        unsafe { container.bind_btrfs_journal(&preparing_journal, "overlay-task") }
+            .map_err(io::Error::other)?;
+        unsafe { preparing_journal.append(State::PreparingFailed) }.map_err(io::Error::other)?;
+        // SAFETY: the guest independently protects and quiesces this container.
+        let preparing_view = unsafe {
+            crate::storage::inspect_failed_btrfs_overlay(&parent, &mut preparing_journal)
+        }?;
+        assert_eq!(
+            preparing_view.read_file(Path::new("evidence"), 8)?,
+            b"preserve"
+        );
+        drop(preparing_view);
+        assert_eq!(
+            preparing_journal.head()?.unwrap().state,
+            State::PreparingFailed
+        );
+        // SAFETY: failed preparation must not pass the successful-retention API.
+        assert!(
+            unsafe {
+                crate::storage::reopen_retained_btrfs_overlay(&parent, &mut preparing_journal)
+            }
+            .is_err()
+        );
         std::fs::rename(container.directory(), parent.join("inspection-saved"))?;
         std::fs::rename(&sibling, container.directory())?;
+        // SAFETY: the replacement must fail identity validation in this state too.
+        assert!(
+            unsafe {
+                crate::storage::inspect_failed_btrfs_overlay(&parent, &mut preparing_journal)
+            }
+            .is_err()
+        );
         // SAFETY: the replacement is test-owned and must fail identity validation.
         let replacement = unsafe {
             crate::storage::inspect_failed_btrfs_overlay(&parent, &mut inspection_journal)
