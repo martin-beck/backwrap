@@ -38,6 +38,12 @@ impl ProtectedJournal {
     /// lock file and entries directory must be pre-existing, stable and private.
     pub unsafe fn open(root: &Path) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
+        if !root.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal root must be absolute",
+            ));
+        }
         let metadata = std::fs::symlink_metadata(root)?;
         if !metadata.is_dir() {
             return Err(io::Error::new(
@@ -872,6 +878,17 @@ mod tests {
         // SAFETY: this test controls the alias and expects rejection.
         assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_journal_rejects_relative_root() {
+        // SAFETY: rejection occurs before the relative path is accessed.
+        let error = unsafe { ProtectedJournal::open(Path::new("journal")) }
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("absolute"));
     }
 
     #[test]
