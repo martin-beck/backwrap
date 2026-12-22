@@ -57,6 +57,61 @@ unsafe fn verify_worker_tracer(helper_pid: u32, worker_pid: u32) -> io::Result<(
     Ok(())
 }
 
+/// Observe pipe identity and access mode through trusted procfs. The helper
+/// must remain unreaped and its descriptor table must not be changed concurrently.
+unsafe fn verify_helper_gate(
+    helper_pid: u32,
+    gate_fd: i32,
+    expected: &std::fs::Metadata,
+) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if gate_fd < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid helper gate descriptor",
+        ));
+    }
+    let actual = std::fs::metadata(format!("/proc/{helper_pid}/fd/{gate_fd}"))?;
+    let flags_file = std::fs::File::open(format!("/proc/{helper_pid}/fdinfo/{gate_fd}"))?;
+    let mut info = String::new();
+    flags_file.take(4097).read_to_string(&mut info)?;
+    if info.len() > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gate fdinfo exceeds limit",
+        ));
+    }
+    let mut flags = None;
+    for line in info.lines() {
+        if let Some(value) = line.strip_prefix("flags:") {
+            if flags.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate gate flags",
+                ));
+            }
+            flags =
+                Some(u32::from_str_radix(value.trim(), 8).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid gate flags")
+                })?);
+        }
+    }
+    let flags =
+        flags.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing gate flags"))?;
+    if !expected.file_type().is_fifo()
+        || !actual.file_type().is_fifo()
+        || expected.dev() != actual.dev()
+        || expected.ino() != actual.ino()
+        || flags & (libc::O_ACCMODE | libc::O_NONBLOCK) as u32 != libc::O_RDONLY as u32
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "helper gate does not match watchdog pipe",
+        ));
+    }
+    Ok(())
+}
+
 /// A worker blocked before it can create a helper. The ancestor retains the
 /// only execution-gate writer and must explicitly resolve the worker launch.
 #[must_use = "retain the worker and clean it up before discarding recovery state"]
@@ -349,6 +404,7 @@ unsafe fn run_gated_worker_inner(
     // SAFETY: the caller guarantees launcher-provided unique descriptors.
     let (reader, mut channel, transfer) =
         unsafe { receive_worker_setup() }.map_err(WorkerFailure::BeforeOrReaped)?;
+    let gate_fd = reader.as_raw_fd();
     channel
         .set_write_timeout(Some(timeout))
         .map_err(WorkerFailure::BeforeOrReaped)?;
@@ -386,13 +442,14 @@ unsafe fn run_gated_worker_inner(
         }
     };
     // SAFETY: this dedicated worker exclusively owns the helper child.
-    unsafe { continue_gated_worker(child, &mut channel, &transfer, timeout) }
+    unsafe { continue_gated_worker(child, &mut channel, &transfer, gate_fd, timeout) }
 }
 
 unsafe fn continue_gated_worker(
     child: Child,
     channel: &mut std::os::unix::net::UnixStream,
     transfer: &std::os::unix::net::UnixDatagram,
+    gate_fd: i32,
     timeout: Duration,
 ) -> Result<std::process::ExitStatus, WorkerFailure> {
     use std::io::Write;
@@ -411,7 +468,7 @@ unsafe fn continue_gated_worker(
     let helper_pid = child.id();
     let observer = unsafe { crate::exec_observation::ArmedExec::attach(child, timeout) }
         .map_err(WorkerFailure::observation)?;
-    if let Err(error) = crate::supervisor_gate::send_ready(channel, helper_pid) {
+    if let Err(error) = crate::supervisor_gate::send_ready(channel, helper_pid, gate_fd) {
         return match observer.abort() {
             Some(child) => Err(WorkerFailure::Traced { error, child }),
             None => Err(WorkerFailure::BeforeOrReaped(error)),
@@ -545,6 +602,8 @@ pub unsafe fn take_watchdog_result_channel() -> io::Result<std::os::unix::net::U
 /// worker which uses the protocol above without leaking its private channels.
 /// Procfs must be trustworthy and reflect the relevant PID namespace; helper
 /// and worker PIDs must remain unreaped and unreused through observation.
+/// The helper descriptor table must remain stable and unshared throughout the
+/// point-in-time gate check and until release.
 pub unsafe fn run_watchdog(
     cgroup: &Cgroup,
     command: &mut std::process::Command,
@@ -603,6 +662,14 @@ pub unsafe fn run_watchdog(
         }
     };
     let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+    let gate_identity = match gate.writer().expect("new gate owns its writer").metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            drop(gate);
+            let cleanup = reaper.terminate_and_reap(cgroup, timeout);
+            return cleanup.and(Err(error));
+        }
+    };
     // SAFETY: placement, transfer, dedicated ownership and worker protocol are
     // established above; the release request confirms observer attachment.
     let release = crate::supervisor_gate::decide_release_with(
@@ -615,10 +682,13 @@ pub unsafe fn run_watchdog(
         },
         helper_pid,
         timeout,
-        || {
+        |gate_fd| {
             // SAFETY: the trusted worker retains its unreaped helper, and the
             // watchdog retains the unreaped worker throughout this decision.
-            unsafe { verify_worker_tracer(helper_pid, worker.child.id()) }
+            unsafe {
+                verify_worker_tracer(helper_pid, worker.child.id())?;
+                verify_helper_gate(helper_pid, gate_fd, &gate_identity)
+            }
         },
     );
     let result = if let Err(error) = release {
@@ -1201,6 +1271,39 @@ mod tests {
     }
 
     #[test]
+    fn helper_gate_identity_requires_matching_blocking_read_end() {
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = crate::supervisor::create_gate().unwrap();
+        let (other_reader, _other_writer) = crate::supervisor::create_gate().unwrap();
+        let expected = writer.metadata().unwrap();
+        let pid = std::process::id();
+        // SAFETY: this test owns both descriptors and does not mutate them concurrently.
+        unsafe { super::verify_helper_gate(pid, reader.as_raw_fd(), &expected) }.unwrap();
+        for fd in [other_reader.as_raw_fd(), writer.as_raw_fd()] {
+            // SAFETY: the tested descriptors remain open and stable.
+            assert_eq!(
+                unsafe { super::verify_helper_gate(pid, fd, &expected) }
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        // SAFETY: this process remains live and owns its descriptor table.
+        assert!(unsafe { super::verify_helper_gate(pid, i32::MAX, &expected) }.is_err());
+        // SAFETY: this test owns the descriptor and updates its flags in isolation.
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+            0
+        );
+        assert_eq!(
+            unsafe { super::verify_helper_gate(pid, reader.as_raw_fd(), &expected) }
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
     #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
     fn watchdog_rejects_ready_without_tracer() {
         use std::io::Write;
@@ -1208,6 +1311,7 @@ mod tests {
         if std::env::var_os(WORKER).is_some() {
             // SAFETY: this dedicated worker inherited the launcher channels.
             let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let gate_fd = reader.as_raw_fd();
             let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
             // SAFETY: this worker owns the live unreaped helper.
             let mut helper = unsafe {
@@ -1225,7 +1329,7 @@ mod tests {
             let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper) }.unwrap();
             channel.write_all(&helper.id().to_be_bytes()).unwrap();
             crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
-            crate::supervisor_gate::send_ready(&mut channel, helper.id()).unwrap();
+            crate::supervisor_gate::send_ready(&mut channel, helper.id(), gate_fd).unwrap();
             assert!(!helper.wait().unwrap().success());
             return;
         }
@@ -1252,6 +1356,87 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("not traced by worker"));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn watchdog_rejects_traced_helper_with_wrong_gate() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        const WORKER: &str = "BACKWRAP_WRONG_GATE_TEST";
+        if std::env::var_os(WORKER).is_some() {
+            // SAFETY: this dedicated worker inherited the launcher channels.
+            let (original, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let (reader, _writer) = crate::supervisor::create_gate().unwrap();
+            let gate_fd = reader.as_raw_fd();
+            let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+            // SAFETY: this worker owns the live unreaped helper.
+            let helper = unsafe {
+                crate::supervisor::spawn_helper_with_gate(
+                    std::path::Path::new(&helper_path),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/busybox"),
+                    &["true".into()],
+                    reader,
+                    std::time::Duration::from_secs(3),
+                )
+            }
+            .unwrap_or_else(|_| panic!("helper launch failed"));
+            // SAFETY: this worker exclusively owns the helper wait state.
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper) }.unwrap();
+            channel.write_all(&helper.id().to_be_bytes()).unwrap();
+            crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
+            let helper_pid = helper.id();
+            // SAFETY: this worker owns tracing and waits for this child.
+            let observer = unsafe {
+                crate::exec_observation::ArmedExec::attach(
+                    helper,
+                    std::time::Duration::from_secs(3),
+                )
+            }
+            .unwrap();
+            crate::supervisor_gate::send_ready(&mut channel, helper_pid, gate_fd).unwrap();
+            drop(original);
+            let failure = match observer.wait_for_exec(std::time::Duration::from_secs(3)) {
+                Err(failure) => failure,
+                Ok(_) => panic!("wrong gate unexpectedly executed"),
+            };
+            if let Some(mut child) = failure.child {
+                child
+                    .terminate_and_reap(std::time::Duration::from_secs(3))
+                    .unwrap();
+            }
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-wrong-gate-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this dedicated process exclusively owns this test cgroup.
+        let cgroup = unsafe { super::Cgroup::open(directory.path()) }.unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::watchdog_rejects_traced_helper_with_wrong_gate",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(WORKER, "1");
+        // SAFETY: the test supplies an exclusive worker and cgroup.
+        let error = unsafe {
+            super::run_watchdog(&cgroup, &mut command, std::time::Duration::from_secs(3))
+        }
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            error
+                .to_string()
+                .contains("helper gate does not match watchdog pipe")
+        );
+        let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+        assert!(events.lines().any(|line| line == "populated 0"));
     }
     #[test]
     fn wait_failure_returns_live_untraced_child() {
@@ -1287,6 +1472,7 @@ mod tests {
                 child,
                 &mut channel,
                 &transfer,
+                3,
                 std::time::Duration::from_secs(2),
             )
         }
@@ -1320,6 +1506,7 @@ mod tests {
                 child,
                 &mut channel,
                 &transfer,
+                3,
                 std::time::Duration::from_secs(2),
             )
         }
@@ -1668,6 +1855,7 @@ mod tests {
         if std::env::var_os(WORKER).is_some() {
             // SAFETY: this dedicated subprocess received only launcher-owned fds.
             let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let gate_fd = reader.as_raw_fd();
             let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
             // SAFETY: this worker owns helper waits and never owns the gate writer.
             let helper = match unsafe {
@@ -1697,7 +1885,7 @@ mod tests {
                 crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
             }
             .unwrap();
-            crate::supervisor_gate::send_ready(&mut channel, helper_pid).unwrap();
+            crate::supervisor_gate::send_ready(&mut channel, helper_pid, gate_fd).unwrap();
             match observer.wait_for_exec(Duration::from_secs(3)) {
                 Ok(event) if expected => {
                     let (_, mut child) = event.resume().unwrap();
@@ -1759,10 +1947,10 @@ mod tests {
                 )
                 .unwrap();
             } else {
-                let mut ready = [0; 8];
+                let mut ready = [0; 12];
                 worker.channel.read_exact(&mut ready).unwrap();
-                assert_eq!(&ready[..4], b"BWR1");
-                assert_eq!(&ready[4..], &helper_pid.to_be_bytes());
+                assert_eq!(&ready[..4], b"BWR2");
+                assert_eq!(&ready[4..8], &helper_pid.to_be_bytes());
                 drop(worker.gate);
             }
             let status = worker.child.wait().unwrap();
@@ -2467,7 +2655,7 @@ mod tests {
                     crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
                 }
                 .unwrap();
-                crate::supervisor_gate::send_ready(&mut channel, helper_pid).unwrap();
+                crate::supervisor_gate::send_ready(&mut channel, helper_pid, 3).unwrap();
                 std::process::exit(42);
             }
             Ok("watchdog") => {
@@ -2566,7 +2754,7 @@ mod tests {
                     crate::exec_observation::ArmedExec::attach(helper, Duration::from_secs(3))
                 }
                 .unwrap();
-                crate::supervisor_gate::send_ready(&mut channel, helper_pid).unwrap();
+                crate::supervisor_gate::send_ready(&mut channel, helper_pid, 3).unwrap();
                 std::io::stderr().write_all(b"W").unwrap();
                 std::thread::sleep(Duration::from_secs(30));
                 return;
@@ -2951,7 +3139,7 @@ mod tests {
             let (mut owner, mut peer) = UnixStream::pair().unwrap();
             let worker_pid = worker.id();
             let thread = std::thread::spawn(move || {
-                crate::supervisor_gate::send_ready(&mut peer, worker_pid).unwrap();
+                crate::supervisor_gate::send_ready(&mut peer, worker_pid, 3).unwrap();
                 std::thread::sleep(Duration::from_millis(100));
                 drop(peer);
             });
