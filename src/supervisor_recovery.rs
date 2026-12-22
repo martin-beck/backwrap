@@ -1473,30 +1473,44 @@ mod tests {
     #[test]
     fn transfer_failure_returns_live_untraced_child() {
         use std::os::unix::net::{UnixDatagram, UnixStream};
-        let child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let (mut channel, _peer) = UnixStream::pair().unwrap();
-        let (transfer, other) = UnixDatagram::pair().unwrap();
-        drop(other);
-        // SAFETY: this test exclusively owns the live direct child.
-        let failure = unsafe {
-            super::continue_gated_worker(
-                child,
-                &mut channel,
-                &transfer,
-                3,
-                std::time::Duration::from_secs(2),
-            )
+        use std::time::{Duration, Instant};
+        for retain_peer in [false, true] {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let (mut channel, _peer) = UnixStream::pair().unwrap();
+            channel
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let (transfer, other) = UnixDatagram::pair().unwrap();
+            transfer
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            transfer
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let _retained_peer = if retain_peer { Some(other) } else { None };
+            let started = Instant::now();
+            // SAFETY: this test exclusively owns the live direct child.
+            let failure = unsafe {
+                super::continue_gated_worker(
+                    child,
+                    &mut channel,
+                    &transfer,
+                    3,
+                    Duration::from_secs(2),
+                )
+            }
+            .unwrap_err();
+            let super::WorkerFailure::Untraced { mut child, .. } = failure else {
+                panic!("expected untraced child")
+            };
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            child.wait().unwrap();
         }
-        .unwrap_err();
-        let super::WorkerFailure::Untraced { mut child, .. } = failure else {
-            panic!("expected untraced child")
-        };
-        assert!(child.try_wait().unwrap().is_none());
-        child.kill().unwrap();
-        child.wait().unwrap();
     }
 
     #[test]
