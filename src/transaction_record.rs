@@ -560,7 +560,10 @@ impl Record {
             (self.state, next),
             (State::Preparing, State::Active | State::PreparingFailed)
                 | (State::Active, State::Finalizing | State::ActiveFailed)
-                | (State::ActiveFailed, State::FailedFinalizing)
+                | (
+                    State::PreparingFailed | State::ActiveFailed,
+                    State::FailedFinalizing
+                )
                 | (State::FailedFinalizing, State::FailedRetained)
                 | (State::Finalizing, State::Retained | State::FinalizingFailed)
                 | (State::Retained, State::RollbackPending)
@@ -1679,6 +1682,7 @@ mod tests {
         let allowed = [
             (State::Preparing, State::Active),
             (State::Preparing, State::PreparingFailed),
+            (State::PreparingFailed, State::FailedFinalizing),
             (State::Active, State::Finalizing),
             (State::Active, State::ActiveFailed),
             (State::ActiveFailed, State::FailedFinalizing),
