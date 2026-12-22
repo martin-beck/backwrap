@@ -203,23 +203,46 @@ pub unsafe fn receive_helper_identity(
     Ok(identity)
 }
 
+/// A worker failure retains any unreaped direct child, including tracing state.
+#[must_use = "recover the retained child or exit for ancestor recovery"]
+#[derive(Debug)]
+pub enum WorkerFailure {
+    BeforeOrReaped(io::Error),
+    Untraced {
+        error: io::Error,
+        child: Child,
+    },
+    Traced {
+        error: io::Error,
+        child: crate::exec_observation::RecoveryChild,
+    },
+}
+
+impl WorkerFailure {
+    fn observation(failure: crate::exec_observation::RecoverableError) -> Self {
+        let error = io::Error::other(format!("worker observation failed: {:?}", failure.error));
+        match failure.child {
+            Some(child) => Self::Traced { error, child },
+            None => Self::BeforeOrReaped(error),
+        }
+    }
+}
+
 /// Execute the trusted worker half of the ancestor-gated start protocol.
-/// On every return the independent ancestor remains responsible for killing
-/// and reaping the complete transaction tree, including observation failures.
+/// The independent ancestor remains responsible for the complete tree.
 ///
 /// # Safety
 /// The caller must be a dedicated worker with exclusive helper wait and
-/// tracing ownership and descriptors supplied by `spawn_gated_worker`.
-/// On error it must immediately exit the worker process without spawning or
-/// reaping further children, so the ancestor can recover adopted descendants.
-/// Returning an error does not itself terminate or reap the helper.
+/// tracing ownership and descriptors supplied by `spawn_gated_worker`. On
+/// failure it must recover the returned child or immediately exit for ancestor
+/// recovery; returning an error does not terminate or reap the helper.
 pub unsafe fn run_gated_worker(
     helper: &std::path::Path,
     policy: &str,
     executable: &std::path::Path,
     args: &[std::ffi::OsString],
     timeout: Duration,
-) -> io::Result<std::process::ExitStatus> {
+) -> Result<std::process::ExitStatus, WorkerFailure> {
     // SAFETY: this caller owns the worker and helper wait state.
     unsafe { run_gated_worker_inner(helper, policy, executable, args, timeout, false) }
 }
@@ -233,7 +256,7 @@ pub unsafe fn run_restricted_gated_worker(
     executable: &std::path::Path,
     args: &[std::ffi::OsString],
     timeout: Duration,
-) -> io::Result<std::process::ExitStatus> {
+) -> Result<std::process::ExitStatus, WorkerFailure> {
     // SAFETY: this caller owns the worker and helper wait state.
     unsafe {
         run_gated_worker_inner(
@@ -254,13 +277,19 @@ unsafe fn run_gated_worker_inner(
     args: &[std::ffi::OsString],
     timeout: Duration,
     reduce_capabilities: bool,
-) -> io::Result<std::process::ExitStatus> {
-    use std::io::Write;
+) -> Result<std::process::ExitStatus, WorkerFailure> {
     // SAFETY: the caller guarantees launcher-provided unique descriptors.
-    let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }?;
-    channel.set_write_timeout(Some(timeout))?;
-    transfer.set_read_timeout(Some(timeout))?;
-    transfer.set_write_timeout(Some(timeout))?;
+    let (reader, mut channel, transfer) =
+        unsafe { receive_worker_setup() }.map_err(WorkerFailure::BeforeOrReaped)?;
+    channel
+        .set_write_timeout(Some(timeout))
+        .map_err(WorkerFailure::BeforeOrReaped)?;
+    transfer
+        .set_read_timeout(Some(timeout))
+        .map_err(WorkerFailure::BeforeOrReaped)?;
+    transfer
+        .set_write_timeout(Some(timeout))
+        .map_err(WorkerFailure::BeforeOrReaped)?;
     // SAFETY: the caller owns the worker and helper wait state.
     let child = match if reduce_capabilities {
         // SAFETY: the caller owns the worker and helper wait state.
@@ -278,31 +307,72 @@ unsafe fn run_gated_worker_inner(
         }
     } {
         Ok(child) => child,
-        Err(crate::supervisor::HelperSpawnError::BeforeSpawn(error)) => return Err(error),
-        Err(crate::supervisor::HelperSpawnError::AfterSpawn(failure)) => return Err(failure.error),
+        Err(crate::supervisor::HelperSpawnError::BeforeSpawn(error)) => {
+            return Err(WorkerFailure::BeforeOrReaped(error));
+        }
+        Err(crate::supervisor::HelperSpawnError::AfterSpawn(failure)) => {
+            return Err(WorkerFailure::Untraced {
+                error: failure.error,
+                child: failure.child,
+            });
+        }
     };
     // SAFETY: this dedicated worker exclusively owns the helper child.
-    let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }?;
-    channel.write_all(&child.id().to_be_bytes())?;
-    crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd())?;
+    unsafe { continue_gated_worker(child, &mut channel, &transfer, timeout) }
+}
+
+unsafe fn continue_gated_worker(
+    child: Child,
+    channel: &mut std::os::unix::net::UnixStream,
+    transfer: &std::os::unix::net::UnixDatagram,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, WorkerFailure> {
+    use std::io::Write;
+    // SAFETY: the caller exclusively owns this live unreaped child.
+    let identity = match unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) } {
+        Ok(identity) => identity,
+        Err(error) => return Err(WorkerFailure::Untraced { error, child }),
+    };
+    if let Err(error) = channel
+        .write_all(&child.id().to_be_bytes())
+        .and_then(|_| crate::supervisor_transfer::send_and_wait(transfer, identity.as_fd()))
+    {
+        return Err(WorkerFailure::Untraced { error, child });
+    }
     // SAFETY: the caller owns the child and tracing state on this thread.
-    let observer = unsafe { crate::exec_observation::ArmedExec::attach(child, timeout) }.map_err(
-        |failure| io::Error::other(format!("observer attach failed: {:?}", failure.error)),
-    )?;
-    channel.write_all(b"R")?;
-    let event = observer.wait_for_exec(timeout).map_err(|failure| {
-        io::Error::other(format!("exec observation failed: {:?}", failure.error))
-    })?;
-    let (_, mut child) = event
-        .resume()
-        .map_err(|failure| io::Error::other(format!("exec resume failed: {:?}", failure.error)))?;
-    let status = child.wait()?;
+    let observer = unsafe { crate::exec_observation::ArmedExec::attach(child, timeout) }
+        .map_err(WorkerFailure::observation)?;
+    if let Err(error) = channel.write_all(b"R") {
+        return match observer.abort() {
+            Some(child) => Err(WorkerFailure::Traced { error, child }),
+            None => Err(WorkerFailure::BeforeOrReaped(error)),
+        };
+    }
+    let event = observer
+        .wait_for_exec(timeout)
+        .map_err(WorkerFailure::observation)?;
+    let (_, child) = event.resume().map_err(WorkerFailure::observation)?;
+    let status = wait_owned_child(child, Child::wait)?;
     // Send the native wait status only after wait has completed. The watchdog
     // still requires a successful worker exit and successful cleanup.
     use std::os::unix::process::ExitStatusExt;
-    channel.write_all(b"X")?;
-    channel.write_all(&status.into_raw().to_be_bytes())?;
+    channel
+        .write_all(b"X")
+        .map_err(WorkerFailure::BeforeOrReaped)?;
+    channel
+        .write_all(&status.into_raw().to_be_bytes())
+        .map_err(WorkerFailure::BeforeOrReaped)?;
     Ok(status)
+}
+
+fn wait_owned_child(
+    mut child: Child,
+    wait: impl FnOnce(&mut Child) -> io::Result<std::process::ExitStatus>,
+) -> Result<std::process::ExitStatus, WorkerFailure> {
+    match wait(&mut child) {
+        Ok(status) => Ok(status),
+        Err(error) => Err(WorkerFailure::Untraced { error, child }),
+    }
 }
 
 /// A completed payload and successful cleanup, reported independently of the
@@ -1018,6 +1088,88 @@ fn wait_and_recover_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wait_failure_returns_live_untraced_child() {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let failure = super::wait_owned_child(child, |_| {
+            Err(std::io::Error::other("injected wait failure"))
+        })
+        .unwrap_err();
+        let super::WorkerFailure::Untraced { error, mut child } = failure else {
+            panic!("expected untraced child")
+        };
+        assert_eq!(error.to_string(), "injected wait failure");
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    #[test]
+    fn transfer_failure_returns_live_untraced_child() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (mut channel, _peer) = UnixStream::pair().unwrap();
+        let (transfer, other) = UnixDatagram::pair().unwrap();
+        drop(other);
+        // SAFETY: this test exclusively owns the live direct child.
+        let failure = unsafe {
+            super::continue_gated_worker(
+                child,
+                &mut channel,
+                &transfer,
+                std::time::Duration::from_secs(2),
+            )
+        }
+        .unwrap_err();
+        let super::WorkerFailure::Untraced { mut child, .. } = failure else {
+            panic!("expected untraced child")
+        };
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn ptrace_failure_returns_live_traced_recovery() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: this test exclusively traces the child to make a second attach fail.
+        assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, 0) }, 0);
+        let (mut channel, _peer) = UnixStream::pair().unwrap();
+        let (transfer, receiver) = UnixDatagram::pair().unwrap();
+        let ack = std::thread::spawn(move || {
+            crate::supervisor_transfer::receive_and_ack(&receiver).unwrap()
+        });
+        // SAFETY: the test retains exclusive child and tracing ownership on this thread.
+        let failure = unsafe {
+            super::continue_gated_worker(
+                child,
+                &mut channel,
+                &transfer,
+                std::time::Duration::from_secs(2),
+            )
+        }
+        .unwrap_err();
+        drop(ack.join().unwrap());
+        let super::WorkerFailure::Traced { mut child, .. } = failure else {
+            panic!("expected traced recovery")
+        };
+        assert_eq!(child.id(), pid as u32);
+        // SAFETY: signal zero checks existence without terminating the child.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        child
+            .terminate_and_reap(std::time::Duration::from_secs(5))
+            .unwrap();
+    }
     extern "C" fn test_sigchld_handler(_: libc::c_int) {}
 
     #[test]
@@ -1764,10 +1916,12 @@ mod tests {
                     )
                 };
                 if case == "setup-failure" {
-                    let error = result.unwrap_err();
+                    let WorkerFailure::Untraced { error, child } = result.unwrap_err() else {
+                        panic!("setup failure did not retain the helper child");
+                    };
                     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
                     assert_eq!(error.to_string(), "helper readiness channel failed");
-                    eprintln!("BACKWRAP_EXPECTED_POLICY_REJECTION");
+                    drop(child);
                 } else if case == "exec-failure" {
                     assert!(result.is_err());
                 } else {
@@ -1870,10 +2024,6 @@ mod tests {
                 .read_to_string(&mut diagnostic)
                 .unwrap();
             if case == "setup-failure" {
-                assert!(
-                    diagnostic.contains("BACKWRAP_EXPECTED_POLICY_REJECTION"),
-                    "{diagnostic}"
-                );
                 assert!(
                     diagnostic
                         .contains("policy must be landlock, offline-seccomp or offline-restricted"),
