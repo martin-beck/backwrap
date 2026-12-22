@@ -1669,6 +1669,10 @@ pub struct WatchdogRecoveryEvidence {
     /// An error while confirming termination. `None` alone does not establish
     /// that termination was attempted or that the child was reaped.
     pub termination_error: Option<io::Error>,
+    /// Exit status observed while reaping this direct watchdog child. This is
+    /// present after successful forced reaping even if the original wait failed;
+    /// it says nothing about descendants, cgroup containment or mount users.
+    pub reaped_status: Option<std::process::ExitStatus>,
     /// The cgroup kill and empty-observation result.
     pub cgroup_cleanup: io::Result<()>,
 }
@@ -1970,8 +1974,12 @@ fn wait_and_recover_evidence_with(
     cleanup: impl FnOnce(Duration) -> io::Result<()>,
 ) -> WatchdogRecoveryEvidence {
     let mut termination_error = None;
+    let mut reaped_status = None;
     let status = match child.try_wait() {
-        Ok(Some(status)) => Ok(status),
+        Ok(Some(status)) => {
+            reaped_status = Some(status);
+            Ok(status)
+        }
         Err(error) => {
             termination_error = Some(io::Error::other(format!(
                 "cannot observe watchdog termination: {error}"
@@ -1981,15 +1989,22 @@ fn wait_and_recover_evidence_with(
         Ok(None) => match open(child) {
             Ok(identity) => {
                 let status = identity.wait(child, timeout);
+                if let Ok(status) = status {
+                    reaped_status = Some(status);
+                }
                 if status.is_err() {
                     let signal = identity.kill();
                     let waited = identity.wait(child, timeout);
-                    if let Err(error) = waited {
-                        termination_error = Some(error);
-                    } else if let Err(error) = signal {
-                        if error.raw_os_error() != Some(libc::ESRCH) {
-                            termination_error = Some(error);
+                    match waited {
+                        Ok(status) => {
+                            reaped_status = Some(status);
+                            if let Err(error) = signal {
+                                if error.raw_os_error() != Some(libc::ESRCH) {
+                                    termination_error = Some(error);
+                                }
+                            }
                         }
+                        Err(error) => termination_error = Some(error),
                     }
                 }
                 status
@@ -2002,7 +2017,7 @@ fn wait_and_recover_evidence_with(
                 let started = Instant::now();
                 let waited = loop {
                     match child.try_wait() {
-                        Ok(Some(_)) => break Ok(()),
+                        Ok(Some(status)) => break Ok(status),
                         Err(error) => break Err(error),
                         Ok(None) if started.elapsed() >= timeout => {
                             break Err(io::Error::new(
@@ -2016,12 +2031,16 @@ fn wait_and_recover_evidence_with(
                         ),
                     }
                 };
-                if let Err(wait_error) = waited {
-                    termination_error = Some(wait_error);
-                } else if let Err(signal_error) = signal {
-                    if signal_error.raw_os_error() != Some(libc::ESRCH) {
-                        termination_error = Some(signal_error);
+                match waited {
+                    Ok(status) => {
+                        reaped_status = Some(status);
+                        if let Err(signal_error) = signal {
+                            if signal_error.raw_os_error() != Some(libc::ESRCH) {
+                                termination_error = Some(signal_error);
+                            }
+                        }
                     }
+                    Err(wait_error) => termination_error = Some(wait_error),
                 }
                 Err(error)
             }
@@ -2030,6 +2049,7 @@ fn wait_and_recover_evidence_with(
     WatchdogRecoveryEvidence {
         wait: status,
         termination_error,
+        reaped_status,
         cgroup_cleanup: cleanup(timeout),
     }
 }
@@ -2065,6 +2085,7 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
             assert!(evidence.termination_error.is_none());
+            assert!(!evidence.reaped_status.unwrap().success());
             assert_eq!(evidence.cgroup_cleanup.is_err(), cleanup_fails);
             assert!(!child.try_wait().unwrap().unwrap().success());
         }
@@ -2084,6 +2105,7 @@ mod tests {
             |_| Err(io::Error::other("cleanup failed")),
         );
         assert!(!evidence.watchdog_result_permitted());
+        assert!(evidence.reaped_status.unwrap().success());
         assert!(evidence.wait.unwrap().success());
         assert!(evidence.termination_error.is_none());
         assert_eq!(
@@ -2106,6 +2128,7 @@ mod tests {
             |_| Ok(()),
         );
         assert!(!evidence.watchdog_result_permitted());
+        assert!(!evidence.reaped_status.unwrap().success());
         assert!(!evidence.wait.unwrap().success());
         assert!(evidence.cgroup_cleanup.is_ok());
     }
@@ -2127,6 +2150,7 @@ mod tests {
         );
         assert_eq!(evidence.wait.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(evidence.termination_error.is_none());
+        assert!(!evidence.reaped_status.unwrap().success());
         assert!(evidence.cgroup_cleanup.is_ok());
         assert!(!child.try_wait().unwrap().unwrap().success());
     }
