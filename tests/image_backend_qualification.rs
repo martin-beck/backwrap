@@ -187,6 +187,36 @@ fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
             },
             run("/bin/umount", &[nested_arg]),
         )?;
+        // SAFETY: this disposable guest owns the stable scratch tree and device.
+        let device = unsafe {
+            backwrap::export_fidelity::open_regular_beneath(&scratch_fd, Path::new("loop-device"))
+        };
+        if !matches!(device, Err(ref e) if e.kind() == io::ErrorKind::InvalidInput) {
+            return Err(io::Error::other("device node was not rejected"));
+        }
+        let bind_file = scratch.join("bind-file");
+        fs::write(&bind_file, b"placeholder")?;
+        let bind_file_arg = bind_file
+            .to_str()
+            .ok_or_else(|| io::Error::other("bind file path"))?;
+        let source_file = scratch.join("bind-source");
+        fs::write(&source_file, b"regular")?;
+        let source_file_arg = source_file
+            .to_str()
+            .ok_or_else(|| io::Error::other("source file path"))?;
+        run("/bin/mount", &["--bind", source_file_arg, bind_file_arg])?;
+        // SAFETY: this disposable guest owns the stable scratch tree and bind mount.
+        let crossing = unsafe {
+            backwrap::export_fidelity::open_regular_beneath(&scratch_fd, Path::new("bind-file"))
+        };
+        finish_mounted(
+            if crossing.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::EXDEV) {
+                Ok(())
+            } else {
+                Err(io::Error::other("bind file crossing did not return EXDEV"))
+            },
+            run("/bin/umount", &[bind_file_arg]),
+        )?;
         let other = unsafe { create_stage(scratch) }?;
         let other_name = other
             .path()
