@@ -161,7 +161,13 @@ impl Cgroup {
         wait_until_empty(timeout, || self.populated())
     }
 
-    fn populated(&self) -> io::Result<bool> {
+    /// Observe the kernel population flag without terminating any process.
+    ///
+    /// This is a point-in-time observation only: it does not prevent migration
+    /// or later arrivals, reap children, establish mount quiescence, or grant
+    /// permission to discard storage. The caller must protect the hierarchy
+    /// and independently establish the required lifecycle conditions.
+    pub fn populated(&self) -> io::Result<bool> {
         let fd = fs::openat(
             &self.directory,
             "cgroup.events",
@@ -288,6 +294,7 @@ mod tests {
             .unwrap();
         // SAFETY: this test exclusively owns the newly created child cgroup.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        assert!(!cgroup.populated().unwrap());
         cgroup.terminate_and_wait(Duration::ZERO).unwrap();
     }
 
@@ -397,7 +404,12 @@ mod tests {
         // elsewhere before the cgroup owner attempts teardown.
         assert!(child.0.wait().unwrap().success());
         assert!(cgroup.populated().unwrap());
+        assert!(
+            cgroup.populated().unwrap(),
+            "observation terminated the descendant"
+        );
         cgroup.terminate_and_wait(Duration::from_secs(5)).unwrap();
+        assert!(!cgroup.populated().unwrap());
         assert_eq!(
             owner.read(&mut ready).unwrap(),
             0,
