@@ -1763,7 +1763,12 @@ mod tests {
                         Duration::from_secs(3),
                     )
                 };
-                if matches!(case.as_str(), "exec-failure" | "setup-failure") {
+                if case == "setup-failure" {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                    assert_eq!(error.to_string(), "helper readiness channel failed");
+                    eprintln!("BACKWRAP_EXPECTED_POLICY_REJECTION");
+                } else if case == "exec-failure" {
                     assert!(result.is_err());
                 } else {
                     assert!(result.is_ok());
@@ -1806,7 +1811,19 @@ mod tests {
                     "success" => assert!(result.unwrap().success()),
                     _ => assert!(result.is_err(), "failure incorrectly accepted: {case}"),
                 }
-                cgroup.terminate_and_wait(Duration::ZERO).unwrap();
+                let events =
+                    std::fs::read_to_string(std::path::Path::new(&path).join("cgroup.events"))
+                        .unwrap();
+                assert!(events.lines().any(|line| line == "populated 0"), "{events}");
+                // SAFETY: this dedicated watchdog owns all of its children.
+                assert_eq!(
+                    unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) },
+                    -1
+                );
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
                 return;
             }
             _ => {}
@@ -1852,6 +1869,17 @@ mod tests {
                 .unwrap()
                 .read_to_string(&mut diagnostic)
                 .unwrap();
+            if case == "setup-failure" {
+                assert!(
+                    diagnostic.contains("BACKWRAP_EXPECTED_POLICY_REJECTION"),
+                    "{diagnostic}"
+                );
+                assert!(
+                    diagnostic
+                        .contains("policy must be landlock, offline-seccomp or offline-restricted"),
+                    "{diagnostic}"
+                );
+            }
             match case {
                 "success" => assert!(outer.unwrap().success()),
                 "nonzero" => assert_eq!(outer.unwrap().payload_status.code(), Some(1)),
