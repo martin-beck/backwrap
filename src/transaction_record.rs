@@ -83,7 +83,31 @@ impl JournalLock {
     /// sync failures separately. Records do not prove operations occurred.
     /// Entry count and size are bounded; filesystem calls can still block.
     pub fn discover_head(&self, directory: &Path) -> io::Result<Option<Record>> {
-        discover_head(directory)
+        Ok(discover_journal(directory)?.map(|(_, record)| record))
+    }
+
+    /// Discover and append to a protected numbered journal without accepting a
+    /// caller-supplied head. The lock and directory are still caller-bound.
+    ///
+    /// # Safety
+    /// The caller must protect the paths, ensure every writer uses this lock,
+    /// resolve ambiguous prior syncs, and verify the represented operation.
+    pub unsafe fn append_discovered(
+        &self,
+        directory: &Path,
+        next: State,
+    ) -> Result<Record, PublishError> {
+        let (index, previous) = discover_journal(directory)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        let next_index = index + 1;
+        if next_index >= MAX_JOURNAL_ENTRIES {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "journal entry limit exceeded").into(),
+            );
+        }
+        let path = directory.join(format!("{next_index:020}.json"));
+        // SAFETY: the caller accepts lock, path and operation evidence obligations.
+        unsafe { self.publish_next(&path, &previous, next) }
     }
 }
 
@@ -218,7 +242,7 @@ pub fn read(path: &Path) -> io::Result<Record> {
 }
 
 #[cfg(target_os = "linux")]
-fn discover_head(directory: &Path) -> io::Result<Option<Record>> {
+fn discover_journal(directory: &Path) -> io::Result<Option<(usize, Record)>> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut paths = Vec::new();
@@ -313,7 +337,7 @@ fn discover_head(directory: &Path) -> io::Result<Option<Record>> {
         }
         head = Some(current);
     }
-    Ok(head)
+    Ok(head.map(|record| (paths.len() - 1, record)))
 }
 
 /// A publication failure distinguishes an ambiguous post-publication sync.
@@ -680,6 +704,32 @@ mod tests {
             lock.discover_head(&journal).unwrap_err().to_string(),
             "journal entry limit exceeded"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn append_uses_discovered_head_and_refuses_corrupt_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let journal = parent.path().join("journal");
+        std::fs::create_dir(&journal)?;
+        let lock_path = parent.path().join("lock");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        // SAFETY: this test owns all paths and creates no actual storage.
+        assert!(unsafe { lock.append_discovered(&journal, State::Active) }.is_err());
+        publish(&journal.join("00000000000000000000.json"), &record())?;
+        // SAFETY: the test controls the journal and operation evidence.
+        let active = unsafe { lock.append_discovered(&journal, State::Active) }?;
+        assert_eq!(lock.discover_head(&journal)?, Some(active));
+        // SAFETY: an invalid transition cannot publish a record.
+        assert!(unsafe { lock.append_discovered(&journal, State::RolledBack) }.is_err());
+        assert!(!journal.join("00000000000000000002.json").exists());
+        std::fs::write(journal.join("unexpected"), b"")?;
+        // SAFETY: malformed journal is rejected before publication.
+        assert!(unsafe { lock.append_discovered(&journal, State::Finalizing) }.is_err());
+        assert!(!journal.join("00000000000000000002.json").exists());
         Ok(())
     }
 
