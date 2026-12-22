@@ -211,6 +211,32 @@ impl ReopenedImage {
             && info.size_limit == 0
             && info.flags & 1 != 0)
     }
+
+    /// Observe that a directory is on the supplied read-only loop device.
+    ///
+    /// This is a point-in-time device identity check, not an immutable mount
+    /// binding: a caller must protect the mount, loop configuration and image
+    /// from replacement and writable aliases for the entire inspection. Any
+    /// directory on the same filesystem, including a bind-mounted subtree,
+    /// can match; this does not identify a particular root or payload path.
+    pub fn matches_read_only_loop_view(&self, device: &File, view: &File) -> io::Result<bool> {
+        use std::os::unix::fs::FileTypeExt;
+        let metadata = device.metadata()?;
+        if !metadata.file_type().is_block_device() || !view.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a block device and directory view",
+            ));
+        }
+        let mut flags: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: fd and output structure remain valid during this call.
+        if unsafe { libc::fstatvfs(view.as_raw_fd(), &mut flags) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(view.metadata()?.dev() == metadata.rdev()
+            && flags.f_flag & libc::ST_RDONLY != 0
+            && self.matches_read_only_loop(device)?)
+    }
 }
 
 // Linux uapi linux/loop.h loop_info64; no key material is interpreted.
@@ -673,6 +699,13 @@ mod tests {
         let regular = std::fs::File::open(directory.path().join(name)).unwrap();
         assert_eq!(
             image.matches_read_only_loop(&regular).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            image
+                .matches_read_only_loop_view(&regular, &regular)
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::InvalidInput
         );
     }
