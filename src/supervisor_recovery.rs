@@ -3616,7 +3616,9 @@ mod tests {
                 let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
                 let target = std::env::var_os("BACKWRAP_TEST_TARGET").unwrap();
                 let marker = std::path::Path::new(&target).join("marker");
-                let script = if std::env::var_os("BACKWRAP_TEST_REJECT").is_some() {
+                let script = if std::env::var_os("BACKWRAP_TEST_REJECT").is_some()
+                    || std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some()
+                {
                     "/bin/busybox sleep 30 & echo $! > \"$1\"; wait"
                 } else {
                     "printf changed > \"$1\""
@@ -3655,6 +3657,9 @@ mod tests {
                 if std::env::var_os("BACKWRAP_TEST_REJECT").is_some() {
                     command.env("BACKWRAP_TEST_REJECT", "1");
                 }
+                if std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some() {
+                    command.env("BACKWRAP_TEST_LOST_ACK", "1");
+                }
                 // SAFETY: this process exclusively owns worker waits and its channel.
                 let outcome = unsafe {
                     super::run_watchdog_with_exec_ack(
@@ -3665,7 +3670,9 @@ mod tests {
                         [29; 16],
                     )
                 };
-                if std::env::var_os("BACKWRAP_TEST_REJECT").is_some() {
+                if std::env::var_os("BACKWRAP_TEST_REJECT").is_some()
+                    || std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some()
+                {
                     assert!(outcome.is_err());
                 } else {
                     send_watchdog_outcome(&mut result, &outcome.unwrap()).unwrap();
@@ -3678,7 +3685,9 @@ mod tests {
         // This guest test is a dedicated process with no shared filesystem context.
         let namespace = PrivateMountNamespace::enter().unwrap();
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
-        for reject in [false, true] {
+        for case in ["success", "reject", "lost-ack"] {
+            let reject = case == "reject";
+            let lost_ack = case == "lost-ack";
             let root = tempfile::tempdir().unwrap();
             let lower = root.path().join("lower");
             let target = root.path().join("target");
@@ -3718,6 +3727,9 @@ mod tests {
             if reject {
                 command.env("BACKWRAP_TEST_REJECT", "1");
             }
+            if lost_ack {
+                command.env("BACKWRAP_TEST_LOST_ACK", "1");
+            }
             // SAFETY: the test retains the channels, cgroup and direct-child wait.
             let (mut watchdog, mut result, mut event) = unsafe {
                 WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
@@ -3727,13 +3739,14 @@ mod tests {
             // Rejection stops it but cannot undo its pre-acknowledgement writes.
             let id = if reject { "wrong" } else { "task" };
             let mut observed_descendant = None;
+            let close_event = event.try_clone().unwrap();
             let outcome = watchdog.exchange_exec_and_wait_result(
                 &mut event,
                 &mut result,
                 [29; 16],
                 Duration::from_secs(5),
                 || {
-                    if reject {
+                    if reject || lost_ack {
                         let deadline = Instant::now() + Duration::from_secs(2);
                         let pid = loop {
                             if let Ok(value) = std::fs::read_to_string(target.join("marker")) {
@@ -3760,12 +3773,22 @@ mod tests {
                     // SAFETY: the trusted, private launch channel belongs to this fixture.
                     unsafe { owner.record_exec_observed(id) }.map_err(io::Error::other)?;
                     assert_eq!(owner.head()?.unwrap().state, State::Active);
+                    if lost_ack {
+                        close_event.shutdown(std::net::Shutdown::Both)?;
+                    }
                     Ok(())
                 },
             );
-            if reject {
+            if reject || lost_ack {
                 assert!(outcome.is_err());
-                assert_eq!(owner.head().unwrap().unwrap().state, State::Preparing);
+                assert_eq!(
+                    owner.head().unwrap().unwrap().state,
+                    if reject {
+                        State::Preparing
+                    } else {
+                        State::Active
+                    }
+                );
                 let pid = observed_descendant.expect("live in-cgroup descendant was not observed");
                 // SAFETY: signal 0 only queries existence; the isolated guest has no PID reuse here.
                 assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
@@ -3779,7 +3802,7 @@ mod tests {
             assert!(watchdog.child.try_wait().unwrap().is_some());
             let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
             assert!(events.lines().any(|line| line == "populated 0"));
-            if reject {
+            if reject || lost_ack {
                 // SAFETY: the dedicated guest test has no other fixture users.
                 unsafe { owner.unmount() }.unwrap();
             } else {
