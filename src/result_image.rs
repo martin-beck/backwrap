@@ -42,7 +42,87 @@ pub struct MountedImageCopy<'a, M> {
     mount: &'a mut M,
 }
 
+/// Trusted, caller-protected paths for a single supervised rsync copy.
+pub struct RsyncCopySpec<'a> {
+    pub supervisor: &'a Path,
+    pub helper: &'a Path,
+    pub rsync: &'a Path,
+    pub cgroup_path: &'a Path,
+    pub source: &'a Path,
+    pub destination: &'a Path,
+    pub timeout: Duration,
+}
+
+impl RsyncCopySpec<'_> {
+    fn command(&self) -> io::Result<Command> {
+        if [
+            self.supervisor,
+            self.helper,
+            self.rsync,
+            self.cgroup_path,
+            self.source,
+            self.destination,
+        ]
+        .iter()
+        .any(|path| !path.is_absolute())
+            || self.timeout.is_zero()
+            || self.timeout.as_millis() > u64::MAX as u128
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute paths and a positive millisecond timeout are required",
+            ));
+        }
+        let milliseconds = self.timeout.as_millis();
+        if milliseconds == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "copy timeout must be at least one millisecond",
+            ));
+        }
+        let mut source_arg = self.source.as_os_str().to_os_string();
+        source_arg.push("/.");
+        let mut command = Command::new(self.supervisor);
+        command
+            .arg("watchdog")
+            .arg(self.cgroup_path)
+            .arg(self.helper)
+            .arg(self.rsync)
+            .arg(milliseconds.to_string())
+            .args(["-aHAXS", "--numeric-ids", "--"])
+            .arg(source_arg)
+            .arg(self.destination)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(command)
+    }
+}
+
 impl<'a, M> MountedImageCopy<'a, M> {
+    /// Start a trusted rsync copy through the dedicated watchdog after a
+    /// point-in-time stage/view check. This does not verify copied fidelity.
+    ///
+    /// # Safety
+    /// The caller must meet `spawn_checked_loop` requirements, protect the
+    /// absolute executable and directory paths, and ensure the supplied cgroup
+    /// path names the same protected cgroup handle throughout execution. Source
+    /// and destination must be disjoint, stable and free of nested mounts or
+    /// concurrent writers. The destination must be the intended image payload.
+    pub unsafe fn spawn_rsync_checked_loop(
+        spec: RsyncCopySpec<'_>,
+        cgroup: &'a crate::process_lifecycle::Cgroup,
+        stage: &'a mut StagedImage,
+        mount: &'a mut M,
+        loop_device: &File,
+        view: &File,
+    ) -> io::Result<MountedImageCopyRecovery<'a, M>> {
+        let command = spec.command()?;
+        // SAFETY: the caller accepts the same association and recovery contract.
+        unsafe { Self::spawn_checked_loop(command, cgroup, stage, mount, loop_device, view) }
+    }
+
     /// Validate the stage/view association before starting a trusted copy.
     /// On a spawn error the caller retains all borrowed storage and cgroup
     /// handles. This only observes the loop association at one instant.
@@ -969,6 +1049,63 @@ fn publish_with_identity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rsync_spec_builds_bounded_numeric_identity_copy() {
+        use super::RsyncCopySpec;
+        use std::{path::Path, time::Duration};
+
+        let spec = RsyncCopySpec {
+            supervisor: Path::new("/supervisor"),
+            helper: Path::new("/helper"),
+            rsync: Path::new("/rsync"),
+            cgroup_path: Path::new("/cgroup"),
+            source: Path::new("/source"),
+            destination: Path::new("/destination"),
+            timeout: Duration::from_millis(42),
+        };
+        let command = spec.command().unwrap();
+        assert_eq!(command.get_program(), "/supervisor");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "watchdog",
+                "/cgroup",
+                "/helper",
+                "/rsync",
+                "42",
+                "-aHAXS",
+                "--numeric-ids",
+                "--",
+                "/source/.",
+                "/destination"
+            ]
+        );
+        assert_eq!(command.get_envs().count(), 0);
+
+        for index in 0..6 {
+            let mut invalid = RsyncCopySpec { ..spec };
+            match index {
+                0 => invalid.supervisor = Path::new("relative"),
+                1 => invalid.helper = Path::new("relative"),
+                2 => invalid.rsync = Path::new("relative"),
+                3 => invalid.cgroup_path = Path::new("relative"),
+                4 => invalid.source = Path::new("relative"),
+                _ => invalid.destination = Path::new("relative"),
+            }
+            assert_eq!(
+                invalid.command().unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        for timeout in [Duration::ZERO, Duration::from_nanos(1), Duration::MAX] {
+            let invalid = RsyncCopySpec { timeout, ..spec };
+            assert_eq!(
+                invalid.command().unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
     #[test]
     fn copy_result_requires_complete_successful_observations() {
         use super::{CopyResult, classify_copy_result};
