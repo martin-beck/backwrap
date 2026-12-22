@@ -6,6 +6,9 @@
 set -eu
 test_binary=${1:?provide absolute path to the image qualification test binary}
 kernel=${2:?provide absolute path to a kernel with ext4 and loop support}
+helper=${3:?provide absolute path to backwrap-exec-helper}
+copy_supervisor=${4:?provide absolute path to backwrap-copy-supervisor}
+copy_test=${5:?provide absolute path to the copy-stage qualification test binary}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-image-guest.XXXXXX")
 disk=$work_dir/scratch.img
 truncate -s 256M "$disk"
@@ -27,6 +30,9 @@ for executable in /usr/sbin/mke2fs /usr/bin/rsync /usr/bin/setfacl /usr/bin/getf
 done
 cp /lib64/ld-linux-x86-64.so.2 "$root/usr/lib64/"
 cp "$test_binary" "$root/image-test"
+cp "$helper" "$root/backwrap-exec-helper"
+cp "$copy_supervisor" "$root/backwrap-copy-supervisor"
+cp "$copy_test" "$root/copy-stage-test"
 cp scripts/image-guest-init.sh "$root/init"
 chmod +x "$root/init"
 (cd "$root" && find . -print | cpio -o -H newc > "$work_dir/initramfs.cpio")

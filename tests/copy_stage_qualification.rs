@@ -1,0 +1,93 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Disposable fixture only: callers remain responsible for storage ownership.
+#![cfg(target_os = "linux")]
+
+use backwrap::process_lifecycle::Cgroup;
+use backwrap::result_image::create_stage;
+use backwrap::supervisor_recovery::{RetainedCopyStorage, TrustedCopyOwner};
+use std::io;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+#[test]
+#[ignore = "requires a disposable ext4 guest with cgroup v2, loop and rsync"]
+fn supervised_copy_populates_retained_stage() -> io::Result<()> {
+    let root = Path::new("/scratch/copy-stage");
+    std::fs::create_dir(root)?;
+    let source = root.join("source");
+    let target = root.join("target");
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(&target)?;
+    std::fs::write(source.join("file"), b"stage copy")?;
+    // SAFETY: this disposable guest owns the stage, paths and child wait state.
+    let mut stage = unsafe { create_stage(root) }?;
+    unsafe {
+        stage.format_ext4(
+            Path::new("/usr/sbin/mke2fs"),
+            64 * 1024 * 1024,
+            Duration::from_secs(30),
+        )
+    }?;
+    let status = Command::new("/bin/mount")
+        .args(["-t", "ext4", "-o", "loop,nodev"])
+        .arg(stage.path())
+        .arg(&target)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("fixture image mount failed"));
+    }
+    let result = (|| {
+        let parent = Path::new("/sys/fs/cgroup/backwrap-image-parent");
+        let group = tempfile::Builder::new()
+            .prefix("copy-stage-")
+            .tempdir_in(parent)?;
+        // SAFETY: this guest owns the disposable cgroup and all child waits.
+        let cgroup = unsafe { Cgroup::open(group.path()) }?;
+        for fail in [false, true] {
+            let mut command = Command::new("/backwrap-copy-supervisor");
+            command
+                .arg("watchdog")
+                .arg(group.path())
+                .arg("/backwrap-exec-helper")
+                .arg("/usr/bin/rsync")
+                .args(["12000", "-a", "--"])
+                .arg(source.join(if fail { "missing" } else { "file" }))
+                .arg(&target)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            // SAFETY: the guest protects the stage, cgroup and all recovery authority.
+            let copy =
+                unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut command, &cgroup) }?;
+            // SAFETY: the guest retains both objects and does not change the mount.
+            let mut owner = unsafe { RetainedCopyStorage::new(copy, &mut stage) };
+            let evidence = owner.wait(Duration::from_secs(20))?;
+            let outcome = evidence
+                .watchdog_result
+                .ok_or_else(|| io::Error::other("missing watchdog outcome"))??;
+            if !evidence.recovery.wait?.success()
+                || evidence.recovery.cgroup_cleanup.is_err()
+                || !outcome.worker_status.success()
+                || outcome.payload_status.success() == fail
+            {
+                return Err(io::Error::other("unexpected supervised copy outcome"));
+            }
+            let (copy, stage) = owner.into_parts();
+            if std::fs::read(target.join("file"))? != b"stage copy" || !stage.path().is_file() {
+                return Err(io::Error::other("stage or copied file not retained"));
+            }
+            drop(copy);
+            stage.sync_for_reopen()?;
+        }
+        Ok(())
+    })();
+    // On failure the disposable guest exits without asserting that users stopped.
+    result?;
+    let unmount = Command::new("/bin/umount").arg(&target).status()?;
+    if !unmount.success() {
+        return Err(io::Error::other("fixture unmount failed"));
+    }
+    Ok(())
+}
