@@ -26,6 +26,7 @@ pub struct JournalLock {
 pub struct ProtectedJournal {
     lock: JournalLock,
     directory: std::path::PathBuf,
+    staging: std::path::PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -44,13 +45,13 @@ impl ProtectedJournal {
                 "journal root must be absolute",
             ));
         }
-        let metadata = std::fs::symlink_metadata(root)?;
-        if !metadata.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "journal root must be a directory",
-            ));
-        }
+        rustix::fs::openat2(
+            rustix::fs::CWD,
+            root,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS,
+        )?;
         let directory = root.join("entries");
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -63,7 +64,23 @@ impl ProtectedJournal {
             ));
         }
         let lock = JournalLock::acquire(&root.join("lock"))?;
-        Ok(Self { lock, directory })
+        let staging = root.join("staging");
+        let stage = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&staging)?;
+        use std::os::unix::fs::MetadataExt;
+        if stage.metadata()?.dev() != opened.metadata()?.dev() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal staging must share the entries filesystem",
+            ));
+        }
+        Ok(Self {
+            lock,
+            directory,
+            staging,
+        })
     }
 
     /// Discover the structurally valid head under the paired lock.
@@ -82,7 +99,20 @@ impl ProtectedJournal {
                 io::Error::new(io::ErrorKind::AlreadyExists, "journal is not empty").into(),
             );
         }
-        publish(&self.directory.join("00000000000000000000.json"), record)
+        record.validate()?;
+        if record.state != State::Preparing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "initial inventory must be preparing",
+            )
+            .into());
+        }
+        publish_record_staged(
+            &self.directory.join("00000000000000000000.json"),
+            &self.staging,
+            record,
+            &mut |_| Ok(()),
+        )
     }
 
     /// Append a normal transition from the discovered head.
@@ -91,8 +121,22 @@ impl ProtectedJournal {
     /// The caller must resolve prior ambiguous syncs and verify that the
     /// operation represented by the transition has completed.
     pub unsafe fn append(&self, next: State) -> Result<Record, PublishError> {
-        // SAFETY: the handle owner accepts path, lock and operation obligations.
-        unsafe { self.lock.append_discovered(&self.directory, next) }
+        let (index, previous) = discover_journal(&self.directory)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        let index = index + 1;
+        if index >= MAX_JOURNAL_ENTRIES {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "journal entry limit exceeded").into(),
+            );
+        }
+        let updated = previous.transition(next)?;
+        publish_record_staged(
+            &self.directory.join(format!("{index:020}.json")),
+            &self.staging,
+            &updated,
+            &mut |_| Ok(()),
+        )?;
+        Ok(updated)
     }
 
     /// Append a recovery transition from the discovered failed head.
@@ -101,8 +145,23 @@ impl ProtectedJournal {
     /// The caller must satisfy `append` obligations and verify recovery
     /// ownership, quiescence and failed-phase prerequisites.
     pub unsafe fn append_recovery(&self, next: State) -> Result<Record, PublishError> {
-        // SAFETY: the handle owner accepts all recovery obligations.
-        unsafe { self.lock.append_discovered_recovery(&self.directory, next) }
+        let (index, previous) = discover_journal(&self.directory)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        let index = index + 1;
+        if index >= MAX_JOURNAL_ENTRIES {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "journal entry limit exceeded").into(),
+            );
+        }
+        // SAFETY: the caller accepts the recovery prerequisites.
+        let updated = unsafe { previous.recover(next) }?;
+        publish_record_staged(
+            &self.directory.join(format!("{index:020}.json")),
+            &self.staging,
+            &updated,
+            &mut |_| Ok(()),
+        )?;
+        Ok(updated)
     }
 }
 
@@ -565,8 +624,21 @@ fn publish_record_with(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    publish_record_staged(path, parent, record, inject)
+}
+
+fn publish_record_staged(
+    path: &Path,
+    staging: &Path,
+    record: &Record,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> Result<(), PublishError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let parent_dir = std::fs::File::open(parent)?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(staging)?;
     inject(Stage::Write)?;
     serde_json::to_writer(&mut staged, record).map_err(io::Error::other)?;
     staged.write_all(b"\n")?;
@@ -872,6 +944,7 @@ mod tests {
         let root = parent.path().join("journal");
         std::fs::create_dir(&root)?;
         std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
         std::fs::write(root.join("lock"), b"")?;
         publish(&root.join("entries/00000000000000000000.json"), &record())?;
         // SAFETY: this test exclusively controls the temporary directory.
@@ -887,6 +960,12 @@ mod tests {
         symlink(&root, &alias)?;
         // SAFETY: this test controls the alias and expects rejection.
         assert!(unsafe { ProtectedJournal::open(&alias) }.is_err());
+        // SAFETY: this test controls the alias and expects rejection.
+        assert!(unsafe { ProtectedJournal::open(&alias.join(".")) }.is_err());
+        // SAFETY: this test controls the alias and expects rejection.
+        assert!(
+            unsafe { ProtectedJournal::open(Path::new(&format!("{}/", alias.display()))) }.is_err()
+        );
         std::fs::remove_dir_all(root.join("entries"))?;
         symlink(parent.path(), root.join("entries"))?;
         // SAFETY: this test controls the alias and expects rejection.
@@ -913,6 +992,7 @@ mod tests {
         let root = parent.path().join("journal");
         std::fs::create_dir(&root)?;
         std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
         std::fs::write(root.join("lock"), b"")?;
         // SAFETY: this test exclusively owns the temporary root.
         let journal = unsafe { ProtectedJournal::open(&root) }?;
@@ -924,9 +1004,67 @@ mod tests {
         // SAFETY: no actual transaction exists in this isolated test.
         unsafe { journal.initialize(&record()) }?;
         assert_eq!(journal.head()?, Some(record()));
+        std::fs::write(root.join("staging/interrupted"), b"partial")?;
+        assert_eq!(journal.head()?, Some(record()));
         // SAFETY: duplicate initialization is rejected without replacement.
         assert!(unsafe { journal.initialize(&record()) }.is_err());
         assert_eq!(journal.head()?, Some(record()));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_staging_preserves_a_discoverable_journal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "BACKWRAP_JOURNAL_CRASH_STAGE";
+        if let Some(stage) = std::env::var_os(CHILD) {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_JOURNAL_CRASH_ROOT").unwrap());
+            let stage = stage.to_string_lossy();
+            let _ = publish_record_staged(
+                &root.join("entries/00000000000000000000.json"),
+                &root.join("staging"),
+                &record(),
+                &mut |at| {
+                    let hit = match at {
+                        Stage::Write => "write",
+                        Stage::FileSync => "sync",
+                        Stage::Publish => "publish",
+                        Stage::DirectorySync => "directory-sync",
+                    };
+                    if hit == stage {
+                        std::process::exit(42);
+                    }
+                    Ok(())
+                },
+            );
+            panic!("crash stage was not reached");
+        }
+        for stage in ["write", "sync", "publish", "directory-sync"] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "transaction_record::tests::interrupted_staging_preserves_a_discoverable_journal"])
+                .env(CHILD, stage)
+                .env("BACKWRAP_JOURNAL_CRASH_ROOT", &root)
+                .status()?;
+            assert_eq!(status.code(), Some(42));
+            // SAFETY: the terminated child is the only former writer.
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            let expected = if stage == "directory-sync" {
+                Some(record())
+            } else {
+                None
+            };
+            assert_eq!(journal.head()?, expected);
+            if expected.is_none() {
+                assert!(std::fs::read_dir(root.join("staging"))?.next().is_some());
+            }
+        }
         Ok(())
     }
 
