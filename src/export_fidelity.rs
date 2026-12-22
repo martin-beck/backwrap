@@ -75,6 +75,14 @@ pub fn compare(source: &Path, candidate: &Path, limits: Limits) -> io::Result<Re
             "depth limit exceeds 128",
         ));
     }
+    for root in [source, candidate] {
+        if !fs::symlink_metadata(root)?.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "comparison roots must be directories",
+            ));
+        }
+    }
     let mut state = Comparator {
         limits,
         entries: 0,
@@ -98,7 +106,7 @@ struct Comparator {
 }
 
 impl Comparator {
-    fn visit(&mut self, left: &Path, right: &Path, rel: &Path, depth: usize) -> io::Result<()> {
+    fn charge_entry(&mut self, depth: usize) -> io::Result<()> {
         self.entries = self
             .entries
             .checked_add(1)
@@ -106,6 +114,11 @@ impl Comparator {
         if self.entries > self.limits.entries || depth > self.limits.depth {
             return Err(io::Error::other("comparison entry or depth limit exceeded"));
         }
+        Ok(())
+    }
+
+    fn visit(&mut self, left: &Path, right: &Path, rel: &Path, depth: usize) -> io::Result<()> {
+        self.charge_entry(depth)?;
         let a = fs::symlink_metadata(left)?;
         let b = fs::symlink_metadata(right)?;
         let kind_a = a.file_type();
@@ -143,6 +156,7 @@ impl Comparator {
             for name in lnames.union(&rnames) {
                 let path = rel.join(name);
                 if !lnames.contains(name) || !rnames.contains(name) {
+                    self.charge_entry(depth + 1)?;
                     self.report.add(&path, "entry", false);
                     continue;
                 }
@@ -277,14 +291,15 @@ fn extents(file: &File, len: u64) -> io::Result<Option<Vec<(u64, u64)>>> {
             }
             return Err(e);
         }
-        if hole <= data || hole as u64 > len || data as u64 >= len {
+        if hole <= data || data as u64 >= len {
             return Err(io::Error::other("invalid sparse extent"));
         }
-        result.push((data as u64, hole as u64));
+        let end = (hole as u64).min(len);
+        result.push((data as u64, end));
         if result.len() > 100_000 {
             return Err(io::Error::other("sparse extent limit exceeded"));
         }
-        pos = hole as u64;
+        pos = end;
     }
     Ok(Some(result))
 }
@@ -310,6 +325,7 @@ fn xattrs(file: &File) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
     }
     names.truncate(got as usize);
     let mut values = BTreeMap::new();
+    let mut total = names.len();
     for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let c = std::ffi::CString::new(name)?;
         let len = unsafe { libc::fgetxattr(fd, c.as_ptr(), std::ptr::null_mut(), 0) };
@@ -318,6 +334,12 @@ fn xattrs(file: &File) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
         }
         if len > 1024 * 1024 {
             return Err(io::Error::other("xattr value limit exceeded"));
+        }
+        total = total
+            .checked_add(len as usize)
+            .ok_or_else(|| io::Error::other("xattr size overflow"))?;
+        if total > 4 * 1024 * 1024 {
+            return Err(io::Error::other("aggregate xattr limit exceeded"));
         }
         let mut value = vec![0_u8; len as usize];
         let got =
@@ -461,6 +483,74 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(root.path().join("directory/file"))?, b"content");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_file_and_symlink_roots_on_both_sides() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let directory = parent.path().join("dir");
+        let file = parent.path().join("file");
+        let link = parent.path().join("link");
+        fs::create_dir(&directory)?;
+        fs::write(&file, b"data")?;
+        symlink(&directory, &link)?;
+        for invalid in [&file, &link] {
+            assert_eq!(
+                compare(invalid, &directory, Limits::default())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                compare(&directory, invalid, Limits::default())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unmatched_entries_consume_global_budget_across_directories() -> io::Result<()> {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        for root in [a.path(), b.path()] {
+            fs::create_dir(root.join("one"))?;
+            fs::create_dir(root.join("two"))?;
+        }
+        fs::write(a.path().join("one/a"), "")?;
+        fs::write(a.path().join("two/a"), "")?;
+        fs::write(b.path().join("one/b"), "")?;
+        fs::write(b.path().join("two/b"), "")?;
+        assert!(
+            compare(
+                a.path(),
+                b.path(),
+                Limits {
+                    entries: 6,
+                    ..Limits::default()
+                }
+            )
+            .is_err()
+        );
+        let report = compare(
+            a.path(),
+            b.path(),
+            Limits {
+                entries: 7,
+                ..Limits::default()
+            },
+        )?;
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.feature == "entry")
+                .count(),
+            4
+        );
         Ok(())
     }
 
