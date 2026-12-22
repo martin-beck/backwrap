@@ -50,36 +50,129 @@ pub struct RetainedUpper<'a> {
     _journal: &'a ProtectedJournal,
 }
 
+/// A checked Btrfs overlay upper held with an exclusive journal borrow.
+/// This view does not interpret overlay metadata or prove quiescence.
+pub struct RetainedBtrfsUpper<'a> {
+    upper: OwnedFd,
+    _container: OwnedFd,
+    _journal: &'a mut ProtectedJournal,
+}
+
+/// Reopen a journal-associated retained Btrfs overlay for bounded reads.
+///
+/// # Safety
+/// The caller must protect the parent, journal, procfs and their ancestors,
+/// select the intended filesystem, prevent mount and content changes, resolve
+/// ambiguous publications and independently establish quiescence. Cloned
+/// filesystems can duplicate identities. This does not authenticate ownership,
+/// interpret overlay metadata or authorize recovery, deletion or rollback.
+/// Filesystem reads can have side effects other than access-time updates.
+///
+/// ```compile_fail
+/// # fn example(parent: &std::path::Path, journal: &mut backwrap::transaction_record::ProtectedJournal) {
+/// let view = unsafe { backwrap::storage::reopen_retained_btrfs_overlay(parent, journal) }.unwrap();
+/// unsafe { journal.append(backwrap::transaction_record::State::RollbackPending) }.unwrap();
+/// drop(view);
+/// # }
+/// ```
+pub unsafe fn reopen_retained_btrfs_overlay<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+) -> io::Result<RetainedBtrfsUpper<'a>> {
+    if !parent.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Btrfs parent must be absolute",
+        ));
+    }
+    let head = journal
+        .head()?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+    if head.backend != Backend::BtrfsOverlay || head.state != State::Retained {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "journal does not describe a retained Btrfs overlay",
+        ));
+    }
+    let recorded = journal.btrfs_identity()?;
+    let root = fs::openat2(
+        fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let container = fs::openat2(
+        &root,
+        &recorded.name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?;
+    let observed = crate::storage_snapshot::subvolume_identity_fd(&container)?;
+    if observed.filesystem_id != recorded.filesystem_id
+        || observed.tree_id != recorded.tree_id
+        || observed.uuid != recorded.uuid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Btrfs overlay identity does not match journal",
+        ));
+    }
+    let upper = fs::openat2(
+        &container,
+        "upper",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?;
+    Ok(RetainedBtrfsUpper {
+        upper,
+        _container: container,
+        _journal: journal,
+    })
+}
+
+impl RetainedBtrfsUpper<'_> {
+    /// Read a bounded regular file; see `RetainedUpper::read_file`.
+    pub fn read_file(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+        read_upper(&self.upper, path, max_bytes)
+    }
+}
+
 impl RetainedUpper<'_> {
     /// Read a regular file beneath the upper directory without following
     /// symlinks, crossing mounts or updating access time. Requires a trusted
     /// procfs mounted at /proc and permission for O_NOATIME. Filesystems with
     /// other read side effects are unsupported. Overlay metadata is not interpreted.
     pub fn read_file(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-        if max_bytes > 16 * 1024 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "read limit exceeds 16 MiB",
-            ));
-        }
-        let inspected = fs::openat2(
-            &self.upper,
-            path,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-        )?;
-        if fs::FileType::from_raw_mode(fs::fstat(&inspected)?.st_mode) != fs::FileType::RegularFile
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "entry is not a regular file",
-            ));
-        }
-        // Opening the already-inspected inode avoids a replacement race and
-        // ensures a FIFO or device is never opened for reading.
-        read_inspected(&inspected, Path::new("/proc/self/fd"), max_bytes)
+        read_upper(&self.upper, path, max_bytes)
     }
+}
+
+fn read_upper(upper: &OwnedFd, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    if max_bytes > 16 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "read limit exceeds 16 MiB",
+        ));
+    }
+    let inspected = fs::openat2(
+        upper,
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?;
+    if fs::FileType::from_raw_mode(fs::fstat(&inspected)?.st_mode) != fs::FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "entry is not a regular file",
+        ));
+    }
+    // Opening the already-inspected inode avoids a replacement race and
+    // ensures a FIFO or device is never opened for reading.
+    read_inspected(&inspected, Path::new("/proc/self/fd"), max_bytes)
 }
 
 fn read_inspected(inspected: &OwnedFd, proc_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {

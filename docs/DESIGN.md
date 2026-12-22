@@ -239,6 +239,10 @@ stable paths and distinguishes an ambiguous publication sync failure. This
 association does not authenticate ownership, prove quiescence, or authorize
 inspection, recovery, deletion or rollback. The mounted check reflects the
 transaction handle state, not an independent kernel mount inventory.
+A separate read-only reopen can compare that identity with a retained journal
+and provide bounded regular-file reads while holding the journal lock. It does
+not interpret overlay metadata or establish a faithful exported result; callers
+must independently ensure quiescence and protect the paths and filesystem.
 
 ## Socket policy planning
 
