@@ -13,6 +13,7 @@ fn btrfs_overlay_retained_across_guest_reboot() {
     let parent = std::path::PathBuf::from(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap());
     let root = parent.join("overlay-reboot");
     let journal_root = root.join("journal");
+    let baseline_journal_root = root.join("baseline-journal");
     let phase = std::env::var("BACKWRAP_BTRFS_REBOOT_PHASE").unwrap();
     if phase == "prepare" {
         std::fs::create_dir(&root).unwrap();
@@ -53,6 +54,18 @@ fn btrfs_overlay_retained_across_guest_reboot() {
         };
         // SAFETY: the test owns this synthetic journal.
         unsafe { journal.initialize(&record) }.unwrap();
+        // SAFETY: invalid names are rejected before creating a snapshot.
+        let error = unsafe {
+            backwrap::offline_fixture::prepare_guest_baseline(
+                &root.join("source"),
+                &root.join("bad name"),
+                &mut journal,
+                "reboot-task",
+            )
+        }
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid Btrfs identity record"));
+        assert!(!root.join("bad name").exists());
         // SAFETY: a wrong transaction id must not create a baseline.
         assert!(
             unsafe {
@@ -81,6 +94,44 @@ fn btrfs_overlay_retained_across_guest_reboot() {
             backwrap::storage_snapshot::subvolume_identity(&root.join("source")).unwrap()
         );
         assert!(std::fs::write(baseline.path.join("file"), b"forbidden").is_err());
+        // SAFETY: the isolated guest protects the baseline and its journal.
+        drop(
+            unsafe { backwrap::storage_snapshot::reopen_guest_baseline(&root, &mut journal) }
+                .unwrap(),
+        );
+        // SAFETY: an existing association must stop before creating another snapshot.
+        assert!(
+            unsafe {
+                backwrap::offline_fixture::prepare_guest_baseline(
+                    &root.join("source"),
+                    &root.join("second-lower"),
+                    &mut journal,
+                    "reboot-task",
+                )
+            }
+            .is_err()
+        );
+        assert!(!root.join("second-lower").exists());
+        std::fs::create_dir(&baseline_journal_root).unwrap();
+        std::fs::create_dir(baseline_journal_root.join("entries")).unwrap();
+        std::fs::create_dir(baseline_journal_root.join("staging")).unwrap();
+        std::fs::write(baseline_journal_root.join("lock"), b"").unwrap();
+        // SAFETY: the guest owns a second synthetic journal left in Preparing.
+        let mut baseline_journal =
+            unsafe { ProtectedJournal::open(&baseline_journal_root) }.unwrap();
+        // SAFETY: the second journal is private to this test.
+        unsafe { baseline_journal.initialize(&record) }.unwrap();
+        // SAFETY: the guest protects the source and second destination.
+        unsafe {
+            backwrap::offline_fixture::prepare_guest_baseline(
+                &root.join("source"),
+                &root.join("reboot-lower"),
+                &mut baseline_journal,
+                "reboot-task",
+            )
+        }
+        .unwrap();
+        drop(baseline_journal);
         // SAFETY: an existing baseline must never be replaced.
         assert!(
             unsafe {
@@ -126,6 +177,83 @@ fn btrfs_overlay_retained_across_guest_reboot() {
             unsafe { journal.append(state) }.unwrap();
         }
     } else if phase == "verify" {
+        // SAFETY: this independent journal remains Preparing across clean boots.
+        let mut baseline_journal =
+            unsafe { ProtectedJournal::open(&baseline_journal_root) }.unwrap();
+        // SAFETY: the guest protects the parent, filesystem and journal.
+        drop(
+            unsafe {
+                backwrap::storage_snapshot::reopen_guest_baseline(&root, &mut baseline_journal)
+            }
+            .unwrap(),
+        );
+        let baseline = root.join("reboot-lower");
+        let saved_baseline = root.join("reboot-lower-saved");
+        std::fs::rename(&baseline, &saved_baseline).unwrap();
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&baseline)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["property", "set", "-ts"])
+                .arg(&baseline)
+                .args(["ro", "true"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // SAFETY: a structurally valid substitute must be rejected.
+        let error = match unsafe {
+            backwrap::storage_snapshot::reopen_guest_baseline(&root, &mut baseline_journal)
+        } {
+            Ok(_) => panic!("substituted baseline accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "baseline identity does not match journal"
+        );
+        std::fs::rename(&baseline, root.join("reboot-lower-substitute")).unwrap();
+        std::fs::rename(&saved_baseline, &baseline).unwrap();
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["property", "set", "-ts"])
+                .arg(&baseline)
+                .args(["ro", "false"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // SAFETY: a writable baseline must be rejected.
+        let error = match unsafe {
+            backwrap::storage_snapshot::reopen_guest_baseline(&root, &mut baseline_journal)
+        } {
+            Ok(_) => panic!("writable baseline accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "baseline subvolume is not read-only");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["property", "set", "-ts"])
+                .arg(&baseline)
+                .args(["ro", "true"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // SAFETY: the protected original read-only baseline is restored.
+        drop(
+            unsafe {
+                backwrap::storage_snapshot::reopen_guest_baseline(&root, &mut baseline_journal)
+            }
+            .unwrap(),
+        );
+        drop(baseline_journal);
         // SAFETY: this isolated guest owns and quiesces its disposable filesystem.
         let mut journal = unsafe { ProtectedJournal::open(&journal_root) }.unwrap();
         // SAFETY: the guest protects the journal, parent and procfs.
