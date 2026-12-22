@@ -637,6 +637,11 @@ standard descriptor; this does not establish that open standard streams are safe
 The helper spawn path likewise rejects a status or gate descriptor allocated on
 a standard descriptor before spawning; concurrent descriptor-table changes
 remain outside the supported ownership contract.
+The gated supervisor helper launch explicitly connects all three standard
+streams to the null device rather than forwarding worker streams. This prototype
+therefore provides no payload input or output; future mediated streams require
+an explicit external-effects contract. Other direct helper launch paths do not
+inherit this default automatically.
 
 For an initial bounded implementation, the owner can start the helper only
 after the watchdog has confirmed subreaper setup and exclusive gate ownership.

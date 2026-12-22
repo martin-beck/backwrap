@@ -2664,13 +2664,6 @@ mod tests {
                 .unwrap()
                 .read_to_string(&mut diagnostic)
                 .unwrap();
-            if case == "setup-failure" {
-                assert!(
-                    diagnostic
-                        .contains("policy must be landlock, offline-seccomp or offline-restricted"),
-                    "{diagnostic}"
-                );
-            }
             match case {
                 "success" => assert!(outer.unwrap().success()),
                 "nonzero" => assert_eq!(outer.unwrap().payload_status.code(), Some(1)),
