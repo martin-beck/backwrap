@@ -37,12 +37,18 @@ pub struct RetainedSubvolume<'a> {
 
 /// A checked baseline held under exclusive journal ownership.
 pub struct GuestBaselineView<'a> {
-    _directory: std::os::fd::OwnedFd,
+    directory: std::os::fd::OwnedFd,
     _journal: &'a mut ProtectedJournal,
 }
 
+impl GuestBaselineView<'_> {
+    pub(crate) fn directory(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.directory.as_fd()
+    }
+}
+
 /// Observe a preparing overlay baseline without exposing a writable handle.
-/// This view is not yet used to bind a later mount to the checked descriptor.
+/// A checked mount can borrow this descriptor while the journal remains held.
 ///
 /// # Safety
 /// The caller must protect the parent, journal and ancestors, select the
@@ -95,7 +101,7 @@ pub unsafe fn reopen_guest_baseline<'a>(
     }
     ensure_read_only(&directory)?;
     Ok(GuestBaselineView {
-        _directory: directory,
+        directory,
         _journal: journal,
     })
 }
@@ -1100,6 +1106,63 @@ mod tests {
             std::fs::metadata(baseline.join("hard"))?.ino()
         );
         assert!(std::fs::write(baseline.join("file"), b"no").is_err());
+        let checked_root = parent.join("checked-baseline-journal");
+        std::fs::create_dir(&checked_root)?;
+        std::fs::create_dir(checked_root.join("entries"))?;
+        std::fs::create_dir(checked_root.join("staging"))?;
+        std::fs::write(checked_root.join("lock"), b"")?;
+        // SAFETY: this disposable guest exclusively owns the test journal.
+        let mut checked_journal = unsafe { ProtectedJournal::open(&checked_root) }?;
+        let checked_record = crate::transaction_record::Record {
+            version: 1,
+            transaction_id: "checked-baseline".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        // SAFETY: the test owns this synthetic journal and baseline identity.
+        unsafe { checked_journal.initialize(&checked_record) }.map_err(io::Error::other)?;
+        unsafe {
+            checked_journal.publish_baseline_identity(
+                &crate::transaction_record::BtrfsIdentityRecord {
+                    version: 1,
+                    transaction_id: "checked-baseline".into(),
+                    name: "baseline".into(),
+                    filesystem_id: baseline_identity.filesystem_id,
+                    tree_id: baseline_identity.tree_id,
+                    uuid: baseline_identity.uuid,
+                },
+            )
+        }
+        .map_err(io::Error::other)?;
+        // SAFETY: this test is a dedicated single-threaded disposable guest.
+        let namespace = crate::overlay_mount::PrivateMountNamespace::enter()?;
+        let mut layer =
+            crate::storage::StorageBackend::prepare(&crate::storage::OverlayStorage, &parent)?;
+        let target = parent.join("checked-target");
+        std::fs::create_dir(&target)?;
+        // SAFETY: the guest protects the baseline and journal in this namespace.
+        let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
+        // The guest owns both paths; replace the name after opening to verify
+        // mount construction uses the pinned descriptor, not a fresh lookup.
+        let saved_baseline = parent.join("checked-baseline-saved");
+        std::fs::rename(&baseline, &saved_baseline)?;
+        std::fs::create_dir(&baseline)?;
+        std::fs::write(baseline.join("file"), b"substitute")?;
+        // SAFETY: the same trusted namespace and protected layer are used.
+        let mut mounted =
+            unsafe { namespace.mount_checked_baseline(&checked, &mut layer, &target) }?;
+        assert_eq!(std::fs::read(target.join("file"))?, b"baseline");
+        std::fs::write(target.join("file"), b"overlay")?;
+        assert_eq!(std::fs::read(target.join("file"))?, b"overlay");
+        assert_eq!(std::fs::read(saved_baseline.join("file"))?, b"baseline");
+        assert_eq!(std::fs::read(baseline.join("file"))?, b"substitute");
+        mounted.unmount()?;
+        drop(mounted);
+        drop(checked);
+        layer.discard()?;
+        std::fs::remove_file(baseline.join("file"))?;
+        std::fs::remove_dir(&baseline)?;
+        std::fs::rename(saved_baseline, &baseline)?;
         // SAFETY: this test owns and quiesces its disposable filesystem.
         let error = unsafe { create_baseline(&source, &baseline) }.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
