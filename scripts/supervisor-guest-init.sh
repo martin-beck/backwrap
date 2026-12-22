@@ -19,8 +19,15 @@ if [ "$result" -eq 0 ]; then
     result=$?
 fi
 if [ "$result" -eq 0 ]; then
-    /test-binary --ignored --test-threads=1 supervisor_recovery::tests::
+    # This fixture requires a Btrfs disk and runs in offline-guest-init.sh.
+    /test-binary --ignored --test-threads=1 supervisor_recovery::tests:: \
+        --skip supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary \
+        > /tmp/supervisor-recovery-test.log 2>&1
     result=$?
+    cat /tmp/supervisor-recovery-test.log
+    if [ "$result" -eq 0 ]; then
+        grep -q "^test supervisor_recovery::tests::trusted_copy_watchdog_kills_descendant_on_timeout \.\.\. ok$" /tmp/supervisor-recovery-test.log || result=1
+    fi
 fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f
