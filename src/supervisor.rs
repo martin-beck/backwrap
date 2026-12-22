@@ -190,6 +190,15 @@ unsafe fn spawn_helper_with_options(
     let (mut status_reader, status_writer) = pipe().map_err(HelperSpawnError::BeforeSpawn)?;
     let status_fd = status_writer.as_raw_fd();
     let gate_fd = gate_reader.as_raw_fd();
+    if [status_reader.as_raw_fd(), status_fd, gate_fd]
+        .iter()
+        .any(|fd| *fd < 3)
+    {
+        return Err(HelperSpawnError::BeforeSpawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "standard descriptors must remain open during helper channel setup",
+        )));
+    }
     let mut command = Command::new(helper);
     if reduce_capabilities {
         command.arg("--drop-capabilities");
@@ -466,6 +475,55 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn closed_standard_descriptor_fails_before_helper_spawn() {
+        const CHILD: &str = "BACKWRAP_HELPER_CLOSED_STANDARD_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let closed: libc::c_int = std::env::var("BACKWRAP_CLOSED_STANDARD_FD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (gate, _writer) = create_gate().unwrap();
+            // SAFETY: this dedicated subprocess does not use this stream again.
+            assert_eq!(unsafe { libc::close(closed) }, 0);
+            // SAFETY: the invalid helper path must not be executed.
+            match unsafe {
+                spawn_helper_with_gate(
+                    std::path::Path::new("/does-not-exist"),
+                    "offline-seccomp",
+                    std::path::Path::new("/does-not-exist"),
+                    &[],
+                    gate,
+                    Duration::from_secs(1),
+                )
+            } {
+                Err(HelperSpawnError::BeforeSpawn(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput)
+                }
+                _ => panic!("expected a pre-spawn descriptor error"),
+            }
+            return;
+        }
+        for fd in 0..=2 {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "supervisor::tests::closed_standard_descriptor_fails_before_helper_spawn",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("BACKWRAP_CLOSED_STANDARD_FD", fd.to_string())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "fd {fd}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]

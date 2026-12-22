@@ -591,6 +591,9 @@ exclusive channel ownership after exec. The launcher fails if close_range is
 unavailable; independent descriptor and capability isolation remains required.
 It also fails before worker spawn if a newly created channel occupies a closed
 standard descriptor; this does not establish that open standard streams are safe.
+The helper spawn path likewise rejects a status or gate descriptor allocated on
+a standard descriptor before spawning; concurrent descriptor-table changes
+remain outside the supported ownership contract.
 
 For an initial bounded implementation, the owner can start the helper only
 after the watchdog has confirmed subreaper setup and exclusive gate ownership.
