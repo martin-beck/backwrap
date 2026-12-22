@@ -138,6 +138,36 @@ fn trusted_symlink_xattr_copy_probe() -> io::Result<()> {
     assert_eq!(expected.as_deref(), Some(&b"expected"[..]));
     assert_ne!(expected, link_xattr(&source.join("missing"))?);
     assert_ne!(expected, link_xattr(&source.join("different"))?);
+    let control = scratch.join("control");
+    fs::create_dir(&control)?;
+    symlink("target", control.join("link"))?;
+    let mismatched = compare(&source, &control, Limits::default())?;
+    assert!(
+        mismatched
+            .findings
+            .iter()
+            .any(|finding| finding.path == Path::new("link")
+                && finding.feature == "symlink-xattrs"
+                && !finding.unsupported)
+    );
+    assert!(
+        mismatched
+            .findings
+            .iter()
+            .any(|finding| finding.path == Path::new("link")
+                && finding.feature == "symlink-xattrs"
+                && finding.unsupported)
+    );
+    set_link_xattr(&control.join("link"), b"expected")?;
+    let matched = compare(&source, &control, Limits::default())?;
+    assert!(
+        !matched
+            .findings
+            .iter()
+            .any(|finding| finding.path == Path::new("link")
+                && finding.feature == "symlink-xattrs"
+                && !finding.unsupported)
+    );
     for (name, rsync) in [("rsync", true), ("mke2fs", false)] {
         let image = scratch.join(format!("{name}.img"));
         File::create(&image)?.set_len(64 * 1024 * 1024)?;

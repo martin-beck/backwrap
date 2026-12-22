@@ -146,6 +146,12 @@ impl Comparator {
             if fs::read_link(left)? != fs::read_link(right)? {
                 self.report.add(rel, "symlink-target", false);
             }
+            if let (Some(a), Some(b)) = (symlink_xattrs(left)?, symlink_xattrs(right)?) {
+                if a != b {
+                    self.report.add(rel, "symlink-xattrs", false);
+                }
+            }
+            // Namespace visibility is privilege- and policy-dependent.
             self.report.add(rel, "symlink-xattrs", true);
         } else if kind_a.is_dir() {
             let l = open_noatime(left, true)?;
@@ -227,6 +233,68 @@ impl Comparator {
         }
         Ok(())
     }
+}
+
+fn symlink_xattrs(path: &Path) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: path is a NUL-terminated pathname; a null buffer requests size only.
+    let count = unsafe { libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
+    if count < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EOPNOTSUPP) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    if count > 1024 * 1024 {
+        return Err(io::Error::other("xattr list limit exceeded"));
+    }
+    let mut names = vec![0_u8; count as usize];
+    // SAFETY: names is writable for its supplied length.
+    let got = unsafe { libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    names.truncate(got as usize);
+    if !names.is_empty() && names.last() != Some(&0) {
+        return Err(io::Error::other("unterminated xattr list"));
+    }
+    let mut values = BTreeMap::new();
+    let mut total = names.len();
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let name = std::ffi::CString::new(name)?;
+        // SAFETY: path and name are valid C strings; null value requests size.
+        let len = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+        if len < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len > 1024 * 1024 {
+            return Err(io::Error::other("xattr value limit exceeded"));
+        }
+        total = total
+            .checked_add(len as usize)
+            .ok_or_else(|| io::Error::other("xattr size overflow"))?;
+        if total > 4 * 1024 * 1024 {
+            return Err(io::Error::other("aggregate xattr limit exceeded"));
+        }
+        let mut value = vec![0_u8; len as usize];
+        // SAFETY: value is writable for its supplied length.
+        let got = unsafe {
+            libc::lgetxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        value.truncate(got as usize);
+        values.insert(name.as_bytes().to_vec(), value);
+    }
+    Ok(Some(values))
 }
 
 fn open_noatime(path: &Path, directory: bool) -> io::Result<File> {
@@ -383,6 +451,48 @@ mod tests {
         );
         assert!(!report.findings.iter().any(|f| !f.unsupported));
         assert!(!report.is_match());
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_xattr_reads_do_not_follow_the_target() -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        fs::write(&target, b"payload")?;
+        let file = File::open(&target)?;
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor and value buffer are valid.
+        if unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                c"user.fixture".as_ptr(),
+                b"value".as_ptr().cast(),
+                5,
+                0,
+            )
+        } == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let link = root.path().join("link");
+        symlink("target", &link)?;
+        let attributes =
+            symlink_xattrs(&link)?.ok_or_else(|| io::Error::other("xattrs unsupported"))?;
+        assert!(!attributes.contains_key(b"user.fixture".as_slice()));
+        let c_link = std::ffi::CString::new(link.as_os_str().as_bytes())?;
+        // SAFETY: path is a valid C string and value is readable.
+        let result = unsafe {
+            libc::lsetxattr(
+                c_link.as_ptr(),
+                c"user.fixture".as_ptr(),
+                b"value".as_ptr().cast(),
+                5,
+                0,
+            )
+        };
+        assert_eq!(result, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
         Ok(())
     }
 

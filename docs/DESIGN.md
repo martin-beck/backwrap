@@ -86,7 +86,9 @@ symlink and checks its exact value after read-only reopen of images populated
 independently with rsync and `mke2fs -d`. Both preserved the value in that guest;
 missing and differing attribute controls were distinguishable. This is a
 single-attribute experiment, not coverage of other namespaces or values, and
-the general comparator still reports symlink xattrs as unsupported. These
+the general comparator compares visible symlink xattrs without following the
+final symlink, but still reports the complete namespace as unsupported because
+permissions or security policy can hide attribute names. These
 observations do not qualify the backend,
 ACL semantics, arbitrary metadata, hostile trees, or export publication.
 
