@@ -6,6 +6,8 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+mkdir /sys/fs/cgroup/backwrap-image-parent
 mkdir /scratch
 result=0
 mount -t ext4 /dev/vda /scratch || result=$?
@@ -55,6 +57,12 @@ if [ "$result" -eq 0 ]; then
         cat /tmp/inspection-test.log
         grep -q "^test staged_image_inspection_uses_read_only_mounted_view ... ok$" /tmp/inspection-test.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/inspection-test.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        /copy-stage-test --exact supervised_copy_populates_retained_stage --ignored --nocapture > /tmp/copy-stage-test.log 2>&1 || result=$?
+        cat /tmp/copy-stage-test.log
+        grep -q "^test supervised_copy_populates_retained_stage ... ok$" /tmp/copy-stage-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/copy-stage-test.log || result=1
     fi
     sync
     umount /scratch || result=$?
