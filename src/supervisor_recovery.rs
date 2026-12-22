@@ -3614,7 +3614,14 @@ mod tests {
                 let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
                 let target = std::env::var_os("BACKWRAP_TEST_TARGET").unwrap();
                 let marker = std::path::Path::new(&target).join("marker");
-                let script = format!("printf changed > {}", marker.display());
+                let script = if std::env::var_os("BACKWRAP_TEST_REJECT").is_some() {
+                    format!(
+                        "/bin/busybox sleep 30 & echo $! > {}; wait",
+                        marker.display()
+                    )
+                } else {
+                    format!("printf changed > {}", marker.display())
+                };
                 // SAFETY: this dedicated worker owns its launcher channels and child.
                 let status = unsafe {
                     run_gated_worker(
@@ -3640,6 +3647,9 @@ mod tests {
                 command.args(["--exact", "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary", "--ignored", "--nocapture"])
                     .env(MODE, "worker")
                     .env("BACKWRAP_TEST_TARGET", std::env::var_os("BACKWRAP_TEST_TARGET").unwrap());
+                if std::env::var_os("BACKWRAP_TEST_REJECT").is_some() {
+                    command.env("BACKWRAP_TEST_REJECT", "1");
+                }
                 // SAFETY: this process exclusively owns worker waits and its channel.
                 let outcome = unsafe {
                     super::run_watchdog_with_exec_ack(
@@ -3709,12 +3719,37 @@ mod tests {
             }
             .unwrap();
             let id = if reject { "wrong" } else { "task" };
+            let mut observed_descendant = None;
             let outcome = watchdog.exchange_exec_and_wait_result(
                 &mut event,
                 &mut result,
                 [29; 16],
                 Duration::from_secs(5),
                 || {
+                    if reject {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let pid = loop {
+                            if let Ok(value) = std::fs::read_to_string(target.join("marker")) {
+                                if let Ok(pid) = value.trim().parse::<i32>() {
+                                    break pid;
+                                }
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(io::Error::other("descendant readiness timed out"));
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        };
+                        let members =
+                            std::fs::read_to_string(directory.path().join("cgroup.procs"))?;
+                        if !members.lines().any(|entry| entry == pid.to_string()) {
+                            return Err(io::Error::other("descendant was not in the test cgroup"));
+                        }
+                        // SAFETY: signal 0 does not modify the observed process.
+                        if unsafe { libc::kill(pid, 0) } != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        observed_descendant = Some(pid);
+                    }
                     // SAFETY: the trusted, private launch channel belongs to this fixture.
                     unsafe { owner.record_exec_observed(id) }.map_err(io::Error::other)?;
                     assert_eq!(owner.head()?.unwrap().state, State::Active);
@@ -3724,6 +3759,10 @@ mod tests {
             if reject {
                 assert!(outcome.is_err());
                 assert_eq!(owner.head().unwrap().unwrap().state, State::Preparing);
+                let pid = observed_descendant.expect("live in-cgroup descendant was not observed");
+                // SAFETY: signal 0 only queries existence; the isolated guest has no PID reuse here.
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
             } else {
                 assert!(outcome.unwrap().success());
                 assert_eq!(owner.head().unwrap().unwrap().state, State::Active);
