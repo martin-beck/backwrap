@@ -11,7 +11,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use crate::overlay_mount::PrivateMountNamespace;
 use crate::storage::{OverlayStorage, StorageBackend};
@@ -121,7 +121,7 @@ pub unsafe fn run_controlled_fixture(
             Ok(())
         });
     }
-    let child = command.spawn().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("bubblewrap spawn after overlay mount: {error}"),
@@ -130,13 +130,24 @@ pub unsafe fn run_controlled_fixture(
     drop((status_writer, gate_reader, sender));
     // SAFETY: the disposable fixture owns the channel and trusts bubblewrap
     // and the fixed helper. This is not a production sender authentication.
-    let identity = unsafe { crate::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }?;
     let mut status_reader = status_reader;
-    release_after_readiness(
-        &mut status_reader,
-        &mut gate_writer,
-        std::time::Duration::from_secs(5),
-    )?;
+    let handshake = (|| {
+        let identity =
+            unsafe { crate::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }?;
+        release_after_readiness(
+            &mut status_reader,
+            &mut gate_writer,
+            std::time::Duration::from_secs(5),
+        )?;
+        Ok::<_, io::Error>(identity)
+    })();
+    let identity = match handshake {
+        Ok(identity) => identity,
+        Err(error) => {
+            drop(gate_writer);
+            return Err(cleanup_failed_handshake(&mut child, error));
+        }
+    };
     drop(gate_writer);
     let output = child.wait_with_output()?;
     drop(identity);
@@ -157,6 +168,18 @@ pub unsafe fn run_controlled_fixture(
     drop(mounted);
     layer.discard()?;
     Ok(())
+}
+
+// This only owns the direct child; it does not establish descendant quiescence.
+fn cleanup_failed_handshake(child: &mut Child, error: io::Error) -> io::Error {
+    let kill = child.kill();
+    let wait = child.wait();
+    match (kill, wait) {
+        (_, Ok(_)) => error,
+        (kill, Err(wait)) => io::Error::other(format!(
+            "{error}; direct fixture child cleanup failed (kill: {kill:?}, wait: {wait})"
+        )),
+    }
 }
 
 fn release_after_readiness(
@@ -245,15 +268,23 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        let still_running = stalled_helper.try_wait().unwrap().is_none();
-        if still_running {
-            stalled_helper.kill().unwrap();
-        }
-        stalled_helper.wait().unwrap();
         drop(gate_writer);
+        let error = cleanup_failed_handshake(&mut stalled_helper, error);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(stalled_helper.try_wait().unwrap().is_some());
         let mut byte = [0];
         assert_eq!(gate_reader.read(&mut byte).unwrap(), 0);
-        assert!(still_running);
+    }
+
+    #[test]
+    fn identity_failure_reaps_direct_child() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let error = cleanup_failed_handshake(
+            &mut child,
+            io::Error::new(io::ErrorKind::InvalidData, "invalid helper identity"),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     #[test]

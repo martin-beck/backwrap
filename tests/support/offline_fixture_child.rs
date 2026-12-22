@@ -52,10 +52,12 @@ fn run() -> std::io::Result<()> {
         args.next()
             .ok_or_else(|| std::io::Error::other("missing merged"))?,
     );
-    if args.next().is_some() || (mode != "success" && mode != "failure") {
+    if args.next().is_some()
+        || (mode != "success" && mode != "failure" && mode != "handshake-failure")
+    {
         return Err(std::io::Error::other("invalid fixture child arguments"));
     }
-    let selected_bwrap = if mode == "success" {
+    let selected_bwrap = if mode == "success" || mode == "handshake-failure" {
         bwrap.as_path()
     } else {
         Path::new("/does-not-exist-backwrap")
@@ -65,7 +67,11 @@ fn run() -> std::io::Result<()> {
     let result = unsafe {
         backwrap::offline_fixture::run_controlled_fixture(
             selected_bwrap,
-            &helper,
+            if mode == "handshake-failure" {
+                Path::new("/does-not-exist-backwrap-helper")
+            } else {
+                &helper
+            },
             &root,
             &lower,
             &merged,
@@ -77,7 +83,7 @@ fn run() -> std::io::Result<()> {
     let valid = if mode == "success" {
         result.is_ok()
             && std::fs::read_dir(&merged).is_ok_and(|mut entries| entries.next().is_none())
-    } else {
+    } else if mode == "failure" {
         result.is_err_and(|error| {
             error.kind() == std::io::ErrorKind::NotFound
                 && error
@@ -85,6 +91,12 @@ fn run() -> std::io::Result<()> {
                     .starts_with("bubblewrap spawn after overlay mount:")
         }) && std::fs::read(merged.join("file")).is_ok_and(|content| content == b"before")
             && std::fs::read(lower.join("file")).is_ok_and(|content| content == b"before")
+    } else {
+        result.is_err()
+            && std::fs::read(merged.join("file")).is_ok_and(|content| content == b"before")
+            && std::fs::read(lower.join("file")).is_ok_and(|content| content == b"before")
+            && unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
     };
     if valid {
         Ok(())

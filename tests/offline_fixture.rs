@@ -32,7 +32,7 @@ fn offline_fixture_in_disposable_guest() {
         return;
     }
     let parent = tempfile::tempdir().unwrap();
-    for mode in ["success", "failure"] {
+    for mode in ["success", "failure", "handshake-failure"] {
         let root = parent.path().join(mode);
         let lower = root.join("lower");
         let merged = root.join("merged");
