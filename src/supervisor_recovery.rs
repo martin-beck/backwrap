@@ -5062,6 +5062,8 @@ mod tests {
                     || std::env::var_os("BACKWRAP_TEST_OWNER_FAULT").is_some()
                 {
                     "/bin/busybox sleep 30 & echo $! > \"$1\"; wait"
+                } else if std::env::var_os("BACKWRAP_TEST_PAYLOAD_FAILURE").is_some() {
+                    "printf failed > \"$1\"; exit 23"
                 } else {
                     "printf changed > \"$1\""
                 };
@@ -5082,7 +5084,10 @@ mod tests {
                     )
                 }
                 .unwrap();
-                assert!(status.success());
+                assert_eq!(
+                    status.success(),
+                    std::env::var_os("BACKWRAP_TEST_PAYLOAD_FAILURE").is_none()
+                );
                 return;
             }
             Ok("watchdog") => {
@@ -5104,6 +5109,9 @@ mod tests {
                 }
                 if std::env::var_os("BACKWRAP_TEST_OWNER_FAULT").is_some() {
                     command.env("BACKWRAP_TEST_OWNER_FAULT", "1");
+                }
+                if std::env::var_os("BACKWRAP_TEST_PAYLOAD_FAILURE").is_some() {
+                    command.env("BACKWRAP_TEST_PAYLOAD_FAILURE", "1");
                 }
                 // SAFETY: this process exclusively owns worker waits and its channel.
                 let outcome = unsafe {
@@ -5140,6 +5148,7 @@ mod tests {
             "owned-busy",
             "owned-lost-ack",
             "owned-panic",
+            "owned-payload-failure",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -5244,6 +5253,9 @@ mod tests {
             if matches!(case, "owned-lost-ack" | "owned-panic") {
                 command.env("BACKWRAP_TEST_OWNER_FAULT", "1");
             }
+            if case == "owned-payload-failure" {
+                command.env("BACKWRAP_TEST_PAYLOAD_FAILURE", "1");
+            }
             if case.starts_with("owned-") {
                 // Every rejected launch leaves the original cgroup and fixture accessible.
                 for (id, nonce, program) in [
@@ -5345,6 +5357,42 @@ mod tests {
                 let exchanged = launch.exchange(Duration::from_secs(5));
                 assert!(launch.evidence().is_some());
                 assert!(launch.exchange(Duration::from_secs(5)).is_err());
+                if case == "owned-payload-failure" {
+                    assert!(exchanged.is_err());
+                    let evidence = launch.evidence().unwrap();
+                    assert!(evidence.exchange.is_ok());
+                    assert!(evidence.recovery.cgroup_cleanup.is_ok());
+                    let outcome = evidence.watchdog_result.as_ref().unwrap().as_ref().unwrap();
+                    assert_eq!(outcome.payload_status.code(), Some(23));
+                    assert!(!outcome.success());
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                    // SAFETY: this checks failure evidence and must not unmount.
+                    assert!(unsafe { launch.finalize_retained() }.is_err());
+                    assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"failed");
+                    let events =
+                        std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+                    assert!(events.lines().any(|line| line == "populated 0"));
+                    drop(launch);
+                    // SAFETY: the guest protects the owner and observed failed execution.
+                    unsafe { owner.record_active_failed("task") }.unwrap();
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    // SAFETY: guest independently established quiescence and owns the mount.
+                    unsafe { owner.finalize_failed_retained("task") }.unwrap();
+                    drop(owner);
+                    // SAFETY: the guest protects the retained failed container.
+                    let upper = unsafe {
+                        crate::storage::inspect_failed_btrfs_overlay(root.path(), &mut journal)
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        upper
+                            .read_file(std::path::Path::new("marker"), 128)
+                            .unwrap(),
+                        b"failed"
+                    );
+                    continue;
+                }
                 if case == "owned-bad-nonce" {
                     assert!(exchanged.is_err());
                     assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
