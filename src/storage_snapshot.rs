@@ -35,6 +35,94 @@ pub struct RetainedSubvolume<'a> {
     _journal: &'a mut ProtectedJournal,
 }
 
+/// A checked baseline held under exclusive journal ownership.
+pub struct GuestBaselineView<'a> {
+    _directory: std::os::fd::OwnedFd,
+    _journal: &'a mut ProtectedJournal,
+}
+
+/// Observe a preparing overlay baseline without exposing a writable handle.
+/// This view is not yet used to bind a later mount to the checked descriptor.
+///
+/// # Safety
+/// The caller must protect the parent, journal and ancestors, select the
+/// intended filesystem, prevent mount, path and baseline changes, and resolve
+/// ambiguous publications. Privileged actors can change read-only flags and
+/// cloned filesystems can duplicate identities. This is not ownership proof.
+pub unsafe fn reopen_guest_baseline<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+) -> io::Result<GuestBaselineView<'a>> {
+    if !parent.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Btrfs parent must be absolute",
+        ));
+    }
+    let head = journal
+        .head()?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+    if head.backend != Backend::BtrfsOverlay || head.state != State::Preparing {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "journal is not preparing a Btrfs overlay",
+        ));
+    }
+    let recorded = journal.baseline_identity()?;
+    let root = fs::openat2(
+        fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let directory = fs::openat2(
+        &root,
+        &recorded.name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?;
+    let observed = subvolume_identity_fd(&directory)?;
+    if observed.filesystem_id != recorded.filesystem_id
+        || observed.tree_id != recorded.tree_id
+        || observed.uuid != recorded.uuid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "baseline identity does not match journal",
+        ));
+    }
+    ensure_read_only(&directory)?;
+    Ok(GuestBaselineView {
+        _directory: directory,
+        _journal: journal,
+    })
+}
+
+pub(crate) fn ensure_read_only(directory: &impl AsFd) -> io::Result<()> {
+    ensure_supported_architecture()?;
+    let mut flags: u64 = 0;
+    // SAFETY: BTRFS_IOC_SUBVOL_GETFLAGS writes one initialized u64.
+    if unsafe {
+        libc::ioctl(
+            directory.as_fd().as_raw_fd(),
+            0x8008_9419_u64 as libc::c_ulong,
+            &mut flags,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & 2 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "baseline subvolume is not read-only",
+        ));
+    }
+    Ok(())
+}
+
 /// Reopen a journal-associated Btrfs subvolume without destructive operations.
 ///
 /// # Safety

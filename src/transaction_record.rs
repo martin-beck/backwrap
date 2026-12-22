@@ -46,7 +46,7 @@ pub struct BtrfsIdentityRecord {
 
 #[cfg(target_os = "linux")]
 impl BtrfsIdentityRecord {
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         let valid_name = !self.name.is_empty()
             && self.name.len() <= 255
             && self.name != "."
@@ -121,12 +121,60 @@ impl ProtectedJournal {
 
     /// Read and validate the bounded Btrfs sidecar and its journal binding.
     pub fn btrfs_identity(&self) -> io::Result<BtrfsIdentityRecord> {
+        self.read_btrfs_identity("btrfs-identity.json", false)
+    }
+
+    /// Publish a separate baseline association for a preparing overlay.
+    ///
+    /// # Safety
+    /// The caller must bind the record to the actual protected read-only
+    /// subvolume and resolve earlier ambiguous publications.
+    pub unsafe fn publish_baseline_identity(
+        &mut self,
+        identity: &BtrfsIdentityRecord,
+    ) -> Result<(), PublishError> {
+        self.publish_baseline_identity_with(identity, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn publish_baseline_identity_with(
+        &mut self,
+        identity: &BtrfsIdentityRecord,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        identity.validate()?;
+        let head = self
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != identity.transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Preparing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "baseline does not match preparing overlay journal",
+            )
+            .into());
+        }
+        publish_staged(
+            &self.root.join("baseline-identity.json"),
+            &self.staging,
+            identity,
+            inject,
+        )
+    }
+
+    /// Read a bounded baseline association for this overlay journal.
+    pub fn baseline_identity(&self) -> io::Result<BtrfsIdentityRecord> {
+        self.read_btrfs_identity("baseline-identity.json", true)
+    }
+
+    fn read_btrfs_identity(&self, name: &str, baseline: bool) -> io::Result<BtrfsIdentityRecord> {
         let head = self
             .head()?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         let mut bytes = Vec::new();
         use std::os::unix::fs::OpenOptionsExt;
-        let path = self.root.join("btrfs-identity.json");
+        let path = self.root.join(name);
         let inspected = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -162,7 +210,8 @@ impl ProtectedJournal {
         })?;
         identity.validate()?;
         if head.transaction_id != identity.transaction_id
-            || !matches!(head.backend, Backend::Btrfs | Backend::BtrfsOverlay)
+            || (baseline && head.backend != Backend::BtrfsOverlay)
+            || (!baseline && !matches!(head.backend, Backend::Btrfs | Backend::BtrfsOverlay))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -824,6 +873,122 @@ fn publish_staged<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn baseline_identity_publication_preserves_failure_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for stage in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+            Stage::StagingSync,
+        ] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            // SAFETY: this test exclusively owns the temporary paths.
+            let mut journal = unsafe { ProtectedJournal::open(&root) }?;
+            let record = Record {
+                version: 1,
+                transaction_id: "task".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            // SAFETY: this synthetic journal is private to the test.
+            unsafe { journal.initialize(&record) }?;
+            let overlay = BtrfsIdentityRecord {
+                version: 1,
+                transaction_id: "task".into(),
+                name: "overlay".into(),
+                filesystem_id: [1; 16],
+                tree_id: 256,
+                uuid: [2; 16],
+            };
+            let baseline = BtrfsIdentityRecord {
+                name: "baseline".into(),
+                tree_id: 257,
+                uuid: [3; 16],
+                ..overlay.clone()
+            };
+            // SAFETY: synthetic identities are private to the test.
+            unsafe { journal.publish_btrfs_identity(&overlay) }?;
+            let error = journal
+                .publish_baseline_identity_with(&baseline, &mut |at| {
+                    if at == stage {
+                        Err(io::Error::other("injected failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(journal.btrfs_identity()?, overlay);
+            assert_eq!(journal.head()?, Some(record));
+            if matches!(stage, Stage::DirectorySync | Stage::StagingSync) {
+                assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+                assert_eq!(journal.baseline_identity()?, baseline);
+            } else {
+                assert!(matches!(error, PublishError::BeforePublication(_)));
+                assert!(!root.join("baseline-identity.json").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn baseline_identity_rejects_bad_binding_and_substitution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the temporary paths.
+        let mut journal = unsafe { ProtectedJournal::open(&root) }?;
+        let record = Record {
+            version: 1,
+            transaction_id: "task".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        // SAFETY: this synthetic journal is private to the test.
+        unsafe { journal.initialize(&record) }?;
+        let identity = BtrfsIdentityRecord {
+            version: 1,
+            transaction_id: "task".into(),
+            name: "baseline".into(),
+            filesystem_id: [1; 16],
+            tree_id: 256,
+            uuid: [2; 16],
+        };
+        assert!(journal.baseline_identity().is_err());
+        let mut invalid = identity.clone();
+        invalid.transaction_id = "other".into();
+        // SAFETY: mismatched synthetic identity is rejected.
+        assert!(unsafe { journal.publish_baseline_identity(&invalid) }.is_err());
+        // SAFETY: this synthetic identity is test-owned.
+        unsafe { journal.publish_baseline_identity(&identity) }?;
+        assert_eq!(journal.baseline_identity()?, identity);
+        // SAFETY: duplicate publication must not replace the identity.
+        assert!(unsafe { journal.publish_baseline_identity(&identity) }.is_err());
+        let path = root.join("baseline-identity.json");
+        std::fs::remove_file(&path)?;
+        symlink(root.join("lock"), &path)?;
+        assert!(journal.baseline_identity().is_err());
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, vec![120; MAX_RECORD_SIZE as usize + 1])?;
+        assert!(journal.baseline_identity().is_err());
+        std::fs::write(&path, b"{\"version\":1,\"unknown\":true}")?;
+        assert!(journal.baseline_identity().is_err());
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
