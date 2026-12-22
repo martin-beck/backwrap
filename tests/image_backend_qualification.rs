@@ -167,6 +167,24 @@ fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
                 "unrelated source matched staged image loop",
             ));
         }
+        let nested = scratch.join("bind-view");
+        fs::create_dir(&nested)?;
+        let nested_arg = nested
+            .to_str()
+            .ok_or_else(|| io::Error::other("bind path"))?;
+        run("/bin/mount", &["--bind", mount_arg, nested_arg])?;
+        let crossing = backwrap::export_fidelity::open_directory_beneath(
+            &File::open(scratch)?,
+            Path::new("bind-view"),
+        );
+        finish_mounted(
+            if crossing.is_err() {
+                Ok(())
+            } else {
+                Err(io::Error::other("bind mount crossing accepted"))
+            },
+            run("/bin/umount", &[nested_arg]),
+        )?;
         let other = unsafe { create_stage(scratch) }?;
         let other_name = other
             .path()
