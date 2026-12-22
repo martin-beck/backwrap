@@ -12,6 +12,7 @@ mkdir /sys/fs/cgroup/backwrap-test-parent
 export BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent
 export BACKWRAP_TEST_HELPER=/backwrap-exec-helper
 export BACKWRAP_COPY_SUPERVISOR=/backwrap-copy-supervisor
+export BACKWRAP_FIXTURE_SUPERVISOR=/backwrap-fixture-supervisor
 /test-binary --ignored --test-threads=1 process_lifecycle::tests::
 result=$?
 if [ "$result" -eq 0 ]; then
