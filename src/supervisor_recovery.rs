@@ -233,6 +233,44 @@ pub fn authorize_worker_setup(worker: &mut GatedWorker) -> io::Result<()> {
     worker.channel.write_all(b"S")
 }
 
+fn read_helper_pid(
+    channel: &mut std::os::unix::net::UnixStream,
+    timeout: Duration,
+) -> io::Result<u32> {
+    let started = Instant::now();
+    let mut bytes = [0; 4];
+    let mut received = 0;
+    while received < bytes.len() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "helper identity timed out",
+            ));
+        }
+        channel.set_read_timeout(Some(remaining))?;
+        match channel.read(&mut bytes[received..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete helper identity",
+                ));
+            }
+            Ok(count) => received += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let pid = u32::from_be_bytes(bytes);
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid helper pid",
+        ));
+    }
+    Ok(pid)
+}
+
 /// Take the descriptors passed to the trusted worker and wait for placement.
 ///
 /// # Safety
@@ -302,22 +340,30 @@ pub unsafe fn receive_helper_identity(
     worker: &mut GatedWorker,
     timeout: Duration,
 ) -> io::Result<(std::os::fd::OwnedFd, u32)> {
-    worker.channel.set_read_timeout(Some(timeout))?;
+    let started = Instant::now();
     worker.transfer.set_read_timeout(Some(timeout))?;
     worker.transfer.set_write_timeout(Some(timeout))?;
-    let mut bytes = [0; 4];
-    worker.channel.read_exact(&mut bytes)?;
-    let target = u32::from_be_bytes(bytes);
-    if target == 0 {
+    let target = read_helper_pid(&mut worker.channel, timeout)?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid helper pid",
+            io::ErrorKind::TimedOut,
+            "helper identity timed out",
         ));
     }
+    worker.transfer.set_read_timeout(Some(remaining))?;
     let identity = crate::supervisor_transfer::receive(&worker.transfer)?;
     crate::supervisor_transfer::verify_pidfd_target(&identity, target)?;
     // SAFETY: the caller keeps the helper unreaped and its membership stable.
     unsafe { cgroup.verify_gated_process(target) }?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "helper identity timed out",
+        ));
+    }
+    worker.transfer.set_write_timeout(Some(remaining))?;
     if worker.transfer.send(b"A")? != 1 {
         return Err(io::Error::new(
             io::ErrorKind::WriteZero,
@@ -652,7 +698,10 @@ pub unsafe fn run_watchdog(
             return cleanup.and(Err(error));
         }
     };
-    let prepared = authorize_worker_setup(&mut worker)
+    let prepared = worker
+        .channel
+        .set_write_timeout(Some(timeout))
+        .and_then(|_| authorize_worker_setup(&mut worker))
         // SAFETY: the caller guarantees private channels and child ownership.
         .and_then(|_| unsafe { receive_helper_identity(cgroup, &mut worker, timeout) });
     let (identity, helper_pid) = match prepared {
@@ -1258,6 +1307,80 @@ mod tests {
         for invalid in ["", "TracerPid: x", "TracerPid: 1\nTracerPid: 2"] {
             assert!(super::status_number(invalid, "TracerPid:").is_err());
         }
+    }
+
+    #[test]
+    fn helper_pid_read_has_one_deadline_for_fragmented_input() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+        let (mut owner, mut peer) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            for byte in [0u8, 0, 0, 1] {
+                if peer.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(70));
+            }
+        });
+        let started = Instant::now();
+        let error = super::read_helper_pid(&mut owner, Duration::from_millis(120)).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(owner);
+        sender.join().unwrap();
+        let (mut owner, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&42u32.to_be_bytes()).unwrap();
+        assert_eq!(
+            super::read_helper_pid(&mut owner, Duration::from_secs(1)).unwrap(),
+            42
+        );
+        peer.write_all(&0u32.to_be_bytes()).unwrap();
+        assert_eq!(
+            super::read_helper_pid(&mut owner, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn watchdog_cleans_worker_that_stalls_during_identity_frame() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        const WORKER: &str = "BACKWRAP_STALL_IDENTITY_TEST";
+        if std::env::var_os(WORKER).is_some() {
+            // SAFETY: this dedicated worker inherited the launcher channels.
+            let (_reader, mut channel, _transfer) =
+                unsafe { super::receive_worker_setup() }.unwrap();
+            channel.write_all(&[0]).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-stalled-identity-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this dedicated test owns the disposable cgroup.
+        let cgroup = unsafe { super::Cgroup::open(directory.path()) }.unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "supervisor_recovery::tests::watchdog_cleans_worker_that_stalls_during_identity_frame", "--ignored", "--nocapture"]).env(WORKER, "1");
+        let started = Instant::now();
+        // SAFETY: this test owns the worker wait state and protected cgroup.
+        let error = unsafe { super::run_watchdog(&cgroup, &mut command, Duration::from_secs(2)) }
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+        assert!(events.lines().any(|line| line == "populated 0"));
     }
 
     #[test]
