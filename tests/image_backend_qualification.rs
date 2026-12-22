@@ -6,7 +6,9 @@
 #![cfg(target_os = "linux")]
 
 use backwrap::export_fidelity::{Limits, compare};
-use backwrap::result_image::{InspectionFailure, create_stage, inspect_image_view, reopen_stage};
+use backwrap::result_image::{
+    InspectionFailure, create_stage, inspect_image_view, inspect_loop_image_view, reopen_stage,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -177,10 +179,30 @@ fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
         if other.matches_read_only_loop(&loop_device)? {
             return Err(io::Error::other("unrelated image matched mounted loop"));
         }
+        // SAFETY: this disposable guest owns the stable paths, mount and loop.
+        if !matches!(
+            unsafe {
+                inspect_loop_image_view(
+                    other,
+                    &loop_device,
+                    &payload,
+                    &source,
+                    &mounted.join("payload"),
+                    Limits::default(),
+                )
+            },
+            Err(InspectionFailure::Io { .. })
+        ) {
+            return Err(io::Error::other(
+                "unrelated staged image was accepted for inspection",
+            ));
+        }
         // SAFETY: the mounted payload came from this image and is read-only.
         let inspected = unsafe {
-            inspect_image_view(
+            inspect_loop_image_view(
                 reopened,
+                &loop_device,
+                &payload,
                 &source,
                 &mounted.join("payload"),
                 Limits::default(),
