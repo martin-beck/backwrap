@@ -1199,9 +1199,11 @@ pub unsafe fn run_watchdog_with_exec_channel(
     }
 }
 
-/// Report the exec event and require an acknowledgement before monitoring
-/// continues. Failure causes transaction cleanup; it does not prove whether
-/// the owner published its state. This does not implement a storage owner.
+/// Report the observed exec event and require an acknowledgement before
+/// monitoring continues. The event is post-exec, not an execution gate: the
+/// payload may already have side effects before publication or rejection.
+/// Failure causes transaction cleanup; it does not prove whether the owner
+/// published its state. This does not implement a storage owner.
 ///
 /// # Safety
 /// The caller must meet the requirements of `run_watchdog_with_exec_channel`.
@@ -1651,6 +1653,7 @@ pub fn monitor_owner_pidfd(
 pub struct WatchdogProcess {
     child: Child,
     cgroup: Cgroup,
+    unwind_recovery_error: Option<io::Error>,
 }
 
 impl WatchdogProcess {
@@ -1731,6 +1734,60 @@ impl WatchdogProcess {
         receive_watchdog_outcome(channel, timeout)
     }
 
+    /// Complete a launch-bound publication exchange and attempt watchdog and
+    /// cgroup recovery on return or callback unwind. On failure the caller must
+    /// retain any mount and journal: publication and cleanup may be ambiguous.
+    /// The callback must be bounded and must not consume wait state; its runtime
+    /// cannot be enforced here. `timeout` is per operation, not a total deadline.
+    /// Abort-mode panics and process termination cannot be recovered here.
+    /// If the callback unwinds, the original panic resumes after recovery is
+    /// attempted. Callers must independently recover and confirm quiescence
+    /// after every unwind, even if `unwind_recovery_error` returns `None`.
+    /// A reported error does not distinguish failure to obtain the watchdog
+    /// result from failure of cgroup cleanup.
+    pub fn exchange_exec_and_wait_result(
+        &mut self,
+        event: &mut std::os::unix::net::UnixStream,
+        result: &mut std::os::unix::net::UnixStream,
+        nonce: [u8; 16],
+        timeout: Duration,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<WatchdogOutcome> {
+        let exchange = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            receive_exec_observed_and_ack(event, nonce, timeout, publish)
+        }));
+        // Closing the event channel on an ambiguous exchange wakes a watchdog
+        // waiting for an acknowledgement before recovery is attempted.
+        if !matches!(&exchange, Ok(Ok(()))) {
+            let _ = event.shutdown(std::net::Shutdown::Both);
+        }
+        let outcome = self.wait_result_and_recover(result, timeout);
+        match (exchange, outcome) {
+            (Ok(Ok(())), outcome) => outcome,
+            (Ok(Err(error)), Ok(_)) => Err(error),
+            (Ok(Err(error)), Err(recovery)) => Err(io::Error::other(format!(
+                "exec exchange failed: {error}; watchdog recovery failed: {recovery}"
+            ))),
+            (Err(panic), recovery) => {
+                if let Err(error) = recovery {
+                    self.unwind_recovery_error = Some(error);
+                }
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// Return an error reported while waiting for the watchdog or recovering
+    /// after a callback unwind. Errors persist across later exchanges, but a
+    /// subsequent unwind may replace one error with another. An error does not
+    /// distinguish watchdog-result failure from cgroup-cleanup failure. The
+    /// absence of an error is not proof of child, descendant, or mount cleanup;
+    /// callers must independently recover and confirm quiescence after every
+    /// callback unwind regardless of this value.
+    pub fn unwind_recovery_error(&self) -> Option<&io::Error> {
+        self.unwind_recovery_error.as_ref()
+    }
+
     /// Spawn a trusted watchdog executable as a separate process.
     ///
     /// # Safety
@@ -1744,6 +1801,7 @@ impl WatchdogProcess {
         Ok(Self {
             child: command.spawn()?,
             cgroup,
+            unwind_recovery_error: None,
         })
     }
 
@@ -3446,7 +3504,13 @@ mod tests {
             _ => {}
         }
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
-        for drop_ack in [false, true] {
+        for case in [
+            "success",
+            "publish-fails",
+            "publish-panics",
+            "wrong-nonce",
+            "drop-ack",
+        ] {
             let directory = tempfile::Builder::new()
                 .prefix("backwrap-ack-process-")
                 .tempdir_in(&parent)
@@ -3456,7 +3520,7 @@ mod tests {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", "supervisor_recovery::tests::acknowledged_exec_channel_crosses_watchdog_process_boundary", "--ignored", "--nocapture"])
             .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path()).stdout(Stdio::null()).stderr(Stdio::piped());
-            if drop_ack {
+            if case != "success" {
                 command.env("BACKWRAP_DROP_ACK", "1");
             }
             // SAFETY: the outer owner retains recovery authority for this cgroup.
@@ -3464,7 +3528,7 @@ mod tests {
                 WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
             }
             .unwrap();
-            if drop_ack {
+            if case == "drop-ack" {
                 super::receive_exec_observed(&mut event, [11; 16], Duration::from_secs(5)).unwrap();
                 drop(event);
                 assert!(
@@ -3474,26 +3538,282 @@ mod tests {
                 );
             } else {
                 let mut published = false;
-                super::receive_exec_observed_and_ack(
-                    &mut event,
-                    [11; 16],
-                    Duration::from_secs(5),
-                    || {
-                        published = true;
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                assert!(published);
-                assert!(
-                    watchdog
-                        .wait_result_and_recover(&mut result, Duration::from_secs(5))
-                        .unwrap()
-                        .success()
-                );
+                let expected = if case == "wrong-nonce" {
+                    [12; 16]
+                } else {
+                    [11; 16]
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    watchdog.exchange_exec_and_wait_result(
+                        &mut event,
+                        &mut result,
+                        expected,
+                        Duration::from_secs(5),
+                        || {
+                            published = true;
+                            if case == "publish-panics" {
+                                panic!("publication panic sentinel");
+                            }
+                            if case == "publish-fails" {
+                                Err(io::Error::other("publication failed"))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                }));
+                if case == "success" {
+                    assert!(published);
+                    assert!(outcome.unwrap().unwrap().success());
+                } else if case == "publish-panics" {
+                    assert!(published);
+                    let panic = outcome.unwrap_err();
+                    assert_eq!(
+                        panic.downcast_ref::<&str>(),
+                        Some(&"publication panic sentinel")
+                    );
+                    let original_error = watchdog.unwind_recovery_error().unwrap().to_string();
+                    let (mut failed_event, event_peer) =
+                        std::os::unix::net::UnixStream::pair().unwrap();
+                    drop(event_peer);
+                    assert!(
+                        watchdog
+                            .exchange_exec_and_wait_result(
+                                &mut failed_event,
+                                &mut result,
+                                [11; 16],
+                                Duration::from_secs(5),
+                                || Ok(())
+                            )
+                            .is_err()
+                    );
+                    assert_eq!(
+                        watchdog.unwind_recovery_error().unwrap().to_string(),
+                        original_error
+                    );
+                } else {
+                    assert_eq!(published, case == "publish-fails");
+                    assert!(outcome.unwrap().is_err());
+                }
+                assert!(watchdog.child.try_wait().unwrap().is_some());
             }
             let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
             assert!(events.lines().any(|line| line == "populated 0"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup, OverlayFS and BACKWRAP_TEST_HELPER"]
+    fn mounted_fixture_publication_crosses_real_watchdog_boundary() {
+        use crate::offline_fixture::MountedFixtureOwner;
+        use crate::overlay_mount::PrivateMountNamespace;
+        use crate::storage::{OverlayStorage, StorageBackend};
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+
+        const MODE: &str = "BACKWRAP_MOUNTED_WATCHDOG_TEST";
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                let target = std::env::var_os("BACKWRAP_TEST_TARGET").unwrap();
+                let marker = std::path::Path::new(&target).join("marker");
+                let script = if std::env::var_os("BACKWRAP_TEST_REJECT").is_some()
+                    || std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some()
+                {
+                    "/bin/busybox sleep 30 & echo $! > \"$1\"; wait"
+                } else {
+                    "printf changed > \"$1\""
+                };
+                // SAFETY: this dedicated worker owns its launcher channels and child.
+                let status = unsafe {
+                    run_gated_worker(
+                        std::path::Path::new(&helper),
+                        "offline-seccomp",
+                        std::path::Path::new("/bin/busybox"),
+                        &[
+                            "sh".into(),
+                            "-c".into(),
+                            script.into(),
+                            "backwrap-test".into(),
+                            marker.into_os_string(),
+                        ],
+                        Duration::from_secs(3),
+                    )
+                }
+                .unwrap();
+                assert!(status.success());
+                return;
+            }
+            Ok("watchdog") => {
+                // SAFETY: this dedicated watchdog uniquely owns the channels.
+                let mut result = unsafe { take_watchdog_result_channel() }.unwrap();
+                let mut event = unsafe { super::take_watchdog_exec_channel() }.unwrap();
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                // SAFETY: the parent retains exclusive ownership of this test cgroup.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary", "--ignored", "--nocapture"])
+                    .env(MODE, "worker")
+                    .env("BACKWRAP_TEST_TARGET", std::env::var_os("BACKWRAP_TEST_TARGET").unwrap());
+                if std::env::var_os("BACKWRAP_TEST_REJECT").is_some() {
+                    command.env("BACKWRAP_TEST_REJECT", "1");
+                }
+                if std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some() {
+                    command.env("BACKWRAP_TEST_LOST_ACK", "1");
+                }
+                // SAFETY: this process exclusively owns worker waits and its channel.
+                let outcome = unsafe {
+                    super::run_watchdog_with_exec_ack(
+                        &cgroup,
+                        &worker_spec(&command),
+                        Duration::from_secs(3),
+                        &mut event,
+                        [29; 16],
+                    )
+                };
+                if std::env::var_os("BACKWRAP_TEST_REJECT").is_some()
+                    || std::env::var_os("BACKWRAP_TEST_LOST_ACK").is_some()
+                {
+                    assert!(outcome.is_err());
+                } else {
+                    send_watchdog_outcome(&mut result, &outcome.unwrap()).unwrap();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // This guest test is a dedicated process with no shared filesystem context.
+        let namespace = PrivateMountNamespace::enter().unwrap();
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        for case in ["success", "reject", "lost-ack"] {
+            let reject = case == "reject";
+            let lost_ack = case == "lost-ack";
+            let root = tempfile::tempdir().unwrap();
+            let lower = root.path().join("lower");
+            let target = root.path().join("target");
+            let journal_root = root.path().join("journal");
+            std::fs::create_dir(&lower).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            std::fs::create_dir(&journal_root).unwrap();
+            std::fs::create_dir(journal_root.join("entries")).unwrap();
+            std::fs::create_dir(journal_root.join("staging")).unwrap();
+            std::fs::write(journal_root.join("lock"), b"").unwrap();
+            // SAFETY: the dedicated guest test exclusively owns this journal.
+            let mut journal = unsafe { ProtectedJournal::open(&journal_root) }.unwrap();
+            let initial = Record {
+                version: 1,
+                transaction_id: "task".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            // SAFETY: the transaction is synthetic and the journal is empty.
+            unsafe { journal.initialize(&initial) }.unwrap();
+            let mut layer = OverlayStorage.prepare(root.path()).unwrap();
+            let mount = namespace
+                .mount_overlay(&lower, &mut layer, &target)
+                .unwrap();
+            // SAFETY: this test exclusively owns both disposable fixture handles.
+            let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-mounted-")
+                .tempdir_in(&parent)
+                .unwrap();
+            // SAFETY: the guest test exclusively owns this cgroup and all children.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "supervisor_recovery::tests::mounted_fixture_publication_crosses_real_watchdog_boundary", "--ignored", "--nocapture"])
+                .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path())
+                .env("BACKWRAP_TEST_TARGET", &target).stdout(Stdio::null()).stderr(Stdio::piped());
+            if reject {
+                command.env("BACKWRAP_TEST_REJECT", "1");
+            }
+            if lost_ack {
+                command.env("BACKWRAP_TEST_LOST_ACK", "1");
+            }
+            // SAFETY: the test retains the channels, cgroup and direct-child wait.
+            let (mut watchdog, mut result, mut event) = unsafe {
+                WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
+            }
+            .unwrap();
+            // The payload is already running when its exec event is observed.
+            // Rejection stops it but cannot undo its pre-acknowledgement writes.
+            let id = if reject { "wrong" } else { "task" };
+            let mut observed_descendant = None;
+            let close_event = event.try_clone().unwrap();
+            let outcome = watchdog.exchange_exec_and_wait_result(
+                &mut event,
+                &mut result,
+                [29; 16],
+                Duration::from_secs(5),
+                || {
+                    if reject || lost_ack {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let pid = loop {
+                            if let Ok(value) = std::fs::read_to_string(target.join("marker")) {
+                                if let Ok(pid) = value.trim().parse::<i32>() {
+                                    break pid;
+                                }
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(io::Error::other("descendant readiness timed out"));
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        };
+                        let members =
+                            std::fs::read_to_string(directory.path().join("cgroup.procs"))?;
+                        if !members.lines().any(|entry| entry == pid.to_string()) {
+                            return Err(io::Error::other("descendant was not in the test cgroup"));
+                        }
+                        // SAFETY: signal 0 does not modify the observed process.
+                        if unsafe { libc::kill(pid, 0) } != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        observed_descendant = Some(pid);
+                    }
+                    // SAFETY: the trusted, private launch channel belongs to this fixture.
+                    unsafe { owner.record_exec_observed(id) }.map_err(io::Error::other)?;
+                    assert_eq!(owner.head()?.unwrap().state, State::Active);
+                    if lost_ack {
+                        close_event.shutdown(std::net::Shutdown::Both)?;
+                    }
+                    Ok(())
+                },
+            );
+            if reject || lost_ack {
+                assert!(outcome.is_err());
+                assert_eq!(
+                    owner.head().unwrap().unwrap().state,
+                    if reject {
+                        State::Preparing
+                    } else {
+                        State::Active
+                    }
+                );
+                let pid = observed_descendant.expect("live in-cgroup descendant was not observed");
+                // SAFETY: signal 0 only queries existence; the isolated guest has no PID reuse here.
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+            } else {
+                assert!(outcome.unwrap().success());
+                assert_eq!(owner.head().unwrap().unwrap().state, State::Active);
+                assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"changed");
+                assert!(!lower.join("marker").exists());
+            }
+            assert!(watchdog.child.try_wait().unwrap().is_some());
+            let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+            assert!(events.lines().any(|line| line == "populated 0"));
+            if reject || lost_ack {
+                // SAFETY: the dedicated guest test has no other fixture users.
+                unsafe { owner.unmount() }.unwrap();
+            } else {
+                // SAFETY: the dedicated test owns all users, the watchdog exited,
+                // and the exclusively owned cgroup was independently inspected.
+                unsafe { owner.finalize_retained("task") }.unwrap();
+                assert_eq!(owner.head().unwrap().unwrap().state, State::Retained);
+                assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+            }
+            drop(owner);
+            layer.discard().unwrap();
         }
     }
 

@@ -7,6 +7,7 @@ mount -t devtmpfs devtmpfs /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
+insmod /overlay.ko || { echo "BACKWRAP_GUEST_RESULT=1"; poweroff -f; }
 mkdir /sys/fs/cgroup/backwrap-test-parent
 export BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent
 export BACKWRAP_TEST_HELPER=/backwrap-exec-helper
