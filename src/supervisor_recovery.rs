@@ -1216,26 +1216,28 @@ pub unsafe fn run_watchdog_with_event(
                         // The unreaped direct child PID cannot be reused under the
                         // caller ownership contract. This path is needed when
                         // pidfds are unavailable before cgroup placement.
-                        let signal =
-                            unsafe { libc::kill(worker.child.id() as libc::pid_t, libc::SIGKILL) };
-                        if signal < 0
-                            && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-                        {
-                            return Err(io::Error::last_os_error());
-                        }
-                        let cleanup = reaper.terminate_and_reap(cgroup, timeout);
-                        return cleanup.and(Err(open_error));
+                        return Err(recover_failed_spawn(
+                            open_error,
+                            || {
+                                // SAFETY: this direct child remains unreaped and exclusively owned.
+                                if unsafe {
+                                    libc::kill(worker.child.id() as libc::pid_t, libc::SIGKILL)
+                                } < 0
+                                {
+                                    return Err(io::Error::last_os_error());
+                                }
+                                Ok(())
+                            },
+                            || reaper.terminate_and_reap(cgroup, timeout),
+                        ));
                     }
                 },
             };
-            match identity.kill() {
-                Ok(()) => {}
-                Err(signal) if signal.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(signal) => return Err(signal),
-            }
-            let cleanup = reaper.terminate_and_reap(cgroup, timeout);
-            let _ = worker.child.try_wait();
-            return cleanup.and(Err(error));
+            return Err(recover_failed_spawn(
+                error,
+                || identity.kill(),
+                || reaper.terminate_and_reap(cgroup, timeout),
+            ));
         }
     };
     let prepared = worker
@@ -1299,6 +1301,27 @@ pub unsafe fn run_watchdog_with_event(
     };
     drop(identity);
     result
+}
+
+fn recover_failed_spawn(
+    original: io::Error,
+    signal: impl FnOnce() -> io::Result<()>,
+    cleanup: impl FnOnce() -> io::Result<()>,
+) -> io::Error {
+    let signal = match signal() {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        result => result,
+    };
+    let cleanup = cleanup();
+    match (signal, cleanup) {
+        (Ok(()), Ok(())) => original,
+        (signal, cleanup) => io::Error::new(
+            original.kind(),
+            format!(
+                "worker launch failed: {original}; signal result: {signal:?}; cleanup result: {cleanup:?}; retain independent recovery authority"
+            ),
+        ),
+    }
 }
 
 /// Forward the observation over a dedicated launch-bound stream. An I/O
@@ -2373,6 +2396,40 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_spawn_always_attempts_cleanup_and_retains_failure_evidence() {
+        use std::{cell::Cell, io};
+
+        let attempted = Cell::new(false);
+        let error = super::recover_failed_spawn(
+            io::Error::other("launch failed"),
+            || Err(io::Error::from_raw_os_error(libc::EPERM)),
+            || {
+                attempted.set(true);
+                Err(io::Error::other("cleanup failed"))
+            },
+        );
+        assert!(attempted.get());
+        let message = error.to_string();
+        assert!(message.contains("launch failed"));
+        assert!(message.contains("Operation not permitted"));
+        assert!(message.contains("cleanup failed"));
+        assert!(message.contains("retain independent recovery authority"));
+
+        let attempted = Cell::new(false);
+        let error = super::recover_failed_spawn(
+            io::Error::new(io::ErrorKind::InvalidData, "original"),
+            || Err(io::Error::from_raw_os_error(libc::ESRCH)),
+            || {
+                attempted.set(true);
+                Ok(())
+            },
+        );
+        assert!(attempted.get());
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "original");
+    }
+
     #[test]
     #[ignore = "requires a disposable cgroup"]
     fn failed_copy_spawn_does_not_leak_hook_into_fresh_command() {
