@@ -26,6 +26,21 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     std::fs::create_dir(&source)?;
     std::fs::create_dir(&target)?;
     std::fs::write(source.join("file"), b"stage copy")?;
+    let fixed = [
+        libc::timespec {
+            tv_sec: 1_600_000_000,
+            tv_nsec: 123_000_000,
+        },
+        libc::timespec {
+            tv_sec: 1_600_000_000,
+            tv_nsec: 123_000_000,
+        },
+    ];
+    let source_c = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    // SAFETY: this disposable guest owns the source directory and valid timespecs.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, source_c.as_ptr(), fixed.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: this disposable guest owns the stage, paths and child wait state.
     let mut stage = unsafe { create_stage(root) }?;
     unsafe {
@@ -340,6 +355,16 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             )
         }
         .map_err(|error| io::Error::other(format!("image inspection failed: {error:?}")))?;
+        std::fs::write(root.join("occupied.ext4"), b"existing result")?;
+        // SAFETY: this disposable guest protects both existing paths.
+        if unsafe { inspected.publish(root, &stage_name, "occupied.ext4") }.is_ok() {
+            return Err(io::Error::other("publication replaced an existing result"));
+        }
+        assert_eq!(
+            std::fs::read(root.join("occupied.ext4"))?,
+            b"existing result"
+        );
+        assert!(image_path.is_file());
         // SAFETY: the guest protects the image and no writable aliases remain.
         unsafe { inspected.publish(root, &stage_name, "result.ext4") }
             .map_err(|error| io::Error::other(format!("image publication failed: {error:?}")))?;
@@ -350,9 +375,27 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     })();
     let unmount = Command::new("/bin/umount").arg(&target).status();
     match (inspection, unmount) {
-        (Ok(()), Ok(status)) if status.success() => Ok(()),
-        (inspection, unmount) => Err(io::Error::other(format!(
-            "read-only inspection: {inspection:?}; unmount: {unmount:?}"
+        (Ok(()), Ok(status)) if status.success() => {}
+        (inspection, unmount) => {
+            return Err(io::Error::other(format!(
+                "read-only inspection: {inspection:?}; unmount: {unmount:?}"
+            )));
+        }
+    }
+    let status = Command::new("/bin/mount")
+        .args(["-t", "ext4", "-o", "loop,ro,noload,nodev"])
+        .arg(root.join("result.ext4"))
+        .arg(&target)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("published result mount failed"));
+    }
+    let content = std::fs::read(payload.join("file"));
+    let unmount = Command::new("/bin/umount").arg(&target).status();
+    match (content, unmount) {
+        (Ok(bytes), Ok(status)) if bytes == b"stage copy" && status.success() => Ok(()),
+        (content, unmount) => Err(io::Error::other(format!(
+            "published image content: {content:?}; unmount: {unmount:?}"
         ))),
     }
 }
