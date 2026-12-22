@@ -3802,6 +3802,24 @@ mod tests {
             assert!(watchdog.child.try_wait().unwrap().is_some());
             let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
             assert!(events.lines().any(|line| line == "populated 0"));
+            if reject {
+                // This post-exec failure can already have changed the overlay.
+                let marker = std::fs::read(target.join("marker")).unwrap();
+                assert_eq!(
+                    std::str::from_utf8(&marker)
+                        .unwrap()
+                        .trim()
+                        .parse::<i32>()
+                        .unwrap(),
+                    observed_descendant.unwrap()
+                );
+                assert!(!lower.join("marker").exists());
+                // SAFETY: this test owns the fixture and observed launch failure;
+                // the mount and its side effects remain intact for inspection.
+                unsafe { owner.record_preparing_failed("task") }.unwrap();
+                assert_eq!(owner.head().unwrap().unwrap().state, State::PreparingFailed);
+                assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
+            }
             if reject || lost_ack {
                 // SAFETY: the dedicated guest test has no other fixture users.
                 unsafe { owner.unmount() }.unwrap();
