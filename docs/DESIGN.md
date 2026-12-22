@@ -81,6 +81,12 @@ later reopening; callers must report that failure rather than publish blindly.
 The separate sync and read-only reopen helpers do not themselves verify an
 image or bind a later publication to the verified bytes; callers must close
 the writable handle and prevent writes and path replacement throughout.
+An empty ext4 formatting step can initialize a protected staged file using a
+caller-supplied trusted `mke2fs` executable and a best-effort deadline. The
+caller owns the file and path throughout, preserves incomplete stages, and must
+independently copy and verify data before publication. This does not create a
+complete result, protect against a daemonizing formatter, or provide a strict
+deadline for an uninterruptible kernel operation.
 An image inspection primitive retains the reopened image handle only when the
 bounded tree comparator reports no differences or unsupported features. The
 caller must bind the supplied read-only view to that image and prevent writes;

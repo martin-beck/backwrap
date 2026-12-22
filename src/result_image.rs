@@ -13,11 +13,20 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// A uniquely created, incomplete image that is never deleted automatically.
 pub struct StagedImage {
     file: File,
     path: PathBuf,
+    format_attempted: bool,
+    formatter: Option<FormatterChild>,
+}
+
+enum FormatterChild {
+    Identified(crate::pidfd_lifecycle::OwnedChild),
+    Unidentified(std::process::Child),
 }
 
 impl StagedImage {
@@ -34,12 +43,137 @@ impl StagedImage {
     /// Sync this incomplete file before closing for independent verification.
     /// On error the caller retains this handle and path for inspection.
     pub fn sync_for_reopen(&self) -> io::Result<()> {
+        if self.formatter.is_some() {
+            return Err(io::Error::other(
+                "formatter recovery is unresolved; retain the stage and recover the child",
+            ));
+        }
         self.sync_with(|file| file.sync_all())
+    }
+
+    /// Populate the staged file with an empty ext4 filesystem.
+    ///
+    /// This does not copy a source tree, verify the resulting filesystem or
+    /// authorize publication. A failed or timed-out image remains staged.
+    /// The deadline is best effort; a task stuck in an uninterruptible kernel
+    /// operation can delay termination and reaping.
+    /// Keep this value alive after an error until `recover_formatter` succeeds;
+    /// dropping it does not terminate an unresolved formatter.
+    ///
+    /// # Safety
+    /// The caller must exclusively protect the staging directory and file,
+    /// supply a trusted absolute mke2fs executable that does not daemonize,
+    /// and keep the stage disjoint from all transaction and source data. The
+    /// caller must prevent SIGCHLD auto-reaping and exclude all competing
+    /// waiters and signal handlers before spawn through final child reaping.
+    pub unsafe fn format_ext4(
+        &mut self,
+        mke2fs: &Path,
+        image_bytes: u64,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if !mke2fs.is_absolute()
+            || !(16 * 1024 * 1024..=1024 * 1024 * 1024 * 1024).contains(&image_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute mke2fs path and image size between 16 MiB and 1 TiB required",
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "format timeout must be nonzero",
+            ));
+        }
+        crate::offline_fixture::ensure_exclusive_reaping_disposition()?;
+        if self.format_attempted || self.file.metadata()?.len() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "stage is not empty or formatting was already attempted; preserve it and create a new stage",
+            ));
+        }
+        self.format_attempted = true;
+        self.file.set_len(image_bytes)?;
+        let mut command = Command::new(mke2fs);
+        command
+            .args(["-q", "-t", "ext4", "-F"])
+            .arg(&self.path)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: the caller maintains exclusive child wait ownership.
+        unsafe { run_format(&mut self.formatter, &mut command, timeout) }
+    }
+
+    /// Attempt termination and reaping of a formatter retained after failure.
+    /// An error retains ownership for another recovery attempt. The caller must
+    /// keep the same exclusive wait and signal-disposition guarantees.
+    pub fn recover_formatter(&mut self, timeout: Duration) -> io::Result<()> {
+        recover_formatter(&mut self.formatter, timeout)
     }
 
     fn sync_with(&self, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
         sync(&self.file)
     }
+}
+
+unsafe fn run_format(
+    slot: &mut Option<FormatterChild>,
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<()> {
+    let child = command.spawn()?;
+    // SAFETY: caller excludes auto-reaping and competing waiters from spawn.
+    let mut child = match unsafe { crate::pidfd_lifecycle::OwnedChild::acquire(child) } {
+        Ok(child) => child,
+        Err(failure) => {
+            *slot = Some(FormatterChild::Unidentified(failure.child));
+            let recovery = recover_formatter(slot, timeout);
+            return Err(io::Error::other(format!(
+                "mke2fs identity acquisition failed: {}; recovery: {recovery:?}",
+                failure.error
+            )));
+        }
+    };
+    match child.wait(timeout) {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(io::Error::other(format!("mke2fs failed: {status}"))),
+        Err(error) => {
+            *slot = Some(FormatterChild::Identified(child));
+            match recover_formatter(slot, timeout) {
+                Ok(()) => Err(error),
+                Err(recovery) => Err(io::Error::other(format!(
+                    "mke2fs wait failed: {error}; recovery failed: {recovery}; retain stage and child for recovery"
+                ))),
+            }
+        }
+    }
+}
+
+fn recover_formatter(slot: &mut Option<FormatterChild>, timeout: Duration) -> io::Result<()> {
+    recover_formatter_with(slot, |child| match child {
+        FormatterChild::Identified(child) => (child.kill(), child.wait(timeout).map(|_| ())),
+        FormatterChild::Unidentified(child) => (child.kill(), child.wait().map(|_| ())),
+    })
+}
+
+fn recover_formatter_with(
+    slot: &mut Option<FormatterChild>,
+    attempt: impl FnOnce(&mut FormatterChild) -> (io::Result<()>, io::Result<()>),
+) -> io::Result<()> {
+    let Some(child) = slot.as_mut() else {
+        return Ok(());
+    };
+    let (kill, wait) = attempt(child);
+    if wait.is_ok() {
+        *slot = None;
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "formatter termination: {kill:?}; reap: {wait:?}"
+    )))
 }
 
 /// A reopened read-only handle; its contents have not yet been verified.
@@ -246,6 +380,8 @@ pub unsafe fn create_stage(directory: &Path) -> io::Result<StagedImage> {
                 return Ok(StagedImage {
                     file: File::from(file),
                     path: directory.join(name),
+                    format_attempted: false,
+                    formatter: None,
                 });
             }
             Err(error) if error == rustix::io::Errno::EXIST => continue,
@@ -445,6 +581,152 @@ fn publish_with_identity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn format_ext4_validates_inputs_and_preserves_failed_stage() {
+        use super::create_stage;
+        use std::{path::Path, time::Duration};
+        let directory = tempfile::tempdir().unwrap();
+        let mut stage = unsafe { create_stage(directory.path()) }.unwrap();
+        let path = stage.path().to_owned();
+        assert!(
+            unsafe { stage.format_ext4(Path::new("relative"), 16 << 20, Duration::from_secs(1)) }
+                .is_err()
+        );
+        assert!(
+            unsafe { stage.format_ext4(Path::new("/bin/true"), 1, Duration::from_secs(1)) }
+                .is_err()
+        );
+        assert!(
+            unsafe { stage.format_ext4(Path::new("/bin/true"), 16 << 20, Duration::ZERO) }.is_err()
+        );
+        assert!(
+            unsafe { stage.format_ext4(Path::new("/bin/false"), 16 << 20, Duration::from_secs(2)) }
+                .is_err()
+        );
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 16 << 20);
+    }
+
+    #[test]
+    fn format_timeout_terminates_and_reaps_trusted_child() {
+        use super::run_format;
+        use std::{process::Command, time::Duration};
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        // SAFETY: this test exclusively owns the spawned child wait.
+        let mut slot = None;
+        let error =
+            unsafe { run_format(&mut slot, &mut command, Duration::from_millis(50)) }.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            slot.is_none(),
+            "a completed recovery must reap the formatter"
+        );
+    }
+
+    #[test]
+    fn formatter_recovery_failure_keeps_child_and_stage_owned() {
+        use super::{FormatterChild, create_stage, recover_formatter_with};
+        use std::{io, process::Command};
+        let directory = tempfile::tempdir().unwrap();
+        let mut stage = unsafe { create_stage(directory.path()) }.unwrap();
+        for identified in [false, true] {
+            let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            stage.formatter = Some(if identified {
+                // SAFETY: this test exclusively owns the spawned child wait.
+                FormatterChild::Identified(
+                    unsafe { crate::pidfd_lifecycle::OwnedChild::acquire(child) }
+                        .ok()
+                        .unwrap(),
+                )
+            } else {
+                FormatterChild::Unidentified(child)
+            });
+            let error = recover_formatter_with(&mut stage.formatter, |_| {
+                (
+                    Err(io::Error::other("injected kill")),
+                    Err(io::Error::other("injected wait")),
+                )
+            });
+            assert!(error.is_err());
+            assert!(stage.formatter.is_some());
+            assert!(stage.sync_for_reopen().is_err());
+            assert!(stage.path().exists());
+            stage
+                .recover_formatter(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert!(stage.formatter.is_none());
+            stage.sync_for_reopen().unwrap();
+        }
+    }
+
+    #[test]
+    fn formatter_rejects_inherited_autoreaping_before_touching_stage() {
+        const CHILD: &str = "BACKWRAP_FORMAT_AUTOREAP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: this dedicated subprocess changes only its own signal disposition.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+            let directory = tempfile::tempdir().unwrap();
+            let mut stage = unsafe { super::create_stage(directory.path()) }.unwrap();
+            let result = unsafe {
+                stage.format_ext4(
+                    std::path::Path::new("/bin/true"),
+                    16 << 20,
+                    std::time::Duration::from_secs(1),
+                )
+            };
+            assert!(result.is_err());
+            assert_eq!(std::fs::metadata(stage.path()).unwrap().len(), 0);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "result_image::tests::formatter_rejects_inherited_autoreaping_before_touching_stage"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        assert!(output.status.success(), "{:?}", output);
+    }
+
+    #[test]
+    fn format_does_not_replace_existing_or_failed_stage_evidence() {
+        use super::create_stage;
+        use std::{io::Write, path::Path, time::Duration};
+        let directory = tempfile::tempdir().unwrap();
+        let mut existing = unsafe { create_stage(directory.path()) }.unwrap();
+        existing.file_mut().write_all(b"evidence").unwrap();
+        assert!(
+            unsafe {
+                existing.format_ext4(
+                    Path::new("/missing/mke2fs"),
+                    16 << 20,
+                    Duration::from_secs(1),
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(std::fs::read(existing.path()).unwrap(), b"evidence");
+
+        let mut failed = unsafe { create_stage(directory.path()) }.unwrap();
+        assert!(
+            unsafe {
+                failed.format_ext4(
+                    Path::new("/missing/mke2fs"),
+                    16 << 20,
+                    Duration::from_secs(1),
+                )
+            }
+            .is_err()
+        );
+        failed.file_mut().write_all(b"failed-evidence").unwrap();
+        assert!(
+            unsafe { failed.format_ext4(Path::new("/bin/true"), 32 << 20, Duration::from_secs(1)) }
+                .is_err()
+        );
+        assert_eq!(
+            &std::fs::read(failed.path()).unwrap()[..15],
+            b"failed-evidence"
+        );
+        assert_eq!(std::fs::metadata(failed.path()).unwrap().len(), 16 << 20);
+    }
+
     use super::*;
     use std::fs;
     use std::io::Write;
