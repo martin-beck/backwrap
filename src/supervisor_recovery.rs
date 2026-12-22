@@ -171,12 +171,16 @@ pub unsafe fn receive_worker_setup() -> io::Result<(
 /// Receive and retain the helper identity before accepting a release request.
 /// The trusted worker sends its helper PID on the control channel before
 /// transferring its pidfd, then attaches the observer before requesting release.
+/// Membership is checked before acknowledging the descriptor; this does not
+/// authenticate the sender or prove that the claimed helper owns the gate.
 ///
 /// # Safety
 /// The worker and its channels must be exclusively controlled by this
-/// ancestor. The worker must retain its live unreaped helper, and all cgroup
-/// membership and tracing prerequisites must be independently established.
+/// ancestor. The worker must retain its live unreaped helper and the cgroup
+/// must be protected against migration throughout this check. The tracing
+/// prerequisite and binding between helper and gate remain caller obligations.
 pub unsafe fn receive_helper_identity(
+    cgroup: &Cgroup,
     worker: &mut GatedWorker,
     timeout: Duration,
 ) -> io::Result<std::os::fd::OwnedFd> {
@@ -194,6 +198,8 @@ pub unsafe fn receive_helper_identity(
     }
     let identity = crate::supervisor_transfer::receive(&worker.transfer)?;
     crate::supervisor_transfer::verify_pidfd_target(&identity, target)?;
+    // SAFETY: the caller keeps the helper unreaped and its membership stable.
+    unsafe { cgroup.verify_gated_process(target) }?;
     if worker.transfer.send(b"A")? != 1 {
         return Err(io::Error::new(
             io::ErrorKind::WriteZero,
@@ -522,7 +528,7 @@ pub unsafe fn run_watchdog(
     };
     let prepared = authorize_worker_setup(&mut worker)
         // SAFETY: the caller guarantees private channels and child ownership.
-        .and_then(|_| unsafe { receive_helper_identity(&mut worker, timeout) });
+        .and_then(|_| unsafe { receive_helper_identity(cgroup, &mut worker, timeout) });
     let identity = match prepared {
         Ok(identity) => identity,
         Err(error) => {
@@ -1576,7 +1582,8 @@ mod tests {
             authorize_worker_setup(&mut worker).unwrap();
             // SAFETY: the private channels are exclusively owned by this test.
             let identity =
-                unsafe { receive_helper_identity(&mut worker, Duration::from_secs(3)) }.unwrap();
+                unsafe { receive_helper_identity(&cgroup, &mut worker, Duration::from_secs(3)) }
+                    .unwrap();
             if release {
                 let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
                 crate::supervisor_gate::decide_release(
@@ -1612,6 +1619,90 @@ mod tests {
             drop(identity);
             cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn helper_identity_outside_cgroup_is_rejected_without_acknowledgement() {
+        use std::io::Write;
+        use std::os::fd::{AsFd, FromRawFd};
+        const WORKER: &str = "BACKWRAP_OUTSIDE_IDENTITY_TEST";
+        if std::env::var_os(WORKER).is_some() {
+            // SAFETY: this dedicated process received launcher-owned fds.
+            let (_gate, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let pid: libc::pid_t = std::env::var("BACKWRAP_OUTSIDE_IDENTITY_PID")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // SAFETY: pidfd_open only obtains a descriptor for the test process.
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int };
+            assert!(raw >= 0, "pidfd_open: {}", io::Error::last_os_error());
+            // SAFETY: pidfd_open returned a new descriptor owned by this process.
+            let identity = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+            channel.write_all(&(pid as u32).to_be_bytes()).unwrap();
+            transfer
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            crate::supervisor_transfer::send(&transfer, identity.as_fd()).unwrap();
+            let mut acknowledgement = [0];
+            match transfer.recv(&mut acknowledgement) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) => {}
+                other => panic!("unexpected helper acknowledgement: {other:?}"),
+            }
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-outside-identity-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut outside = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::helper_identity_outside_cgroup_is_rejected_without_acknowledgement",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(WORKER, "1")
+            .env("BACKWRAP_OUTSIDE_IDENTITY_PID", outside.id().to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: the dedicated worker waits for authorization before sending.
+        let mut worker = match unsafe { spawn_gated_worker(&cgroup, &mut command) } {
+            Ok(worker) => worker,
+            Err(_) => panic!("worker launch failed"),
+        };
+        authorize_worker_setup(&mut worker).unwrap();
+        // The sender is deliberately faulty; the outside process is held
+        // alive and unreaped by this test while its membership is checked.
+        let error =
+            unsafe { receive_helper_identity(&cgroup, &mut worker, Duration::from_secs(3)) }
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("gated child not found in cgroup.procs")
+        );
+        drop(worker.gate);
+        drop(worker.transfer);
+        assert!(worker.child.wait().unwrap().success());
+        assert!(outside.try_wait().unwrap().is_none());
+        outside.kill().unwrap();
+        outside.wait().unwrap();
+        cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
     }
 
     #[test]
@@ -1675,7 +1766,8 @@ mod tests {
         authorize_worker_setup(&mut worker).unwrap();
         // SAFETY: this test exclusively owns the private channels.
         let identity =
-            unsafe { receive_helper_identity(&mut worker, Duration::from_secs(3)) }.unwrap();
+            unsafe { receive_helper_identity(&cgroup, &mut worker, Duration::from_secs(3)) }
+                .unwrap();
         let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
         crate::supervisor_gate::decide_release(
             &mut gate,

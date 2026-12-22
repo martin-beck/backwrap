@@ -110,6 +110,20 @@ impl Cgroup {
             Mode::empty(),
         )?;
         write!(std::fs::File::from(fd), "{}", identity.pid())?;
+        self.verify_process_membership(identity.pid())
+    }
+
+    /// Verify that a live, exclusively owned process belongs to this cgroup.
+    ///
+    /// # Safety
+    /// The caller must prevent the process from being reaped or moved for the
+    /// entire check. A retained pidfd alone does not prevent numeric PID reuse.
+    /// This check does not authenticate the process or protect the hierarchy.
+    pub unsafe fn verify_gated_process(&self, pid: u32) -> io::Result<()> {
+        self.verify_process_membership(pid)
+    }
+
+    fn verify_process_membership(&self, pid: u32) -> io::Result<()> {
         let fd = fs::openat(
             &self.directory,
             "cgroup.procs",
@@ -123,7 +137,7 @@ impl Cgroup {
         if content.len() > 65536 {
             return Err(io::Error::other("cgroup.procs exceeds expected size"));
         }
-        if !contains_process(&content, identity.pid())? {
+        if !contains_process(&content, pid)? {
             return Err(io::Error::other("gated child not found in cgroup.procs"));
         }
         Ok(())

@@ -498,6 +498,13 @@ the helper is gone. Eliminating this window requires changing the spawn
 topology or obtaining the identity atomically at creation; it is not resolved
 by the proposed descriptor handoff alone.
 
+The current gated-worker prototype verifies the transferred helper PID against
+the retained pidfd and checks membership in the held cgroup before acknowledging
+the descriptor. This is a fail-closed consistency check under its existing
+trusted-worker, live-unreaped-child and protected-cgroup assumptions; it does
+not authenticate the sender, bind the helper to the gate, or independently
+prove ptrace attachment. It is not a general isolation boundary.
+
 An alternative removes that transfer window by making the recovery owner the
 helper parent and obtaining a pidfd immediately after spawn, while the helper
 remains gated. The owner performs the ptrace operations on a dedicated thread
