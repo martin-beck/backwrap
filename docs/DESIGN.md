@@ -172,9 +172,9 @@ contiguous numbered records and their structural transitions while holding the
 caller-selected lock. It assumes a stable trusted directory and the correct
 lock, and does not establish operation evidence or resolve ambiguous syncs.
 Entry sizes and counts are bounded; filesystem calls have no time bound.
-An append helper discovers the numbered head under the lock before publishing
-the next normal transition; correct lock binding and operation evidence remain
-caller obligations, and recovery transitions are not handled by this helper.
+Append helpers discover the numbered head under the lock before publishing
+normal or recovery transitions; correct lock binding, operation evidence and
+recovery prerequisites remain caller obligations.
 
 ## Pathname Unix-socket primitive
 
