@@ -1654,6 +1654,7 @@ pub struct WatchdogProcess {
     child: Child,
     cgroup: Cgroup,
     unwind_recovery_error: Option<io::Error>,
+    unwind_recovery_evidence: Option<WatchdogUnwindRecoveryEvidence>,
 }
 
 /// Separate observations from one watchdog wait and cgroup cleanup attempt.
@@ -1684,6 +1685,16 @@ pub struct WatchdogExchangeEvidence {
     pub recovery: WatchdogRecoveryEvidence,
     /// Watchdog result, present only when waiting and cleanup succeeded and the
     /// watchdog exited successfully. A failed result is separate from cleanup.
+    pub watchdog_result: Option<io::Result<WatchdogOutcome>>,
+}
+
+/// Observations retained after a publication callback unwinds.
+/// These do not establish quiescence or authorize storage cleanup.
+#[must_use = "inspect watchdog and cgroup recovery separately"]
+pub struct WatchdogUnwindRecoveryEvidence {
+    /// Direct-child wait and cgroup cleanup observations.
+    pub recovery: WatchdogRecoveryEvidence,
+    /// Watchdog outcome read after successful recovery and a successful exit.
     pub watchdog_result: Option<io::Result<WatchdogOutcome>>,
 }
 
@@ -1863,16 +1874,19 @@ impl WatchdogProcess {
                 watchdog_result,
             },
             Err(panic) => {
-                let result = match recovery.into_result() {
-                    Ok(status) if status.success() => watchdog_result
-                        .expect("successful wait reads watchdog result")
-                        .map(|_| ()),
-                    Ok(status) => Err(io::Error::other(format!("watchdog failed: {status}"))),
-                    Err(error) => Err(error),
+                let result = match (&recovery.wait, &recovery.termination_error, &recovery.cgroup_cleanup, &watchdog_result) {
+                    (Ok(status), None, Ok(()), Some(Ok(_))) if status.success() => None,
+                    (Ok(status), None, Ok(()), Some(Err(error))) if status.success() => Some((error.kind(), error.to_string())),
+                    (Ok(status), None, Ok(()), _) if !status.success() => Some((io::ErrorKind::Other, format!("watchdog failed: {status}"))),
+                    _ => Some((io::ErrorKind::Other, "watchdog recovery failed during callback unwind; inspect structured evidence and retain recovery authority".to_owned())),
                 };
-                if let Err(error) = result {
-                    self.unwind_recovery_error = Some(error);
+                if let Some((kind, message)) = result {
+                    self.unwind_recovery_error = Some(io::Error::new(kind, message));
                 }
+                self.unwind_recovery_evidence = Some(WatchdogUnwindRecoveryEvidence {
+                    recovery,
+                    watchdog_result,
+                });
                 std::panic::resume_unwind(panic)
             }
         }
@@ -1889,6 +1903,14 @@ impl WatchdogProcess {
         self.unwind_recovery_error.as_ref()
     }
 
+    /// Return the most recent unwind recovery observations, if any. Later
+    /// successful exchanges do not clear them; a later unwind replaces them.
+    /// As with the combined error, independently establish quiescence after
+    /// every unwind, even when all observed operations report success.
+    pub fn unwind_recovery_evidence(&self) -> Option<&WatchdogUnwindRecoveryEvidence> {
+        self.unwind_recovery_evidence.as_ref()
+    }
+
     /// Spawn a trusted watchdog executable as a separate process.
     ///
     /// # Safety
@@ -1903,6 +1925,7 @@ impl WatchdogProcess {
             child: command.spawn()?,
             cgroup,
             unwind_recovery_error: None,
+            unwind_recovery_evidence: None,
         })
     }
 
@@ -2085,6 +2108,65 @@ mod tests {
         assert!(!evidence.watchdog_result_permitted());
         assert!(!evidence.wait.unwrap().success());
         assert!(evidence.cgroup_cleanup.is_ok());
+    }
+
+    #[test]
+    fn recovery_evidence_keeps_timeout_after_pidfd_kill_and_reap() {
+        use super::wait_and_recover_evidence_with;
+        use std::{io, process::Command, time::Duration};
+
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let evidence = wait_and_recover_evidence_with(
+            &mut child,
+            Duration::from_secs(2),
+            |child| {
+                // SAFETY: this test exclusively owns the direct child and waits.
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(child) }
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(evidence.wait.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(evidence.termination_error.is_none());
+        assert!(evidence.cgroup_cleanup.is_ok());
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn failed_exchange_preserves_original_cgroup_cleanup_failure() {
+        use super::WatchdogProcess;
+        use crate::process_lifecycle::Cgroup;
+        use std::{io, os::unix::net::UnixStream, process::Command, time::Duration};
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-evidence-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: the isolated test owns this disposable cgroup and its children.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        // SAFETY: the test exclusively owns the watchdog and waits.
+        let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+        let (mut event, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let (mut result, result_peer) = UnixStream::pair().unwrap();
+        drop(result_peer);
+        // Removing the empty group makes its retained handle fail cleanup.
+        std::fs::remove_dir(directory.path()).unwrap();
+        let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [3; 16],
+            Duration::from_secs(2),
+            || Err(io::Error::other("must not publish")),
+        );
+        assert!(evidence.exchange.is_err());
+        assert!(evidence.recovery.wait.is_ok());
+        assert!(evidence.recovery.cgroup_cleanup.is_err());
+        assert!(evidence.watchdog_result.is_none());
+        assert!(watchdog.child.try_wait().unwrap().is_some());
     }
 
     // Test-only adapter retains explicitly configured inputs, not inherited
@@ -3759,6 +3841,16 @@ mod tests {
                         panic.downcast_ref::<&str>(),
                         Some(&"publication panic sentinel")
                     );
+                    let evidence = watchdog.unwind_recovery_evidence().unwrap();
+                    assert!(evidence.recovery.wait.is_ok());
+                    assert!(evidence.recovery.termination_error.is_none());
+                    assert!(evidence.recovery.cgroup_cleanup.is_ok());
+                    assert!(
+                        evidence
+                            .watchdog_result
+                            .as_ref()
+                            .is_some_and(Result::is_err)
+                    );
                     let original_error = watchdog.unwind_recovery_error().unwrap().to_string();
                     let (mut failed_event, event_peer) =
                         std::os::unix::net::UnixStream::pair().unwrap();
@@ -3777,6 +3869,15 @@ mod tests {
                     assert_eq!(
                         watchdog.unwind_recovery_error().unwrap().to_string(),
                         original_error
+                    );
+                    let preserved = watchdog.unwind_recovery_evidence().unwrap();
+                    assert!(preserved.recovery.wait.is_ok());
+                    assert!(preserved.recovery.cgroup_cleanup.is_ok());
+                    assert!(
+                        preserved
+                            .watchdog_result
+                            .as_ref()
+                            .is_some_and(Result::is_err)
                     );
                 } else {
                     assert_eq!(published, case == "publish-fails");
