@@ -16,7 +16,7 @@ cp /usr/bin/rsync "$work_dir/root/usr/bin/rsync"
 for lib in $(ldd /usr/bin/rsync | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'); do
     cp "$lib" "$work_dir/root/lib/x86_64-linux-gnu/"
 done
-for applet in sh mount mkdir sleep poweroff insmod; do
+for applet in sh mount mkdir sleep poweroff insmod cat grep; do
     ln -s busybox "$work_dir/root/bin/$applet"
 done
 cp "$test_binary" "$work_dir/root/test-binary"
