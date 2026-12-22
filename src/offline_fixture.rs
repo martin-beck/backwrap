@@ -105,7 +105,7 @@ pub unsafe fn run_bound_btrfs_fixture(
     parent: &Path,
     lower: &Path,
     merged: &Path,
-    journal: &crate::transaction_record::ProtectedJournal,
+    journal: &mut crate::transaction_record::ProtectedJournal,
     transaction_id: &str,
 ) -> io::Result<std::path::PathBuf> {
     // SAFETY: the caller accepts the same fixture and journal obligations.
@@ -124,7 +124,7 @@ pub unsafe fn run_bound_btrfs_fixture(
 enum FixtureStorage<'a> {
     Discard,
     Retain,
-    Btrfs(Option<(&'a crate::transaction_record::ProtectedJournal, &'a str)>),
+    Btrfs(Option<(&'a mut crate::transaction_record::ProtectedJournal, &'a str)>),
 }
 
 /// A checked baseline in a disposable guest. Identity is not ownership proof.
@@ -169,6 +169,22 @@ impl<'a> MountedFixtureOwner<'a> {
     /// An error keeps this owner and its handles available for investigation.
     pub unsafe fn unmount(&mut self) -> io::Result<()> {
         self.mount.unmount()
+    }
+}
+
+enum FixtureMount<'a> {
+    Bound(MountedFixtureOwner<'a>),
+    Unbound(OverlayMount<'a>),
+}
+
+impl FixtureMount<'_> {
+    /// The caller must independently stop all fixture users before unmount.
+    unsafe fn unmount(&mut self) -> io::Result<()> {
+        match self {
+            // SAFETY: the caller accepts the same fixture-user obligations.
+            Self::Bound(owner) => unsafe { owner.unmount() },
+            Self::Unbound(mount) => mount.unmount(),
+        }
     }
 }
 
@@ -404,7 +420,7 @@ unsafe fn run_fixture(
     parent: &Path,
     lower: &Path,
     merged: &Path,
-    storage: FixtureStorage<'_>,
+    mut storage: FixtureStorage<'_>,
 ) -> io::Result<std::path::PathBuf> {
     ensure_exclusive_reaping_disposition()?;
     for path in [bwrap, helper, parent, lower, merged] {
@@ -421,14 +437,21 @@ unsafe fn run_fixture(
     } else {
         OverlayStorage.prepare(parent)?
     };
-    if let FixtureStorage::Btrfs(Some((journal, transaction_id))) = storage {
+    if let FixtureStorage::Btrfs(Some((journal, transaction_id))) = &mut storage {
         // SAFETY: the caller owns the protected disposable journal and container.
         unsafe { layer.bind_btrfs_journal(journal, transaction_id) }.map_err(io::Error::other)?;
     }
     let namespace = PrivateMountNamespace::enter()?;
-    let mut mounted = namespace
+    let mounted = namespace
         .mount_overlay(lower, &mut layer, merged)
         .map_err(|error| io::Error::new(error.kind(), format!("fixture overlay mount: {error}")))?;
+    let mut mounted = match &mut storage {
+        FixtureStorage::Btrfs(Some((journal, _))) => {
+            // SAFETY: this disposable fixture protects both handles.
+            FixtureMount::Bound(unsafe { MountedFixtureOwner::new(journal, mounted) })
+        }
+        _ => FixtureMount::Unbound(mounted),
+    };
     let mut fds = [0; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
@@ -546,7 +569,8 @@ unsafe fn run_fixture(
     {
         return Err(io::Error::other("fixture overlay verification failed"));
     }
-    mounted.unmount()?;
+    // SAFETY: this controlled fixture has waited for its direct child.
+    unsafe { mounted.unmount() }?;
     drop(mounted);
     let path = layer.directory().to_owned();
     if matches!(storage, FixtureStorage::Discard) {
