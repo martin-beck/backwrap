@@ -136,13 +136,15 @@ pub struct GuestBaseline {
 
 /// A synthetic lifecycle exercise, not a process or mount owner.
 /// Any publication error makes it terminal until an independent recovery.
-pub struct SyntheticLifecycle<'a> {
+#[cfg(test)]
+struct SyntheticLifecycle<'a> {
     journal: &'a mut crate::transaction_record::ProtectedJournal,
     nonce: [u8; 16],
     phase: SyntheticPhase,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 enum SyntheticPhase {
     Preparing,
     Active,
@@ -150,12 +152,13 @@ enum SyntheticPhase {
     Indeterminate,
 }
 
+#[cfg(test)]
 impl<'a> SyntheticLifecycle<'a> {
     /// Begin an in-process fixture with a fresh test-supplied launch nonce.
     ///
     /// # Safety
-    /// The caller must exclusively protect the journal and resolve any earlier
-    /// ambiguous publications. This does not verify a baseline, mount, process,
+    /// The caller must use a disposable synthetic journal, protect it and
+    /// resolve earlier ambiguous publications. This does not verify a baseline, mount, process,
     /// channel, launch identity or ownership and must not run a real payload.
     pub unsafe fn new(
         journal: &'a mut crate::transaction_record::ProtectedJournal,
@@ -188,6 +191,14 @@ impl<'a> SyntheticLifecycle<'a> {
         &mut self,
         nonce: [u8; 16],
     ) -> Result<(), crate::transaction_record::PublishError> {
+        self.exec_observed_with(nonce, &mut |_| Ok(()))
+    }
+
+    fn exec_observed_with(
+        &mut self,
+        nonce: [u8; 16],
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), crate::transaction_record::PublishError> {
         if self.phase != SyntheticPhase::Preparing || nonce != self.nonce {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -196,10 +207,10 @@ impl<'a> SyntheticLifecycle<'a> {
             .into());
         }
         self.phase = SyntheticPhase::Indeterminate;
-        // SAFETY: this test-only transition makes no real-operation claim.
+        // SAFETY: this test-only journal represents no real operation.
         unsafe {
             self.journal
-                .append(crate::transaction_record::State::Active)
+                .append_with(crate::transaction_record::State::Active, inject)
         }?;
         self.phase = SyntheticPhase::Active;
         Ok(())
@@ -211,6 +222,18 @@ impl<'a> SyntheticLifecycle<'a> {
         quiescent: bool,
         unmounted: bool,
     ) -> Result<(), crate::transaction_record::PublishError> {
+        self.finish_with(quiescent, unmounted, &mut |_, _| Ok(()))
+    }
+
+    fn finish_with(
+        &mut self,
+        quiescent: bool,
+        unmounted: bool,
+        inject: &mut impl FnMut(
+            crate::transaction_record::State,
+            crate::transaction_record::Stage,
+        ) -> io::Result<()>,
+    ) -> Result<(), crate::transaction_record::PublishError> {
         if self.phase != SyntheticPhase::Active || !quiescent || !unmounted {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -219,15 +242,19 @@ impl<'a> SyntheticLifecycle<'a> {
             .into());
         }
         self.phase = SyntheticPhase::Indeterminate;
-        // SAFETY: these fixture transitions are not real cleanup evidence.
+        // SAFETY: this test-only journal represents no real operation.
         unsafe {
             self.journal
-                .append(crate::transaction_record::State::Finalizing)
+                .append_with(crate::transaction_record::State::Finalizing, &mut |stage| {
+                    inject(crate::transaction_record::State::Finalizing, stage)
+                })
         }?;
-        // SAFETY: this fixture does not authorize actual storage operations.
+        // SAFETY: this test-only journal represents no real operation.
         unsafe {
             self.journal
-                .append(crate::transaction_record::State::Retained)
+                .append_with(crate::transaction_record::State::Retained, &mut |stage| {
+                    inject(crate::transaction_record::State::Retained, stage)
+                })
         }?;
         self.phase = SyntheticPhase::Retained;
         Ok(())
@@ -630,6 +657,81 @@ mod tests {
         assert!(fixture.exec_observed([1; 16]).is_err());
         assert!(fixture.exec_observed([1; 16]).is_err());
         assert!(fixture.finish(true, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_lifecycle_stops_after_partial_and_ambiguous_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the disposable synthetic journal.
+        let mut journal = unsafe { ProtectedJournal::open(&root) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "task".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        // SAFETY: no real operation is represented.
+        unsafe { journal.initialize(&initial) }?;
+        // SAFETY: this fixture uses a private synthetic journal.
+        let mut fixture = unsafe { SyntheticLifecycle::new(&mut journal, "task", [1; 16]) }?;
+        fixture.exec_observed([1; 16])?;
+        let error = fixture
+            .finish_with(true, true, &mut |state, stage| {
+                if state == State::Retained && stage == crate::transaction_record::Stage::Publish {
+                    Err(io::Error::other("injected retained publication failure"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::transaction_record::PublishError::BeforePublication(_)
+        ));
+        assert!(fixture.finish(true, true).is_err());
+        let finalizing: Record = serde_json::from_slice(&std::fs::read(
+            root.join("entries/00000000000000000002.json"),
+        )?)?;
+        assert_eq!(finalizing.state, State::Finalizing);
+
+        let root = parent.path().join("ambiguous-journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the disposable synthetic journal.
+        let mut journal = unsafe { ProtectedJournal::open(&root) }?;
+        // SAFETY: no real operation is represented.
+        unsafe { journal.initialize(&initial) }?;
+        // SAFETY: this fixture uses a private synthetic journal.
+        let mut fixture = unsafe { SyntheticLifecycle::new(&mut journal, "task", [1; 16]) }?;
+        let error = fixture
+            .exec_observed_with([1; 16], &mut |stage| {
+                if stage == crate::transaction_record::Stage::DirectorySync {
+                    Err(io::Error::other("injected sync failure"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::transaction_record::PublishError::PublishedButNotDurable(_)
+        ));
+        assert!(fixture.exec_observed([1; 16]).is_err());
+        assert!(fixture.finish(true, true).is_err());
+        let active: Record = serde_json::from_slice(&std::fs::read(
+            root.join("entries/00000000000000000001.json"),
+        )?)?;
+        assert_eq!(active.state, State::Active);
         Ok(())
     }
 

@@ -320,6 +320,20 @@ impl ProtectedJournal {
     /// The caller must resolve prior ambiguous syncs and verify that the
     /// operation represented by the transition has completed.
     pub unsafe fn append(&self, next: State) -> Result<Record, PublishError> {
+        // SAFETY: this wrapper retains the caller's transition obligations.
+        unsafe { self.append_with(next, &mut |_| Ok(())) }
+    }
+
+    /// Append with fault injection, subject to the same obligations as append.
+    ///
+    /// # Safety
+    /// The caller must resolve prior ambiguous syncs and verify that the
+    /// operation represented by the transition has completed.
+    pub(crate) unsafe fn append_with(
+        &self,
+        next: State,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<Record, PublishError> {
         let (index, previous) = discover_journal(&self.directory)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         let index = index + 1;
@@ -333,7 +347,7 @@ impl ProtectedJournal {
             &self.directory.join(format!("{index:020}.json")),
             &self.staging,
             &updated,
-            &mut |_| Ok(()),
+            inject,
         )?;
         Ok(updated)
     }
