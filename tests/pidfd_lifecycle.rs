@@ -105,3 +105,40 @@ fn owned_child_retains_wait_authority_after_timeout() {
         Some(libc::SIGKILL)
     );
 }
+
+#[test]
+fn owned_child_exposes_streams_for_eof_and_backpressure() {
+    use std::io::Read;
+    let child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "cat >/dev/null; head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // SAFETY: this test exclusively owns the child and its waits.
+    let mut owned = unsafe { OwnedChild::acquire(child) }
+        .unwrap_or_else(|failure| panic!("pidfd acquisition failed: {}", failure.error));
+    drop(owned.take_stdin().unwrap());
+    let mut stdout = owned.take_stdout().unwrap();
+    let mut stderr = owned.take_stderr().unwrap();
+    assert!(owned.take_stdin().is_none());
+    assert!(owned.take_stdout().is_none());
+    assert!(owned.take_stderr().is_none());
+    let out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    assert!(owned.wait(Duration::from_secs(5)).unwrap().success());
+    assert_eq!(out.join().unwrap().len(), 262144);
+    assert_eq!(err.join().unwrap().len(), 262144);
+}
