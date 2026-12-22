@@ -519,6 +519,13 @@ releasing the gate. PID reuse, later-arriving duplicate bytes, sender
 authentication, actual observer attachment and binding the helper to the gate
 are not established by this framing; the trusted-worker assumptions remain.
 
+Before release, the watchdog also reads the helper procfs tracer identifier
+and verifies that the reported tracer thread belongs to the retained worker
+process. This is a point-in-time consistency check under exclusive unreaped
+process ownership and a trustworthy procfs mount; it cannot bind the helper to
+the gate, authenticate a channel, establish ptrace options, or prevent tracing
+state changes after the check. Failure or inaccessible procfs prevents release.
+
 An alternative removes that transfer window by making the recovery owner the
 helper parent and obtaining a pidfd immediately after spawn, while the helper
 remains gated. The owner performs the ptrace operations on a dedicated thread

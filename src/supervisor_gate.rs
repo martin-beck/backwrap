@@ -48,6 +48,19 @@ pub fn decide_release<W: Write>(
     expected_pid: u32,
     timeout: std::time::Duration,
 ) -> io::Result<()> {
+    decide_release_with(gate, peer, prerequisites, expected_pid, timeout, || Ok(()))
+}
+
+/// Check independently observed launch state after readiness and before release.
+/// The callback must fail closed; it does not itself authenticate the peer.
+pub fn decide_release_with<W: Write>(
+    gate: &mut Gate<W>,
+    peer: &std::os::unix::net::UnixStream,
+    prerequisites: ReleasePrerequisites,
+    expected_pid: u32,
+    timeout: std::time::Duration,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::time::Instant;
@@ -116,6 +129,10 @@ pub fn decide_release<W: Write>(
                             io::ErrorKind::InvalidData,
                             "release request does not match helper identity",
                         ));
+                    }
+                    if let Err(error) = verify() {
+                        gate.revoke()?;
+                        return Err(error);
                     }
                     // Recheck HUP before writing, but peer death can race the
                     // write: a separate watchdog must clean up either way.
@@ -438,5 +455,26 @@ mod tests {
         decide_release(&mut gate, &owner, READY, 42, Duration::from_secs(1)).unwrap();
         assert_eq!(bytes, b"G");
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn failed_independent_check_revokes_without_releasing() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        send_ready(&mut peer, 42).unwrap();
+        let mut bytes = Vec::new();
+        let mut gate = Gate::new(&mut bytes);
+        let error =
+            decide_release_with(&mut gate, &owner, READY, 42, Duration::from_secs(1), || {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "tracer mismatch",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(gate.decision(), GateDecision::Revoked);
+        assert!(bytes.is_empty());
     }
 }
