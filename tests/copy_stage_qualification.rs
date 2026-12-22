@@ -10,7 +10,7 @@ use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 #[ignore = "requires a disposable ext4 guest with cgroup v2, loop and rsync"]
@@ -40,6 +40,44 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         return Err(io::Error::other("fixture image mount failed"));
     }
     let mut mount_handle = std::fs::File::open(&target)?;
+    let device_number = std::os::unix::fs::MetadataExt::dev(&mount_handle.metadata()?);
+    let loop_node = root.join("loop-device");
+    let loop_node_c = std::ffi::CString::new(loop_node.as_os_str().as_encoded_bytes())?;
+    // SAFETY: this disposable guest owns the scratch path and device node.
+    if unsafe { libc::mknod(loop_node_c.as_ptr(), libc::S_IFBLK | 0o600, device_number) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let loop_device = std::fs::File::open(&loop_node)?;
+    if !stage.matches_writable_loop_view(&loop_device, &mount_handle)? {
+        return Err(io::Error::other("writable loop view did not match stage"));
+    }
+    let unrelated = std::fs::File::open(&source)?;
+    if stage.matches_writable_loop_view(&loop_device, &unrelated)? {
+        return Err(io::Error::other("unrelated view matched stage loop"));
+    }
+    let other_stage = unsafe { create_stage(root) }?;
+    if other_stage.matches_writable_loop_view(&loop_device, &mount_handle)? {
+        return Err(io::Error::other("unrelated stage matched loop"));
+    }
+    let remount = Command::new("/bin/mount")
+        .args(["-o", "remount,ro"])
+        .arg(&target)
+        .status()?;
+    if !remount.success() {
+        return Err(io::Error::other("read-only remount failed"));
+    }
+    if stage.matches_writable_loop_view(&loop_device, &mount_handle)? {
+        return Err(io::Error::other("read-only view matched writable stage"));
+    }
+    let remount = Command::new("/bin/mount")
+        .args(["-o", "remount,rw"])
+        .arg(&target)
+        .status()?;
+    if !remount.success() || !stage.matches_writable_loop_view(&loop_device, &mount_handle)? {
+        return Err(io::Error::other(
+            "writable remount did not restore observation",
+        ));
+    }
     let result = (|| {
         let parent = Path::new("/sys/fs/cgroup/backwrap-image-parent");
         let group = tempfile::Builder::new()
@@ -84,11 +122,60 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             drop(copy);
             stage.sync_for_reopen()?;
         }
+        let marker = target.join("timeout-marker");
+        let mut command = Command::new("/backwrap-copy-supervisor");
+        command
+            .arg("watchdog")
+            .arg(group.path())
+            .arg("/backwrap-exec-helper")
+            .arg("/bin/sh")
+            .args([
+                "30000",
+                "-c",
+                "(printf started > \"$1\"; /bin/busybox sleep 30) & wait",
+                "backwrap-test",
+            ])
+            .arg(&marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: this guest owns the stage, cgroup and all child waits.
+        let copy = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut command, &cgroup) }?;
+        // SAFETY: all borrowed handles and independent recovery authority remain protected.
+        let mut owner = unsafe { MountedImageCopy::new(copy, &mut stage, &mut mount_handle) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("copy descendant did not become ready"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let evidence = owner.wait(Duration::from_millis(100))?;
+        assert_eq!(
+            evidence.recovery.wait.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(evidence.recovery.termination_error.is_none());
+        assert!(evidence.recovery.reaped_status.is_some());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(evidence.watchdog_result.is_none());
+        assert!(owner.wait(Duration::from_secs(1)).is_err());
+        let recovery = owner.recover(Duration::from_secs(3));
+        assert!(recovery.reaped_status.is_some());
+        assert!(recovery.cgroup_cleanup.is_ok());
+        let (copy, stage, mount) = owner.into_parts();
+        assert_eq!(std::fs::read(&marker)?, b"started");
+        assert!(stage.path().is_file());
+        assert!(mount.metadata()?.is_dir());
+        let events = std::fs::read_to_string(group.path().join("cgroup.events"))?;
+        assert!(events.lines().any(|line| line == "populated 0"));
+        drop(copy);
+        cgroup.terminate_and_wait(Duration::from_secs(3))?;
         Ok(())
     })();
     // On failure the disposable guest exits without asserting that users stopped.
     result?;
     drop(mount_handle);
+    drop(loop_device);
     let unmount = Command::new("/bin/umount").arg(&target).status()?;
     if !unmount.success() {
         return Err(io::Error::other("fixture unmount failed"));

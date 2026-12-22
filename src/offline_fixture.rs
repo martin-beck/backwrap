@@ -213,6 +213,13 @@ impl<'a> MountedFixtureOwner<'a> {
         self.journal.head()
     }
 
+    /// Compare a candidate directory with the live merged mount root while
+    /// retaining this owner and its journal. This observation does not prove
+    /// quiescence, ownership, or suitability for result publication.
+    pub fn matches_merged_root(&self, candidate: &impl AsFd) -> io::Result<bool> {
+        self.mount.matches_root(candidate)
+    }
+
     /// Record the exec observation for a controlled fixture before its ACK.
     /// Publication errors can leave the journal in an indeterminate state.
     ///
@@ -1056,6 +1063,9 @@ mod tests {
         // SAFETY: the nested mount forces a definite unmount error.
         assert!(unsafe { owner.finalize_failed_retained("task") }.is_err());
         assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
+        let candidate = std::fs::File::open(&target)?;
+        assert!(owner.matches_merged_root(&candidate).is_err());
+        drop(candidate);
         assert!(unsafe { owner.retry_failed_retained_after_unmount_error("other") }.is_err());
         assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
         rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;

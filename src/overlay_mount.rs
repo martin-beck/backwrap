@@ -9,7 +9,7 @@
 //! mounts, manage descendants, or prevent access to the original lower tree.
 
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
 use rustix::fs::{self, Mode, OFlags};
@@ -128,6 +128,7 @@ impl PrivateMountNamespace {
         Ok(OverlayMount {
             target: target.to_owned(),
             active: true,
+            root: Some(mounted),
             layer,
             _not_send_or_sync: std::marker::PhantomData,
         })
@@ -139,20 +140,60 @@ impl PrivateMountNamespace {
 pub struct OverlayMount<'a> {
     target: std::path::PathBuf,
     active: bool,
+    root: Option<OwnedFd>,
     layer: &'a mut OverlayTransaction,
     _not_send_or_sync: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl OverlayMount<'_> {
+    /// Observe whether an open directory is this active mount root.
+    ///
+    /// The caller must protect the target and namespace throughout mounting and
+    /// observation. Mount IDs and inode values do not authenticate ownership,
+    /// prove quiescence, or authorize export or cleanup. This comparison is
+    /// valid only for the current live mount; it is not a durable identity.
+    pub fn matches_root(&self, candidate: &impl AsFd) -> io::Result<bool> {
+        if !self.active {
+            return Err(io::Error::other("overlay mount is not active"));
+        }
+        let current = self.root.as_ref().ok_or_else(|| {
+            io::Error::other("mount root observation unavailable after unmount attempt")
+        })?;
+        same_live_directory(current, candidate)
+    }
+
     /// Unmount after all users have stopped. Errors preserve the handle for retry.
     pub fn unmount(&mut self) -> io::Result<()> {
         if self.active {
+            self.root.take();
             mount::unmount(&self.target, UnmountFlags::empty())?;
             self.active = false;
             self.layer.set_mounted(false);
         }
         Ok(())
     }
+}
+
+fn same_live_directory(left: &OwnedFd, right: &impl AsFd) -> io::Result<bool> {
+    let inspect = |fd: &dyn AsFd| -> io::Result<_> {
+        let stat = fs::statx(
+            fd.as_fd(),
+            "",
+            fs::AtFlags::EMPTY_PATH,
+            fs::StatxFlags::TYPE | fs::StatxFlags::INO | fs::StatxFlags::MNT_ID,
+        )?;
+        let required = fs::StatxFlags::TYPE | fs::StatxFlags::INO | fs::StatxFlags::MNT_ID;
+        if stat.stx_mask & required.bits() != required.bits() {
+            return Err(io::Error::other("mount identity is unavailable"));
+        }
+        Ok(stat)
+    };
+    let a = inspect(left)?;
+    let b = inspect(right)?;
+    Ok(a.stx_mode & libc::S_IFMT as u16 == libc::S_IFDIR as u16
+        && b.stx_mode & libc::S_IFMT as u16 == libc::S_IFDIR as u16
+        && (a.stx_mnt_id, a.stx_dev_major, a.stx_dev_minor, a.stx_ino)
+            == (b.stx_mnt_id, b.stx_dev_major, b.stx_dev_minor, b.stx_ino))
 }
 
 #[cfg(test)]

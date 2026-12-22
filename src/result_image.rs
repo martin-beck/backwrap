@@ -91,6 +91,38 @@ enum FormatterChild {
 }
 
 impl StagedImage {
+    /// Observe whether a writable loop device and directory view refer to this
+    /// stage at this instant. This does not identify a filesystem root or prove
+    /// immutability, exclusive ownership, or absence of other writable aliases.
+    pub fn matches_writable_loop_view(&self, device: &File, view: &File) -> io::Result<bool> {
+        use std::os::unix::fs::FileTypeExt;
+        let device_metadata = device.metadata()?;
+        if !device_metadata.file_type().is_block_device() || !view.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a block device and directory view",
+            ));
+        }
+        let mut info = LoopInfo64::default();
+        // SAFETY: LOOP_GET_STATUS64 writes exactly one Linux loop_info64.
+        if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c05, &mut info) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut flags: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the view descriptor and output structure remain valid.
+        if unsafe { libc::fstatvfs(view.as_raw_fd(), &mut flags) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let image = self.file.metadata()?;
+        Ok(info.device == image.dev()
+            && info.inode == image.ino()
+            && info.offset == 0
+            && info.size_limit == 0
+            && info.flags & 1 == 0
+            && flags.f_flag & libc::ST_RDONLY == 0
+            && view.metadata()?.dev() == device_metadata.rdev())
+    }
+
     /// Path of the incomplete image; preserve it on failure for inspection.
     pub fn path(&self) -> &Path {
         &self.path
