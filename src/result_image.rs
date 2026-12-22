@@ -8,11 +8,89 @@
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// A uniquely created, incomplete image that is never deleted automatically.
+pub struct StagedImage {
+    file: File,
+    path: PathBuf,
+}
+
+impl StagedImage {
+    /// Path of the incomplete image; preserve it on failure for inspection.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The open file used to populate the image; no verification is implied.
+    pub fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+}
+
+/// Create a uniquely named private staging file without replacing any entry.
+///
+/// The returned file is incomplete and is deliberately retained on drop.
+/// Its mode is at most 0600; a restrictive umask can make it inaccessible
+/// after closing, in which case verification must fail until repaired.
+/// A caller must separately finish, close, reopen and verify its contents
+/// before considering publication. This does not create an image filesystem.
+///
+/// # Safety
+/// The caller must exclusively protect the absolute directory and its ancestors
+/// from replacement and untrusted writes, and ensure the directory is disjoint
+/// from transaction state and the source view, including bind mount aliases.
+/// It must preserve ambiguous prior publications and manage abandoned staging
+/// files without deleting transaction data. These obligations are not checked.
+pub unsafe fn create_stage(directory: &Path) -> io::Result<StagedImage> {
+    if !directory.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staging directory must be absolute",
+        ));
+    }
+    let dir = rustix::fs::openat2(
+        rustix::fs::CWD,
+        directory,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(io::Error::from)?;
+    for _ in 0..128 {
+        let mut random = [0_u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let name = format!(".backwrap-image-{suffix}.partial");
+        match rustix::fs::openat(
+            &dir,
+            name.as_str(),
+            rustix::fs::OFlags::RDWR
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        ) {
+            Ok(file) => {
+                return Ok(StagedImage {
+                    file: File::from(file),
+                    path: directory.join(name),
+                });
+            }
+            Err(error) if error == rustix::io::Errno::EXIST => continue,
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique staging name",
+    ))
+}
 
 /// A publication error classified by whether the final name became visible.
 #[derive(Debug)]
@@ -180,10 +258,60 @@ fn publish_with(
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::symlink;
 
     fn stage(dir: &Path) {
         fs::write(dir.join("stage"), b"verified image").unwrap();
+    }
+
+    #[test]
+    fn unique_staging_files_remain_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = unsafe { create_stage(dir.path()) }.unwrap();
+        let second = unsafe { create_stage(dir.path()) }.unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_eq!(first.file.metadata().unwrap().mode() & 0o177, 0);
+        first.file_mut().write_all(b"partial").unwrap();
+        let first_path = first.path().to_owned();
+        let second_path = second.path().to_owned();
+        drop(first);
+        drop(second);
+        assert_eq!(fs::read(first_path).unwrap(), b"partial");
+        assert!(second_path.exists());
+    }
+
+    #[test]
+    fn staging_rejects_relative_symlink_and_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        symlink(dir.path(), dir.path().join("alias")).unwrap();
+        assert!(unsafe { create_stage(Path::new(".")) }.is_err());
+        assert!(unsafe { create_stage(&dir.path().join("alias")) }.is_err());
+        assert!(unsafe { create_stage(&dir.path().join("missing")) }.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn restrictive_umask_is_preserved_in_child() {
+        const CHILD: &str = "BACKWRAP_STAGE_UMASK_CHILD";
+        if let Some(directory) = std::env::var_os(CHILD) {
+            // SAFETY: this test runs in a dedicated child process.
+            unsafe { libc::umask(0o777) };
+            let image = unsafe { create_stage(Path::new(&directory)) }.unwrap();
+            assert_eq!(image.file.metadata().unwrap().mode() & 0o777, 0);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "result_image::tests::restrictive_umask_is_preserved_in_child",
+            ])
+            .env(CHILD, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

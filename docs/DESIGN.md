@@ -73,6 +73,11 @@ caller must protect paths and exclude aliases, independently construct and
 verify the image, and keep it outside transaction-owned state. The primitive
 does not create or validate images, prove ownership or quiescence, authorize
 rollback, or establish power-loss durability.
+An independent staging primitive creates a unique file with mode at most 0600 in a
+caller-protected, disjoint directory and deliberately leaves it on drop. It
+does not populate, verify or publish an image, or prove that its directory is
+disjoint from transaction storage. A restrictive process umask may prevent
+later reopening; callers must report that failure rather than publish blindly.
 
 An opt-in disposable x86-64 guest qualification runs `mke2fs -d`, mounts its
 image read-only and compares it with a controlled source tree. With e2fsprogs
