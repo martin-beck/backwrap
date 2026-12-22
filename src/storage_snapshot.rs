@@ -41,6 +41,12 @@ pub struct GuestBaselineView<'a> {
     _journal: &'a mut ProtectedJournal,
 }
 
+/// A checked baseline observation that cannot be used to construct a mount.
+pub struct FinalizingBaselineView<'a> {
+    _directory: std::os::fd::OwnedFd,
+    _journal: &'a mut ProtectedJournal,
+}
+
 impl<'a> GuestBaselineView<'a> {
     pub(crate) fn directory(&self) -> std::os::fd::BorrowedFd<'_> {
         self.directory.as_fd()
@@ -63,6 +69,51 @@ pub unsafe fn reopen_guest_baseline<'a>(
     parent: &Path,
     journal: &'a mut ProtectedJournal,
 ) -> io::Result<GuestBaselineView<'a>> {
+    // SAFETY: the caller accepts the protected baseline obligations.
+    unsafe { reopen_baseline_at_states(parent, journal, &[State::Preparing]) }
+}
+
+/// Observe the recorded baseline while finalization remains unresolved.
+/// This does not infer that the overlay was unmounted or authorize recovery.
+///
+/// # Safety
+/// The caller must meet all obligations of [`reopen_guest_baseline`],
+/// independently establish that every process and mount user has stopped, and
+/// preserve the journal and storage for a separately authorized recovery.
+///
+/// ```compile_fail
+/// # fn example(ns: &backwrap::overlay_mount::PrivateMountNamespace, parent: &std::path::Path, journal: &mut backwrap::transaction_record::ProtectedJournal, layer: &mut backwrap::storage::OverlayTransaction, target: &std::path::Path) {
+/// let view = unsafe { backwrap::storage_snapshot::inspect_finalizing_baseline(parent, journal) }.unwrap();
+/// let _ = unsafe { backwrap::offline_fixture::MountedFixtureOwner::mount_checked_baseline(ns, view, layer, target) };
+/// # }
+/// ```
+pub unsafe fn inspect_finalizing_baseline<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+) -> io::Result<FinalizingBaselineView<'a>> {
+    // SAFETY: the caller accepts the protected and quiescent inspection scope.
+    let view = unsafe {
+        reopen_baseline_at_states(
+            parent,
+            journal,
+            &[
+                State::Finalizing,
+                State::FailedFinalizing,
+                State::FinalizingFailed,
+            ],
+        )
+    }?;
+    Ok(FinalizingBaselineView {
+        _directory: view.directory,
+        _journal: view._journal,
+    })
+}
+
+unsafe fn reopen_baseline_at_states<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+    expected: &[State],
+) -> io::Result<GuestBaselineView<'a>> {
     if !parent.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -72,10 +123,10 @@ pub unsafe fn reopen_guest_baseline<'a>(
     let head = journal
         .head()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
-    if head.backend != Backend::BtrfsOverlay || head.state != State::Preparing {
+    if head.backend != Backend::BtrfsOverlay || !expected.contains(&head.state) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "journal is not preparing a Btrfs overlay",
+            "journal does not describe the expected Btrfs overlay baseline state",
         ));
     }
     let recorded = journal.baseline_identity()?;
@@ -1237,6 +1288,8 @@ mod tests {
             )
         }
         .map_err(io::Error::other)?;
+        // SAFETY: preparing is not an unresolved finalization state.
+        assert!(unsafe { inspect_finalizing_baseline(&parent, &mut checked_journal) }.is_err());
         // SAFETY: this test is a dedicated single-threaded disposable guest.
         let namespace = crate::overlay_mount::PrivateMountNamespace::enter()?;
         let mut layer =
@@ -1350,6 +1403,41 @@ mod tests {
         unsafe { bound_owner.finalize_retained("checked-baseline") }.map_err(io::Error::other)?;
         assert_eq!(bound_owner.head()?.unwrap().state, State::Retained);
         drop(bound_owner);
+        // SAFETY: completed retention is not an unresolved finalization state.
+        assert!(unsafe { inspect_finalizing_baseline(&parent, &mut checked_journal) }.is_err());
+        for (index, states) in [
+            vec![State::Active, State::Finalizing],
+            vec![State::Active, State::Finalizing, State::FinalizingFailed],
+            vec![State::PreparingFailed, State::FailedFinalizing],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = parent.join(format!("unresolved-baseline-journal-{index}"));
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            // SAFETY: the guest protects the synthetic journal and baseline.
+            let mut journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&checked_record) }.map_err(io::Error::other)?;
+            let identity = checked_journal.baseline_identity()?;
+            unsafe { journal.publish_baseline_identity(&identity) }.map_err(io::Error::other)?;
+            for state in &states {
+                unsafe { journal.append(*state) }.map_err(io::Error::other)?;
+            }
+            // SAFETY: the guest independently protects and quiesces the baseline.
+            let view = unsafe { inspect_finalizing_baseline(&parent, &mut journal) }?;
+            drop(view);
+            assert_eq!(journal.head()?.unwrap().state, *states.last().unwrap());
+            let saved = parent.join("unresolved-baseline-saved");
+            std::fs::rename(&baseline, &saved)?;
+            std::fs::rename(&sibling, &baseline)?;
+            // SAFETY: the test-owned replacement must fail identity validation.
+            assert!(unsafe { inspect_finalizing_baseline(&parent, &mut journal) }.is_err());
+            std::fs::rename(&baseline, &sibling)?;
+            std::fs::rename(&saved, &baseline)?;
+        }
         // A separate journal is needed for the pre-existing descriptor test.
         let checked_root2 = parent.join("checked-baseline-journal-2");
         std::fs::create_dir(&checked_root2)?;
