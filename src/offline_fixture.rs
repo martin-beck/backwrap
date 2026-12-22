@@ -127,6 +127,50 @@ enum FixtureStorage<'a> {
     Btrfs(Option<(&'a crate::transaction_record::ProtectedJournal, &'a str)>),
 }
 
+/// A checked baseline in a disposable guest. Identity is not ownership proof.
+#[derive(Debug)]
+pub struct GuestBaseline {
+    pub path: std::path::PathBuf,
+    pub identity: crate::storage_snapshot::SubvolumeIdentity,
+}
+
+/// Prepare a baseline for a controlled guest fixture without starting a payload.
+///
+/// # Safety
+/// The test harness must own the disposable Btrfs filesystem and journal,
+/// stop all source writers, prevent path, mount and source changes until this
+/// function returns, and ensure the destination is disjoint from the source
+/// including bind aliases. Earlier ambiguous journal publications must be
+/// resolved. Preserve every partial result on failure. This function cannot
+/// detect arbitrary writers or establish ownership.
+pub unsafe fn prepare_guest_baseline(
+    source: &Path,
+    destination: &Path,
+    journal: &mut crate::transaction_record::ProtectedJournal,
+    transaction_id: &str,
+) -> io::Result<GuestBaseline> {
+    use crate::transaction_record::{Backend, State};
+    let head = journal
+        .head()?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+    if head.transaction_id != transaction_id
+        || head.backend != Backend::BtrfsOverlay
+        || head.state != State::Preparing
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "journal does not identify a preparing Btrfs overlay",
+        ));
+    }
+    // SAFETY: the harness accepts source quiescence and protected-path obligations.
+    unsafe { crate::storage_snapshot::create_baseline(source, destination) }?;
+    let identity = crate::storage_snapshot::subvolume_identity(destination)?;
+    Ok(GuestBaseline {
+        path: destination.to_owned(),
+        identity,
+    })
+}
+
 unsafe fn run_fixture(
     bwrap: &Path,
     helper: &Path,

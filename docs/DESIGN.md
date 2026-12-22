@@ -791,6 +791,10 @@ Another controlled fixture binds the actual container before mounting and
 verifies its retained upper after a clean guest reboot, including rejection of
 a structurally valid substitute. Its journal transitions are synthetic; the
 test is not a production lifecycle or power-loss recovery demonstration.
+Its baseline preparation stage checks a preparing journal and snapshots a
+source that the disposable guest harness has already stopped and protected.
+The observed baseline identity is in-memory only; the stage neither detects
+outside writers nor establishes durable baseline ownership.
 
 ## Disposable transaction integration target
 

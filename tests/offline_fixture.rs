@@ -16,15 +16,35 @@ fn btrfs_overlay_retained_across_guest_reboot() {
     let phase = std::env::var("BACKWRAP_BTRFS_REBOOT_PHASE").unwrap();
     if phase == "prepare" {
         std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(root.join("lower")).unwrap();
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(root.join("source"))
+                .status()
+                .unwrap()
+                .success()
+        );
         std::fs::create_dir(root.join("merged")).unwrap();
-        std::fs::write(root.join("lower/file"), b"before").unwrap();
+        std::fs::write(root.join("source/file"), b"before").unwrap();
         std::fs::create_dir(&journal_root).unwrap();
         std::fs::create_dir(journal_root.join("entries")).unwrap();
         std::fs::create_dir(journal_root.join("staging")).unwrap();
         std::fs::write(journal_root.join("lock"), b"").unwrap();
         // SAFETY: this test owns the isolated guest and journal.
-        let journal = unsafe { ProtectedJournal::open(&journal_root) }.unwrap();
+        let mut journal = unsafe { ProtectedJournal::open(&journal_root) }.unwrap();
+        // SAFETY: an empty journal must stop preparation before snapshot creation.
+        assert!(
+            unsafe {
+                backwrap::offline_fixture::prepare_guest_baseline(
+                    &root.join("source"),
+                    &root.join("lower"),
+                    &mut journal,
+                    "reboot-task",
+                )
+            }
+            .is_err()
+        );
+        assert!(!root.join("lower").exists());
         let record = Record {
             version: 1,
             transaction_id: "reboot-task".into(),
@@ -33,6 +53,47 @@ fn btrfs_overlay_retained_across_guest_reboot() {
         };
         // SAFETY: the test owns this synthetic journal.
         unsafe { journal.initialize(&record) }.unwrap();
+        // SAFETY: a wrong transaction id must not create a baseline.
+        assert!(
+            unsafe {
+                backwrap::offline_fixture::prepare_guest_baseline(
+                    &root.join("source"),
+                    &root.join("lower"),
+                    &mut journal,
+                    "wrong",
+                )
+            }
+            .is_err()
+        );
+        assert!(!root.join("lower").exists());
+        // SAFETY: the guest harness owns and has quiesced the private source.
+        let baseline = unsafe {
+            backwrap::offline_fixture::prepare_guest_baseline(
+                &root.join("source"),
+                &root.join("lower"),
+                &mut journal,
+                "reboot-task",
+            )
+        }
+        .unwrap();
+        assert_ne!(
+            baseline.identity,
+            backwrap::storage_snapshot::subvolume_identity(&root.join("source")).unwrap()
+        );
+        assert!(std::fs::write(baseline.path.join("file"), b"forbidden").is_err());
+        // SAFETY: an existing baseline must never be replaced.
+        assert!(
+            unsafe {
+                backwrap::offline_fixture::prepare_guest_baseline(
+                    &root.join("source"),
+                    &root.join("lower"),
+                    &mut journal,
+                    "reboot-task",
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(journal.head().unwrap().unwrap().state, State::Preparing);
         drop(journal);
         let output = Command::new("unshare")
             .args(["--user", "--map-root-user", "--fork"])
@@ -56,6 +117,7 @@ fn btrfs_overlay_retained_across_guest_reboot() {
             b"changed"
         );
         assert_eq!(std::fs::read(root.join("lower/file")).unwrap(), b"before");
+        assert_eq!(std::fs::read(root.join("source/file")).unwrap(), b"before");
         assert_eq!(std::fs::read_dir(root.join("merged")).unwrap().count(), 0);
         // SAFETY: the child exited and this isolated guest owns the journal.
         let journal = unsafe { ProtectedJournal::open(&journal_root) }.unwrap();
@@ -72,6 +134,7 @@ fn btrfs_overlay_retained_across_guest_reboot() {
         assert_eq!(view.read_file(Path::new("file"), 7).unwrap(), b"changed");
         drop(view);
         assert_eq!(std::fs::read(root.join("lower/file")).unwrap(), b"before");
+        assert_eq!(std::fs::read(root.join("source/file")).unwrap(), b"before");
         let container = root.join("fixture-container");
         let saved = root.join("fixture-container-saved");
         std::fs::rename(&container, &saved).unwrap();
