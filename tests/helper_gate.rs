@@ -28,6 +28,71 @@ fn helper() -> std::ffi::OsString {
 }
 
 #[test]
+fn supervised_helper_does_not_inherit_external_standard_streams() {
+    const MODE: &str = "BACKWRAP_STDIO_INHERIT_TEST";
+    if std::env::var_os(MODE).is_some() {
+        let (reader, mut writer) = backwrap::supervisor::create_gate().unwrap();
+        // SAFETY: this dedicated subprocess owns the helper and gate.
+        let mut child = match unsafe {
+            backwrap::supervisor::spawn_helper_with_gate(
+                std::path::Path::new(&helper()),
+                "offline-seccomp",
+                std::path::Path::new("/bin/sh"),
+                &[
+                    "-c".into(),
+                    "printf leaked-out; printf leaked-err >&2; IFS= read -r line; [ -z \"$line\" ]"
+                        .into(),
+                ],
+                reader,
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(child) => child,
+            Err(backwrap::supervisor::HelperSpawnError::BeforeSpawn(error)) => {
+                panic!("spawn failed: {error}")
+            }
+            Err(backwrap::supervisor::HelperSpawnError::AfterSpawn(mut failure)) => {
+                let error = failure.error;
+                failure.child.kill().unwrap();
+                failure.child.wait().unwrap();
+                panic!("readiness failed: {error}");
+            }
+        };
+        writer.write_all(b"G").unwrap();
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output_path = temp.path().join("outside");
+    let output = std::fs::File::create(&output_path).unwrap();
+    let stderr = output.try_clone().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "supervised_helper_does_not_inherit_external_standard_streams",
+            "--nocapture",
+        ])
+        .env(MODE, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::from(stderr));
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"unexpected-input\n")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let text = std::fs::read_to_string(output_path).unwrap();
+    assert!(
+        !text.contains("leaked-out") && !text.contains("leaked-err"),
+        "payload reached external output: {text}"
+    );
+}
+
+#[test]
 fn gate_rendezvous_rejects_wrong_descriptor_and_retains_child() {
     let (reader, _writer) = backwrap::supervisor::create_gate().unwrap();
     let gate_fd = reader.as_raw_fd();

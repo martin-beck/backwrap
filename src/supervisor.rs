@@ -107,6 +107,7 @@ pub unsafe fn spawn_helper(
 
 /// Spawn a helper using a gate reader created by its ancestor. The worker
 /// never needs a copy of the gate writer.
+/// Helper and payload standard streams are connected to the null device.
 ///
 /// # Safety
 /// The caller must exclusively own child waits and prevent SIGCHLD auto-reaping
@@ -200,6 +201,10 @@ unsafe fn spawn_helper_with_options(
         )));
     }
     let mut command = Command::new(helper);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     if reduce_capabilities {
         command.arg("--drop-capabilities");
     }
