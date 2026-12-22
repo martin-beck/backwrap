@@ -424,6 +424,77 @@ fn special_object_image_probe() -> io::Result<()> {
 
 #[test]
 #[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
+fn device_node_image_probe() -> io::Result<()> {
+    let scratch = Path::new("/scratch/devices");
+    fs::create_dir(scratch)?;
+    let source = scratch.join("source");
+    let mounted = scratch.join("mounted");
+    fs::create_dir(&source)?;
+    fs::create_dir(&mounted)?;
+    for (name, kind, major, minor) in [
+        ("character", libc::S_IFCHR, 1, 3),
+        ("block", libc::S_IFBLK, 7, 42),
+    ] {
+        let path = std::ffi::CString::new(source.join(name).as_os_str().as_encoded_bytes())?;
+        // SAFETY: path is a NUL-terminated name in the isolated guest fixture.
+        if unsafe { libc::mknod(path.as_ptr(), kind | 0o600, libc::makedev(major, minor)) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let image = scratch.join("candidate.img");
+    File::create(&image)?.set_len(64 * 1024 * 1024)?;
+    let image = image
+        .to_str()
+        .ok_or_else(|| io::Error::other("image path"))?;
+    let source_arg = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("source path"))?;
+    let mount = mounted
+        .to_str()
+        .ok_or_else(|| io::Error::other("mount path"))?;
+    run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image])?;
+    run(
+        "/bin/mount",
+        &["-t", "ext4", "-o", "loop,nodev", image, mount],
+    )?;
+    let copy = run(
+        "/usr/bin/rsync",
+        &["-aHAXS", &format!("{source_arg}/"), &format!("{mount}/")],
+    );
+    finish_mounted(copy, run("/bin/umount", &[mount]))?;
+    run(
+        "/bin/mount",
+        &["-t", "ext4", "-o", "loop,ro,noload,nodev", image, mount],
+    )?;
+    let observed = (|| {
+        Ok::<_, io::Error>((
+            fs::symlink_metadata(mounted.join("character"))?,
+            fs::symlink_metadata(mounted.join("block"))?,
+            compare(&source, &mounted, Limits::default())?,
+        ))
+    })();
+    let (character, block, report) = finish_mounted(observed, run("/bin/umount", &[mount]))?;
+    assert!(character.file_type().is_char_device());
+    assert!(block.file_type().is_block_device());
+    assert_eq!(character.rdev(), libc::makedev(1, 3));
+    assert_eq!(block.rdev(), libc::makedev(7, 42));
+    for path in ["character", "block"] {
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.path == Path::new(path)
+                    && finding.feature == "special-file"
+                    && finding.unsupported)
+        );
+    }
+    assert!(!report.is_match());
+    println!("DEVICE_NODE_IMAGE_PROBE=passed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
 fn trusted_symlink_xattr_copy_probe() -> io::Result<()> {
     let scratch = Path::new("/scratch/symlink-xattr");
     fs::create_dir(scratch)?;
