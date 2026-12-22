@@ -40,6 +40,21 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         return Err(io::Error::other("fixture image mount failed"));
     }
     let mut mount_handle = std::fs::File::open(&target)?;
+    let device_number = std::os::unix::fs::MetadataExt::dev(&mount_handle.metadata()?);
+    let loop_node = root.join("loop-device");
+    let loop_node_c = std::ffi::CString::new(loop_node.as_os_str().as_encoded_bytes())?;
+    // SAFETY: this disposable guest owns the scratch path and device node.
+    if unsafe { libc::mknod(loop_node_c.as_ptr(), libc::S_IFBLK | 0o600, device_number) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let loop_device = std::fs::File::open(&loop_node)?;
+    if !stage.matches_writable_loop_view(&loop_device, &mount_handle)? {
+        return Err(io::Error::other("writable loop view did not match stage"));
+    }
+    let unrelated = std::fs::File::open(&source)?;
+    if stage.matches_writable_loop_view(&loop_device, &unrelated)? {
+        return Err(io::Error::other("unrelated view matched stage loop"));
+    }
     let result = (|| {
         let parent = Path::new("/sys/fs/cgroup/backwrap-image-parent");
         let group = tempfile::Builder::new()
@@ -90,6 +105,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     // On failure the disposable guest exits without asserting that users stopped.
     result?;
     drop(mount_handle);
+    drop(loop_device);
     let unmount = Command::new("/bin/umount").arg(&target).status()?;
     if !unmount.success() {
         return Err(io::Error::other("fixture unmount failed"));
