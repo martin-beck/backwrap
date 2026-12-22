@@ -798,6 +798,57 @@ mod tests {
             crate::transaction_record::PublishError::PublishedButNotDurable(_)
         ));
         assert_eq!(failed_journal.btrfs_identity()?, binding);
+        let inspection_root = parent.join("inspection-failed-journal");
+        std::fs::create_dir(&inspection_root)?;
+        std::fs::create_dir(inspection_root.join("entries"))?;
+        std::fs::create_dir(inspection_root.join("staging"))?;
+        std::fs::write(inspection_root.join("lock"), b"")?;
+        // SAFETY: this disposable guest owns the inspection journal and container.
+        let mut inspection_journal = unsafe { ProtectedJournal::open(&inspection_root) }?;
+        unsafe { inspection_journal.initialize(&overlay_record) }.map_err(io::Error::other)?;
+        unsafe { container.bind_btrfs_journal(&inspection_journal, "overlay-task") }
+            .map_err(io::Error::other)?;
+        // SAFETY: preparing is not a failed active state.
+        assert!(
+            unsafe {
+                crate::storage::inspect_failed_btrfs_overlay(&parent, &mut inspection_journal)
+            }
+            .is_err()
+        );
+        for state in [State::Active, State::ActiveFailed] {
+            // SAFETY: these are synthetic transitions in the protected test journal.
+            unsafe { inspection_journal.append(state) }.map_err(io::Error::other)?;
+        }
+        // SAFETY: the guest owns and quiesces the container and protects procfs.
+        let failed_view = unsafe {
+            crate::storage::inspect_failed_btrfs_overlay(&parent, &mut inspection_journal)
+        }?;
+        assert_eq!(
+            failed_view.read_file(Path::new("evidence"), 8)?,
+            b"preserve"
+        );
+        assert!(failed_view.read_file(Path::new("../evidence"), 8).is_err());
+        drop(failed_view);
+        assert_eq!(
+            inspection_journal.head()?.unwrap().state,
+            State::ActiveFailed
+        );
+        // SAFETY: a failed journal must not pass the retained-only API.
+        assert!(
+            unsafe {
+                crate::storage::reopen_retained_btrfs_overlay(&parent, &mut inspection_journal)
+            }
+            .is_err()
+        );
+        std::fs::rename(container.directory(), parent.join("inspection-saved"))?;
+        std::fs::rename(&sibling, container.directory())?;
+        // SAFETY: the replacement is test-owned and must fail identity validation.
+        let replacement = unsafe {
+            crate::storage::inspect_failed_btrfs_overlay(&parent, &mut inspection_journal)
+        };
+        assert!(replacement.is_err());
+        std::fs::rename(container.directory(), &sibling)?;
+        std::fs::rename(parent.join("inspection-saved"), container.directory())?;
         let wrong_root = parent.join("wrong-overlay-journal");
         std::fs::create_dir(&wrong_root)?;
         std::fs::create_dir(wrong_root.join("entries"))?;
@@ -827,6 +878,11 @@ mod tests {
         assert!(view.read_file(Path::new("evidence"), 7).is_err());
         assert!(view.read_file(Path::new("../evidence"), 8).is_err());
         drop(view);
+        // SAFETY: retained is not an active failure, even for this owned fixture.
+        assert!(
+            unsafe { crate::storage::inspect_failed_btrfs_overlay(&parent, &mut overlay_journal) }
+                .is_err()
+        );
         std::fs::rename(container.directory(), parent.join("container-saved"))?;
         std::fs::rename(&sibling, container.directory())?;
         // SAFETY: substituted subvolumes must be rejected.
