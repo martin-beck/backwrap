@@ -136,10 +136,11 @@ fn acl(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn unprivileged_read(path: &Path) -> io::Result<bool> {
-    let mut command = Command::new("/bin/busybox");
+    let executable = std::env::current_exe()?;
+    let mut command = Command::new(executable);
     command
-        .args(["cat"])
-        .arg(path)
+        .args(["--exact", "acl_access_child", "--ignored"])
+        .env("BACKWRAP_ACL_ACCESS_PATH", path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // SAFETY: this child-only hook calls async-signal-safe credential syscalls
@@ -158,14 +159,29 @@ fn unprivileged_read(path: &Path) -> io::Result<bool> {
     let status = command.status()?;
     match status.code() {
         Some(0) => Ok(true),
-        Some(1) => Ok(false),
+        Some(13) => Ok(false),
         _ => Err(io::Error::other(format!("access probe failed: {status}"))),
     }
 }
 
 #[test]
+#[ignore = "child process for isolated ACL access probe"]
+fn acl_access_child() {
+    let path = std::env::var_os("BACKWRAP_ACL_ACCESS_PATH").expect("missing ACL access path");
+    let status = match File::open(path) {
+        Ok(_) => 0,
+        Err(error) if error.raw_os_error() == Some(libc::EACCES) => 13,
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => 14,
+        Err(_) => 15,
+    };
+    std::process::exit(status);
+}
+
+#[test]
 #[ignore = "requires an isolated guest with a disposable ext4 scratch disk and ACL tools"]
 fn posix_acl_image_probe() -> io::Result<()> {
+    run("/usr/bin/setfacl", &["--version"])?;
+    run("/usr/bin/getfacl", &["--version"])?;
     let scratch = Path::new("/scratch/acl");
     fs::create_dir(scratch)?;
     let source = scratch.join("source");
@@ -206,6 +222,7 @@ fn posix_acl_image_probe() -> io::Result<()> {
     assert_ne!(expected, acl(&missing)?);
     assert!(!unprivileged_read(&changed)?);
     assert!(!unprivileged_read(&missing)?);
+    assert!(unprivileged_read(&source.join("does-not-exist")).is_err());
     let image = scratch.join("candidate.img");
     File::create(&image)?.set_len(64 * 1024 * 1024)?;
     let image = image
