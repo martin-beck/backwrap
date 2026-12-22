@@ -115,6 +115,42 @@ pub fn compare(source: &Path, candidate: &Path, limits: Limits) -> io::Result<Re
     Ok(state.report)
 }
 
+/// Compare two already-open directory roots through a trusted procfs fd view.
+///
+/// # Safety
+/// The caller must prevent all tree, mount, descriptor and procfs changes for
+/// the duration of comparison. The procfs mount must be genuine and expose
+/// this process descriptors. This is not yet a descriptor-relative traversal
+/// and does not itself reject nested mounts or writable aliases.
+pub unsafe fn compare_open_roots(
+    source: &File,
+    candidate: &File,
+    limits: Limits,
+) -> io::Result<Report> {
+    use std::os::fd::AsRawFd;
+    let proc = File::open("/proc/self/fd")?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: proc fd and output structure remain valid during this call.
+    if unsafe { libc::fstatfs(proc.as_raw_fd(), &mut stat) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.f_type != libc::PROC_SUPER_MAGIC as libc::c_long {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trusted procfs is required",
+        ));
+    }
+    if !source.metadata()?.is_dir() || !candidate.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "comparison roots must be directories",
+        ));
+    }
+    let left = PathBuf::from(format!("/proc/self/fd/{}/.", source.as_raw_fd()));
+    let right = PathBuf::from(format!("/proc/self/fd/{}/.", candidate.as_raw_fd()));
+    compare(&left, &right, limits)
+}
+
 type Inode = (u64, u64);
 struct Comparator {
     limits: Limits,
@@ -443,6 +479,30 @@ fn xattrs(file: &File) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_root_comparison_uses_retained_directories_after_rename() {
+        use super::{Limits, compare_open_roots};
+        use std::{fs, fs::File};
+        let parent = tempfile::tempdir().unwrap();
+        let left = parent.path().join("left");
+        let right = parent.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("file"), b"same").unwrap();
+        fs::write(right.join("file"), b"same").unwrap();
+        let a = File::open(&left).unwrap();
+        let b = File::open(&right).unwrap();
+        let before = unsafe { compare_open_roots(&a, &b, Limits::default()) }.unwrap();
+        fs::rename(&right, parent.path().join("original")).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(right.join("file"), b"replacement").unwrap();
+        let after = unsafe { compare_open_roots(&a, &b, Limits::default()) }.unwrap();
+        assert_eq!(before, after);
+        assert_ne!(
+            before,
+            super::compare(&left, &right, Limits::default()).unwrap()
+        );
+    }
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::fs::{PermissionsExt, symlink};
