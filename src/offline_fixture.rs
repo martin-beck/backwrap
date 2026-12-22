@@ -226,6 +226,39 @@ impl<'a> MountedFixtureOwner<'a> {
         Ok(())
     }
 
+    /// Record a failed launch or execution after Active was published.
+    /// This preserves the mount; it does not establish process quiescence or
+    /// imply that the payload had no side effects.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the trusted fixture and journal,
+    /// confirm the failure, preserve the mount and any side effects, prevent
+    /// other mutations, and resolve earlier ambiguous publications. The journal
+    /// and mount are not automatically checked for correspondence.
+    pub unsafe fn record_active_failed(
+        &mut self,
+        transaction_id: &str,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        use crate::transaction_record::{Backend, State};
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Active
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixture failure does not match active journal",
+            )
+            .into());
+        }
+        // SAFETY: the caller accepts the failure and journal obligations.
+        unsafe { self.journal.append(State::ActiveFailed) }?;
+        Ok(())
+    }
+
     /// Publish finalization, unmount, then retain the controlled layer record.
     /// Errors preserve this owner; a publication error may be indeterminate and
     /// must be resolved separately before another transition is attempted.
@@ -1005,7 +1038,7 @@ mod tests {
             },
         )?;
         sender.join().expect("event sender panicked")?;
-        // SAFETY: the wrong ID must not change the journal or mount.
+        // SAFETY: the incorrect ID must not change the journal or mount.
         assert!(unsafe { owner.finalize_retained("other") }.is_err());
         assert_eq!(owner.head()?.unwrap().state, State::Active);
         // SAFETY: the completed test sender has no access to the mount.
@@ -1015,6 +1048,37 @@ mod tests {
         assert!(unsafe { owner.finalize_retained("task") }.is_err());
         drop(owner);
         layer.discard()?;
+
+        let failed_root = root.join("failed");
+        let failed_target = root.join("failed-target");
+        std::fs::create_dir(&failed_root)?;
+        std::fs::create_dir(failed_root.join("entries"))?;
+        std::fs::create_dir(failed_root.join("staging"))?;
+        std::fs::write(failed_root.join("lock"), b"")?;
+        std::fs::create_dir(&failed_target)?;
+        // SAFETY: this test owns a separate disposable journal.
+        let mut failed_journal = unsafe { ProtectedJournal::open(&failed_root) }?;
+        // SAFETY: this is a private synthetic record.
+        unsafe { failed_journal.initialize(&initial) }?;
+        let mut failed_layer = OverlayStorage.prepare(root)?;
+        let failed_mount = namespace.mount_overlay(&lower, &mut failed_layer, &failed_target)?;
+        // SAFETY: the test exclusively owns the fixture handles.
+        let mut owner = unsafe { MountedFixtureOwner::new(&mut failed_journal, failed_mount) };
+        // SAFETY: this test exclusively owns the synthetic observation.
+        unsafe { owner.record_exec_observed("task") }?;
+        // SAFETY: the incorrect ID must not publish a failure.
+        assert!(unsafe { owner.record_active_failed("other") }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::Active);
+        // SAFETY: this test simulates a confirmed failure and retains the mount.
+        unsafe { owner.record_active_failed("task") }?;
+        assert_eq!(owner.head()?.unwrap().state, State::ActiveFailed);
+        // SAFETY: a failed active phase cannot be recorded twice.
+        assert!(unsafe { owner.record_active_failed("task") }.is_err());
+        assert!(target.is_dir());
+        // SAFETY: the completed test sender has no access to the mount.
+        unsafe { owner.unmount() }?;
+        drop(owner);
+        failed_layer.discard()?;
         Ok(())
     }
 
