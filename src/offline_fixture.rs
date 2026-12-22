@@ -452,6 +452,26 @@ unsafe fn run_fixture(
         }
         _ => FixtureMount::Unbound(mounted),
     };
+    run_mounted_fixture(bwrap, helper, lower, merged, &mut mounted)?;
+    // SAFETY: this controlled fixture has waited for its direct child.
+    unsafe { mounted.unmount() }?;
+    drop(mounted);
+    let path = layer.directory().to_owned();
+    if matches!(storage, FixtureStorage::Discard) {
+        layer.discard()?;
+    }
+    Ok(path)
+}
+
+/// Run a controlled fixture while the caller retains its mount handle.
+/// An error does not establish process quiescence or authorize unmount.
+fn run_mounted_fixture(
+    bwrap: &Path,
+    helper: &Path,
+    lower: &Path,
+    merged: &Path,
+    _mounted: &mut FixtureMount<'_>,
+) -> io::Result<()> {
     let mut fds = [0; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
@@ -569,14 +589,7 @@ unsafe fn run_fixture(
     {
         return Err(io::Error::other("fixture overlay verification failed"));
     }
-    // SAFETY: this controlled fixture has waited for its direct child.
-    unsafe { mounted.unmount() }?;
-    drop(mounted);
-    let path = layer.directory().to_owned();
-    if matches!(storage, FixtureStorage::Discard) {
-        layer.discard()?;
-    }
-    Ok(path)
+    Ok(())
 }
 
 pub(crate) fn ensure_exclusive_reaping_disposition() -> io::Result<()> {
@@ -706,6 +719,23 @@ mod tests {
         let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
         // SAFETY: all paths and users are private to the disposable test.
         let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+        let missing = root.join("missing-bwrap");
+        let helper = root.join("helper");
+        let mut mounted = FixtureMount::Bound(owner);
+        let error = run_mounted_fixture(&missing, &helper, &lower, &target, &mut mounted)
+            .expect_err("missing executable must fail after the mount");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            error
+                .to_string()
+                .contains("bubblewrap spawn after overlay mount")
+        );
+        owner = match mounted {
+            FixtureMount::Bound(owner) => owner,
+            FixtureMount::Unbound(_) => panic!("fixture owner was lost"),
+        };
+        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        assert!(target.join("nested").is_dir());
         rustix::mount::mount_bind(&nested, &nested)?;
         // SAFETY: no processes use the mount; the nested mount forces failure.
         assert!(unsafe { owner.unmount() }.is_err());
