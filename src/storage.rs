@@ -110,6 +110,33 @@ pub unsafe fn inspect_failed_btrfs_overlay<'a>(
     }
 }
 
+/// Inspect the upper of an overlay whose finalization remains unresolved.
+/// This preserves the journal state and does not infer the unmount outcome.
+///
+/// # Safety
+/// The caller must meet all requirements of [`reopen_retained_btrfs_overlay`],
+/// independently establish that every process and mount user has stopped, and
+/// preserve the journal and storage for a separately authorized recovery.
+/// This view is not proof of quiescence and does not authorize retries, deletion,
+/// rollback, or interpretation of OverlayFS metadata.
+pub unsafe fn inspect_finalizing_btrfs_overlay<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+) -> io::Result<RetainedBtrfsUpper<'a>> {
+    // SAFETY: the caller accepts the same protected, quiescent inspection scope.
+    unsafe {
+        reopen_btrfs_overlay_at_states(
+            parent,
+            journal,
+            &[
+                State::Finalizing,
+                State::FailedFinalizing,
+                State::FinalizingFailed,
+            ],
+        )
+    }
+}
+
 unsafe fn reopen_btrfs_overlay_at_states<'a>(
     parent: &Path,
     journal: &'a mut ProtectedJournal,
