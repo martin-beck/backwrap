@@ -298,6 +298,41 @@ impl<'a> MountedFixtureOwner<'a> {
         Ok(())
     }
 
+    /// Resume failed-output finalization after a confirmed unmount error.
+    /// This does not resolve an ambiguous publication, a lost owner, or a crash.
+    ///
+    /// # Safety
+    /// The caller must meet all obligations of `finalize_failed_retained`,
+    /// establish that this live owner previously published FailedFinalizing
+    /// and received a definite unmount error, and exclude all intervening
+    /// remounts or writes. Never call after an ambiguous publication, lost
+    /// handle, or process crash.
+    pub unsafe fn retry_failed_retained_after_unmount_error(
+        &mut self,
+        transaction_id: &str,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        use crate::transaction_record::{Backend, State};
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::FailedFinalizing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixture retry does not match failed-finalizing journal",
+            )
+            .into());
+        }
+        // SAFETY: the caller independently verified quiescence and the prior error.
+        unsafe { self.unmount() }?;
+        // SAFETY: the unmount completed and the caller protects the layer.
+        unsafe { self.journal.append(State::FailedRetained) }?;
+        Ok(())
+    }
+
     /// Publish finalization, unmount, then retain the controlled layer record.
     /// Errors preserve this owner; a publication error may be indeterminate and
     /// must be resolved separately before another transition is attempted.
@@ -1152,6 +1187,10 @@ mod tests {
         // SAFETY: the test supplies a synthetic observation and failure.
         unsafe { owner.record_exec_observed("task") }?;
         unsafe { owner.record_active_failed("task") }?;
+        // SAFETY: the retry must reject a journal that is not finalizing.
+        assert!(unsafe { owner.retry_failed_retained_after_unmount_error("task") }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::ActiveFailed);
+        std::fs::write(busy_target.join("evidence"), b"retained-failure")?;
         let busy_nested = busy_target.join("nested");
         std::fs::create_dir(&busy_nested)?;
         rustix::mount::mount_bind(&busy_nested, &busy_nested)?;
@@ -1161,12 +1200,26 @@ mod tests {
         // SAFETY: the failed transition cannot be blindly repeated.
         assert!(unsafe { owner.finalize_failed_retained("task") }.is_err());
         assert!(unsafe { owner.finalize_retained("task") }.is_err());
-        rustix::mount::unmount(&busy_nested, rustix::mount::UnmountFlags::empty())?;
-        // SAFETY: the test only cleans its disposable mount, without changing
-        // the failed-finalizing journal or claiming recovery.
-        unsafe { owner.unmount() }?;
+        // SAFETY: wrong IDs and a still-busy mount must preserve the state.
+        assert!(unsafe { owner.retry_failed_retained_after_unmount_error("other") }.is_err());
+        assert!(unsafe { owner.retry_failed_retained_after_unmount_error("task") }.is_err());
         assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
+        assert_eq!(
+            std::fs::read(busy_target.join("evidence"))?,
+            b"retained-failure"
+        );
+        rustix::mount::unmount(&busy_nested, rustix::mount::UnmountFlags::empty())?;
+        // SAFETY: this live owner observed the definite unmount error, all
+        // users stopped, and no remount, write or ambiguous publication occurred.
+        unsafe { owner.retry_failed_retained_after_unmount_error("task") }?;
+        assert_eq!(owner.head()?.unwrap().state, State::FailedRetained);
+        assert!(unsafe { owner.retry_failed_retained_after_unmount_error("task") }.is_err());
+        assert!(!busy_target.join("evidence").exists());
         drop(owner);
+        assert_eq!(
+            std::fs::read(busy_layer.upper().join("evidence"))?,
+            b"retained-failure"
+        );
         busy_layer.discard()?;
         Ok(())
     }
