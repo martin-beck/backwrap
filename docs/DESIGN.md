@@ -175,6 +175,10 @@ Entry sizes and counts are bounded; filesystem calls have no time bound.
 Append helpers discover the numbered head under the lock before publishing
 normal or recovery transitions; correct lock binding, operation evidence and
 recovery prerequisites remain caller obligations.
+A protected-journal handle pairs a fixed lock and entries directory under one
+absolute caller-protected root. It rejects final-component symlinks but relies on the
+caller to keep ancestors and the root stable and private; it is not an
+filesystem ownership or quiescence proof.
 
 ## Pathname Unix-socket primitive
 

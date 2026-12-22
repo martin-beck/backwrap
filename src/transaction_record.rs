@@ -20,6 +20,78 @@ pub struct JournalLock {
     _file: std::fs::File,
 }
 
+/// A cooperating-writer lock paired with a protected journal directory.
+/// This does not authenticate filesystem ownership or operation evidence.
+#[cfg(target_os = "linux")]
+pub struct ProtectedJournal {
+    lock: JournalLock,
+    directory: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl ProtectedJournal {
+    /// Open a journal whose fixed lock and entries reside under a private root.
+    ///
+    /// # Safety
+    /// The caller must protect the root and ancestors against replacement or
+    /// mutation by noncooperating actors throughout this handle lifetime. The
+    /// lock file and entries directory must be pre-existing, stable and private.
+    pub unsafe fn open(root: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !root.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal root must be absolute",
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(root)?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal root must be a directory",
+            ));
+        }
+        let directory = root.join("entries");
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&directory)?;
+        if !opened.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal entries must be a directory",
+            ));
+        }
+        let lock = JournalLock::acquire(&root.join("lock"))?;
+        Ok(Self { lock, directory })
+    }
+
+    /// Discover the structurally valid head under the paired lock.
+    pub fn head(&self) -> io::Result<Option<Record>> {
+        self.lock.discover_head(&self.directory)
+    }
+
+    /// Append a normal transition from the discovered head.
+    ///
+    /// # Safety
+    /// The caller must resolve prior ambiguous syncs and verify that the
+    /// operation represented by the transition has completed.
+    pub unsafe fn append(&self, next: State) -> Result<Record, PublishError> {
+        // SAFETY: the handle owner accepts path, lock and operation obligations.
+        unsafe { self.lock.append_discovered(&self.directory, next) }
+    }
+
+    /// Append a recovery transition from the discovered failed head.
+    ///
+    /// # Safety
+    /// The caller must satisfy `append` obligations and verify recovery
+    /// ownership, quiescence and failed-phase prerequisites.
+    pub unsafe fn append_recovery(&self, next: State) -> Result<Record, PublishError> {
+        // SAFETY: the handle owner accepts all recovery obligations.
+        unsafe { self.lock.append_discovered_recovery(&self.directory, next) }
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl JournalLock {
     /// Acquire a nonblocking exclusive lock on a pre-existing regular file.
@@ -776,6 +848,47 @@ mod tests {
         let recovered = unsafe { lock.append_discovered_recovery(&journal, State::Preparing) }?;
         assert_eq!(lock.discover_head(&journal)?, Some(recovered));
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_journal_pairs_fixed_lock_and_entries() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        publish(&root.join("entries/00000000000000000000.json"), &record())?;
+        // SAFETY: this test exclusively controls the temporary directory.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        // SAFETY: both handles refer to the same test-owned protected root.
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        assert_eq!(journal.head()?, Some(record()));
+        // SAFETY: the test creates no actual storage and controls the root.
+        let active = unsafe { journal.append(State::Active) }?;
+        assert_eq!(journal.head()?, Some(active));
+        drop(journal);
+        let alias = parent.path().join("alias");
+        symlink(&root, &alias)?;
+        // SAFETY: this test controls the alias and expects rejection.
+        assert!(unsafe { ProtectedJournal::open(&alias) }.is_err());
+        std::fs::remove_dir_all(root.join("entries"))?;
+        symlink(parent.path(), root.join("entries"))?;
+        // SAFETY: this test controls the alias and expects rejection.
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_journal_rejects_relative_root() {
+        // SAFETY: rejection occurs before the relative path is accessed.
+        let error = unsafe { ProtectedJournal::open(Path::new("journal")) }
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("absolute"));
     }
 
     #[test]
