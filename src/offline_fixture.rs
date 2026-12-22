@@ -37,7 +37,7 @@ pub unsafe fn run_controlled_fixture(
     merged: &Path,
 ) -> io::Result<()> {
     // SAFETY: the caller accepts the same disposable-fixture obligations.
-    unsafe { run_fixture(bwrap, helper, parent, lower, merged, false) }.map(|_| ())
+    unsafe { run_fixture(bwrap, helper, parent, lower, merged, false, false) }.map(|_| ())
 }
 
 /// Retain the completed fixture overlay layers for inspection in a disposable guest.
@@ -56,7 +56,23 @@ pub unsafe fn run_retained_fixture(
     merged: &Path,
 ) -> io::Result<std::path::PathBuf> {
     // SAFETY: the caller accepts the same disposable-fixture obligations.
-    unsafe { run_fixture(bwrap, helper, parent, lower, merged, true) }
+    unsafe { run_fixture(bwrap, helper, parent, lower, merged, true, false) }
+}
+
+/// Run the retained controlled fixture using a dedicated Btrfs container.
+///
+/// # Safety
+/// The caller must meet all requirements of [`run_retained_fixture`], own the
+/// disposable Btrfs filesystem, and preserve partial containers on failure.
+pub unsafe fn run_btrfs_retained_fixture(
+    bwrap: &Path,
+    helper: &Path,
+    parent: &Path,
+    lower: &Path,
+    merged: &Path,
+) -> io::Result<std::path::PathBuf> {
+    // SAFETY: the caller accepts the same disposable-fixture obligations.
+    unsafe { run_fixture(bwrap, helper, parent, lower, merged, true, true) }
 }
 
 unsafe fn run_fixture(
@@ -66,6 +82,7 @@ unsafe fn run_fixture(
     lower: &Path,
     merged: &Path,
     retain: bool,
+    btrfs: bool,
 ) -> io::Result<std::path::PathBuf> {
     ensure_exclusive_reaping_disposition()?;
     for path in [bwrap, helper, parent, lower, merged] {
@@ -76,7 +93,12 @@ unsafe fn run_fixture(
             ));
         }
     }
-    let mut layer = OverlayStorage.prepare(parent)?;
+    let mut layer = if btrfs {
+        // SAFETY: the caller owns the disposable filesystem and paths.
+        unsafe { crate::storage::BtrfsOverlayStorage.prepare_named(parent, "fixture-container") }?
+    } else {
+        OverlayStorage.prepare(parent)?
+    };
     let namespace = PrivateMountNamespace::enter()?;
     let mut mounted = namespace
         .mount_overlay(lower, &mut layer, merged)
