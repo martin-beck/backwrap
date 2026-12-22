@@ -694,15 +694,37 @@ pub fn send_watchdog_outcome(
 }
 
 /// Read the terminal result only after the watchdog has exited and outer
-/// cleanup has succeeded. Missing or malformed results are failures.
+/// cleanup has succeeded. Missing or malformed results are failures. One
+/// deadline covers the complete frame and EOF, not each individual read.
 pub fn receive_watchdog_outcome(
     channel: &mut std::os::unix::net::UnixStream,
     timeout: Duration,
 ) -> io::Result<WatchdogOutcome> {
     use std::os::unix::process::ExitStatusExt;
-    channel.set_read_timeout(Some(timeout))?;
+    let started = Instant::now();
     let mut bytes = [0; 11];
-    channel.read_exact(&mut bytes)?;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "watchdog result timed out",
+            ));
+        }
+        channel.set_read_timeout(Some(remaining))?;
+        match channel.read(&mut bytes[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete watchdog result",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
     if &bytes[..3] != b"BW1" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -719,12 +741,27 @@ pub fn receive_watchdog_outcome(
             "nonterminal watchdog result",
         ));
     }
-    let mut extra = [0];
-    if channel.read(&mut extra)? != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "extra watchdog result bytes",
-        ));
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "watchdog result EOF timed out",
+            ));
+        }
+        channel.set_read_timeout(Some(remaining))?;
+        let mut extra = [0];
+        match channel.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "extra watchdog result bytes",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
     Ok(WatchdogOutcome {
         payload_status: std::process::ExitStatus::from_raw(payload),
@@ -2766,6 +2803,50 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn watchdog_result_uses_one_deadline_for_frame_and_eof() {
+        use std::{
+            io::Write,
+            os::unix::net::UnixStream,
+            time::{Duration, Instant},
+        };
+
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            for byte in b"BW1\0\0\0\0\0\0\0\0" {
+                if writer.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let start = Instant::now();
+        assert!(super::receive_watchdog_outcome(&mut reader, Duration::from_millis(100)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(300));
+        drop(reader);
+        sender.join().unwrap();
+
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(70));
+            writer.write_all(b"BW1\0\0\0\0\0\0\0\0").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        let start = Instant::now();
+        assert!(super::receive_watchdog_outcome(&mut reader, Duration::from_millis(120)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(160));
+        sender.join().unwrap();
+
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"BW1\0\0\0\0\0\0\0\0").unwrap();
+        drop(writer);
+        assert!(
+            super::receive_watchdog_outcome(&mut reader, Duration::from_secs(1))
+                .unwrap()
+                .success()
         );
     }
 
