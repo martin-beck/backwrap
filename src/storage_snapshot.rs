@@ -18,6 +18,82 @@ use std::path::Path;
 const MAX_DEPTH: usize = 128;
 const MAX_ENTRIES: usize = 1_000_000;
 
+/// Identifiers observed on a Btrfs subvolume root. These identify an object
+/// within a trusted filesystem, not an authenticated filesystem or backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubvolumeIdentity {
+    pub filesystem_id: [u8; 16],
+    pub tree_id: u64,
+    pub uuid: [u8; 16],
+}
+
+/// Observe identifiers of a Btrfs subvolume root.
+///
+/// The caller must protect the path and its ancestors, select the intended
+/// filesystem, and prevent mount changes. This makes no claim about filesystem
+/// read side effects. Identifiers may be duplicated by
+/// filesystem clones; this is neither authentication nor rollback authority.
+pub fn subvolume_identity(path: &Path) -> io::Result<SubvolumeIdentity> {
+    ensure_supported_architecture()?;
+    let root = fs::openat2(
+        fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let stat = fs::fstat(&root)?;
+    if fs::fstatfs(&root)?.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 || stat.st_ino != 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must be a Btrfs subvolume root",
+        ));
+    }
+    #[repr(C)]
+    struct SubvolumeInfo {
+        tree_id: u64,
+        name: [u8; 256],
+        parent_id: u64,
+        directory_id: u64,
+        generation: u64,
+        flags: u64,
+        uuid: [u8; 16],
+        remaining: [u8; 192],
+    }
+    let mut info: SubvolumeInfo = unsafe { std::mem::zeroed() };
+    const _: () = assert!(std::mem::size_of::<SubvolumeInfo>() == 504);
+    // Linux UAPI BTRFS_IOC_GET_SUBVOL_INFO returns a 504-byte fixed ABI.
+    // SAFETY: the aligned, zeroed structure matches the documented UAPI.
+    if unsafe {
+        libc::ioctl(
+            root.as_raw_fd(),
+            0x81f8_943c_u64 as libc::c_ulong,
+            &mut info,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let tree_id = info.tree_id;
+    let uuid = info.uuid;
+    let filesystem_id = btrfs_filesystem_id(&root)?;
+    if tree_id == 0
+        || uuid == [0; 16]
+        || filesystem_id == [0; 16]
+        || tree_id != btrfs_tree_id(&root)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Btrfs subvolume identity is incomplete or inconsistent",
+        ));
+    }
+    Ok(SubvolumeIdentity {
+        filesystem_id,
+        tree_id,
+        uuid,
+    })
+}
+
 /// Verify that an otherwise trusted and quiescent subvolume has no nested
 /// mounts, nested Btrfs subvolumes, or special filesystem objects.
 ///
@@ -323,6 +399,7 @@ mod tests {
         let source = tempfile::tempdir()?;
         let parent = tempfile::tempdir()?;
         assert!(inspect_subvolume(source.path()).is_err());
+        assert!(subvolume_identity(source.path()).is_err());
         // SAFETY: this test owns both trees and never reaches the executable.
         let error = unsafe { create_baseline(source.path(), parent.path()) }.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -381,13 +458,23 @@ mod tests {
             .arg(&source)
             .status()?;
         assert!(status.success());
+        let source_identity = subvolume_identity(&source)?;
+        assert_eq!(subvolume_identity(&source)?, source_identity);
         let sibling = parent.join("sibling");
         let status = Command::new("/usr/bin/btrfs")
             .args(["subvolume", "create"])
             .arg(&sibling)
             .status()?;
         assert!(status.success());
+        let sibling_identity = subvolume_identity(&sibling)?;
+        assert_eq!(
+            source_identity.filesystem_id,
+            sibling_identity.filesystem_id
+        );
+        assert_ne!(source_identity.tree_id, sibling_identity.tree_id);
+        assert_ne!(source_identity.uuid, sibling_identity.uuid);
         std::fs::create_dir(sibling.join("child"))?;
+        assert!(subvolume_identity(&sibling.join("child")).is_err());
         if let Some(other) = std::env::var_os("BACKWRAP_BTRFS_TEST_OTHER") {
             // SAFETY: the test owns both disposable filesystems.
             let error = unsafe {
@@ -446,6 +533,13 @@ mod tests {
         unsafe {
             create_baseline(&source, &baseline)?;
         }
+        let baseline_identity = subvolume_identity(&baseline)?;
+        assert_eq!(
+            source_identity.filesystem_id,
+            baseline_identity.filesystem_id
+        );
+        assert_ne!(source_identity.tree_id, baseline_identity.tree_id);
+        assert_ne!(source_identity.uuid, baseline_identity.uuid);
         for path in [&source, &source.join("directory")] {
             let metadata = std::fs::metadata(path)?;
             assert_eq!((metadata.atime(), metadata.atime_nsec()), (1, 0));

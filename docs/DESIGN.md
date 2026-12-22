@@ -148,6 +148,11 @@ snapshots, export, storage ownership, runtime isolation or rollback. The
 baseline snapshot backend is Btrfs-only; other filesystems are not silently
 treated as faithful snapshots.
 
+A separate observation primitive reads the filesystem ID, tree ID and UUID of a
+Btrfs subvolume root using its opened descriptor. The caller must protect paths
+and select the intended filesystem; clones may duplicate identifiers. These
+values are not authentication, durable ownership or rollback authorization.
+
 Source-directory inspection requires `O_NOATIME` permission and fails if it is
 unavailable; filesystems with read side effects are not supported.
 
