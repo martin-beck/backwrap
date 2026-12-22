@@ -147,6 +147,17 @@ It does not verify ACL meaning, device contents, prior deletions, security
 policies, rollback or any actual exporter. A matching synthetic comparison is
 not evidence of an image backend preserving those properties.
 
+For a future image verifier, a detected difference takes precedence over an
+incomplete observation, and either result prevents a verified match. A match
+only means that this comparator found no differences or unsupported entries
+within its documented scope; it is not proof of ACL meaning, complete xattr
+visibility or safe publication. In particular, even identical visible symlink
+attributes leave the verdict incomplete. The verifier must report unsupported
+or denied inspection rather than treating missing visibility as absence, keep
+the source quiescent and the reopened candidate read-only, and preserve the
+staged image and transaction state on any failure. A broader guarantee requires
+separate evidence for every claimed namespace, filesystem and privilege context.
+
 Each supported guarantee requires positive and adversarial tests. Tests should
 check process descendants, host writes, inherited descriptors, network and IPC,
 special files, rollback behavior, failures, and interrupted runs. Live AI-agent

@@ -46,9 +46,28 @@ pub struct Report {
     pub findings: Vec<Finding>,
 }
 
+/// A mismatch takes precedence over incomplete evidence; neither is a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Match,
+    Mismatch,
+    Incomplete,
+}
+
 impl Report {
+    /// Classify the observed findings without treating unverified data as equal.
+    pub fn verdict(&self) -> Verdict {
+        if self.findings.iter().any(|finding| !finding.unsupported) {
+            Verdict::Mismatch
+        } else if self.findings.is_empty() {
+            Verdict::Match
+        } else {
+            Verdict::Incomplete
+        }
+    }
+
     pub fn is_match(&self) -> bool {
-        self.findings.is_empty()
+        self.verdict() == Verdict::Match
     }
 
     fn add(&mut self, path: &Path, feature: &'static str, unsupported: bool) {
@@ -440,6 +459,22 @@ mod tests {
     }
 
     #[test]
+    fn verdict_never_promotes_incomplete_or_different_evidence_to_match() {
+        let mut report = Report::default();
+        assert_eq!(report.verdict(), Verdict::Match);
+        assert!(report.is_match());
+        report.add(Path::new("link"), "symlink-xattrs", true);
+        assert_eq!(report.verdict(), Verdict::Incomplete);
+        assert!(!report.is_match());
+        report.add(Path::new("link"), "symlink-xattrs", false);
+        assert_eq!(report.verdict(), Verdict::Mismatch);
+        assert!(!report.is_match());
+        report.findings.retain(|finding| !finding.unsupported);
+        assert_eq!(report.verdict(), Verdict::Mismatch);
+        assert!(!report.is_match());
+    }
+
+    #[test]
     fn self_comparison_reports_unchecked_symlink_xattrs() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         fixture(root.path())?;
@@ -451,6 +486,7 @@ mod tests {
                 .any(|f| f.feature == "symlink-xattrs" && f.unsupported)
         );
         assert!(!report.findings.iter().any(|f| !f.unsupported));
+        assert_eq!(report.verdict(), Verdict::Incomplete);
         assert!(!report.is_match());
         Ok(())
     }
