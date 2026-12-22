@@ -13,6 +13,50 @@ use std::time::{Duration, Instant};
 
 use crate::process_lifecycle::Cgroup;
 
+fn status_number(status: &str, name: &str) -> io::Result<u32> {
+    let mut found = None;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix(name) {
+            if found.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate process status field",
+                ));
+            }
+            found = Some(value.trim().parse::<u32>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid process status field")
+            })?);
+        }
+    }
+    found.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing process status field"))
+}
+
+fn read_status(pid: u32) -> io::Result<String> {
+    let file = std::fs::File::open(format!("/proc/{pid}/status"))?;
+    let mut status = String::new();
+    file.take(65537).read_to_string(&mut status)?;
+    if status.len() > 65536 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "process status exceeds limit",
+        ));
+    }
+    Ok(status)
+}
+
+/// Observe a tracer relationship while the caller retains exclusive ownership.
+/// This uses numeric procfs paths and is not stable after a process is reaped.
+unsafe fn verify_worker_tracer(helper_pid: u32, worker_pid: u32) -> io::Result<()> {
+    let tracer = status_number(&read_status(helper_pid)?, "TracerPid:")?;
+    if tracer == 0 || status_number(&read_status(tracer)?, "Tgid:")? != worker_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "helper is not traced by worker",
+        ));
+    }
+    Ok(())
+}
+
 /// A worker blocked before it can create a helper. The ancestor retains the
 /// only execution-gate writer and must explicitly resolve the worker launch.
 #[must_use = "retain the worker and clean it up before discarding recovery state"]
@@ -499,6 +543,8 @@ pub unsafe fn take_watchdog_result_channel() -> io::Result<std::os::unix::net::U
 /// The caller must be a dedicated process satisfying `Subreaper::enable`, own
 /// the protected cgroup and all children exclusively, and provide a trusted
 /// worker which uses the protocol above without leaking its private channels.
+/// Procfs must be trustworthy and reflect the relevant PID namespace; helper
+/// and worker PIDs must remain unreaped and unreused through observation.
 pub unsafe fn run_watchdog(
     cgroup: &Cgroup,
     command: &mut std::process::Command,
@@ -559,7 +605,7 @@ pub unsafe fn run_watchdog(
     let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
     // SAFETY: placement, transfer, dedicated ownership and worker protocol are
     // established above; the release request confirms observer attachment.
-    let release = crate::supervisor_gate::decide_release(
+    let release = crate::supervisor_gate::decide_release_with(
         &mut gate,
         &worker.channel,
         crate::supervisor_gate::ReleasePrerequisites {
@@ -569,6 +615,11 @@ pub unsafe fn run_watchdog(
         },
         helper_pid,
         timeout,
+        || {
+            // SAFETY: the trusted worker retains its unreaped helper, and the
+            // watchdog retains the unreaped worker throughout this decision.
+            unsafe { verify_worker_tracer(helper_pid, worker.child.id()) }
+        },
     );
     let result = if let Err(error) = release {
         let cleanup = reaper.terminate_and_reap(cgroup, timeout);
@@ -1126,6 +1177,82 @@ fn wait_and_recover_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn process_status_fields_are_unique_and_numeric() {
+        assert_eq!(
+            super::status_number("Name:\thelper\nTracerPid:\t123\n", "TracerPid:").unwrap(),
+            123
+        );
+        for invalid in ["", "TracerPid: x", "TracerPid: 1\nTracerPid: 2"] {
+            assert!(super::status_number(invalid, "TracerPid:").is_err());
+        }
+    }
+
+    #[test]
+    fn untraced_process_is_not_accepted_as_observed() {
+        let pid = std::process::id();
+        // SAFETY: this test process remains live throughout the read.
+        assert_eq!(
+            unsafe { super::verify_worker_tracer(pid, pid) }
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn watchdog_rejects_ready_without_tracer() {
+        use std::io::Write;
+        const WORKER: &str = "BACKWRAP_UNTRACED_READY_TEST";
+        if std::env::var_os(WORKER).is_some() {
+            // SAFETY: this dedicated worker inherited the launcher channels.
+            let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+            // SAFETY: this worker owns the live unreaped helper.
+            let mut helper = unsafe {
+                crate::supervisor::spawn_helper_with_gate(
+                    std::path::Path::new(&helper_path),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/busybox"),
+                    &["true".into()],
+                    reader,
+                    std::time::Duration::from_secs(3),
+                )
+            }
+            .unwrap_or_else(|_| panic!("helper launch failed"));
+            // SAFETY: this worker exclusively owns the helper wait state.
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper) }.unwrap();
+            channel.write_all(&helper.id().to_be_bytes()).unwrap();
+            crate::supervisor_transfer::send_and_wait(&transfer, identity.as_fd()).unwrap();
+            crate::supervisor_gate::send_ready(&mut channel, helper.id()).unwrap();
+            assert!(!helper.wait().unwrap().success());
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-untraced-ready-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this dedicated process exclusively owns this test cgroup.
+        let cgroup = unsafe { super::Cgroup::open(directory.path()) }.unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::watchdog_rejects_ready_without_tracer",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(WORKER, "1");
+        // SAFETY: the test supplies an exclusive worker and cgroup.
+        let error = unsafe {
+            super::run_watchdog(&cgroup, &mut command, std::time::Duration::from_secs(3))
+        }
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("not traced by worker"));
+    }
     #[test]
     fn wait_failure_returns_live_untraced_child() {
         let child = std::process::Command::new("/bin/sleep")
