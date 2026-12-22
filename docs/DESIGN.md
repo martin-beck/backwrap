@@ -531,7 +531,11 @@ transport does not establish sender authenticity, cgroup placement, ptrace
 ownership, executable identity or gate-release authority. A missing or invalid
 acknowledgement prevents execution; the independent owner must still recover
 the process and retain the transaction on uncertain cleanup. The runtime has
-not yet integrated this transport or established channel provenance.
+not yet integrated this transport or established channel provenance. An owned
+direct-child primitive retains the child and pidfd together, including after a
+wait timeout; acquisition failure returns the child for recovery. Its unsafe
+caller must prevent auto-reaping and competing waiters from before spawn until
+reaping. It does not authenticate the transport or contain descendants.
 
 The disposable offline fixture composes that transport with bubblewrap and a
 gate owned by the fixture process. Its pre-exec descriptor setup keeps only
