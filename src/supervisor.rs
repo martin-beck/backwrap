@@ -107,7 +107,8 @@ pub unsafe fn spawn_helper(
 
 /// Spawn a helper using a gate reader created by its ancestor. The worker
 /// never needs a copy of the gate writer.
-/// Helper and payload standard streams are connected to the null device.
+/// Helper and payload standard streams are connected to the null device and
+/// their environment is empty. This does not sanitize the worker launch.
 ///
 /// # Safety
 /// The caller must exclusively own child waits and prevent SIGCHLD auto-reaping
@@ -202,6 +203,7 @@ unsafe fn spawn_helper_with_options(
     }
     let mut command = Command::new(helper);
     command
+        .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
