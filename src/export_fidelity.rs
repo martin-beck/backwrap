@@ -115,29 +115,21 @@ pub fn compare(source: &Path, candidate: &Path, limits: Limits) -> io::Result<Re
     Ok(state.report)
 }
 
-/// Compare two already-open directory roots through a trusted procfs fd view.
+/// Compare two already-open directory roots without crossing mountpoints.
 ///
 /// # Safety
-/// The caller must prevent all tree, mount, descriptor and procfs changes for
-/// the duration of comparison. The procfs mount must be genuine and expose
-/// this process descriptors. This is not yet a descriptor-relative traversal
-/// and does not itself reject nested mounts or writable aliases.
+/// The caller must prevent all tree, mount and descriptor changes for the
+/// duration of comparison and exclude writable aliases. Symlinks and special
+/// objects are reported as unsupported, never as complete matches.
 pub unsafe fn compare_open_roots(
     source: &File,
     candidate: &File,
     limits: Limits,
 ) -> io::Result<Report> {
-    use std::os::fd::AsRawFd;
-    let proc = File::open("/proc/self/fd")?;
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: proc fd and output structure remain valid during this call.
-    if unsafe { libc::fstatfs(proc.as_raw_fd(), &mut stat) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if stat.f_type != libc::PROC_SUPER_MAGIC as libc::c_long {
+    if limits.depth > 128 {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trusted procfs is required",
+            io::ErrorKind::InvalidInput,
+            "depth limit exceeds 128",
         ));
     }
     if !source.metadata()?.is_dir() || !candidate.metadata()?.is_dir() {
@@ -146,9 +138,16 @@ pub unsafe fn compare_open_roots(
             "comparison roots must be directories",
         ));
     }
-    let left = PathBuf::from(format!("/proc/self/fd/{}/.", source.as_raw_fd()));
-    let right = PathBuf::from(format!("/proc/self/fd/{}/.", candidate.as_raw_fd()));
-    compare(&left, &right, limits)
+    let mut state = Comparator {
+        limits,
+        entries: 0,
+        bytes: 0,
+        links_left: BTreeMap::new(),
+        links_right: BTreeMap::new(),
+        report: Report::default(),
+    };
+    state.visit_open_directories(source, candidate, Path::new(""), 0)?;
+    Ok(state.report)
 }
 
 /// Open a descendant below a retained root without following links or crossing
@@ -232,6 +231,20 @@ pub unsafe fn open_regular_beneath(root: &File, path: &Path) -> io::Result<File>
     Ok(opened)
 }
 
+fn inspect_entry(root: &File, path: &Path) -> io::Result<File> {
+    let fd = rustix::fs::openat2(
+        root,
+        path,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::BENEATH
+            | rustix::fs::ResolveFlags::NO_SYMLINKS
+            | rustix::fs::ResolveFlags::NO_XDEV,
+    )
+    .map_err(io::Error::from)?;
+    Ok(File::from(fd))
+}
+
 type Inode = (u64, u64);
 struct Comparator {
     limits: Limits,
@@ -243,6 +256,84 @@ struct Comparator {
 }
 
 impl Comparator {
+    fn visit_open_directories(
+        &mut self,
+        left: &File,
+        right: &File,
+        rel: &Path,
+        depth: usize,
+    ) -> io::Result<()> {
+        self.charge_entry(depth)?;
+        let a = left.metadata()?;
+        let b = right.metadata()?;
+        if !a.is_dir() || !b.is_dir() {
+            return Err(io::Error::other("directory descriptor required"));
+        }
+        self.compare_metadata(&a, &b, rel);
+        self.xattrs(left, right, rel)?;
+        let lnames = names(left, self.limits.entries)?;
+        let rnames = names(right, self.limits.entries)?;
+        for name in lnames.union(&rnames) {
+            let path = rel.join(name);
+            if !lnames.contains(name) || !rnames.contains(name) {
+                self.charge_entry(depth + 1)?;
+                self.report.add(&path, "entry", false);
+                continue;
+            }
+            let name = Path::new(name);
+            let a = inspect_entry(left, name)?;
+            let b = inspect_entry(right, name)?;
+            let ma = a.metadata()?;
+            let mb = b.metadata()?;
+            let ta = ma.file_type();
+            let tb = mb.file_type();
+            if (ta.is_file(), ta.is_dir(), ta.is_symlink())
+                != (tb.is_file(), tb.is_dir(), tb.is_symlink())
+            {
+                self.charge_entry(depth + 1)?;
+                self.report.add(&path, "type", false);
+            } else if ta.is_dir() {
+                let l = open_directory_beneath(left, name)?;
+                let r = open_directory_beneath(right, name)?;
+                self.visit_open_directories(&l, &r, &path, depth + 1)?;
+            } else if ta.is_file() {
+                self.charge_entry(depth + 1)?;
+                // SAFETY: this comparator requires caller-protected stable trees and mounts.
+                let l = unsafe { open_regular_beneath(left, name) }?;
+                // SAFETY: this comparator requires caller-protected stable trees and mounts.
+                let r = unsafe { open_regular_beneath(right, name) }?;
+                let lm = l.metadata()?;
+                let rm = r.metadata()?;
+                self.compare_metadata(&lm, &rm, &path);
+                self.compare_open_files(l, r, &path, &lm, &rm)?;
+            } else {
+                self.charge_entry(depth + 1)?;
+                self.report.add(
+                    &path,
+                    if ta.is_symlink() {
+                        "symlink"
+                    } else {
+                        "special-file"
+                    },
+                    true,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn compare_metadata(&mut self, a: &Metadata, b: &Metadata, rel: &Path) {
+        if a.mode() & 0o7777 != b.mode() & 0o7777 {
+            self.report.add(rel, "mode", false);
+        }
+        if (a.uid(), a.gid()) != (b.uid(), b.gid()) {
+            self.report.add(rel, "ownership", false);
+        }
+        if (a.mtime(), a.mtime_nsec()) != (b.mtime(), b.mtime_nsec()) {
+            self.report.add(rel, "mtime", false);
+        }
+    }
+
     fn charge_entry(&mut self, depth: usize) -> io::Result<()> {
         self.entries = self
             .entries
@@ -319,6 +410,19 @@ impl Comparator {
         a: &Metadata,
         b: &Metadata,
     ) -> io::Result<()> {
+        let l = open_noatime(left, false)?;
+        let r = open_noatime(right, false)?;
+        self.compare_open_files(l, r, rel, a, b)
+    }
+
+    fn compare_open_files(
+        &mut self,
+        mut l: File,
+        mut r: File,
+        rel: &Path,
+        a: &Metadata,
+        b: &Metadata,
+    ) -> io::Result<()> {
         let ai = (a.dev(), a.ino());
         let bi = (b.dev(), b.ino());
         let left_changed = self.links_left.insert(ai, bi).is_some_and(|old| old != bi);
@@ -326,8 +430,6 @@ impl Comparator {
         if left_changed || right_changed {
             self.report.add(rel, "hard-links", false);
         }
-        let mut l = open_noatime(left, false)?;
-        let mut r = open_noatime(right, false)?;
         self.xattrs(&l, &r, rel)?;
         if a.len() != b.len() {
             self.report.add(rel, "content", false);
@@ -560,6 +662,41 @@ fn xattrs(file: &File) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_root_comparison_reports_content_and_unsupported_symlinks() {
+        use super::{Limits, Verdict, compare_open_roots};
+        use std::{fs, fs::File, os::unix::fs::symlink};
+        let parent = tempfile::tempdir().unwrap();
+        let left = parent.path().join("left");
+        let right = parent.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("file"), b"same").unwrap();
+        fs::write(right.join("file"), b"same").unwrap();
+        let l = File::open(&left).unwrap();
+        let r = File::open(&right).unwrap();
+        symlink("file", left.join("link")).unwrap();
+        symlink("file", right.join("link")).unwrap();
+        // SAFETY: this test exclusively owns the stable trees.
+        let report = unsafe { compare_open_roots(&l, &r, Limits::default()) }.unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == std::path::Path::new("link") && f.unsupported)
+        );
+        assert_ne!(report.verdict(), Verdict::Match);
+        fs::write(right.join("file"), b"else").unwrap();
+        // SAFETY: modifications have completed and the trees are again stable.
+        let report = unsafe { compare_open_roots(&l, &r, Limits::default()) }.unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == std::path::Path::new("file") && f.feature == "content")
+        );
+        assert_eq!(report.verdict(), Verdict::Mismatch);
+    }
     #[test]
     fn regular_open_rejects_nonfiles_symlinks_and_escape() {
         use super::open_regular_beneath;

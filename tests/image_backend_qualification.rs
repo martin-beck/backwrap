@@ -179,11 +179,23 @@ fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
         run("/bin/mount", &["--bind", mount_arg, nested_arg])?;
         let crossing =
             backwrap::export_fidelity::open_directory_beneath(&scratch_fd, Path::new("bind-view"));
+        // SAFETY: this disposable guest protects both stable roots and their mounts.
+        let comparison = unsafe {
+            backwrap::export_fidelity::compare_open_roots(
+                &scratch_fd,
+                &scratch_fd,
+                Limits::default(),
+            )
+        };
         finish_mounted(
-            if crossing.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::EXDEV) {
+            if crossing.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::EXDEV)
+                && comparison.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::EXDEV)
+            {
                 Ok(())
             } else {
-                Err(io::Error::other("bind mount crossing did not return EXDEV"))
+                Err(io::Error::other(
+                    "bind mount crossing or comparison did not return EXDEV",
+                ))
             },
             run("/bin/umount", &[nested_arg]),
         )?;
