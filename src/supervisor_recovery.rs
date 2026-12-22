@@ -5059,8 +5059,15 @@ mod tests {
         // This guest test is a dedicated process with no shared filesystem context.
         let namespace = PrivateMountNamespace::enter().unwrap();
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
-        for case in ["success", "reject", "lost-ack", "owned-success"] {
-            if case == "owned-success" && !btrfs {
+        for case in [
+            "success",
+            "reject",
+            "lost-ack",
+            "owned-success",
+            "owned-bad-nonce",
+            "owned-busy",
+        ] {
+            if case.starts_with("owned-") && !btrfs {
                 continue;
             }
             let reject = case == "reject";
@@ -5160,7 +5167,7 @@ mod tests {
             if lost_ack {
                 command.env("BACKWRAP_TEST_LOST_ACK", "1");
             }
-            if case == "owned-success" {
+            if case.starts_with("owned-") {
                 // Every rejected launch leaves the original cgroup and fixture accessible.
                 for (id, nonce, program) in [
                     ("task", [0; 16], "/bin/busybox"),
@@ -5184,21 +5191,63 @@ mod tests {
                     assert!(owner.matches_merged_root(&merged_view).unwrap());
                 }
                 // SAFETY: the command, cgroup, journal and mount are guest-owned.
+                let expected_nonce = if case == "owned-bad-nonce" {
+                    [30; 16]
+                } else {
+                    [29; 16]
+                };
                 let mut launch = unsafe {
-                    LaunchBoundFixture::spawn(&mut owner, command, &cgroup, "task".into(), [29; 16])
+                    LaunchBoundFixture::spawn(
+                        &mut owner,
+                        command,
+                        &cgroup,
+                        "task".into(),
+                        expected_nonce,
+                    )
                 }
                 .unwrap();
                 // SAFETY: this checks an absent exchange; no unmount is attempted.
                 assert!(unsafe { launch.finalize_retained() }.is_err());
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
-                launch.exchange(Duration::from_secs(5)).unwrap();
+                let exchanged = launch.exchange(Duration::from_secs(5));
                 assert!(launch.evidence().is_some());
                 assert!(launch.exchange(Duration::from_secs(5)).is_err());
+                if case == "owned-bad-nonce" {
+                    assert!(exchanged.is_err());
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
+                    // SAFETY: this checks failure evidence only; it must not unmount.
+                    assert!(unsafe { launch.finalize_retained() }.is_err());
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
+                    let events =
+                        std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+                    assert!(events.lines().any(|line| line == "populated 0"));
+                    drop(launch);
+                    assert!(owner.matches_merged_root(&merged_view).unwrap());
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    // SAFETY: all guest processes and mount views are stopped.
+                    unsafe { owner.unmount() }.unwrap();
+                    continue;
+                }
+                exchanged.unwrap();
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
                 assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"changed");
                 let events =
                     std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                 assert!(events.lines().any(|line| line == "populated 0"));
+                if case == "owned-busy" {
+                    // SAFETY: this deliberately tests the mount-busy failure path.
+                    assert!(unsafe { launch.finalize_retained() }.is_err());
+                    assert_ne!(launch.head().unwrap().unwrap().state, State::Retained);
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    // SAFETY: the one-shot guard prevents a blind retry after failure.
+                    assert!(unsafe { launch.finalize_retained() }.is_err());
+                    drop(launch);
+                    // SAFETY: all mount views and guest processes are now stopped.
+                    unsafe { owner.unmount() }.unwrap();
+                    continue;
+                }
                 drop(merged_view);
                 drop(unrelated_view);
                 // SAFETY: the test independently checked its cgroup and owns all mount users.
