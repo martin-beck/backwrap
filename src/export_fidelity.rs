@@ -178,6 +178,60 @@ pub fn open_directory_beneath(root: &File, path: &Path) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+/// Open a regular file beneath a retained root without following links or
+/// crossing mountpoints. A non-regular final object is rejected without opening
+/// it for reading, including FIFOs and device nodes.
+///
+/// # Safety
+/// The caller must keep the tree and its mounts stable between inspection and
+/// opening. This primitive does not authorize comparison or publication.
+pub unsafe fn open_regular_beneath(root: &File, path: &Path) -> io::Result<File> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "relative nonempty path required",
+        ));
+    }
+    let inspect = rustix::fs::openat2(
+        root,
+        path,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::BENEATH
+            | rustix::fs::ResolveFlags::NO_SYMLINKS
+            | rustix::fs::ResolveFlags::NO_XDEV,
+    )
+    .map_err(io::Error::from)?;
+    let inspect = File::from(inspect);
+    let before = inspect.metadata()?;
+    if !before.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "regular file required",
+        ));
+    }
+    let opened = rustix::fs::openat2(
+        root,
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NOATIME
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::BENEATH
+            | rustix::fs::ResolveFlags::NO_SYMLINKS
+            | rustix::fs::ResolveFlags::NO_XDEV,
+    )
+    .map_err(io::Error::from)?;
+    let opened = File::from(opened);
+    let after = opened.metadata()?;
+    if !after.is_file() || before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(io::Error::other("file changed during opening"));
+    }
+    Ok(opened)
+}
+
 type Inode = (u64, u64);
 struct Comparator {
     limits: Limits,
@@ -506,6 +560,30 @@ fn xattrs(file: &File) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn regular_open_rejects_nonfiles_symlinks_and_escape() {
+        use super::open_regular_beneath;
+        use std::{fs, fs::File, io::Read, os::unix::fs::symlink, path::Path};
+        let parent = tempfile::tempdir().unwrap();
+        fs::write(parent.path().join("file"), b"content").unwrap();
+        fs::create_dir(parent.path().join("dir")).unwrap();
+        symlink("file", parent.path().join("link")).unwrap();
+        let fifo =
+            std::ffi::CString::new(parent.path().join("fifo").as_os_str().as_encoded_bytes())
+                .unwrap();
+        // SAFETY: the temporary path is a valid, unused C pathname.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let root = File::open(parent.path()).unwrap();
+        // SAFETY: this test exclusively owns the unchanged temporary tree.
+        let mut file = unsafe { open_regular_beneath(&root, Path::new("file")) }.unwrap();
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"content");
+        for path in ["dir", "link", "fifo", "../", "/tmp", ""] {
+            // SAFETY: the test exclusively owns the unchanged temporary tree.
+            assert!(unsafe { open_regular_beneath(&root, Path::new(path)) }.is_err());
+        }
+    }
     #[test]
     fn descendant_open_rejects_escape_and_symlink() {
         use super::open_directory_beneath;
