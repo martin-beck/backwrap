@@ -7,6 +7,7 @@
 use backwrap::process_lifecycle::Cgroup;
 use backwrap::result_image::{
     CopyResult, MountedImageCopy, RsyncCopySpec, classify_copy_result, create_stage,
+    inspect_open_loop_image_view,
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
@@ -21,6 +22,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     std::fs::create_dir(root)?;
     let source = root.join("source");
     let target = root.join("target");
+    let payload = target.join("payload");
     std::fs::create_dir(&source)?;
     std::fs::create_dir(&target)?;
     std::fs::write(source.join("file"), b"stage copy")?;
@@ -80,6 +82,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             "writable remount did not restore observation",
         ));
     }
+    std::fs::create_dir(&payload)?;
     let result = (|| {
         let parent = Path::new("/sys/fs/cgroup/backwrap-image-parent");
         let group = tempfile::Builder::new()
@@ -219,7 +222,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
                     rsync: Path::new("/usr/bin/rsync"),
                     cgroup_path: group.path(),
                     source: &source,
-                    destination: &target,
+                    destination: &payload,
                     timeout: Duration::from_secs(12),
                 },
                 &cgroup,
@@ -232,6 +235,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         let evidence = owner.wait(Duration::from_secs(20))?;
         assert_eq!(classify_copy_result(&evidence), CopyResult::Completed);
         assert!(!owner.populated()?);
+        assert_eq!(std::fs::read(payload.join("file"))?, b"stage copy");
         let (owner, _) = owner.into_parts();
         let (copy, _, _) = owner.into_parts();
         drop(copy);
@@ -294,11 +298,61 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     })();
     // On failure the disposable guest exits without asserting that users stopped.
     result?;
+    stage.sync_for_reopen()?;
+    let image_path = stage.path().to_owned();
+    let stage_name = image_path.file_name().unwrap().to_str().unwrap().to_owned();
+    drop(stage);
     drop(mount_handle);
     drop(loop_device);
     let unmount = Command::new("/bin/umount").arg(&target).status()?;
     if !unmount.success() {
         return Err(io::Error::other("fixture unmount failed"));
     }
-    Ok(())
+    let status = Command::new("/bin/mount")
+        .args(["-t", "ext4", "-o", "loop,ro,noload,nodev"])
+        .arg(&image_path)
+        .arg(&target)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("read-only image mount failed"));
+    }
+    let inspection = (|| {
+        // SAFETY: this disposable guest protects the stage and its read-only view.
+        let reopened = unsafe { backwrap::result_image::reopen_stage(root, &stage_name) }?;
+        let candidate = std::fs::File::open(&payload)?;
+        let source_root = std::fs::File::open(&source)?;
+        let number = std::os::unix::fs::MetadataExt::dev(&candidate.metadata()?);
+        let device_path = root.join("readonly-loop-device");
+        let device_path_c = std::ffi::CString::new(device_path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: this disposable guest owns the scratch device path.
+        if unsafe { libc::mknod(device_path_c.as_ptr(), libc::S_IFBLK | 0o600, number) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let device = std::fs::File::open(device_path)?;
+        // SAFETY: all guest paths and both stable trees are exclusively protected.
+        let inspected = unsafe {
+            inspect_open_loop_image_view(
+                reopened,
+                &device,
+                &source_root,
+                &candidate,
+                backwrap::export_fidelity::Limits::default(),
+            )
+        }
+        .map_err(|error| io::Error::other(format!("image inspection failed: {error:?}")))?;
+        // SAFETY: the guest protects the image and no writable aliases remain.
+        unsafe { inspected.publish(root, &stage_name, "result.ext4") }
+            .map_err(|error| io::Error::other(format!("image publication failed: {error:?}")))?;
+        assert!(!image_path.exists());
+        assert!(root.join("result.ext4").is_file());
+        assert_eq!(std::fs::read(payload.join("file"))?, b"stage copy");
+        Ok(())
+    })();
+    let unmount = Command::new("/bin/umount").arg(&target).status();
+    match (inspection, unmount) {
+        (Ok(()), Ok(status)) if status.success() => Ok(()),
+        (inspection, unmount) => Err(io::Error::other(format!(
+            "read-only inspection: {inspection:?}; unmount: {unmount:?}"
+        ))),
+    }
 }
