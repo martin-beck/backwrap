@@ -968,6 +968,11 @@ journal to the mount owner, allowing synthetic lifecycle transitions without an
 intervening journal release. The caller still establishes handle correspondence,
 process quiescence and recovery after ambiguous failures; dropping the owner
 does not unmount an active layer.
+Another fixture constructor checks that the live unmounted Btrfs upper
+container matches the same preparing journal as the checked baseline before
+mounting. This binds observed identities only: callers still protect paths,
+select the intended filesystem, establish quiescence and resolve ambiguous
+publication; cloned filesystems can duplicate identity values.
 
 ## Disposable transaction integration target
 
