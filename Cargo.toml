@@ -14,6 +14,10 @@ path = "src/bin/exec_helper.rs"
 name = "backwrap-copy-supervisor"
 path = "src/bin/copy_supervisor.rs"
 
+[[bin]]
+name = "backwrap-fixture-supervisor"
+path = "src/bin/fixture_supervisor.rs"
+
 [[test]]
 name = "landlock_fixture_child"
 path = "tests/support/landlock_fixture_child.rs"
