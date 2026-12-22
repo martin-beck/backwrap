@@ -606,6 +606,7 @@ enum Stage {
     FileSync,
     Publish,
     DirectorySync,
+    StagingSync,
 }
 
 fn publish_with(
@@ -659,6 +660,13 @@ fn publish_record_staged(
         .map_err(|error| error.error)?;
     inject(Stage::DirectorySync)
         .and_then(|()| parent_dir.sync_all())
+        .and_then(|()| {
+            if staging != parent {
+                inject(Stage::StagingSync)?;
+                std::fs::File::open(staging)?.sync_all()?;
+            }
+            Ok(())
+        })
         .map_err(PublishError::PublishedButNotDurable)
 }
 
@@ -1077,6 +1085,7 @@ mod tests {
                         Stage::FileSync => "sync",
                         Stage::Publish => "publish",
                         Stage::DirectorySync => "directory-sync",
+                        Stage::StagingSync => "staging-sync",
                     };
                     if hit == stage {
                         std::process::exit(42);
@@ -1086,7 +1095,7 @@ mod tests {
             );
             panic!("crash stage was not reached");
         }
-        for stage in ["write", "sync", "publish", "directory-sync"] {
+        for stage in ["write", "sync", "publish", "directory-sync", "staging-sync"] {
             let parent = tempfile::tempdir()?;
             let root = parent.path().join("journal");
             std::fs::create_dir(&root)?;
@@ -1101,7 +1110,7 @@ mod tests {
             assert_eq!(status.code(), Some(42));
             // SAFETY: the terminated child is the only former writer.
             let journal = unsafe { ProtectedJournal::open(&root) }?;
-            let expected = if stage == "directory-sync" {
+            let expected = if stage == "directory-sync" || stage == "staging-sync" {
                 Some(record())
             } else {
                 None
@@ -1111,6 +1120,28 @@ mod tests {
                 assert!(std::fs::read_dir(root.join("staging"))?.next().is_some());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_sync_failure_reports_published_but_not_durable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let entries = parent.path().join("entries");
+        let staging = parent.path().join("staging");
+        std::fs::create_dir(&entries)?;
+        std::fs::create_dir(&staging)?;
+        let target = entries.join("00000000000000000000.json");
+        let error = publish_record_staged(&target, &staging, &record(), &mut |stage| {
+            if stage == Stage::StagingSync {
+                Err(io::Error::other("injected staging sync failure"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+        assert_eq!(read(&target)?, record());
         Ok(())
     }
 
