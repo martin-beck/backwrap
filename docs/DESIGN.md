@@ -839,7 +839,8 @@ The acknowledgement exchange has one deadline for its channel I/O, but a
 caller-supplied publication operation is not preempted by that deadline. The
 caller remains responsible for bounding it and ordering. The acknowledged
 single-use stream checks for duplicate or trailing events and acknowledgements;
-such a failure can occur after publication and is ambiguous.
+buffered trailing events are rejected before publication. A later arrival can
+still be detected only after publication and is ambiguous.
 
 An initial fixture-only owner may exercise this ordering using injected test
 events, but must not launch a payload or substitute an in-process test event

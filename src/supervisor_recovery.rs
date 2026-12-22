@@ -894,6 +894,75 @@ fn read_launch_frame(
     Ok(())
 }
 
+fn reject_buffered_launch_data(
+    channel: &std::os::unix::net::UnixStream,
+    started: Instant,
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut extra = [0_u8];
+    loop {
+        if timeout.saturating_sub(started.elapsed()).is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "launch exchange timed out",
+            ));
+        }
+        // SAFETY: the live socket and one-byte buffer remain valid for this
+        // nonblocking, non-consuming inspection; descriptor flags are unchanged.
+        let count = unsafe {
+            libc::recv(
+                channel.as_raw_fd(),
+                extra.as_mut_ptr().cast(),
+                extra.len(),
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if count > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate or trailing launch event",
+            ));
+        }
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "launch event channel closed before acknowledgement",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::WouldBlock => return Ok(()),
+            io::ErrorKind::Interrupted => continue,
+            _ => return Err(error),
+        }
+    }
+}
+
+fn expect_launch_eof(
+    channel: &mut std::os::unix::net::UnixStream,
+    started: Instant,
+    timeout: Duration,
+    extra_message: &'static str,
+) -> io::Result<()> {
+    let mut extra = [0];
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "launch exchange timed out",
+            ));
+        }
+        channel.set_read_timeout(Some(remaining))?;
+        match channel.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, extra_message)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Send the exec event and await a matching acknowledgement under one deadline.
 /// A lost or invalid acknowledgement is ambiguous, not evidence that the peer
 /// did not publish. The private channel and fresh nonce are caller obligations.
@@ -906,22 +975,12 @@ pub fn send_exec_observed_and_wait_ack(
     write_launch_frame(channel, b"BWO1", nonce, started, timeout)?;
     read_launch_frame(channel, b"BWA1", nonce, started, timeout)?;
     channel.shutdown(std::net::Shutdown::Write)?;
-    let remaining = timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "launch exchange timed out",
-        ));
-    }
-    channel.set_read_timeout(Some(remaining))?;
-    let mut extra = [0];
-    if channel.read(&mut extra)? != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "duplicate or trailing acknowledgement",
-        ));
-    }
-    Ok(())
+    expect_launch_eof(
+        channel,
+        started,
+        timeout,
+        "duplicate or trailing acknowledgement",
+    )
 }
 
 /// Receive one launch-bound event, run the caller publication step, then
@@ -938,25 +997,16 @@ pub fn receive_exec_observed_and_ack(
     use std::os::unix::net::UnixStream;
     let started = Instant::now();
     read_launch_frame(channel, b"BWO1", nonce, started, timeout)?;
+    reject_buffered_launch_data(channel, started, timeout)?;
     publish()?;
     write_launch_frame(channel, b"BWA1", nonce, started, timeout)?;
     UnixStream::shutdown(channel, std::net::Shutdown::Write)?;
-    let remaining = timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "launch exchange timed out",
-        ));
-    }
-    channel.set_read_timeout(Some(remaining))?;
-    let mut extra = [0];
-    if channel.read(&mut extra)? != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "duplicate or trailing launch event",
-        ));
-    }
-    Ok(())
+    expect_launch_eof(
+        channel,
+        started,
+        timeout,
+        "duplicate or trailing launch event",
+    )
 }
 
 /// Run a trusted worker under a dedicated ancestor subreaper. This operation
@@ -2541,15 +2591,16 @@ mod tests {
     }
 
     #[test]
-    fn acknowledged_exchange_rejects_duplicate_event_after_ack() {
+    fn acknowledged_exchange_rejects_buffered_duplicate_before_publication() {
         use std::io::Write;
         let nonce = [6; 16];
         let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        peer.write_all(b"BWO1").unwrap();
-        peer.write_all(&nonce).unwrap();
-        peer.write_all(b"BWO1").unwrap();
-        peer.write_all(&nonce).unwrap();
-        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut frames = [0; 40];
+        frames[..4].copy_from_slice(b"BWO1");
+        frames[4..20].copy_from_slice(&nonce);
+        frames[20..24].copy_from_slice(b"BWO1");
+        frames[24..].copy_from_slice(&nonce);
+        peer.write_all(&frames).unwrap();
         let mut published = false;
         let error =
             super::receive_exec_observed_and_ack(&mut owner, nonce, Duration::from_secs(1), || {
@@ -2557,8 +2608,38 @@ mod tests {
                 Ok(())
             })
             .unwrap_err();
-        assert!(published, "the already-published event remains ambiguous");
+        assert!(!published, "buffered duplicate must prevent publication");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn acknowledged_exchange_rejects_late_duplicate_as_ambiguous() {
+        use std::io::Write;
+        let nonce = [6; 16];
+        let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let receiver = std::thread::spawn(move || {
+            let mut published = false;
+            let error = super::receive_exec_observed_and_ack(
+                &mut owner,
+                nonce,
+                Duration::from_secs(1),
+                || {
+                    published = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(published);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        });
+        peer.write_all(b"BWO1").unwrap();
+        peer.write_all(&nonce).unwrap();
+        let mut ack = [0; 20];
+        peer.read_exact(&mut ack).unwrap();
+        peer.write_all(b"BWO1").unwrap();
+        peer.write_all(&nonce).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        receiver.join().unwrap();
     }
 
     #[test]
