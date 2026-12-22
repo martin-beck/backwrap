@@ -510,6 +510,24 @@ pub unsafe fn run_gated_worker(
     unsafe { run_gated_worker_inner(helper, policy, executable, args, timeout, false) }
 }
 
+/// Execute a gated, trusted copy tool without applying an isolation policy.
+/// The dedicated ancestor owns placement, timeout and process-tree cleanup.
+/// This does not establish a mount binding, sandbox or crash recovery.
+///
+/// # Safety
+/// The caller must satisfy `run_gated_worker`, use a trusted stable tool and
+/// arguments, protect its paths, and prevent cgroup migration. The tool may
+/// fork; direct-child exit alone does not establish tree quiescence.
+pub unsafe fn run_trusted_copy_worker(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, WorkerFailure> {
+    // SAFETY: the caller supplies the same dedicated worker ownership contract.
+    unsafe { run_gated_worker_inner(helper, "trusted-copy", executable, args, timeout, false) }
+}
+
 /// Run a gated restricted helper with mandatory capability reduction.
 ///
 /// # Safety
@@ -3744,6 +3762,93 @@ mod tests {
             .read_to_string(&mut diagnostic)
             .unwrap();
         assert!(outcome.success(), "watchdog failed: {diagnostic}");
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn trusted_copy_watchdog_kills_descendant_on_timeout() {
+        const MODE: &str = "BACKWRAP_COPY_WATCHDOG_TEST";
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                let marker = std::env::var_os("BACKWRAP_COPY_MARKER").unwrap();
+                // SAFETY: this is a dedicated launcher-owned worker.
+                let result = unsafe {
+                    run_trusted_copy_worker(
+                        std::path::Path::new(&helper),
+                        std::path::Path::new("/bin/sh"),
+                        &[
+                            "-c".into(),
+                            "(printf started > \"$1\"; sleep 30) & wait".into(),
+                            "sh".into(),
+                            marker,
+                        ],
+                        Duration::from_secs(8),
+                    )
+                };
+                assert!(result.is_err());
+                return;
+            }
+            Ok("watchdog") => {
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                let marker = std::env::var_os("BACKWRAP_COPY_MARKER").unwrap();
+                // SAFETY: the parent exclusively owns this disposable cgroup.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut spec = WorkerLaunchSpec::new(std::env::current_exe().unwrap()).unwrap();
+                spec.args([
+                    "--exact",
+                    "supervisor_recovery::tests::trusted_copy_watchdog_kills_descendant_on_timeout",
+                    "--ignored",
+                    "--nocapture",
+                ]);
+                spec.env(MODE, "worker").unwrap();
+                spec.env(
+                    "BACKWRAP_TEST_HELPER",
+                    std::env::var_os("BACKWRAP_TEST_HELPER").unwrap(),
+                )
+                .unwrap();
+                spec.env("BACKWRAP_COPY_MARKER", marker).unwrap();
+                // SAFETY: this dedicated watchdog owns all waits and the cgroup.
+                let result = unsafe { run_watchdog(&cgroup, &spec, Duration::from_secs(2)) };
+                assert!(
+                    matches!(result, Err(ref error) if error.kind() == io::ErrorKind::TimedOut),
+                    "expected copy timeout, got {result:?}"
+                );
+                return;
+            }
+            _ => {}
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-copy-")
+            .tempdir_in(parent)
+            .unwrap();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("started");
+        // SAFETY: the outer owner exclusively owns this disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::trusted_copy_watchdog_kills_descendant_on_timeout",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(MODE, "watchdog")
+            .env("BACKWRAP_COPY_MARKER", &marker)
+            .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: the outer owner retains recovery authority.
+        let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+        let evidence = watchdog.wait_and_recover_evidence(Duration::from_secs(15));
+        assert!(evidence.wait.unwrap().success());
+        assert!(evidence.termination_error.is_none());
+        assert!(evidence.cgroup_cleanup.is_ok());
+        assert_eq!(std::fs::read(marker).unwrap(), b"started");
+        let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+        assert!(events.lines().any(|line| line == "populated 0"));
     }
 
     #[test]

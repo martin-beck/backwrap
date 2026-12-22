@@ -28,6 +28,46 @@ fn helper() -> std::ffi::OsString {
 }
 
 #[test]
+fn trusted_copy_helper_waits_for_release_and_gate_closure_denies_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    for release in [false, true] {
+        let (reader, mut writer) = backwrap::supervisor::create_gate().unwrap();
+        // SAFETY: this test exclusively owns the helper, waits and gate.
+        let mut child = match unsafe {
+            backwrap::supervisor::spawn_helper_with_gate(
+                std::path::Path::new(&helper()),
+                "trusted-copy",
+                std::path::Path::new("/bin/sh"),
+                &[
+                    "-c".into(),
+                    "printf copied > \"$1\"".into(),
+                    "sh".into(),
+                    marker.as_os_str().into(),
+                ],
+                reader,
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(child) => child,
+            Err(backwrap::supervisor::HelperSpawnError::BeforeSpawn(error)) => panic!("{error}"),
+            Err(backwrap::supervisor::HelperSpawnError::AfterSpawn(mut failure)) => {
+                failure.child.kill().unwrap();
+                failure.child.wait().unwrap();
+                panic!("{}", failure.error);
+            }
+        };
+        assert!(!marker.exists());
+        if release {
+            writer.write_all(b"G").unwrap();
+        }
+        drop(writer);
+        assert_eq!(child.wait().unwrap().success(), release);
+        assert_eq!(marker.exists(), release);
+    }
+}
+
+#[test]
 fn supervised_payload_does_not_inherit_environment() {
     const MODE: &str = "BACKWRAP_ENV_INHERIT_TEST";
     if std::env::var_os(MODE).is_some() {

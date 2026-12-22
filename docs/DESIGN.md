@@ -1,5 +1,13 @@
 # Design
 
+The gated helper also provides a `trusted-copy` launch mode for a trusted
+tool and protected paths. This mode installs no sandbox policy and requires a
+gate; it is not an isolation boundary. The dedicated worker can reuse the
+watchdog and cgroup lifecycle, but callers must independently protect placement
+and migration, retain recovery authority, and confirm complete cleanup before
+syncing or unmounting storage. The mode does not bind a mount to an image and
+does not provide crash-safe recovery or image-copy integration.
+
 ## Objective
 
 Run arbitrary processes in a transaction-owned environment, using existing
