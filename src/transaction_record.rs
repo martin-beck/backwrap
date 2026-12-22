@@ -92,7 +92,7 @@ impl ProtectedJournal {
         self.publish_btrfs_identity_with(identity, &mut |_| Ok(()))
     }
 
-    fn publish_btrfs_identity_with(
+    pub(crate) fn publish_btrfs_identity_with(
         &self,
         identity: &BtrfsIdentityRecord,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
@@ -102,7 +102,7 @@ impl ProtectedJournal {
             .head()?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         if head.transaction_id != identity.transaction_id
-            || head.backend != Backend::Btrfs
+            || !matches!(head.backend, Backend::Btrfs | Backend::BtrfsOverlay)
             || head.state != State::Preparing
         {
             return Err(io::Error::new(
@@ -161,7 +161,9 @@ impl ProtectedJournal {
             io::Error::new(io::ErrorKind::InvalidData, "invalid Btrfs identity record")
         })?;
         identity.validate()?;
-        if head.transaction_id != identity.transaction_id || head.backend != Backend::Btrfs {
+        if head.transaction_id != identity.transaction_id
+            || !matches!(head.backend, Backend::Btrfs | Backend::BtrfsOverlay)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Btrfs identity does not match journal",
@@ -442,6 +444,7 @@ pub struct Record {
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
     Btrfs,
+    BtrfsOverlay,
     Overlay,
 }
 
@@ -740,7 +743,7 @@ unsafe fn publish_recovery_with(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
+pub(crate) enum Stage {
     Write,
     FileSync,
     Publish,

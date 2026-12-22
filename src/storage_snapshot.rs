@@ -10,7 +10,7 @@
 
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
 
-use crate::transaction_record::{ProtectedJournal, State};
+use crate::transaction_record::{Backend, ProtectedJournal, State};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -64,7 +64,7 @@ pub unsafe fn reopen_retained<'a>(
     let head = journal
         .head()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
-    if head.state != State::Retained {
+    if head.state != State::Retained || head.backend != Backend::Btrfs {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "journal does not describe retained storage",
@@ -643,6 +643,93 @@ mod tests {
         );
         assert_ne!(container_identity.uuid, source_identity.uuid);
         std::fs::write(container.upper().join("evidence"), b"preserve")?;
+        let overlay_journal_root = parent.join("overlay-journal");
+        std::fs::create_dir(&overlay_journal_root)?;
+        std::fs::create_dir(overlay_journal_root.join("entries"))?;
+        std::fs::create_dir(overlay_journal_root.join("staging"))?;
+        std::fs::write(overlay_journal_root.join("lock"), b"")?;
+        // SAFETY: this test owns and protects the disposable journal.
+        let mut overlay_journal = unsafe { ProtectedJournal::open(&overlay_journal_root) }?;
+        // SAFETY: an empty journal must fail without modifying the container.
+        assert!(unsafe { container.bind_btrfs_journal(&overlay_journal, "overlay-task") }.is_err());
+        let overlay_record = crate::transaction_record::Record {
+            version: 1,
+            transaction_id: "overlay-task".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        // SAFETY: this synthetic journal is private to the test.
+        unsafe { overlay_journal.initialize(&overlay_record) }.map_err(io::Error::other)?;
+        // SAFETY: mismatched IDs are rejected in the protected fixture.
+        assert!(unsafe { container.bind_btrfs_journal(&overlay_journal, "other") }.is_err());
+        container.set_mounted(true);
+        // SAFETY: mounted containers must be rejected before publication.
+        assert!(unsafe { container.bind_btrfs_journal(&overlay_journal, "overlay-task") }.is_err());
+        container.set_mounted(false);
+        std::fs::rename(container.directory(), parent.join("container-saved"))?;
+        std::fs::create_dir(container.directory())?;
+        // SAFETY: path replacement must be rejected before publication.
+        assert!(unsafe { container.bind_btrfs_journal(&overlay_journal, "overlay-task") }.is_err());
+        std::fs::remove_dir(container.directory())?;
+        std::fs::rename(parent.join("container-saved"), container.directory())?;
+        // SAFETY: this guest owns the container and journal and prevents mutation.
+        unsafe { container.bind_btrfs_journal(&overlay_journal, "overlay-task") }
+            .map_err(io::Error::other)?;
+        let binding = overlay_journal.btrfs_identity()?;
+        assert_eq!(binding.name, "overlay-container");
+        assert_eq!(binding.filesystem_id, container_identity.filesystem_id);
+        assert_eq!(binding.tree_id, container_identity.tree_id);
+        assert_eq!(binding.uuid, container_identity.uuid);
+        // SAFETY: a duplicate binding must not replace the original.
+        assert!(unsafe { container.bind_btrfs_journal(&overlay_journal, "overlay-task") }.is_err());
+        let failed_root = parent.join("failed-overlay-journal");
+        std::fs::create_dir(&failed_root)?;
+        std::fs::create_dir(failed_root.join("entries"))?;
+        std::fs::create_dir(failed_root.join("staging"))?;
+        std::fs::write(failed_root.join("lock"), b"")?;
+        // SAFETY: the guest exclusively owns this test journal.
+        let failed_journal = unsafe { ProtectedJournal::open(&failed_root) }?;
+        // SAFETY: this is a synthetic protected journal.
+        unsafe { failed_journal.initialize(&overlay_record) }.map_err(io::Error::other)?;
+        let error = container
+            .bind_btrfs_journal_with(&failed_journal, "overlay-task", &mut |stage| {
+                if stage == crate::transaction_record::Stage::DirectorySync {
+                    Err(io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::transaction_record::PublishError::PublishedButNotDurable(_)
+        ));
+        assert_eq!(failed_journal.btrfs_identity()?, binding);
+        let wrong_root = parent.join("wrong-overlay-journal");
+        std::fs::create_dir(&wrong_root)?;
+        std::fs::create_dir(wrong_root.join("entries"))?;
+        std::fs::create_dir(wrong_root.join("staging"))?;
+        std::fs::write(wrong_root.join("lock"), b"")?;
+        // SAFETY: the guest exclusively owns this test journal.
+        let wrong_journal = unsafe { ProtectedJournal::open(&wrong_root) }?;
+        let mut wrong_record = overlay_record.clone();
+        wrong_record.backend = Backend::Btrfs;
+        // SAFETY: this is a synthetic protected journal.
+        unsafe { wrong_journal.initialize(&wrong_record) }.map_err(io::Error::other)?;
+        // SAFETY: snapshot journals must reject overlay association.
+        assert!(unsafe { container.bind_btrfs_journal(&wrong_journal, "overlay-task") }.is_err());
+        for state in [State::Active, State::Finalizing, State::Retained] {
+            // SAFETY: synthetic state transitions do not claim real recovery.
+            unsafe { overlay_journal.append(state) }.map_err(io::Error::other)?;
+        }
+        // SAFETY: non-preparing journals must reject new association.
+        assert!(unsafe { container.bind_btrfs_journal(&overlay_journal, "overlay-task") }.is_err());
+        // SAFETY: the snapshot-only API must reject overlay storage.
+        assert!(unsafe { reopen_retained(&parent, &mut overlay_journal) }.is_err());
+        assert_eq!(
+            std::fs::read(container.upper().join("evidence"))?,
+            b"preserve"
+        );
         assert!(container.discard().is_err());
         assert_eq!(
             std::fs::read(container.upper().join("evidence"))?,

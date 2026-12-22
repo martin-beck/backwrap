@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{self, AtFlags, Dir, Mode, OFlags, ResolveFlags};
 
-use crate::transaction_record::{Backend, ProtectedJournal, State};
+use crate::transaction_record::{
+    Backend, BtrfsIdentityRecord, ProtectedJournal, PublishError, State,
+};
 
 /// A provider for transaction-owned writable filesystem layers.
 pub trait StorageBackend {
@@ -252,6 +254,68 @@ impl BtrfsOverlayStorage {
 }
 
 impl OverlayTransaction {
+    /// Associate this actual Btrfs overlay container with a preparing journal.
+    /// No-clobber publication can report an ambiguous post-publication sync
+    /// failure; preserve the container and inspect the journal in that case.
+    ///
+    /// # Safety
+    /// The caller must protect the container, journal and ancestors, select
+    /// the intended filesystem, prevent mount or path changes, resolve prior
+    /// ambiguous publications and ensure the journal identifies this intended
+    /// transaction. This is not authentication or permission to delete data.
+    pub unsafe fn bind_btrfs_journal(
+        &self,
+        journal: &ProtectedJournal,
+        transaction_id: &str,
+    ) -> Result<(), PublishError> {
+        self.bind_btrfs_journal_with(journal, transaction_id, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn bind_btrfs_journal_with(
+        &self,
+        journal: &ProtectedJournal,
+        transaction_id: &str,
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        if !self.btrfs_container || self.mounted {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an unmounted Btrfs overlay container is required",
+            )
+            .into());
+        }
+        let head = journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Preparing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal does not identify a preparing Btrfs overlay",
+            )
+            .into());
+        }
+        // Check the protected path still denotes this handle and its layers.
+        let _layers = self.open_layers()?;
+        let identity = crate::storage_snapshot::subvolume_identity_fd(&self.handle)?;
+        let name = self
+            .directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid container name"))?;
+        let record = BtrfsIdentityRecord {
+            version: 1,
+            transaction_id: transaction_id.into(),
+            name: name.into(),
+            filesystem_id: identity.filesystem_id,
+            tree_id: identity.tree_id,
+            uuid: identity.uuid,
+        };
+        journal.publish_btrfs_identity_with(&record, inject)
+    }
+
     /// Open a retained upper directory while the original transaction and its
     /// journal lock are held. No storage is modified by this method.
     ///
@@ -427,6 +491,32 @@ mod tests {
         Ok(())
     }
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn ordinary_overlay_cannot_bind_btrfs_journal() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test owns the journal and layer paths.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let layer = OverlayStorage.prepare(parent.path())?;
+        let record = Record {
+            version: 1,
+            transaction_id: "task".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        // SAFETY: this test owns the synthetic journal.
+        unsafe { journal.initialize(&record) }?;
+        // SAFETY: ordinary overlays must be rejected before publication.
+        assert!(unsafe { layer.bind_btrfs_journal(&journal, "task") }.is_err());
+        assert!(!root.join("btrfs-identity.json").exists());
+        assert!(layer.directory().exists());
+        Ok(())
+    }
 
     #[test]
     fn retained_inspection_requires_matching_journal_and_live_layer()

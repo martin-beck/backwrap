@@ -233,6 +233,12 @@ A separate Btrfs overlay preparation primitive creates a named dedicated
 subvolume containing upper and work directories. It does not journal or mount
 the layer and refuses discard entirely; errors can leave partial subvolumes
 that must be preserved. It is not ownership, durability or rollback proof.
+An explicit Btrfs-overlay journal binding can associate a preparing record with
+the identity observed from the actual prepared container. It requires trusted,
+stable paths and distinguishes an ambiguous publication sync failure. This
+association does not authenticate ownership, prove quiescence, or authorize
+inspection, recovery, deletion or rollback. The mounted check reflects the
+transaction handle state, not an independent kernel mount inventory.
 
 ## Socket policy planning
 
