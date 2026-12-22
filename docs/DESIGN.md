@@ -792,6 +792,34 @@ verifies its retained upper after a clean guest reboot, including rejection of
 a structurally valid substitute. Its journal transitions are synthetic; the
 test is not a production lifecycle or power-loss recovery demonstration.
 
+## Disposable transaction integration target
+
+A future controlled guest runner should retain a protected journal and a
+namespace-local overlay mount in a dedicated storage owner. An independent
+outer owner retains the target cgroup and watchdog child. The watchdog must
+place and verify the gated worker and retain helper identity. Before release,
+the source must be stable and quiesced, the baseline and actual Btrfs identity
+binding established, the private overlay mounted, independent recovery
+authority available, and exclusive gate ownership and placement verified.
+The tracing worker must report a versioned, bounded exec-observed event via
+the watchdog to the storage owner before Active can be published. Bind that
+message to the exact launch and retained identity, reject duplicates or
+reordering, and time out safely. A lost acknowledgement after release is
+ambiguous and requires cleanup. Existing terminal outcomes do not provide
+this event. A kernel exec transition is not executable identity or payload
+initialization proof.
+
+Only after verified cgroup quiescence, worker and watchdog termination, and
+the required descendant reaping may the storage owner publish Finalizing,
+unmount, and publish Retained. Any uncertain operation, channel failure,
+owner death, or ambiguous journal sync must preserve storage and journal;
+neither EOF nor a recorded state proves cleanup. The mount handle stays in
+its namespace-owning process, which must remain alive through quiescence and
+unmount. Owner death or an empty cgroup does not prove that the namespace or
+all mounts are gone. The controlled integration requires tests for
+each failed phase, surviving descendants, busy unmount, owner death, and
+reboot, and remains neither a general sandbox nor rollback authorization.
+
 The standalone `offline_syscalls` module compiles an experimental native
 x86_64/aarch64 default-deny seccomp allowlist. It is not integrated into the
 launcher and is not the profile described below: it does not establish or
