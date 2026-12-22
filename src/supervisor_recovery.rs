@@ -2736,6 +2736,7 @@ mod tests {
         use std::io::Write;
         let nonce = [6; 16];
         let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
         let receiver = std::thread::spawn(move || {
             let mut published = false;
             let error = super::receive_exec_observed_and_ack(
@@ -2750,14 +2751,20 @@ mod tests {
             .unwrap_err();
             assert!(published);
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            // Keep the receiver open until the test finishes writing the frame.
+            written_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(owner);
         });
         peer.write_all(b"BWO1").unwrap();
         peer.write_all(&nonce).unwrap();
         let mut ack = [0; 20];
         peer.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack[..4], b"BWA1");
+        assert_eq!(&ack[4..], &nonce);
         peer.write_all(b"BWO1").unwrap();
         peer.write_all(&nonce).unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
+        written_tx.send(()).unwrap();
         receiver.join().unwrap();
     }
 
@@ -2766,6 +2773,7 @@ mod tests {
         use std::io::Write;
         let nonce = [4; 16];
         let (mut watchdog, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
         let sender = std::thread::spawn(move || {
             let mut event = [0; 20];
             peer.read_exact(&mut event).unwrap();
@@ -2774,11 +2782,14 @@ mod tests {
                 peer.write_all(&nonce).unwrap();
             }
             peer.shutdown(std::net::Shutdown::Write).unwrap();
+            written_tx.send(()).unwrap();
         });
         let error =
             super::send_exec_observed_and_wait_ack(&mut watchdog, nonce, Duration::from_secs(1))
                 .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        written_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(watchdog);
         sender.join().unwrap();
     }
 
