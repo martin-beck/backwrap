@@ -9,6 +9,7 @@
 //! mounts, manage descendants, or prevent access to the original lower tree.
 
 use std::io;
+use std::os::fd::AsFd;
 use std::path::Path;
 
 use rustix::fs::{self, Mode, OFlags};
@@ -56,6 +57,36 @@ impl PrivateMountNamespace {
         layer: &'a mut OverlayTransaction,
         target: &Path,
     ) -> io::Result<OverlayMount<'a>> {
+        let lower_fd = fs::open(
+            lower,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        self.mount_overlay_fd(&lower_fd, layer, target)
+    }
+
+    /// Mount with a previously checked baseline held through construction.
+    ///
+    /// # Safety
+    /// The caller must uphold the baseline view and mount path obligations,
+    /// keep the filesystem and mount namespace stable, and independently
+    /// prevent changes to the baseline. This does not prove ownership or
+    /// quiescence. The checked descriptor must be from this mount namespace.
+    pub unsafe fn mount_checked_baseline<'a>(
+        &'a self,
+        lower: &crate::storage_snapshot::GuestBaselineView<'_>,
+        layer: &'a mut OverlayTransaction,
+        target: &Path,
+    ) -> io::Result<OverlayMount<'a>> {
+        self.mount_overlay_fd(&lower.directory(), layer, target)
+    }
+
+    fn mount_overlay_fd<'a>(
+        &'a self,
+        lower: &impl AsFd,
+        layer: &'a mut OverlayTransaction,
+        target: &Path,
+    ) -> io::Result<OverlayMount<'a>> {
         if layer.is_mounted() {
             return Err(io::Error::other(
                 "overlay layer already has an active mount",
@@ -74,11 +105,10 @@ impl PrivateMountNamespace {
                 Mode::empty(),
             )
         };
-        let lower_fd = open_directory(lower)?;
         let (upper_fd, work_fd) = layer.open_layers()?;
         let target_fd = open_directory(target)?;
         let context = mount::fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)?;
-        mount::fsconfig_set_fd(&context, "lowerdir+", &lower_fd)?;
+        mount::fsconfig_set_fd(&context, "lowerdir+", lower)?;
         mount::fsconfig_set_fd(&context, "upperdir", &upper_fd)?;
         mount::fsconfig_set_fd(&context, "workdir", &work_fd)?;
         mount::fsconfig_create(&context)?;

@@ -942,9 +942,11 @@ Its baseline preparation stage checks a preparing journal and snapshots a
 source that the disposable guest harness has already stopped and protected.
 The observed baseline identity is also published in a separate no-clobber
 journal sidecar, and a preparing journal can check the same read-only baseline
-again. The sidecar does not prove that the snapshot itself is crash-durable,
-bind a later mount to the checked descriptor, detect outside writers, or
-establish baseline ownership.
+again. A separate checked-mount path passes the checked baseline descriptor to
+OverlayFS while the journal is held through mount construction. The descriptor
+must be opened in the mounting namespace; callers still protect the filesystem,
+paths, namespace and baseline. The sidecar and mount do not prove snapshot
+crash-durability, detect outside writers, or establish baseline ownership.
 
 ## Disposable transaction integration target
 
