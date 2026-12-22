@@ -9,7 +9,8 @@ use backwrap::export_fidelity::{Limits, compare};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -356,6 +357,68 @@ fn default_acl_image_probe() -> io::Result<()> {
     assert_ne!(matching.0, changed.0);
     assert_ne!(matching.0, missing.0);
     println!("DEFAULT_ACL_IMAGE_PROBE=passed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
+fn special_object_image_probe() -> io::Result<()> {
+    let scratch = Path::new("/scratch/special");
+    fs::create_dir(scratch)?;
+    let source = scratch.join("source");
+    let mounted = scratch.join("mounted");
+    fs::create_dir(&source)?;
+    fs::create_dir(&mounted)?;
+    let fifo = std::ffi::CString::new(source.join("fifo").as_os_str().as_encoded_bytes())?;
+    // SAFETY: fifo is a valid NUL-terminated path in the disposable fixture.
+    if unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _socket = UnixListener::bind(source.join("socket"))?;
+    let image = scratch.join("candidate.img");
+    File::create(&image)?.set_len(64 * 1024 * 1024)?;
+    let image = image
+        .to_str()
+        .ok_or_else(|| io::Error::other("image path"))?;
+    let source_arg = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("source path"))?;
+    let mount = mounted
+        .to_str()
+        .ok_or_else(|| io::Error::other("mount path"))?;
+    run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image])?;
+    run("/bin/mount", &["-t", "ext4", "-o", "loop", image, mount])?;
+    let copy = run(
+        "/usr/bin/rsync",
+        &["-aHAXS", &format!("{source_arg}/"), &format!("{mount}/")],
+    );
+    finish_mounted(copy, run("/bin/umount", &[mount]))?;
+    run(
+        "/bin/mount",
+        &["-t", "ext4", "-o", "loop,ro,noload", image, mount],
+    )?;
+    let observed = (|| {
+        Ok::<_, io::Error>((
+            fs::symlink_metadata(mounted.join("fifo"))?.file_type(),
+            fs::symlink_metadata(mounted.join("socket"))?.file_type(),
+            compare(&source, &mounted, Limits::default())?,
+        ))
+    })();
+    let (fifo_type, socket_type, report) = finish_mounted(observed, run("/bin/umount", &[mount]))?;
+    assert!(fifo_type.is_fifo());
+    assert!(socket_type.is_socket());
+    for path in ["fifo", "socket"] {
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.path == Path::new(path)
+                    && finding.feature == "special-file"
+                    && finding.unsupported)
+        );
+    }
+    assert!(!report.is_match());
+    println!("SPECIAL_OBJECT_IMAGE_PROBE=passed");
     Ok(())
 }
 

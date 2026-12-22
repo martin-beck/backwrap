@@ -38,6 +38,12 @@ if [ "$result" -eq 0 ]; then
         grep -q "^test default_acl_image_probe ... ok$" /tmp/default-acl-test.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/default-acl-test.log || result=1
     fi
+    if [ "$result" -eq 0 ]; then
+        /image-test --exact special_object_image_probe --ignored --nocapture > /tmp/special-test.log 2>&1 || result=$?
+        cat /tmp/special-test.log
+        grep -q "^test special_object_image_probe ... ok$" /tmp/special-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/special-test.log || result=1
+    fi
     sync
     umount /scratch || result=$?
 fi

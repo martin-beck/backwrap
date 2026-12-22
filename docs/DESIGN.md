@@ -105,6 +105,12 @@ creates files to test inherited ACLs and actual access. Changed and absent
 default ACL controls deny the access granted by the matching fixture. This
 does not cover all ACL entries, masks, identities, or filesystem policies.
 
+A disposable guest special-object probe observed rsync preserving FIFO and
+socket inode types in one ext4 image; the comparator flags both unsupported
+without opening them. A copied socket inode is not a restored live endpoint.
+Device nodes, socket behavior and arbitrary special-object semantics remain
+unqualified.
+
 The Linux `export_fidelity` qualification helper compares two caller-protected,
 quiescent local directory trees without selecting an image format. It reports
 entry types, regular-file contents, nanosecond mtime, modes, numeric ownership,
