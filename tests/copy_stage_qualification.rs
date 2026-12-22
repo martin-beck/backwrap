@@ -5,7 +5,9 @@
 #![cfg(target_os = "linux")]
 
 use backwrap::process_lifecycle::Cgroup;
-use backwrap::result_image::{CopyResult, MountedImageCopy, classify_copy_result, create_stage};
+use backwrap::result_image::{
+    CopyResult, MountedImageCopy, RsyncCopySpec, classify_copy_result, create_stage,
+};
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
 use std::path::Path;
@@ -208,21 +210,18 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         assert!(stage.path().is_file());
         assert!(mount_handle.metadata()?.is_dir());
         assert_eq!(std::fs::read(target.join("file"))?, b"stage copy");
-        let mut command = Command::new("/backwrap-copy-supervisor");
-        command
-            .arg("watchdog")
-            .arg(group.path())
-            .arg("/backwrap-exec-helper")
-            .arg("/usr/bin/rsync")
-            .args(["12000", "-a", "--"])
-            .arg(source.join("file"))
-            .arg(&target)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
         // SAFETY: the guest protects the stage, cgroup and all recovery authority.
         let mut owner = unsafe {
-            MountedImageCopy::spawn_checked_loop(
-                command,
+            MountedImageCopy::spawn_rsync_checked_loop(
+                RsyncCopySpec {
+                    supervisor: Path::new("/backwrap-copy-supervisor"),
+                    helper: Path::new("/backwrap-exec-helper"),
+                    rsync: Path::new("/usr/bin/rsync"),
+                    cgroup_path: group.path(),
+                    source: &source,
+                    destination: &target,
+                    timeout: Duration::from_secs(12),
+                },
                 &cgroup,
                 &mut stage,
                 &mut mount_handle,
