@@ -821,12 +821,25 @@ ambiguous and requires cleanup. Existing terminal outcomes do not provide
 this event. A kernel exec transition is not executable identity or payload
 initialization proof.
 
+The current worker now reports a fixed versioned exec-observed frame and the
+watchdog monitor can forward a launch-nonce-bound frame over a dedicated
+channel. The event is separate from the terminal result and cleanup. The
+caller must provide a fresh nonce and exclusive channel, enforce one event per
+launch and correct journal ordering, and retain recovery authority. There is
+not yet an acknowledgement protocol or transaction-runner integration; a
+successful write is not evidence that the storage owner received the event.
+All bytes already buffered are validated before forwarding the event, but a
+later duplicate or malformed terminal frame can still arrive after delivery.
+The caller must treat any subsequent protocol failure as ambiguous and retain
+cleanup authority; the observation is not a successful terminal outcome.
+
 An initial fixture-only owner may exercise this ordering using injected test
 events, but must not launch a payload or substitute an in-process test event
 for the future watchdog protocol. While it remains alive, it retains the
 journal and namespace-local mount on failures. A failed or ambiguous
-publication prevents blind retry and cleanup. It may proceed from Active through Finalizing to Retained
-only after independently verified cgroup quiescence, worker and watchdog exit,
+publication prevents blind retry and cleanup. It may proceed from Active
+through Finalizing to Retained only after independently verified cgroup
+quiescence, worker and watchdog exit,
 required reaping, and successful unmount. An empty cgroup alone does not prove
 that a mount is gone. This fixture is not a recovery or rollback implementation.
 
