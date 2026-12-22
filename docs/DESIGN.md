@@ -288,6 +288,14 @@ journal head when publishing. A separate bounded discovery operation validates
 contiguous numbered records and their structural transitions while holding the
 caller-selected lock. It assumes a stable trusted directory and the correct
 lock, and does not establish operation evidence or resolve ambiguous syncs.
+
+For a controlled mounted fixture, a failed execution can be finalized through
+`failed-finalizing` and `failed-retained`, preserving the failed outcome rather
+than recording an ordinary successful retention. These are additional version-1
+state values; older readers that do not recognize them fail closed. The caller
+must establish quiescence and protect the mount, layer and journal. An unmount
+or publication failure is not automatically retried, and the fixture does not
+provide crash recovery, production ownership or evidence of process exit.
 Entry sizes and counts are bounded; filesystem calls have no time bound.
 Append helpers discover the numbered head under the lock before publishing
 normal or recovery transitions; correct lock binding, operation evidence and

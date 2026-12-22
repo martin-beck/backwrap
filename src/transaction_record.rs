@@ -525,6 +525,10 @@ pub enum State {
     Failed,
     PreparingFailed,
     ActiveFailed,
+    /// A failed execution is being unmounted; completion is not yet known.
+    FailedFinalizing,
+    /// Failed execution output was retained after an independently checked unmount.
+    FailedRetained,
     FinalizingFailed,
     RollbackFailed,
 }
@@ -556,6 +560,8 @@ impl Record {
             (self.state, next),
             (State::Preparing, State::Active | State::PreparingFailed)
                 | (State::Active, State::Finalizing | State::ActiveFailed)
+                | (State::ActiveFailed, State::FailedFinalizing)
+                | (State::FailedFinalizing, State::FailedRetained)
                 | (State::Finalizing, State::Retained | State::FinalizingFailed)
                 | (State::Retained, State::RollbackPending)
                 | (
@@ -1665,6 +1671,8 @@ mod tests {
             State::RolledBack,
             State::PreparingFailed,
             State::ActiveFailed,
+            State::FailedFinalizing,
+            State::FailedRetained,
             State::FinalizingFailed,
             State::RollbackFailed,
         ];
@@ -1673,6 +1681,8 @@ mod tests {
             (State::Preparing, State::PreparingFailed),
             (State::Active, State::Finalizing),
             (State::Active, State::ActiveFailed),
+            (State::ActiveFailed, State::FailedFinalizing),
+            (State::FailedFinalizing, State::FailedRetained),
             (State::Finalizing, State::Retained),
             (State::Finalizing, State::FinalizingFailed),
             (State::Retained, State::RollbackPending),
