@@ -32,7 +32,7 @@ fn offline_fixture_in_disposable_guest() {
         return;
     }
     let parent = tempfile::tempdir().unwrap();
-    for mode in ["success", "failure", "handshake-failure"] {
+    for mode in ["success", "retained", "failure", "handshake-failure"] {
         let root = parent.path().join(mode);
         let lower = root.join("lower");
         let merged = root.join("merged");
@@ -96,7 +96,7 @@ fn btrfs_baseline_offline_fixture_in_disposable_guest() {
     let output = Command::new("unshare")
         .args(["--user", "--map-root-user", "--fork"])
         .arg(fixture_child)
-        .arg("success")
+        .arg("retained")
         .arg(bwrap)
         .arg(helper)
         .arg(&root)

@@ -36,6 +36,37 @@ pub unsafe fn run_controlled_fixture(
     lower: &Path,
     merged: &Path,
 ) -> io::Result<()> {
+    // SAFETY: the caller accepts the same disposable-fixture obligations.
+    unsafe { run_fixture(bwrap, helper, parent, lower, merged, false) }.map(|_| ())
+}
+
+/// Retain the completed fixture overlay layers for inspection in a disposable guest.
+///
+/// This retains only private OverlayFS upper and work directories; it is not an
+/// independent result image, crash recovery, or a production execution API.
+///
+/// # Safety
+/// The caller must satisfy all requirements of [`run_controlled_fixture`] and
+/// protect and eventually remove the returned directory in the disposable guest.
+pub unsafe fn run_retained_fixture(
+    bwrap: &Path,
+    helper: &Path,
+    parent: &Path,
+    lower: &Path,
+    merged: &Path,
+) -> io::Result<std::path::PathBuf> {
+    // SAFETY: the caller accepts the same disposable-fixture obligations.
+    unsafe { run_fixture(bwrap, helper, parent, lower, merged, true) }
+}
+
+unsafe fn run_fixture(
+    bwrap: &Path,
+    helper: &Path,
+    parent: &Path,
+    lower: &Path,
+    merged: &Path,
+    retain: bool,
+) -> io::Result<std::path::PathBuf> {
     ensure_exclusive_reaping_disposition()?;
     for path in [bwrap, helper, parent, lower, merged] {
         if !path.is_absolute() {
@@ -169,8 +200,11 @@ pub unsafe fn run_controlled_fixture(
     }
     mounted.unmount()?;
     drop(mounted);
-    layer.discard()?;
-    Ok(())
+    let path = layer.directory().to_owned();
+    if !retain {
+        layer.discard()?;
+    }
+    Ok(path)
 }
 
 pub(crate) fn ensure_exclusive_reaping_disposition() -> io::Result<()> {
