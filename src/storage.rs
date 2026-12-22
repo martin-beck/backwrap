@@ -58,6 +58,67 @@ pub struct RetainedBtrfsUpper<'a> {
     _journal: &'a mut ProtectedJournal,
 }
 
+/// A checked baseline and overlay upper sharing one exclusive journal borrow.
+/// This is not a merged view and does not interpret overlay metadata.
+pub struct PairedInspection<'a> {
+    baseline: OwnedFd,
+    upper: OwnedFd,
+    _container: OwnedFd,
+    _journal: &'a mut ProtectedJournal,
+}
+
+/// Inspect both recorded layers for a failed or unresolved finalization.
+///
+/// # Safety
+/// The caller must meet the requirements of [`inspect_failed_btrfs_overlay`]
+/// and [`crate::storage_snapshot::inspect_failed_baseline`], including trusted
+/// procfs, protected paths and independently established quiescence. Identity
+/// checks do not prove ownership or authorize mounting, retry, or recovery.
+///
+/// ```compile_fail
+/// # fn example(parent: &std::path::Path, journal: &mut backwrap::transaction_record::ProtectedJournal) {
+/// let view = unsafe { backwrap::storage::inspect_btrfs_pair(parent, journal) }.unwrap();
+/// let _ = journal.head();
+/// drop(view);
+/// # }
+/// ```
+pub unsafe fn inspect_btrfs_pair<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+) -> io::Result<PairedInspection<'a>> {
+    const STATES: &[State] = &[
+        State::PreparingFailed,
+        State::ActiveFailed,
+        State::FailedRetained,
+        State::Finalizing,
+        State::FailedFinalizing,
+        State::FinalizingFailed,
+    ];
+    // SAFETY: the caller accepts the same protected and quiescent scope.
+    let baseline =
+        unsafe { crate::storage_snapshot::open_baseline_at_states(parent, journal, STATES) }?;
+    // SAFETY: both checked layers are protected under the same journal lock.
+    let (container, upper) = unsafe { open_btrfs_overlay_at_states(parent, journal, STATES) }?;
+    Ok(PairedInspection {
+        baseline,
+        upper,
+        _container: container,
+        _journal: journal,
+    })
+}
+
+impl PairedInspection<'_> {
+    /// Read one bounded regular file from the baseline.
+    pub fn read_baseline(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+        read_upper(&self.baseline, path, max_bytes)
+    }
+
+    /// Read one bounded regular file from the upper, without overlay interpretation.
+    pub fn read_upper(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+        read_upper(&self.upper, path, max_bytes)
+    }
+}
+
 /// Reopen a journal-associated retained Btrfs overlay for bounded reads.
 ///
 /// # Safety
@@ -142,6 +203,20 @@ unsafe fn reopen_btrfs_overlay_at_states<'a>(
     journal: &'a mut ProtectedJournal,
     expected: &[State],
 ) -> io::Result<RetainedBtrfsUpper<'a>> {
+    // SAFETY: the caller accepts the protected and quiescent inspection scope.
+    let (container, upper) = unsafe { open_btrfs_overlay_at_states(parent, journal, expected) }?;
+    Ok(RetainedBtrfsUpper {
+        upper,
+        _container: container,
+        _journal: journal,
+    })
+}
+
+unsafe fn open_btrfs_overlay_at_states(
+    parent: &Path,
+    journal: &ProtectedJournal,
+    expected: &[State],
+) -> io::Result<(OwnedFd, OwnedFd)> {
     if !parent.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -189,11 +264,7 @@ unsafe fn reopen_btrfs_overlay_at_states<'a>(
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     )?;
-    Ok(RetainedBtrfsUpper {
-        upper,
-        _container: container,
-        _journal: journal,
-    })
+    Ok((container, upper))
 }
 
 impl RetainedBtrfsUpper<'_> {
