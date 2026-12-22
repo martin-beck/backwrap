@@ -4241,6 +4241,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup, rsync and BACKWRAP_COPY_SUPERVISOR"]
+    fn installed_copy_supervisor_runs_real_rsync() {
+        use super::{Cgroup, TrustedCopyOwner};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let supervisor = std::env::var_os("BACKWRAP_COPY_SUPERVISOR").unwrap();
+        let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+        for fail in [false, true] {
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-copy-process-")
+                .tempdir_in(&parent)
+                .unwrap();
+            let files = tempfile::tempdir().unwrap();
+            let source = files.path().join("source");
+            let destination = files.path().join("destination");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::create_dir(&destination).unwrap();
+            std::fs::write(source.join("file"), b"supervised binary copy").unwrap();
+            let input = source.join(if fail { "missing" } else { "file" });
+            // SAFETY: this test owns the disposable cgroup and all child waits.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut command = Command::new(&supervisor);
+            command
+                .arg("watchdog")
+                .arg(directory.path())
+                .arg(&helper)
+                .arg("/usr/bin/rsync")
+                .arg("12000")
+                .args(["-a", "--"])
+                .arg(input)
+                .arg(&destination)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            // SAFETY: this test protects the cgroup and retains independent recovery authority.
+            let mut owner =
+                unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut command, &cgroup) }
+                    .unwrap();
+            let evidence = owner.wait(Duration::from_secs(20)).unwrap();
+            assert!(evidence.recovery.wait.unwrap().success());
+            assert!(evidence.recovery.reaped_status.unwrap().success());
+            assert!(evidence.recovery.termination_error.is_none());
+            assert!(evidence.recovery.cgroup_cleanup.is_ok());
+            let outcome = evidence.watchdog_result.unwrap().unwrap();
+            assert_eq!(outcome.payload_status.success(), !fail);
+            assert!(outcome.worker_status.success());
+            assert!(
+                std::fs::read_to_string(directory.path().join("cgroup.events"))
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == "populated 0")
+            );
+            if fail {
+                assert!(!destination.join("missing").exists());
+            } else {
+                assert_eq!(
+                    std::fs::read(destination.join("file")).unwrap(),
+                    b"supervised binary copy"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
     fn trusted_copy_watchdog_kills_descendant_on_timeout() {
         const MODE: &str = "BACKWRAP_COPY_WATCHDOG_TEST";

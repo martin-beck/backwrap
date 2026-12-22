@@ -8,6 +8,14 @@ and migration, retain recovery authority, and confirm complete cleanup before
 syncing or unmounting storage. The mode does not bind a mount to an image and
 does not provide crash-safe recovery or image-copy integration.
 
+The internal `backwrap-copy-supervisor` executable supplies dedicated watchdog
+and worker processes for this existing protocol. It requires a trusted outer
+owner, an independently retained recovery authority, protected cgroup and
+paths, exclusive child waits and private channels. It performs no isolation or
+mount-to-image verification; its result does not authorize storage cleanup.
+The owner must keep image and mount state alive and independently establish
+quiescence. It is not yet wired into the result image owner or the run command.
+
 ## Objective
 
 Run arbitrary processes in a transaction-owned environment, using existing

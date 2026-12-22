@@ -10,6 +10,10 @@ license = "MIT"
 name = "backwrap-exec-helper"
 path = "src/bin/exec_helper.rs"
 
+[[bin]]
+name = "backwrap-copy-supervisor"
+path = "src/bin/copy_supervisor.rs"
+
 [[test]]
 name = "landlock_fixture_child"
 path = "tests/support/landlock_fixture_child.rs"
