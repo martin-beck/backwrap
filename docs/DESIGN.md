@@ -299,8 +299,11 @@ For a controlled mounted fixture, a failed execution can be finalized through
 than recording an ordinary successful retention. These are additional version-1
 state values; older readers that do not recognize them fail closed. The caller
 must establish quiescence and protect the mount, layer and journal. An unmount
-or publication failure is not automatically retried, and the fixture does not
-provide crash recovery, production ownership or evidence of process exit.
+or publication failure is not automatically retried. A live fixture owner may
+retry a definite unmount error only after the caller re-establishes the stated
+quiescence and excludes intervening changes; ambiguous publications and lost
+owners are not retryable through this path. The fixture does not provide crash
+recovery, production ownership or evidence of process exit.
 Entry sizes and counts are bounded; filesystem calls have no time bound.
 Append helpers discover the numbered head under the lock before publishing
 normal or recovery transitions; correct lock binding, operation evidence and
