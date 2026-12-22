@@ -102,6 +102,11 @@ an optional Linux loop-status observation checks the backing file identity,
 read-only flag, zero offset and unlimited size on a supplied open loop device.
 It does not prove that the candidate mount uses that device or exclude writable
 aliases, replacement of the loop configuration, or changes after observation.
+Another point-in-time check compares an open directory device with the loop
+block device and observes read-only mount flags. It still requires protected
+paths, a stable mount and loop configuration, and absence of writable aliases.
+It does not distinguish the filesystem root from another directory or bind
+mounted subtree on the same filesystem.
 neither this association nor complete filesystem fidelity is established.
 An optional inspected-image publication path compares the staged file identity
 with the retained inspection handle before no-replace publication. This does

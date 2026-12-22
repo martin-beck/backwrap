@@ -152,6 +152,18 @@ fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
         if !reopened.matches_read_only_loop(&loop_device)? {
             return Err(io::Error::other("mounted loop did not match staged image"));
         }
+        let payload = File::open(mounted.join("payload"))?;
+        if !reopened.matches_read_only_loop_view(&loop_device, &payload)? {
+            return Err(io::Error::other(
+                "payload view did not match staged image loop",
+            ));
+        }
+        let unrelated = File::open(&source)?;
+        if reopened.matches_read_only_loop_view(&loop_device, &unrelated)? {
+            return Err(io::Error::other(
+                "unrelated source matched staged image loop",
+            ));
+        }
         let other = unsafe { create_stage(scratch) }?;
         let other_name = other
             .path()
