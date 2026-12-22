@@ -1199,9 +1199,11 @@ pub unsafe fn run_watchdog_with_exec_channel(
     }
 }
 
-/// Report the exec event and require an acknowledgement before monitoring
-/// continues. Failure causes transaction cleanup; it does not prove whether
-/// the owner published its state. This does not implement a storage owner.
+/// Report the observed exec event and require an acknowledgement before
+/// monitoring continues. The event is post-exec, not an execution gate: the
+/// payload may already have side effects before publication or rejection.
+/// Failure causes transaction cleanup; it does not prove whether the owner
+/// published its state. This does not implement a storage owner.
 ///
 /// # Safety
 /// The caller must meet the requirements of `run_watchdog_with_exec_channel`.
@@ -3615,12 +3617,9 @@ mod tests {
                 let target = std::env::var_os("BACKWRAP_TEST_TARGET").unwrap();
                 let marker = std::path::Path::new(&target).join("marker");
                 let script = if std::env::var_os("BACKWRAP_TEST_REJECT").is_some() {
-                    format!(
-                        "/bin/busybox sleep 30 & echo $! > {}; wait",
-                        marker.display()
-                    )
+                    "/bin/busybox sleep 30 & echo $! > \"$1\"; wait"
                 } else {
-                    format!("printf changed > {}", marker.display())
+                    "printf changed > \"$1\""
                 };
                 // SAFETY: this dedicated worker owns its launcher channels and child.
                 let status = unsafe {
@@ -3628,7 +3627,13 @@ mod tests {
                         std::path::Path::new(&helper),
                         "offline-seccomp",
                         std::path::Path::new("/bin/busybox"),
-                        &["sh".into(), "-c".into(), script.into()],
+                        &[
+                            "sh".into(),
+                            "-c".into(),
+                            script.into(),
+                            "backwrap-test".into(),
+                            marker.into_os_string(),
+                        ],
                         Duration::from_secs(3),
                     )
                 }
@@ -3718,6 +3723,8 @@ mod tests {
                 WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
             }
             .unwrap();
+            // The payload is already running when its exec event is observed.
+            // Rejection stops it but cannot undo its pre-acknowledgement writes.
             let id = if reject { "wrong" } else { "task" };
             let mut observed_descendant = None;
             let outcome = watchdog.exchange_exec_and_wait_result(
