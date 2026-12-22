@@ -152,7 +152,8 @@ pub fn classify_copy_result(
     evidence: &crate::supervisor_recovery::WatchdogResultEvidence,
 ) -> CopyResult {
     let recovery = &evidence.recovery;
-    if !matches!(&recovery.wait, Ok(status) if status.success())
+    if !matches!((&recovery.wait, &recovery.reaped_status),
+        (Ok(status), Some(reaped)) if status.success() && status == reaped)
         || recovery.termination_error.is_some()
         || recovery.cgroup_cleanup.is_err()
     {
@@ -992,6 +993,11 @@ mod tests {
         evidence.recovery.wait = Ok(status(1));
         assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
         evidence.recovery.wait = Ok(status(0));
+        evidence.recovery.reaped_status = None;
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+        evidence.recovery.reaped_status = Some(status(1));
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+        evidence.recovery.reaped_status = Some(status(0));
         evidence.recovery.termination_error = Some(std::io::Error::other("termination"));
         assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
         evidence.recovery.termination_error = None;
