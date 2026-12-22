@@ -53,34 +53,60 @@ fn run() -> std::io::Result<()> {
             .ok_or_else(|| std::io::Error::other("missing merged"))?,
     );
     if args.next().is_some()
-        || (mode != "success" && mode != "failure" && mode != "handshake-failure")
+        || (mode != "success"
+            && mode != "retained"
+            && mode != "failure"
+            && mode != "handshake-failure")
     {
         return Err(std::io::Error::other("invalid fixture child arguments"));
     }
-    let selected_bwrap = if mode == "success" || mode == "handshake-failure" {
+    let selected_bwrap = if mode == "success" || mode == "retained" || mode == "handshake-failure" {
         bwrap.as_path()
     } else {
         Path::new("/does-not-exist-backwrap")
     };
     // SAFETY: this test executable is a fresh, single-threaded disposable guest
     // process; its test-owned paths and helper are supplied by the harness.
+    let selected_helper = if mode == "handshake-failure" {
+        Path::new("/does-not-exist-backwrap-helper")
+    } else {
+        &helper
+    };
     let result = unsafe {
-        backwrap::offline_fixture::run_controlled_fixture(
-            selected_bwrap,
-            if mode == "handshake-failure" {
-                Path::new("/does-not-exist-backwrap-helper")
-            } else {
-                &helper
-            },
-            &root,
-            &lower,
-            &merged,
-        )
+        if mode == "retained" {
+            backwrap::offline_fixture::run_retained_fixture(
+                selected_bwrap,
+                selected_helper,
+                &root,
+                &lower,
+                &merged,
+            )
+            .map(Some)
+        } else {
+            backwrap::offline_fixture::run_controlled_fixture(
+                selected_bwrap,
+                selected_helper,
+                &root,
+                &lower,
+                &merged,
+            )
+            .map(|()| None)
+        }
     };
     if let Err(error) = &result {
         eprintln!("fixture operation failed: {error}");
     }
-    let valid = if mode == "success" {
+    let valid = if mode == "retained" {
+        result.is_ok_and(|path| {
+            path.is_some_and(|path| {
+                path.parent() == Some(root.as_path())
+                    && std::fs::read(path.join("upper/file"))
+                        .is_ok_and(|content| content == b"changed")
+                    && std::fs::read(lower.join("file")).is_ok_and(|content| content == b"before")
+                    && std::fs::read_dir(&merged).is_ok_and(|mut entries| entries.next().is_none())
+            })
+        })
+    } else if mode == "success" {
         result.is_ok()
             && std::fs::read_dir(&merged).is_ok_and(|mut entries| entries.next().is_none())
     } else if mode == "failure" {
