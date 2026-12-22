@@ -5,8 +5,8 @@
 #![cfg(target_os = "linux")]
 
 use backwrap::process_lifecycle::Cgroup;
-use backwrap::result_image::create_stage;
-use backwrap::supervisor_recovery::{RetainedCopyStorage, TrustedCopyOwner};
+use backwrap::result_image::{MountedImageCopy, create_stage};
+use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -39,6 +39,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     if !status.success() {
         return Err(io::Error::other("fixture image mount failed"));
     }
+    let mut mount_handle = std::fs::File::open(&target)?;
     let result = (|| {
         let parent = Path::new("/sys/fs/cgroup/backwrap-image-parent");
         let group = tempfile::Builder::new()
@@ -62,7 +63,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             let copy =
                 unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut command, &cgroup) }?;
             // SAFETY: the guest retains both objects and does not change the mount.
-            let mut owner = unsafe { RetainedCopyStorage::new(copy, &mut stage) };
+            let mut owner = unsafe { MountedImageCopy::new(copy, &mut stage, &mut mount_handle) };
             let evidence = owner.wait(Duration::from_secs(20))?;
             let outcome = evidence
                 .watchdog_result
@@ -74,9 +75,12 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             {
                 return Err(io::Error::other("unexpected supervised copy outcome"));
             }
-            let (copy, stage) = owner.into_parts();
+            let (copy, stage, mount) = owner.into_parts();
             if std::fs::read(target.join("file"))? != b"stage copy" || !stage.path().is_file() {
                 return Err(io::Error::other("stage or copied file not retained"));
+            }
+            if !mount.metadata()?.is_dir() {
+                return Err(io::Error::other("mount descriptor was not retained"));
             }
             drop(copy);
             stage.sync_for_reopen()?;
@@ -85,6 +89,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     })();
     // On failure the disposable guest exits without asserting that users stopped.
     result?;
+    drop(mount_handle);
     let unmount = Command::new("/bin/umount").arg(&target).status()?;
     if !unmount.success() {
         return Err(io::Error::other("fixture unmount failed"));

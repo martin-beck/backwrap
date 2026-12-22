@@ -24,6 +24,67 @@ pub struct StagedImage {
     formatter: Option<FormatterChild>,
 }
 
+/// Retains a stage, a caller-provided mount handle, and copy recovery together.
+/// This wrapper does not authenticate their association or enforce quiescence.
+/// Dropping or splitting it does not stop users or unmount the filesystem.
+///
+/// ```compile_fail
+/// # fn example(copy: backwrap::supervisor_recovery::TrustedCopyOwner, stage: &mut backwrap::result_image::StagedImage, mount: &mut ()) {
+/// let held = unsafe { backwrap::result_image::MountedImageCopy::new(copy, stage, mount) };
+/// stage.file_mut();
+/// drop(held);
+/// # }
+/// ```
+#[must_use = "retain the stage, mount and copy recovery until independently safe"]
+pub struct MountedImageCopy<'a, M> {
+    copy: crate::supervisor_recovery::TrustedCopyOwner,
+    stage: &'a mut StagedImage,
+    mount: &'a mut M,
+}
+
+impl<'a, M> MountedImageCopy<'a, M> {
+    /// Couple handles that the caller has independently associated and protected.
+    ///
+    /// # Safety
+    /// The caller must protect the stage, mount, paths and cgroup; verify their
+    /// correspondence; prevent process migration; retain independent recovery
+    /// authority; and establish quiescence before unmount, sync or publication.
+    pub unsafe fn new(
+        copy: crate::supervisor_recovery::TrustedCopyOwner,
+        stage: &'a mut StagedImage,
+        mount: &'a mut M,
+    ) -> Self {
+        Self { copy, stage, mount }
+    }
+
+    /// Observe one result without releasing the borrowed handles.
+    pub fn wait(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogResultEvidence> {
+        self.copy.wait(timeout)
+    }
+
+    /// Retry process recovery without authorizing storage cleanup.
+    pub fn recover(
+        &mut self,
+        timeout: Duration,
+    ) -> crate::supervisor_recovery::WatchdogRecoveryEvidence {
+        self.copy.recover(timeout)
+    }
+
+    /// Return all handles without authorizing cleanup or publication.
+    pub fn into_parts(
+        self,
+    ) -> (
+        crate::supervisor_recovery::TrustedCopyOwner,
+        &'a mut StagedImage,
+        &'a mut M,
+    ) {
+        (self.copy, self.stage, self.mount)
+    }
+}
+
 enum FormatterChild {
     Identified(crate::pidfd_lifecycle::OwnedChild),
     Unidentified(std::process::Child),
