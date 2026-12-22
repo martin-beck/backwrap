@@ -375,6 +375,46 @@ pub unsafe fn inspect_loop_image_view(
     }
 }
 
+/// Compare open source and candidate roots after observing the candidate device.
+/// This retains the image on failure and does not establish a payload root,
+/// immutable storage, or exclusion of nested mounts.
+///
+/// # Safety
+/// The caller must meet `compare_open_roots` requirements, protect the loop and
+/// image from reconfiguration or writes, and ensure the selected candidate is
+/// the intended tree. All conditions must hold throughout the comparison.
+pub unsafe fn inspect_open_loop_image_view(
+    image: ReopenedImage,
+    device: &File,
+    source: &File,
+    candidate: &File,
+    limits: crate::export_fidelity::Limits,
+) -> Result<InspectedImage, InspectionFailure> {
+    match image.matches_read_only_loop_view(device, candidate) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(InspectionFailure::Io {
+                image,
+                error: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "candidate view does not match the read-only image loop device",
+                ),
+            });
+        }
+        Err(error) => return Err(InspectionFailure::Io { image, error }),
+    }
+    // SAFETY: the caller maintains trusted procfs and protected stable trees.
+    let report =
+        match unsafe { crate::export_fidelity::compare_open_roots(source, candidate, limits) } {
+            Ok(report) => report,
+            Err(error) => return Err(InspectionFailure::Io { image, error }),
+        };
+    if !report.is_match() {
+        return Err(InspectionFailure::Findings { image, report });
+    }
+    Ok(InspectedImage { image })
+}
+
 /// Reopen an existing staging file without following its final symlink.
 ///
 /// # Safety

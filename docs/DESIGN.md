@@ -112,6 +112,10 @@ existing tree comparator. It retains the image on failed checks, but still
 relies on the caller to bind the compared path to the observed descriptor and
 to protect the image and namespace throughout.
 Neither this association nor complete filesystem fidelity is established.
+An alternate comparator anchors both roots to open directory handles through a
+caller-protected genuine procfs view. Renaming a root path does not substitute
+the retained directory, but traversal remains path-based beneath those roots;
+it does not reject nested mounts, bind subtrees or concurrent mutation.
 An optional inspected-image publication path compares the staged file identity
 with the retained inspection handle before no-replace publication. This does
 not detect writes through aliases, authenticate the mounted view, or establish
