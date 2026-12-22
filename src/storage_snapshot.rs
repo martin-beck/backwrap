@@ -818,6 +818,13 @@ mod tests {
         unsafe { inspection_journal.initialize(&overlay_record) }.map_err(io::Error::other)?;
         unsafe { container.bind_btrfs_journal(&inspection_journal, "overlay-task") }
             .map_err(io::Error::other)?;
+        // SAFETY: preparing is not an unresolved finalization state.
+        assert!(
+            unsafe {
+                crate::storage::inspect_finalizing_btrfs_overlay(&parent, &mut inspection_journal)
+            }
+            .is_err()
+        );
         // SAFETY: preparing is not a failed active state.
         assert!(
             unsafe {
@@ -881,6 +888,32 @@ mod tests {
             }
             .is_err()
         );
+        let finalizing_root = parent.join("inspection-finalizing-journal");
+        std::fs::create_dir(&finalizing_root)?;
+        std::fs::create_dir(finalizing_root.join("entries"))?;
+        std::fs::create_dir(finalizing_root.join("staging"))?;
+        std::fs::write(finalizing_root.join("lock"), b"")?;
+        // SAFETY: this disposable guest owns the journal and container.
+        let mut finalizing_journal = unsafe { ProtectedJournal::open(&finalizing_root) }?;
+        unsafe { finalizing_journal.initialize(&overlay_record) }.map_err(io::Error::other)?;
+        unsafe { container.bind_btrfs_journal(&finalizing_journal, "overlay-task") }
+            .map_err(io::Error::other)?;
+        for state in [State::Active, State::Finalizing, State::FinalizingFailed] {
+            // SAFETY: these are synthetic transitions in the protected guest journal.
+            unsafe { finalizing_journal.append(state) }.map_err(io::Error::other)?;
+            if matches!(state, State::Finalizing | State::FinalizingFailed) {
+                // SAFETY: the guest independently protects and quiesces the container.
+                let view = unsafe {
+                    crate::storage::inspect_finalizing_btrfs_overlay(
+                        &parent,
+                        &mut finalizing_journal,
+                    )
+                }?;
+                assert_eq!(view.read_file(Path::new("evidence"), 8)?, b"preserve");
+                drop(view);
+                assert_eq!(finalizing_journal.head()?.unwrap().state, state);
+            }
+        }
         std::fs::rename(container.directory(), parent.join("inspection-saved"))?;
         std::fs::rename(&sibling, container.directory())?;
         // SAFETY: the replacement must fail identity validation in this state too.
@@ -906,7 +939,35 @@ mod tests {
             }
             .is_err()
         );
+        // SAFETY: this guest independently protects and quiesces the container.
+        let unresolved = unsafe {
+            crate::storage::inspect_finalizing_btrfs_overlay(&parent, &mut inspection_journal)
+        }?;
+        assert_eq!(unresolved.read_file(Path::new("evidence"), 8)?, b"preserve");
+        drop(unresolved);
+        assert_eq!(
+            inspection_journal.head()?.unwrap().state,
+            State::FailedFinalizing
+        );
+        std::fs::rename(container.directory(), parent.join("inspection-saved"))?;
+        std::fs::rename(&sibling, container.directory())?;
+        // SAFETY: the test-owned replacement must fail identity validation.
+        assert!(
+            unsafe {
+                crate::storage::inspect_finalizing_btrfs_overlay(&parent, &mut inspection_journal)
+            }
+            .is_err()
+        );
+        std::fs::rename(container.directory(), &sibling)?;
+        std::fs::rename(parent.join("inspection-saved"), container.directory())?;
         unsafe { inspection_journal.append(State::FailedRetained) }.map_err(io::Error::other)?;
+        // SAFETY: a completed failed retention is not an unresolved finalization.
+        assert!(
+            unsafe {
+                crate::storage::inspect_finalizing_btrfs_overlay(&parent, &mut inspection_journal)
+            }
+            .is_err()
+        );
         // SAFETY: the guest owns and quiesces the container and protects procfs.
         let failed_retained = unsafe {
             crate::storage::inspect_failed_btrfs_overlay(&parent, &mut inspection_journal)
