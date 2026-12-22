@@ -71,6 +71,20 @@ impl ProtectedJournal {
         self.lock.discover_head(&self.directory)
     }
 
+    /// Publish the first entry into an empty protected journal.
+    ///
+    /// # Safety
+    /// The caller must resolve ambiguous prior syncs and verify that the
+    /// transaction identified by the record is owned by this journal.
+    pub unsafe fn initialize(&self, record: &Record) -> Result<(), PublishError> {
+        if self.head()?.is_some() {
+            return Err(
+                io::Error::new(io::ErrorKind::AlreadyExists, "journal is not empty").into(),
+            );
+        }
+        publish(&self.directory.join("00000000000000000000.json"), record)
+    }
+
     /// Append a normal transition from the discovered head.
     ///
     /// # Safety
@@ -889,6 +903,31 @@ mod tests {
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("absolute"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_journal_initializes_only_empty_valid_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the temporary root.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let mut invalid = record();
+        invalid.state = State::Active;
+        // SAFETY: invalid initial state is rejected before publication.
+        assert!(unsafe { journal.initialize(&invalid) }.is_err());
+        assert_eq!(journal.head()?, None);
+        // SAFETY: no actual transaction exists in this isolated test.
+        unsafe { journal.initialize(&record()) }?;
+        assert_eq!(journal.head()?, Some(record()));
+        // SAFETY: duplicate initialization is rejected without replacement.
+        assert!(unsafe { journal.initialize(&record()) }.is_err());
+        assert_eq!(journal.head()?, Some(record()));
+        Ok(())
     }
 
     #[test]
