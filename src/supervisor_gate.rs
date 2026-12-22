@@ -58,6 +58,8 @@ pub fn decide_release<W: Write>(
 
 /// Check independently observed launch state after readiness and before release.
 /// The callback must fail closed; it does not itself authenticate the peer.
+/// If it unwinds, revocation is attempted before resuming the original panic.
+/// Abort-mode panics and process termination require independent recovery.
 pub fn decide_release_with<W: Write>(
     gate: &mut Gate<W>,
     peer: &std::os::unix::net::UnixStream,
@@ -139,9 +141,17 @@ pub fn decide_release_with<W: Write>(
                             "release request does not match helper identity",
                         ));
                     }
-                    if let Err(error) = verify(gate_fd) {
-                        gate.revoke()?;
-                        return Err(error);
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verify(gate_fd)))
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            gate.revoke()?;
+                            return Err(error);
+                        }
+                        Err(panic) => {
+                            let _ = gate.revoke();
+                            std::panic::resume_unwind(panic);
+                        }
                     }
                     // Recheck HUP before writing, but peer death can race the
                     // write: a separate watchdog must clean up either way.
@@ -414,6 +424,38 @@ mod tests {
         decide_release(&mut gate, &owner, READY, 42, Duration::from_secs(1)).unwrap();
         assert_eq!(gate.decision(), GateDecision::Released);
         assert_eq!(bytes, b"G");
+    }
+
+    #[test]
+    fn verification_panic_revokes_gate_before_unwinding() {
+        use std::{
+            io::Read,
+            os::{fd::FromRawFd, unix::net::UnixStream},
+            time::Duration,
+        };
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        send_ready(&mut peer, 42, 3).unwrap();
+        let mut fds = [0; 2];
+        // SAFETY: fds points to two writable descriptor slots.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: pipe2 returned distinct owned descriptors.
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let mut gate = Gate::new(writer);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decide_release_with(&mut gate, &owner, READY, 42, Duration::from_secs(1), |_| {
+                panic!("expected verification panic")
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"expected verification panic")
+        );
+        assert_eq!(gate.decision(), GateDecision::Revoked);
+        assert!(gate.release(READY).is_err());
+        let mut byte = [0];
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
     }
 
     #[test]
