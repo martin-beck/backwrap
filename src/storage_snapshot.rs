@@ -1230,6 +1230,34 @@ mod tests {
         assert_eq!(std::fs::read_dir(&target)?.count(), 0);
         // Btrfs cleanup is deliberately unsupported; preserve the rejected container.
         drop(wrong);
+        // The name must not hide a different container identity.
+        let other_parent = parent.join("same-name-other-parent");
+        std::fs::create_dir(&other_parent)?;
+        // SAFETY: the guest protects both independent containers and parents.
+        let mut same_name = unsafe {
+            crate::storage::BtrfsOverlayStorage.prepare_named(&other_parent, "checked-container")
+        }?;
+        let expected = subvolume_identity(&parent.join("checked-container"))?;
+        let observed = subvolume_identity(&other_parent.join("checked-container"))?;
+        assert_eq!(expected.filesystem_id, observed.filesystem_id);
+        assert_ne!(expected.tree_id, observed.tree_id);
+        assert_ne!(expected.uuid, observed.uuid);
+        // SAFETY: both names and the journal are protected by this guest.
+        let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
+        let result = unsafe {
+            crate::offline_fixture::MountedFixtureOwner::mount_checked_btrfs(
+                &namespace,
+                checked,
+                &mut same_name,
+                &target,
+            )
+        };
+        assert!(matches!(result, Err(ref e) if e.kind() == io::ErrorKind::InvalidData));
+        drop(result);
+        assert_eq!(checked_journal.head()?.unwrap().state, State::Preparing);
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+        // Btrfs cleanup is deliberately unsupported; retain the rejected container.
+        drop(same_name);
         // SAFETY: the real container and baseline share the protected journal.
         let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
         let mut bound_owner = unsafe {
