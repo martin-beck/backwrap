@@ -37,7 +37,17 @@ pub unsafe fn run_controlled_fixture(
     merged: &Path,
 ) -> io::Result<()> {
     // SAFETY: the caller accepts the same disposable-fixture obligations.
-    unsafe { run_fixture(bwrap, helper, parent, lower, merged, false, false) }.map(|_| ())
+    unsafe {
+        run_fixture(
+            bwrap,
+            helper,
+            parent,
+            lower,
+            merged,
+            FixtureStorage::Discard,
+        )
+    }
+    .map(|_| ())
 }
 
 /// Retain the completed fixture overlay layers for inspection in a disposable guest.
@@ -56,7 +66,7 @@ pub unsafe fn run_retained_fixture(
     merged: &Path,
 ) -> io::Result<std::path::PathBuf> {
     // SAFETY: the caller accepts the same disposable-fixture obligations.
-    unsafe { run_fixture(bwrap, helper, parent, lower, merged, true, false) }
+    unsafe { run_fixture(bwrap, helper, parent, lower, merged, FixtureStorage::Retain) }
 }
 
 /// Run the retained controlled fixture using a dedicated Btrfs container.
@@ -72,7 +82,49 @@ pub unsafe fn run_btrfs_retained_fixture(
     merged: &Path,
 ) -> io::Result<std::path::PathBuf> {
     // SAFETY: the caller accepts the same disposable-fixture obligations.
-    unsafe { run_fixture(bwrap, helper, parent, lower, merged, true, true) }
+    unsafe {
+        run_fixture(
+            bwrap,
+            helper,
+            parent,
+            lower,
+            merged,
+            FixtureStorage::Btrfs(None),
+        )
+    }
+}
+
+/// Bind the actual fixture container before mounting and retain it afterwards.
+///
+/// # Safety
+/// The caller must meet [`run_btrfs_retained_fixture`] requirements and protect
+/// the journal and its ancestors. This is a controlled fixture, not a lifecycle.
+pub unsafe fn run_bound_btrfs_fixture(
+    bwrap: &Path,
+    helper: &Path,
+    parent: &Path,
+    lower: &Path,
+    merged: &Path,
+    journal: &crate::transaction_record::ProtectedJournal,
+    transaction_id: &str,
+) -> io::Result<std::path::PathBuf> {
+    // SAFETY: the caller accepts the same fixture and journal obligations.
+    unsafe {
+        run_fixture(
+            bwrap,
+            helper,
+            parent,
+            lower,
+            merged,
+            FixtureStorage::Btrfs(Some((journal, transaction_id))),
+        )
+    }
+}
+
+enum FixtureStorage<'a> {
+    Discard,
+    Retain,
+    Btrfs(Option<(&'a crate::transaction_record::ProtectedJournal, &'a str)>),
 }
 
 unsafe fn run_fixture(
@@ -81,8 +133,7 @@ unsafe fn run_fixture(
     parent: &Path,
     lower: &Path,
     merged: &Path,
-    retain: bool,
-    btrfs: bool,
+    storage: FixtureStorage<'_>,
 ) -> io::Result<std::path::PathBuf> {
     ensure_exclusive_reaping_disposition()?;
     for path in [bwrap, helper, parent, lower, merged] {
@@ -93,12 +144,16 @@ unsafe fn run_fixture(
             ));
         }
     }
-    let mut layer = if btrfs {
+    let mut layer = if matches!(storage, FixtureStorage::Btrfs(_)) {
         // SAFETY: the caller owns the disposable filesystem and paths.
         unsafe { crate::storage::BtrfsOverlayStorage.prepare_named(parent, "fixture-container") }?
     } else {
         OverlayStorage.prepare(parent)?
     };
+    if let FixtureStorage::Btrfs(Some((journal, transaction_id))) = storage {
+        // SAFETY: the caller owns the protected disposable journal and container.
+        unsafe { layer.bind_btrfs_journal(journal, transaction_id) }.map_err(io::Error::other)?;
+    }
     let namespace = PrivateMountNamespace::enter()?;
     let mut mounted = namespace
         .mount_overlay(lower, &mut layer, merged)
@@ -223,7 +278,7 @@ unsafe fn run_fixture(
     mounted.unmount()?;
     drop(mounted);
     let path = layer.directory().to_owned();
-    if !retain {
+    if matches!(storage, FixtureStorage::Discard) {
         layer.discard()?;
     }
     Ok(path)

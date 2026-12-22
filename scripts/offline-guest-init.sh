@@ -19,10 +19,19 @@ if [ -n "$phase" ]; then
         mount -t btrfs /dev/vda /btrfs || result=$?
     fi
     if [ "$result" -eq 0 ]; then
+        export BACKWRAP_FIXTURE_BWRAP=/usr/bin/bwrap
+        export BACKWRAP_FIXTURE_HELPER=/backwrap-exec-helper
+        export BACKWRAP_FIXTURE_RUNNER=/offline-fixture-child
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_BTRFS_REBOOT_PHASE="$phase" /identity-test --exact storage_snapshot::tests::retained_identity_survives_guest_reboot --ignored --nocapture > /tmp/reboot-test.log 2>&1 || result=$?
         cat /tmp/reboot-test.log
         grep -q "^test storage_snapshot::tests::retained_identity_survives_guest_reboot ... ok$" /tmp/reboot-test.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/reboot-test.log || result=1
+        if [ "$result" -eq 0 ]; then
+            BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_BTRFS_REBOOT_PHASE="$phase" /offline-fixture-test --exact btrfs_overlay_retained_across_guest_reboot --ignored --nocapture > /tmp/overlay-reboot-test.log 2>&1 || result=$?
+            cat /tmp/overlay-reboot-test.log
+            grep -q "^test btrfs_overlay_retained_across_guest_reboot ... ok$" /tmp/overlay-reboot-test.log || result=1
+            grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/overlay-reboot-test.log || result=1
+        fi
         sync
         umount /btrfs || result=$?
     fi
