@@ -1346,6 +1346,9 @@ impl Subreaper {
     /// The callback must be bounded and must not consume worker wait state.
     /// A later protocol failure can occur after the callback has run; callers
     /// must treat incomplete or failed monitoring as ambiguous and clean up.
+    /// Callback unwinding attempts cleanup before resuming the original panic;
+    /// callers must independently recover because cleanup can fail. Abort-mode
+    /// panics and process termination cannot be handled by this method.
     ///
     /// # Safety
     /// The caller must meet the requirements of `monitor_result`.
@@ -1363,76 +1366,86 @@ impl Subreaper {
         let mut eof = false;
         let mut terminal = false;
         let mut observed = false;
-        let monitoring = channel.set_nonblocking(true).and_then(|_| {
-            loop {
-                if !terminal {
-                    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-                    // SAFETY: this dedicated process exclusively owns this
-                    // unreaped direct child; WNOWAIT preserves its status.
-                    if unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            worker.id() as libc::id_t,
-                            info.as_mut_ptr(),
-                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                        )
-                    } < 0
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
-                    // SAFETY: waitid initialized the zeroed siginfo.
-                    terminal = unsafe { info.assume_init().si_pid() != 0 };
-                }
-                if !eof {
-                    let mut buffer = [0; 16];
-                    match channel.read(&mut buffer) {
-                        Ok(0) => eof = true,
-                        Ok(count) => {
-                            bytes.extend_from_slice(&buffer[..count]);
-                            validate_worker_progress(&bytes, &mut observed, &mut on_exec)?;
+        let monitoring = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            channel.set_nonblocking(true).and_then(|_| {
+                loop {
+                    if !terminal {
+                        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                        // SAFETY: this dedicated process exclusively owns this
+                        // unreaped direct child; WNOWAIT preserves its status.
+                        if unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                worker.id() as libc::id_t,
+                                info.as_mut_ptr(),
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        } < 0
+                        {
+                            return Err(io::Error::last_os_error());
                         }
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(error) => break Err(error),
+                        // SAFETY: waitid initialized the zeroed siginfo.
+                        terminal = unsafe { info.assume_init().si_pid() != 0 };
                     }
-                }
-                if terminal && eof {
-                    if bytes.len() != 9 || &bytes[..4] != b"BWE1" || bytes[4] != b'X' {
+                    if !eof {
+                        let mut buffer = [0; 16];
+                        match channel.read(&mut buffer) {
+                            Ok(0) => eof = true,
+                            Ok(count) => {
+                                bytes.extend_from_slice(&buffer[..count]);
+                                validate_worker_progress(&bytes, &mut observed, &mut on_exec)?;
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                                ) => {}
+                            Err(error) => break Err(error),
+                        }
+                    }
+                    if terminal && eof {
+                        if bytes.len() != 9 || &bytes[..4] != b"BWE1" || bytes[4] != b'X' {
+                            break Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "worker exited without a complete payload result",
+                            ));
+                        }
+                        let raw = i32::from_be_bytes(bytes[5..9].try_into().unwrap());
+                        if !libc::WIFEXITED(raw) && !libc::WIFSIGNALED(raw) {
+                            break Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "payload status is not terminal",
+                            ));
+                        }
+                        break Ok(std::process::ExitStatus::from_raw(raw));
+                    }
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
                         break Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "worker exited without a complete payload result",
+                            io::ErrorKind::TimedOut,
+                            "worker result timed out",
                         ));
                     }
-                    let raw = i32::from_be_bytes(bytes[5..9].try_into().unwrap());
-                    if !libc::WIFEXITED(raw) && !libc::WIFSIGNALED(raw) {
-                        break Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "payload status is not terminal",
-                        ));
-                    }
-                    break Ok(std::process::ExitStatus::from_raw(raw));
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
-                let remaining = timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    break Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "worker result timed out",
-                    ));
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
-        });
+            })
+        }));
         // Keep the worker unreaped until the entire cgroup is quiescent.
         let cleanup_started = Instant::now();
-        cgroup.terminate_and_wait(timeout)?;
-        // SAFETY: WNOWAIT preserved the caller-owned direct child until now.
-        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(worker) }?;
-        let worker_status =
-            identity.wait(worker, timeout.saturating_sub(cleanup_started.elapsed()))?;
-        self.reap_all(timeout.saturating_sub(cleanup_started.elapsed()))?;
+        let cleanup: io::Result<std::process::ExitStatus> = (|| {
+            cgroup.terminate_and_wait(timeout)?;
+            // SAFETY: WNOWAIT preserved the caller-owned direct child until now.
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(worker) }?;
+            let worker_status =
+                identity.wait(worker, timeout.saturating_sub(cleanup_started.elapsed()))?;
+            self.reap_all(timeout.saturating_sub(cleanup_started.elapsed()))?;
+            Ok(worker_status)
+        })();
+        let monitoring = match monitoring {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        let worker_status = cleanup?;
         let payload_status = monitoring?;
         if !worker_status.success() {
             return Err(io::Error::other(format!("worker failed: {worker_status}")));
@@ -3733,6 +3746,43 @@ mod tests {
                 };
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
                 assert_eq!(calls, 0);
+            }
+            {
+                let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut worker = Command::new("/bin/busybox")
+                    .args(["sleep", "30"])
+                    .spawn()
+                    .unwrap();
+                // SAFETY: this dedicated test owns the unreaped child and cgroup.
+                let identity =
+                    unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker) }.unwrap();
+                unsafe { cgroup.attach_gated_child(&identity, &worker) }.unwrap();
+                peer.write_all(b"BWE1").unwrap();
+                drop(peer);
+                let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    reaper.monitor_result_with_event(
+                        &cgroup,
+                        &mut worker,
+                        &mut owner,
+                        Duration::from_secs(2),
+                        || panic!("expected callback panic"),
+                    )
+                }));
+                let payload = panic.unwrap_err();
+                assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"expected callback panic")
+                );
+                assert!(!cgroup.populated().unwrap());
+                assert!(worker.try_wait().unwrap().is_some());
+                assert_eq!(
+                    unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) },
+                    -1
+                );
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
             }
             for acknowledge in [true, false] {
                 let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
