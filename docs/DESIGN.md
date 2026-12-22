@@ -628,12 +628,17 @@ crash-safe teardown.
 
 The gated-worker launcher marks inherited descriptors close-on-exec before
 explicitly retaining its three worker channels. This reduces accidental
-descriptor leakage, but does not authenticate the trusted worker, constrain
-standard streams, prevent descriptor duplication before exec, or establish
+descriptor leakage, but does not authenticate the trusted worker, prevent
+descriptor duplication before exec, or establish
 exclusive channel ownership after exec. The launcher fails if close_range is
 unavailable; independent descriptor and capability isolation remains required.
 It also fails before worker spawn if a newly created channel occupies a closed
-standard descriptor; this does not establish that open standard streams are safe.
+standard descriptor. The launcher constructs its own command from an absolute
+trusted executable, arguments and explicitly supplied environment entries. It
+starts from an empty environment, reserves its channel variables, rejects loader
+variables and connects standard streams to the null device. Explicit entries,
+the executable and its dependencies remain trusted; earlier watchdog launch
+and complete process and filesystem isolation are outside this primitive.
 The helper spawn path likewise rejects a status or gate descriptor allocated on
 a standard descriptor before spawning; concurrent descriptor-table changes
 remain outside the supported ownership contract.
@@ -645,7 +650,7 @@ inherit this default automatically.
 The gated supervisor also starts the helper with an empty environment, before
 the helper dynamic loader executes; the helper passes that empty environment
 to the payload. This prevents inherited loader variables from affecting this
-helper launch, but does not sanitize the earlier worker launch or provide a
+helper launch, but does not sanitize the earlier watchdog launch or provide a
 configurable payload environment. Other direct helper launch paths must select
 their own environment explicitly.
 
