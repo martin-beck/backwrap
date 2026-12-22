@@ -991,6 +991,13 @@ ambiguous and requires cleanup. Existing terminal outcomes do not provide
 this event. A kernel exec transition is not executable identity or payload
 initialization proof.
 
+A disposable guest test combines the checked Btrfs baseline and upper with
+the real launch-bound watchdog exchange. It exercises success, rejected
+publication, and lost acknowledgement while checking retained writes and
+direct watchdog/cgroup observations. Its dedicated guest assumptions are not
+an independent proof of general process or mount quiescence, durable recovery,
+or a production transaction runner.
+
 The current worker now reports a fixed versioned exec-observed frame and the
 watchdog monitor can forward a launch-nonce-bound frame over a dedicated
 channel. The event is separate from the terminal result and cleanup. The
