@@ -4941,6 +4941,7 @@ mod tests {
                         .unwrap()
                         .success()
                 );
+                std::fs::write(source.join("baseline-evidence"), b"baseline").unwrap();
             } else {
                 std::fs::create_dir(&lower).unwrap();
             }
@@ -5169,6 +5170,27 @@ mod tests {
             }
             drop(owner);
             if btrfs {
+                if reject || lost_ack {
+                    // SAFETY: this guest owns both protected, quiescent layers.
+                    let pair =
+                        unsafe { crate::storage::inspect_btrfs_pair(root.path(), &mut journal) }
+                            .unwrap();
+                    assert_eq!(
+                        pair.read_baseline(std::path::Path::new("baseline-evidence"), 8)
+                            .unwrap(),
+                        b"baseline"
+                    );
+                    assert_eq!(
+                        pair.read_upper(std::path::Path::new("marker"), 128)
+                            .unwrap(),
+                        retained_marker.as_deref().unwrap()
+                    );
+                    drop(pair);
+                    assert_eq!(
+                        journal.head().unwrap().unwrap().state,
+                        State::FailedRetained
+                    );
+                }
                 // SAFETY: the guest protects the journal and container and has stopped fixture users.
                 let upper = if reject || lost_ack {
                     unsafe {
