@@ -853,12 +853,21 @@ watchdog monitor can forward a launch-nonce-bound frame over a dedicated
 channel. The event is separate from the terminal result and cleanup. The
 caller must provide a fresh nonce and exclusive channel, enforce one event per
 launch and correct journal ordering, and retain recovery authority. There is
-not yet an acknowledgement protocol or transaction-runner integration; a
-successful write is not evidence that the storage owner received the event.
+an optional nonce-bound acknowledgement exchange, but no transaction-runner
+integration; a successful event write is not evidence of receipt. The owner
+must publish durably before acknowledging when durability is required. An
+acknowledgement is not proof of executable identity, payload success, or
+cleanup; a lost acknowledgement or failed publication is ambiguous.
 All bytes already buffered are validated before forwarding the event, but a
 later duplicate or malformed terminal frame can still arrive after delivery.
 The caller must treat any subsequent protocol failure as ambiguous and retain
 cleanup authority; the observation is not a successful terminal outcome.
+The acknowledgement exchange has one deadline for its channel I/O, but a
+caller-supplied publication operation is not preempted by that deadline. The
+caller remains responsible for bounding it and ordering. The acknowledged
+single-use stream checks for duplicate or trailing events and acknowledgements;
+buffered trailing events are rejected before publication. A later arrival can
+still be detected only after publication and is ambiguous.
 
 An initial fixture-only owner may exercise this ordering using injected test
 events, but must not launch a payload or substitute an in-process test event
