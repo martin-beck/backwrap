@@ -983,6 +983,37 @@ pub struct ReleaseRequest {
     pub expected_pid: u32,
 }
 
+fn validate_worker_progress(
+    bytes: &[u8],
+    observed: &mut bool,
+    on_exec: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    if bytes.len() > 9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "extra worker result bytes",
+        ));
+    }
+    let prefix_len = bytes.len().min(4);
+    if bytes[..prefix_len] != b"BWE1"[..prefix_len] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid exec-observed frame",
+        ));
+    }
+    if bytes.len() >= 5 && bytes[4] != b'X' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker result is duplicated or out of order",
+        ));
+    }
+    if bytes.len() >= 4 && !*observed {
+        on_exec()?;
+        *observed = true;
+    }
+    Ok(())
+}
+
 impl Subreaper {
     /// Collect the worker result without treating channel EOF as success.
     /// Regardless of the result, transaction cleanup is attempted before return.
@@ -1002,6 +1033,8 @@ impl Subreaper {
 
     /// Like `monitor_result`, reporting a single bounded protocol transition.
     /// The callback must be bounded and must not consume worker wait state.
+    /// A later protocol failure can occur after the callback has run; callers
+    /// must treat incomplete or failed monitoring as ambiguous and clean up.
     ///
     /// # Safety
     /// The caller must meet the requirements of `monitor_result`.
@@ -1045,22 +1078,7 @@ impl Subreaper {
                         Ok(0) => eof = true,
                         Ok(count) => {
                             bytes.extend_from_slice(&buffer[..count]);
-                            if bytes.len() > 9 {
-                                break Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "extra worker result bytes",
-                                ));
-                            }
-                            if bytes.len() >= 4 && !observed {
-                                if &bytes[..4] != b"BWE1" {
-                                    break Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "invalid exec-observed frame",
-                                    ));
-                                }
-                                on_exec()?;
-                                observed = true;
-                            }
+                            validate_worker_progress(&bytes, &mut observed, &mut on_exec)?;
                         }
                         Err(error)
                             if matches!(
@@ -1069,12 +1087,6 @@ impl Subreaper {
                             ) => {}
                         Err(error) => break Err(error),
                     }
-                }
-                if bytes.len() >= 5 && bytes[4] != b'X' {
-                    break Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "worker result is duplicated or out of order",
-                    ));
                 }
                 if terminal && eof {
                     if bytes.len() != 9 || &bytes[..4] != b"BWE1" || bytes[4] != b'X' {
@@ -2254,6 +2266,42 @@ mod tests {
     }
 
     #[test]
+    fn worker_progress_validates_buffer_before_delivering_exec() {
+        for bytes in [
+            &b"BWE1BWE1"[..],
+            &b"BWE1?"[..],
+            &b"BWE1X\0\0\0\0!"[..],
+            &b"BWZ"[..],
+        ] {
+            let mut observed = false;
+            let mut calls = 0;
+            let error = super::validate_worker_progress(bytes, &mut observed, &mut || {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(!observed);
+            assert_eq!(calls, 0);
+        }
+
+        let mut observed = false;
+        let mut calls = 0;
+        let mut callback = || {
+            calls += 1;
+            Ok(())
+        };
+        super::validate_worker_progress(b"BW", &mut observed, &mut callback).unwrap();
+        super::validate_worker_progress(b"BWE1", &mut observed, &mut callback).unwrap();
+        super::validate_worker_progress(b"BWE1X\0\0\0\0", &mut observed, &mut callback).unwrap();
+        assert!(
+            super::validate_worker_progress(b"BWE1BWE1", &mut observed, &mut callback).is_err()
+        );
+        assert!(observed);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     #[ignore = "requires a disposable cgroup"]
     fn monitor_drains_split_results_and_rejects_extra_bytes() {
         use std::io::Write;
@@ -2308,6 +2356,28 @@ mod tests {
                 } else {
                     assert!(result.unwrap().success());
                 }
+            }
+            for malformed in [&b"BWE1BWE1"[..], &b"BWE1?"[..]] {
+                let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                peer.write_all(malformed).unwrap();
+                drop(peer);
+                let mut worker = Command::new("/bin/busybox").arg("true").spawn().unwrap();
+                let mut calls = 0;
+                // SAFETY: this process exclusively owns worker and cgroup.
+                let result = unsafe {
+                    reaper.monitor_result_with_event(
+                        &cgroup,
+                        &mut worker,
+                        &mut owner,
+                        Duration::from_secs(2),
+                        || {
+                            calls += 1;
+                            Ok(())
+                        },
+                    )
+                };
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(calls, 0);
             }
             return;
         }

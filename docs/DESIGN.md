@@ -825,6 +825,10 @@ caller must provide a fresh nonce and exclusive channel, enforce one event per
 launch and correct journal ordering, and retain recovery authority. There is
 not yet an acknowledgement protocol or transaction-runner integration; a
 successful write is not evidence that the storage owner received the event.
+All bytes already buffered are validated before forwarding the event, but a
+later duplicate or malformed terminal frame can still arrive after delivery.
+The caller must treat any subsequent protocol failure as ambiguous and retain
+cleanup authority; the observation is not a successful terminal outcome.
 
 Only after verified cgroup quiescence, worker and watchdog termination, and
 the required descendant reaping may the storage owner publish Finalizing,
