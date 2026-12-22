@@ -95,6 +95,31 @@ fn set_link_xattr(path: &Path, value: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn finish_mounted<T>(observation: io::Result<T>, unmount: io::Result<()>) -> io::Result<T> {
+    match (observation, unmount) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(io::Error::other(format!("unmount failed: {error}"))),
+        (Err(observation), Err(unmount)) => Err(io::Error::other(format!(
+            "observation failed: {observation}; unmount failed: {unmount}"
+        ))),
+    }
+}
+
+#[test]
+fn mounted_probe_reports_observation_and_cleanup_failures() {
+    let both = finish_mounted::<()>(
+        Err(io::Error::other("read error")),
+        Err(io::Error::other("cleanup error")),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(both.contains("read error") && both.contains("cleanup error"));
+    assert!(finish_mounted::<()>(Ok(()), Err(io::Error::other("cleanup error"))).is_err());
+    assert!(finish_mounted::<()>(Err(io::Error::other("read error")), Ok(())).is_err());
+    assert!(finish_mounted(Ok(7), Ok(())).is_ok_and(|value| value == 7));
+}
+
 #[test]
 #[ignore = "requires an isolated guest with a disposable ext4 scratch disk and rsync"]
 fn trusted_symlink_xattr_copy_probe() -> io::Result<()> {
@@ -133,7 +158,7 @@ fn trusted_symlink_xattr_copy_probe() -> io::Result<()> {
                 &["-aHAXS", &format!("{source}/"), &format!("{mount}/")],
             );
             let unmount = run("/bin/umount", &[mount]);
-            copy.and(unmount)?;
+            finish_mounted(copy, unmount)?;
         } else {
             run(
                 "/usr/sbin/mke2fs",
@@ -145,15 +170,17 @@ fn trusted_symlink_xattr_copy_probe() -> io::Result<()> {
             &["-t", "ext4", "-o", "loop,ro,noload", image, mount],
         )?;
         let observed = (|| {
-            let copied = link_xattr(&mounted.join("link"))?;
-            assert_ne!(copied, link_xattr(&mounted.join("missing"))?);
-            assert_ne!(copied, link_xattr(&mounted.join("different"))?);
-            Ok::<_, io::Error>(copied)
+            Ok::<_, io::Error>((
+                link_xattr(&mounted.join("link"))?,
+                link_xattr(&mounted.join("missing"))?,
+                link_xattr(&mounted.join("different"))?,
+            ))
         })();
         let unmount = run("/bin/umount", &[mount]);
-        let observed = observed?;
-        unmount?;
+        let (observed, missing, different) = finish_mounted(observed, unmount)?;
         println!("TRUSTED_SYMLINK_XATTR_{name}={observed:?}");
+        assert_ne!(observed, missing);
+        assert_ne!(observed, different);
         assert_eq!(
             observed, expected,
             "{name} lost the trusted symlink attribute"
