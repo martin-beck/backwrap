@@ -259,8 +259,9 @@ A disposable two-boot KVM fixture verifies reopening after a clean unmount and
 guest shutdown on the same Btrfs image, and rejects a substituted subvolume. It
 does not simulate power loss or establish a production transaction boundary.
 
-A separate failed-overlay inspection view accepts only an ActiveFailed Btrfs
-overlay journal and checks the recorded container identity before bounded reads.
+A separate failed-overlay inspection view accepts an ActiveFailed or
+FailedRetained Btrfs overlay journal and checks the recorded container identity
+before bounded reads. It rejects unfinished FailedFinalizing records.
 It leaves the failure state unchanged and requires the caller to establish
 quiescence, protect the filesystem and procfs, and resolve ambiguous writes.
 It does not interpret overlay metadata or authorize cleanup, retry or rollback.

@@ -80,10 +80,11 @@ pub unsafe fn reopen_retained_btrfs_overlay<'a>(
     journal: &'a mut ProtectedJournal,
 ) -> io::Result<RetainedBtrfsUpper<'a>> {
     // SAFETY: this wrapper retains the caller's inspection obligations.
-    unsafe { reopen_btrfs_overlay_at_state(parent, journal, State::Retained) }
+    unsafe { reopen_btrfs_overlay_at_states(parent, journal, &[State::Retained]) }
 }
 
-/// Inspect the upper of a failed active Btrfs overlay without changing its state.
+/// Inspect the upper of a failed active or failed retained Btrfs overlay
+/// without changing its state.
 ///
 /// # Safety
 /// The caller must meet all requirements of [`reopen_retained_btrfs_overlay`],
@@ -96,13 +97,19 @@ pub unsafe fn inspect_failed_btrfs_overlay<'a>(
     journal: &'a mut ProtectedJournal,
 ) -> io::Result<RetainedBtrfsUpper<'a>> {
     // SAFETY: the caller accepts the same protected, quiescent inspection scope.
-    unsafe { reopen_btrfs_overlay_at_state(parent, journal, State::ActiveFailed) }
+    unsafe {
+        reopen_btrfs_overlay_at_states(
+            parent,
+            journal,
+            &[State::ActiveFailed, State::FailedRetained],
+        )
+    }
 }
 
-unsafe fn reopen_btrfs_overlay_at_state<'a>(
+unsafe fn reopen_btrfs_overlay_at_states<'a>(
     parent: &Path,
     journal: &'a mut ProtectedJournal,
-    expected: State,
+    expected: &[State],
 ) -> io::Result<RetainedBtrfsUpper<'a>> {
     if !parent.is_absolute() {
         return Err(io::Error::new(
@@ -113,7 +120,7 @@ unsafe fn reopen_btrfs_overlay_at_state<'a>(
     let head = journal
         .head()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
-    if head.backend != Backend::BtrfsOverlay || head.state != expected {
+    if head.backend != Backend::BtrfsOverlay || !expected.contains(&head.state) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "journal does not describe the expected Btrfs overlay state",

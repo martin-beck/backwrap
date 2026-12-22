@@ -849,6 +849,47 @@ mod tests {
         assert!(replacement.is_err());
         std::fs::rename(container.directory(), &sibling)?;
         std::fs::rename(parent.join("inspection-saved"), container.directory())?;
+        // SAFETY: synthetic transitions model a completed failed finalization.
+        unsafe { inspection_journal.append(State::FailedFinalizing) }.map_err(io::Error::other)?;
+        // SAFETY: an unfinished unmount is not an inspectable retained state.
+        assert!(
+            unsafe {
+                crate::storage::inspect_failed_btrfs_overlay(&parent, &mut inspection_journal)
+            }
+            .is_err()
+        );
+        unsafe { inspection_journal.append(State::FailedRetained) }.map_err(io::Error::other)?;
+        // SAFETY: the guest owns and quiesces the container and protects procfs.
+        let failed_retained = unsafe {
+            crate::storage::inspect_failed_btrfs_overlay(&parent, &mut inspection_journal)
+        }?;
+        assert_eq!(
+            failed_retained.read_file(Path::new("evidence"), 8)?,
+            b"preserve"
+        );
+        drop(failed_retained);
+        assert_eq!(
+            inspection_journal.head()?.unwrap().state,
+            State::FailedRetained
+        );
+        // SAFETY: failed retention must not pass the successful-retention API.
+        assert!(
+            unsafe {
+                crate::storage::reopen_retained_btrfs_overlay(&parent, &mut inspection_journal)
+            }
+            .is_err()
+        );
+        std::fs::rename(container.directory(), parent.join("inspection-saved"))?;
+        std::fs::rename(&sibling, container.directory())?;
+        // SAFETY: identity substitution must also fail after failed retention.
+        assert!(
+            unsafe {
+                crate::storage::inspect_failed_btrfs_overlay(&parent, &mut inspection_journal)
+            }
+            .is_err()
+        );
+        std::fs::rename(container.directory(), &sibling)?;
+        std::fs::rename(parent.join("inspection-saved"), container.directory())?;
         let wrong_root = parent.join("wrong-overlay-journal");
         std::fs::create_dir(&wrong_root)?;
         std::fs::create_dir(wrong_root.join("entries"))?;
