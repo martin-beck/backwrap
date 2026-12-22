@@ -134,6 +134,98 @@ pub enum WorkerLaunchError {
     },
 }
 
+/// Owned launch inputs for a trusted worker, without caller-supplied hooks.
+///
+/// Explicit environment values are trusted inputs, not an isolation policy.
+/// The executable and its dependencies must be trusted and stable.
+pub struct WorkerLaunchSpec {
+    executable: std::path::PathBuf,
+    args: Vec<std::ffi::OsString>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl WorkerLaunchSpec {
+    /// Create a specification for an absolute, trusted worker executable.
+    pub fn new(executable: impl Into<std::path::PathBuf>) -> io::Result<Self> {
+        let executable = executable.into();
+        if !executable.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker executable must be absolute",
+            ));
+        }
+        Ok(Self {
+            executable,
+            args: Vec::new(),
+            environment: Vec::new(),
+        })
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Add one explicitly trusted environment entry. Loader and coordinator
+    /// channel variables are reserved and cannot be supplied by callers.
+    pub fn env(
+        &mut self,
+        key: impl Into<std::ffi::OsString>,
+        value: impl Into<std::ffi::OsString>,
+    ) -> io::Result<&mut Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let key = key.into();
+        let value = value.into();
+        let bytes = key.as_bytes();
+        if bytes.is_empty()
+            || bytes.contains(&61)
+            || bytes.contains(&0)
+            || value.as_bytes().contains(&0)
+            || matches!(
+                bytes,
+                b"BACKWRAP_WORKER_GATE_FD"
+                    | b"BACKWRAP_WORKER_CONTROL_FD"
+                    | b"BACKWRAP_WORKER_TRANSFER_FD"
+            )
+            || bytes.starts_with(b"LD_")
+            || bytes.starts_with(b"GLIBC_TUNABLES")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid or reserved worker environment entry",
+            ));
+        }
+        if self
+            .environment
+            .iter()
+            .any(|(existing, _)| existing == &key)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate worker environment entry",
+            ));
+        }
+        self.environment.push((key, value));
+        Ok(self)
+    }
+
+    fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.executable);
+        command
+            .args(&self.args)
+            .env_clear()
+            .envs(self.environment.iter().map(|(key, value)| (key, value)))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }
+}
+
 /// Spawn a trusted worker with a gate reader and a private control channel.
 /// Before returning from this function the worker is placed in the cgroup;
 /// the worker must wait for the control byte before creating any helper.
@@ -148,9 +240,10 @@ pub enum WorkerLaunchError {
 /// recovery authority must remain available if this ancestor dies.
 pub unsafe fn spawn_gated_worker(
     cgroup: &Cgroup,
-    command: &mut std::process::Command,
+    spec: &WorkerLaunchSpec,
 ) -> Result<GatedWorker, WorkerLaunchError> {
     use std::os::unix::process::CommandExt;
+    let mut command = spec.command();
     let (reader, writer) =
         crate::supervisor::create_gate().map_err(WorkerLaunchError::BeforeSpawn)?;
     let (parent, child_channel) =
@@ -654,13 +747,13 @@ pub unsafe fn take_watchdog_result_channel() -> io::Result<std::os::unix::net::U
 /// point-in-time gate check and until release.
 pub unsafe fn run_watchdog(
     cgroup: &Cgroup,
-    command: &mut std::process::Command,
+    spec: &WorkerLaunchSpec,
     timeout: Duration,
 ) -> io::Result<WatchdogOutcome> {
     // SAFETY: the caller supplies the dedicated process and wait ownership.
     let reaper = unsafe { Subreaper::enable() }?;
     // SAFETY: the caller supplies a trusted worker and exclusive cgroup.
-    let mut worker = match unsafe { spawn_gated_worker(cgroup, command) } {
+    let mut worker = match unsafe { spawn_gated_worker(cgroup, spec) } {
         Ok(worker) => worker,
         Err(WorkerLaunchError::BeforeSpawn(error)) => return Err(error),
         Err(WorkerLaunchError::AfterSpawn { error, mut worker }) => {
@@ -1298,6 +1391,69 @@ fn wait_and_recover_with(
 
 #[cfg(test)]
 mod tests {
+    // Test-only adapter retains explicitly configured inputs, not inherited
+    // environment or caller-defined pre-exec hooks.
+    fn worker_spec(command: &std::process::Command) -> super::WorkerLaunchSpec {
+        let mut spec = super::WorkerLaunchSpec::new(command.get_program()).unwrap();
+        spec.args(command.get_args());
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                spec.env(key, value).unwrap();
+            }
+        }
+        for key in [
+            "BACKWRAP_TEST_HELPER",
+            "BACKWRAP_TEST_CGROUP_PARENT",
+            "BACKWRAP_RESULT_TEST_CASE",
+            "BACKWRAP_INJECT_CAP_DENIAL",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                if !spec.environment.iter().any(|(existing, _)| existing == key) {
+                    spec.env(key, value).unwrap();
+                }
+            }
+        }
+        spec
+    }
+
+    #[test]
+    fn worker_spec_rejects_untrusted_or_ambiguous_environment() {
+        assert!(super::WorkerLaunchSpec::new("relative").is_err());
+        let mut spec = super::WorkerLaunchSpec::new("/bin/true").unwrap();
+        for key in [
+            "",
+            "A=B",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "GLIBC_TUNABLES",
+            "BACKWRAP_WORKER_GATE_FD",
+        ] {
+            assert!(spec.env(key, "value").is_err(), "accepted {key:?}");
+        }
+        spec.env("SAFE_VALUE", "ok").unwrap();
+        assert!(spec.env("SAFE_VALUE", "duplicate").is_err());
+        let output = spec.command().output().unwrap();
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn worker_spec_clears_ambient_environment_and_retains_explicit_values() {
+        const MODE: &str = "BACKWRAP_SPEC_ENV_TEST";
+        if std::env::var_os(MODE).is_some() {
+            let mut spec = super::WorkerLaunchSpec::new("/bin/sh").unwrap();
+            spec.args(["-c", "[ -z \"${BACKWRAP_AMBIENT_SENTINEL+x}\" ] && [ \"$BACKWRAP_EXPLICIT_SENTINEL\" = expected ]"]);
+            spec.env("BACKWRAP_EXPLICIT_SENTINEL", "expected").unwrap();
+            assert!(spec.command().status().unwrap().success());
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor_recovery::tests::worker_spec_clears_ambient_environment_and_retains_explicit_values"])
+            .env(MODE, "1")
+            .env("BACKWRAP_AMBIENT_SENTINEL", "not-in-worker")
+            .status().unwrap();
+        assert!(status.success());
+    }
+
     #[test]
     fn process_status_fields_are_unique_and_numeric() {
         assert_eq!(
@@ -1372,8 +1528,9 @@ mod tests {
         command.args(["--exact", "supervisor_recovery::tests::watchdog_cleans_worker_that_stalls_during_identity_frame", "--ignored", "--nocapture"]).env(WORKER, "1");
         let started = Instant::now();
         // SAFETY: this test owns the worker wait state and protected cgroup.
-        let error = unsafe { super::run_watchdog(&cgroup, &mut command, Duration::from_secs(2)) }
-            .unwrap_err();
+        let error =
+            unsafe { super::run_watchdog(&cgroup, &worker_spec(&command), Duration::from_secs(2)) }
+                .unwrap_err();
         assert!(matches!(
             error.kind(),
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
@@ -1489,7 +1646,11 @@ mod tests {
             .env(WORKER, "1");
         // SAFETY: the test supplies an exclusive worker and cgroup.
         let error = unsafe {
-            super::run_watchdog(&cgroup, &mut command, std::time::Duration::from_secs(3))
+            super::run_watchdog(
+                &cgroup,
+                &worker_spec(&command),
+                std::time::Duration::from_secs(3),
+            )
         }
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
@@ -1564,7 +1725,11 @@ mod tests {
             .env(WORKER, "1");
         // SAFETY: the test supplies an exclusive worker and cgroup.
         let error = unsafe {
-            super::run_watchdog(&cgroup, &mut command, std::time::Duration::from_secs(3))
+            super::run_watchdog(
+                &cgroup,
+                &worker_spec(&command),
+                std::time::Duration::from_secs(3),
+            )
         }
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
@@ -2076,7 +2241,7 @@ mod tests {
                 command.env("BACKWRAP_EXPECT_RELEASE", "1");
             }
             // SAFETY: the worker is dedicated and waits for setup authorization.
-            let mut worker = match unsafe { spawn_gated_worker(&cgroup, &mut command) } {
+            let mut worker = match unsafe { spawn_gated_worker(&cgroup, &worker_spec(&command)) } {
                 Ok(worker) => worker,
                 Err(_) => panic!("worker launch or placement failed"),
             };
@@ -2107,17 +2272,9 @@ mod tests {
                 drop(worker.gate);
             }
             let status = worker.child.wait().unwrap();
-            let mut diagnostic = String::new();
-            worker
-                .child
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut diagnostic)
-                .unwrap();
             assert!(
                 status.success(),
-                "worker failed, release={release}: {diagnostic}"
+                "worker failed, release={release}: {status}"
             );
             drop(identity);
             cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
@@ -2184,7 +2341,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: the dedicated worker waits for authorization before sending.
-        let mut worker = match unsafe { spawn_gated_worker(&cgroup, &mut command) } {
+        let mut worker = match unsafe { spawn_gated_worker(&cgroup, &worker_spec(&command)) } {
             Ok(worker) => worker,
             Err(_) => panic!("worker launch failed"),
         };
@@ -2229,7 +2386,7 @@ mod tests {
             // SAFETY: this is a dedicated subprocess with no stream owners.
             assert_eq!(unsafe { libc::close(closed) }, 0);
             // SAFETY: this dedicated subprocess owns the disposable cgroup.
-            match unsafe { spawn_gated_worker(&cgroup, &mut command) } {
+            match unsafe { spawn_gated_worker(&cgroup, &worker_spec(&command)) } {
                 Err(WorkerLaunchError::BeforeSpawn(error)) => {
                     assert_eq!(error.kind(), io::ErrorKind::InvalidInput)
                 }
@@ -2257,7 +2414,32 @@ mod tests {
     #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
     fn production_worker_protocol_observes_real_helper_exec() {
         const WORKER: &str = "BACKWRAP_PRODUCTION_WORKER_TEST";
+        const PARENT: &str = "BACKWRAP_WORKER_ENV_PARENT";
+        if std::env::var_os(PARENT).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "supervisor_recovery::tests::production_worker_protocol_observes_real_helper_exec", "--ignored", "--nocapture"])
+                .env(PARENT, "1")
+                .env("BACKWRAP_WORKER_AMBIENT_SENTINEL", "not-for-worker")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         if std::env::var_os(WORKER).is_some() {
+            assert!(std::env::var_os("BACKWRAP_WORKER_AMBIENT_SENTINEL").is_none());
+            assert_eq!(
+                std::env::var("BACKWRAP_EXPLICIT_WORKER_VALUE").unwrap(),
+                "allowed"
+            );
+            use std::os::unix::fs::MetadataExt;
+            let null = std::fs::metadata("/dev/null").unwrap();
+            for fd in 0..=2 {
+                let stream = std::fs::metadata(format!("/proc/self/fd/{fd}")).unwrap();
+                assert_eq!(stream.rdev(), null.rdev(), "worker fd {fd} is not null");
+            }
             let unexpected: i32 = std::env::var("BACKWRAP_UNEXPECTED_FD")
                 .unwrap()
                 .parse()
@@ -2301,11 +2483,13 @@ mod tests {
                 "--nocapture",
             ])
             .env(WORKER, "1")
+            .env(PARENT, "1")
             .env("BACKWRAP_UNEXPECTED_FD", unexpected.to_string())
+            .env("BACKWRAP_EXPLICIT_WORKER_VALUE", "allowed")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: this dedicated worker waits for setup before creating children.
-        let mut worker = match unsafe { spawn_gated_worker(&cgroup, &mut command) } {
+        let mut worker = match unsafe { spawn_gated_worker(&cgroup, &worker_spec(&command)) } {
             Ok(worker) => worker,
             Err(_) => panic!("worker launch failed"),
         };
@@ -2330,15 +2514,7 @@ mod tests {
         )
         .unwrap();
         let status = worker.child.wait().unwrap();
-        let mut diagnostic = String::new();
-        worker
-            .child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut diagnostic)
-            .unwrap();
-        assert!(status.success(), "worker failed: {diagnostic}");
+        assert!(status.success(), "worker failed: {status}");
         drop(identity);
         cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
     }
@@ -2374,8 +2550,10 @@ mod tests {
                 command.args(["--exact", "supervisor_recovery::tests::production_watchdog_runs_real_worker_and_cleans_up", "--ignored", "--nocapture"])
                     .env(MODE, "worker").stdout(Stdio::null());
                 // SAFETY: this dedicated process exclusively owns worker waits.
-                let outcome =
-                    unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) }.unwrap();
+                let outcome = unsafe {
+                    run_watchdog(&cgroup, &worker_spec(&command), Duration::from_secs(3))
+                }
+                .unwrap();
                 send_watchdog_outcome(&mut outer, &outcome).unwrap();
                 return;
             }
@@ -2464,8 +2642,9 @@ mod tests {
                 command.args(["--exact", "supervisor_recovery::tests::restricted_watchdog_reduces_capabilities_before_payload", "--ignored", "--nocapture"])
                     .env(MODE, "worker").stdout(Stdio::null());
                 // SAFETY: this dedicated watchdog exclusively owns worker waits.
-                let outcome =
-                    unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) };
+                let outcome = unsafe {
+                    run_watchdog(&cgroup, &worker_spec(&command), Duration::from_secs(3))
+                };
                 if std::env::var_os("BACKWRAP_INJECT_CAP_DENIAL").is_some() {
                     assert!(outcome.is_err());
                     return;
@@ -2585,7 +2764,9 @@ mod tests {
                     .env(MODE, "worker")
                     .stdout(Stdio::null());
                 // SAFETY: this dedicated watchdog owns all transaction children.
-                let result = unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) };
+                let result = unsafe {
+                    run_watchdog(&cgroup, &worker_spec(&command), Duration::from_secs(3))
+                };
                 if matches!(case.as_str(), "nonzero" | "success" | "payload-signal") {
                     // SAFETY: this dedicated watchdog inherited the result socket.
                     let mut outer = unsafe { take_watchdog_result_channel() }.unwrap();
@@ -2819,7 +3000,9 @@ mod tests {
                     .env(MODE, "worker")
                     .stdout(Stdio::null());
                 // SAFETY: this dedicated watchdog owns all transaction children.
-                let _ = unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(3)) };
+                let _ = unsafe {
+                    run_watchdog(&cgroup, &worker_spec(&command), Duration::from_secs(3))
+                };
                 let mut status = 0;
                 // SAFETY: this dedicated watchdog owns all its child wait state.
                 assert_eq!(unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) }, -1);
@@ -2901,7 +3084,11 @@ mod tests {
                 }
                 .unwrap();
                 crate::supervisor_gate::send_ready(&mut channel, helper_pid, 3).unwrap();
-                std::io::stderr().write_all(b"W").unwrap();
+                std::fs::write(
+                    std::env::var_os("BACKWRAP_WORKER_READY_FILE").unwrap(),
+                    b"W",
+                )
+                .unwrap();
                 std::thread::sleep(Duration::from_secs(30));
                 return;
             }
@@ -2911,9 +3098,13 @@ mod tests {
                 let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
                 let mut command = Command::new(std::env::current_exe().unwrap());
                 command.args(["--exact", "supervisor_recovery::tests::production_watchdog_death_triggers_outer_recovery", "--ignored", "--nocapture"])
-                    .env(MODE, "worker").stdout(Stdio::null());
+                    .env(MODE, "worker")
+                    .env("BACKWRAP_WORKER_READY_FILE", std::env::var_os("BACKWRAP_WORKER_READY_FILE").unwrap())
+                    .stdout(Stdio::null());
                 // SAFETY: this dedicated watchdog owns all transaction children.
-                let _ = unsafe { run_watchdog(&cgroup, &mut command, Duration::from_secs(30)) };
+                let _ = unsafe {
+                    run_watchdog(&cgroup, &worker_spec(&command), Duration::from_secs(30))
+                };
                 return;
             }
             _ => {}
@@ -2925,6 +3116,8 @@ mod tests {
             .unwrap();
         // SAFETY: the test exclusively owns the disposable cgroup.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("worker-ready");
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -2935,19 +3128,16 @@ mod tests {
             ])
             .env(MODE, "watchdog")
             .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .env("BACKWRAP_WORKER_READY_FILE", &marker)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: the outer owner retains recovery authority for this cgroup.
         let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
-        let mut ready = [0];
-        watchdog
-            .child
-            .stderr
-            .as_mut()
-            .unwrap()
-            .read_exact(&mut ready)
-            .unwrap();
-        assert_eq!(ready, *b"W");
+        let start = std::time::Instant::now();
+        while !marker.exists() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&marker).unwrap(), b"W");
         watchdog.child.kill().unwrap();
         assert!(
             !watchdog
