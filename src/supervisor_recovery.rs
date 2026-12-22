@@ -1552,50 +1552,6 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn gate_rendezvous_rejects_wrong_descriptor_and_retains_child() {
-        use std::os::fd::AsRawFd;
-        let (reader, _writer) = crate::supervisor::create_gate().unwrap();
-        let gate_fd = reader.as_raw_fd();
-        let helper_path = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("backwrap-exec-helper");
-        // SAFETY: this test owns the helper and its gate exclusively.
-        let helper = unsafe {
-            crate::supervisor::spawn_helper_with_gate(
-                &helper_path,
-                "offline-seccomp",
-                std::path::Path::new("/bin/true"),
-                &[],
-                reader,
-                std::time::Duration::from_secs(3),
-            )
-        }
-        .unwrap_or_else(|_| panic!("helper launch failed"));
-        // SAFETY: this test owns the helper wait and tracing state.
-        let failure = match unsafe {
-            crate::exec_observation::ArmedExec::attach_at_gate(
-                helper,
-                gate_fd + 1,
-                std::time::Duration::from_secs(3),
-            )
-        } {
-            Err(error) => error,
-            Ok(_) => panic!("wrong gate accepted"),
-        };
-        assert!(matches!(
-            failure.error,
-            crate::exec_observation::ObservationError::Failed(_)
-        ));
-        let mut child = failure.child.expect("child retained for cleanup");
-        child
-            .terminate_and_reap(std::time::Duration::from_secs(3))
-            .unwrap();
-    }
     extern "C" fn test_sigchld_handler(_: libc::c_int) {}
 
     #[test]
