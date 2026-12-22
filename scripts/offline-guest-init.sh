@@ -25,6 +25,10 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs /offline-fixture-test --exact btrfs_baseline_offline_fixture_in_disposable_guest --ignored --nocapture
         result=$?
     fi
+    if [ "$result" -eq 0 ]; then
+        mkdir /btrfs/identity-test || result=$?
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs/identity-test /identity-test --exact storage_snapshot::tests::btrfs_snapshot_retains_tree_and_rejects_nested_subvolume --ignored --nocapture || result=$?
+    fi
 fi
 if [ "$result" -eq 0 ]; then
     /identity-test --ignored --test-threads=1 supervisor_transfer::tests::kernel_sender_reports_outer_pid_for_nested_pid_namespace
