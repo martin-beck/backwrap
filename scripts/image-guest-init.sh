@@ -20,6 +20,12 @@ if [ "$result" -eq 0 ]; then
         grep -q "^test rsync_image_is_reopened_read_only_and_compared ... ok$" /tmp/rsync-test.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/rsync-test.log || result=1
     fi
+    if [ "$result" -eq 0 ]; then
+        /image-test --exact trusted_symlink_xattr_copy_probe --ignored --nocapture > /tmp/symlink-test.log 2>&1 || result=$?
+        cat /tmp/symlink-test.log
+        grep -q "^test trusted_symlink_xattr_copy_probe ... ok$" /tmp/symlink-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/symlink-test.log || result=1
+    fi
     sync
     umount /scratch || result=$?
 fi
