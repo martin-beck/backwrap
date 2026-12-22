@@ -807,6 +807,158 @@ pub fn receive_exec_observed(
     Ok(())
 }
 
+fn write_launch_frame(
+    channel: &mut std::os::unix::net::UnixStream,
+    prefix: &[u8; 4],
+    nonce: [u8; 16],
+    started: Instant,
+    timeout: Duration,
+) -> io::Result<()> {
+    use std::io::Write;
+    if nonce == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch nonce must be nonzero",
+        ));
+    }
+    let mut frame = [0; 20];
+    frame[..4].copy_from_slice(prefix);
+    frame[4..].copy_from_slice(&nonce);
+    let mut offset = 0;
+    while offset < frame.len() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "launch exchange timed out",
+            ));
+        }
+        channel.set_write_timeout(Some(remaining))?;
+        match channel.write(&frame[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "incomplete launch frame",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn read_launch_frame(
+    channel: &mut std::os::unix::net::UnixStream,
+    prefix: &[u8; 4],
+    nonce: [u8; 16],
+    started: Instant,
+    timeout: Duration,
+) -> io::Result<()> {
+    if nonce == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch nonce must be nonzero",
+        ));
+    }
+    let mut frame = [0; 20];
+    let mut offset = 0;
+    while offset < frame.len() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "launch exchange timed out",
+            ));
+        }
+        channel.set_read_timeout(Some(remaining))?;
+        match channel.read(&mut frame[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete launch frame",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if &frame[..4] != prefix || frame[4..] != nonce {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launch frame does not match expected phase and nonce",
+        ));
+    }
+    Ok(())
+}
+
+/// Send the exec event and await a matching acknowledgement under one deadline.
+/// A lost or invalid acknowledgement is ambiguous, not evidence that the peer
+/// did not publish. The private channel and fresh nonce are caller obligations.
+pub fn send_exec_observed_and_wait_ack(
+    channel: &mut std::os::unix::net::UnixStream,
+    nonce: [u8; 16],
+    timeout: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    write_launch_frame(channel, b"BWO1", nonce, started, timeout)?;
+    read_launch_frame(channel, b"BWA1", nonce, started, timeout)?;
+    channel.shutdown(std::net::Shutdown::Write)?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "launch exchange timed out",
+        ));
+    }
+    channel.set_read_timeout(Some(remaining))?;
+    let mut extra = [0];
+    if channel.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate or trailing acknowledgement",
+        ));
+    }
+    Ok(())
+}
+
+/// Receive one launch-bound event, run the caller publication step, then
+/// acknowledge it. The caller must enforce ordering and establish that the
+/// publication step is durably complete when required. After acknowledging,
+/// the receiver requires end-of-stream and rejects duplicate or trailing data.
+/// A publication, acknowledgement, or trailing-data error can be ambiguous.
+pub fn receive_exec_observed_and_ack(
+    channel: &mut std::os::unix::net::UnixStream,
+    nonce: [u8; 16],
+    timeout: Duration,
+    publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    let started = Instant::now();
+    read_launch_frame(channel, b"BWO1", nonce, started, timeout)?;
+    publish()?;
+    write_launch_frame(channel, b"BWA1", nonce, started, timeout)?;
+    UnixStream::shutdown(channel, std::net::Shutdown::Write)?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "launch exchange timed out",
+        ));
+    }
+    channel.set_read_timeout(Some(remaining))?;
+    let mut extra = [0];
+    if channel.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate or trailing launch event",
+        ));
+    }
+    Ok(())
+}
+
 /// Run a trusted worker under a dedicated ancestor subreaper. This operation
 /// always attempts cgroup termination and child reaping, including after a
 /// successful payload. The caller must retain an outer watchdog that can
@@ -968,6 +1120,33 @@ pub unsafe fn run_watchdog_with_exec_channel(
     unsafe {
         run_watchdog_with_event(cgroup, spec, timeout, || {
             send_exec_observed(channel, nonce, timeout)
+        })
+    }
+}
+
+/// Report the exec event and require an acknowledgement before monitoring
+/// continues. Failure causes transaction cleanup; it does not prove whether
+/// the owner published its state. This does not implement a storage owner.
+///
+/// # Safety
+/// The caller must meet the requirements of `run_watchdog_with_exec_channel`.
+pub unsafe fn run_watchdog_with_exec_ack(
+    cgroup: &Cgroup,
+    spec: &WorkerLaunchSpec,
+    timeout: Duration,
+    channel: &mut std::os::unix::net::UnixStream,
+    nonce: [u8; 16],
+) -> io::Result<WatchdogOutcome> {
+    if nonce == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch nonce must be nonzero",
+        ));
+    }
+    // SAFETY: this wrapper retains the same process ownership contract.
+    unsafe {
+        run_watchdog_with_event(cgroup, spec, timeout, || {
+            send_exec_observed_and_wait_ack(channel, nonce, timeout)
         })
     }
 }
@@ -2266,6 +2445,144 @@ mod tests {
     }
 
     #[test]
+    fn acknowledged_exec_exchange_orders_publication_and_rejects_bad_frames() {
+        use std::io::Write;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let nonce = [9; 16];
+        let (mut owner, mut watchdog) = std::os::unix::net::UnixStream::pair().unwrap();
+        let published = Arc::new(AtomicBool::new(false));
+        let completed = Arc::clone(&published);
+        let receiver = std::thread::spawn(move || {
+            super::receive_exec_observed_and_ack(&mut owner, nonce, Duration::from_secs(1), || {
+                completed.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        super::send_exec_observed_and_wait_ack(&mut watchdog, nonce, Duration::from_secs(1))
+            .unwrap();
+        assert!(published.load(Ordering::SeqCst));
+        receiver.join().unwrap().unwrap();
+
+        for frame in [
+            &b"BWA2abcdefghijklmnop"[..],
+            &b"BWA1abcdefghijklmnop"[..],
+            &b"BWA1"[..],
+        ] {
+            let (mut sender, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.write_all(frame).unwrap();
+            drop(peer);
+            assert!(
+                super::send_exec_observed_and_wait_ack(&mut sender, nonce, Duration::from_secs(1))
+                    .is_err()
+            );
+        }
+        let (mut sender, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(
+            super::send_exec_observed_and_wait_ack(&mut sender, [0; 16], Duration::from_secs(1))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_publication_or_lost_ack_is_ambiguous_and_bounded() {
+        use std::io::Write;
+        let nonce = [8; 16];
+        let (mut owner, mut watchdog) = std::os::unix::net::UnixStream::pair().unwrap();
+        let receiver = std::thread::spawn(move || {
+            let error = super::receive_exec_observed_and_ack(
+                &mut owner,
+                nonce,
+                Duration::from_secs(1),
+                || Err(io::Error::other("publication failed")),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "publication failed");
+        });
+        assert!(
+            super::send_exec_observed_and_wait_ack(&mut watchdog, nonce, Duration::from_secs(1))
+                .is_err()
+        );
+        receiver.join().unwrap();
+
+        let (mut owner, mut watchdog) = std::os::unix::net::UnixStream::pair().unwrap();
+        let receiver = std::thread::spawn(move || {
+            let mut frame = [0; 20];
+            owner.read_exact(&mut frame).unwrap();
+            for byte in b"BWA1abcdefghijklmnop" {
+                if owner.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = std::time::Instant::now();
+        assert!(
+            super::send_exec_observed_and_wait_ack(&mut watchdog, nonce, Duration::from_millis(80))
+                .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_millis(300));
+        drop(watchdog);
+        receiver.join().unwrap();
+
+        let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.write_all(b"BWO2abcdefghijklmnop").unwrap();
+        let mut published = false;
+        assert!(
+            super::receive_exec_observed_and_ack(&mut owner, nonce, Duration::from_secs(1), || {
+                published = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!published);
+    }
+
+    #[test]
+    fn acknowledged_exchange_rejects_duplicate_event_after_ack() {
+        use std::io::Write;
+        let nonce = [6; 16];
+        let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.write_all(b"BWO1").unwrap();
+        peer.write_all(&nonce).unwrap();
+        peer.write_all(b"BWO1").unwrap();
+        peer.write_all(&nonce).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut published = false;
+        let error =
+            super::receive_exec_observed_and_ack(&mut owner, nonce, Duration::from_secs(1), || {
+                published = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(published, "the already-published event remains ambiguous");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn acknowledged_exchange_rejects_duplicate_ack() {
+        use std::io::Write;
+        let nonce = [4; 16];
+        let (mut watchdog, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            let mut event = [0; 20];
+            peer.read_exact(&mut event).unwrap();
+            for _ in 0..2 {
+                peer.write_all(b"BWA1").unwrap();
+                peer.write_all(&nonce).unwrap();
+            }
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        let error =
+            super::send_exec_observed_and_wait_ack(&mut watchdog, nonce, Duration::from_secs(1))
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        sender.join().unwrap();
+    }
+
+    #[test]
     fn worker_progress_validates_buffer_before_delivering_exec() {
         for bytes in [
             &b"BWE1BWE1"[..],
@@ -2378,6 +2695,60 @@ mod tests {
                 };
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
                 assert_eq!(calls, 0);
+            }
+            for acknowledge in [true, false] {
+                let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                peer.write_all(b"BWE1X\0\0\0\0").unwrap();
+                drop(peer);
+                let (mut observer, mut notifier) = std::os::unix::net::UnixStream::pair().unwrap();
+                let receiver = std::thread::spawn(move || {
+                    if acknowledge {
+                        super::receive_exec_observed_and_ack(
+                            &mut observer,
+                            [5; 16],
+                            Duration::from_secs(2),
+                            || Ok(()),
+                        )
+                        .unwrap();
+                    } else {
+                        super::receive_exec_observed(
+                            &mut observer,
+                            [5; 16],
+                            Duration::from_secs(2),
+                        )
+                        .unwrap();
+                    }
+                });
+                let mut worker = Command::new("/bin/busybox").arg("true").spawn().unwrap();
+                // SAFETY: this process exclusively owns worker and cgroup.
+                let result = unsafe {
+                    reaper.monitor_result_with_event(
+                        &cgroup,
+                        &mut worker,
+                        &mut owner,
+                        Duration::from_secs(2),
+                        || {
+                            super::send_exec_observed_and_wait_ack(
+                                &mut notifier,
+                                [5; 16],
+                                Duration::from_secs(1),
+                            )
+                        },
+                    )
+                };
+                receiver.join().unwrap();
+                assert_eq!(result.is_ok(), acknowledge);
+                let events =
+                    std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+                assert!(events.lines().any(|line| line == "populated 0"));
+                assert_eq!(
+                    unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) },
+                    -1
+                );
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
             }
             return;
         }
