@@ -43,6 +43,22 @@ pub struct MountedImageCopy<'a, M> {
 }
 
 impl<'a, M> MountedImageCopy<'a, M> {
+    /// Also borrow the caller's independent cgroup recovery authority while
+    /// retaining this copy and its storage handles.
+    ///
+    /// # Safety
+    /// The caller must protect the cgroup from migration and replacement and
+    /// ensure it is the one used by this copy. Neither the borrow nor a cgroup
+    /// observation proves mount quiescence or authorizes cleanup.
+    pub unsafe fn with_recovery_cgroup(
+        self,
+        cgroup: &'a crate::process_lifecycle::Cgroup,
+    ) -> MountedImageCopyRecovery<'a, M> {
+        MountedImageCopyRecovery {
+            inner: self,
+            cgroup,
+        }
+    }
     /// Couple the handles after a point-in-time writable loop/view observation.
     ///
     /// # Safety
@@ -109,6 +125,47 @@ impl<'a, M> MountedImageCopy<'a, M> {
         &'a mut M,
     ) {
         (self.copy, self.stage, self.mount)
+    }
+}
+
+/// Retains a separate cgroup recovery handle with the mounted copy handles.
+/// Dropping or splitting this value does not terminate processes or unmount.
+#[must_use = "retain recovery and storage until independently safe"]
+pub struct MountedImageCopyRecovery<'a, M> {
+    inner: MountedImageCopy<'a, M>,
+    cgroup: &'a crate::process_lifecycle::Cgroup,
+}
+
+impl<'a, M> MountedImageCopyRecovery<'a, M> {
+    /// Observe the copy outcome without releasing any borrowed handle.
+    pub fn wait(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogResultEvidence> {
+        self.inner.wait(timeout)
+    }
+
+    /// Retry process recovery without authorizing storage cleanup.
+    pub fn recover(
+        &mut self,
+        timeout: Duration,
+    ) -> crate::supervisor_recovery::WatchdogRecoveryEvidence {
+        self.inner.recover(timeout)
+    }
+
+    /// Observe cgroup population at one instant; this is not quiescence proof.
+    pub fn populated(&self) -> io::Result<bool> {
+        self.cgroup.populated()
+    }
+
+    /// Return all handles without authorizing cleanup or publication.
+    pub fn into_parts(
+        self,
+    ) -> (
+        MountedImageCopy<'a, M>,
+        &'a crate::process_lifecycle::Cgroup,
+    ) {
+        (self.inner, self.cgroup)
     }
 }
 

@@ -117,7 +117,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
                 }
             };
             // SAFETY: the guest retains both objects and does not change the mount.
-            let mut owner = match unsafe {
+            let owner = match unsafe {
                 MountedImageCopy::new_checked_loop(
                     copy,
                     &mut stage,
@@ -132,6 +132,8 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
                     return Err(error);
                 }
             };
+            // SAFETY: this guest retains and protects the same dedicated cgroup.
+            let mut owner = unsafe { owner.with_recovery_cgroup(&cgroup) };
             let evidence = owner.wait(Duration::from_secs(20))?;
             let outcome = evidence
                 .watchdog_result
@@ -142,6 +144,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
                 || outcome.payload_status.success() == fail
             {
                 return Err(io::Error::other("unexpected supervised copy outcome"));
+            }
+            if owner.populated()? {
+                return Err(io::Error::other("copy cgroup remains populated"));
+            }
+            let (owner, recovery_cgroup) = owner.into_parts();
+            if recovery_cgroup.populated()? {
+                return Err(io::Error::other("retained recovery cgroup populated"));
             }
             let (copy, stage, mount) = owner.into_parts();
             if std::fs::read(target.join("file"))? != b"stage copy" || !stage.path().is_file() {
