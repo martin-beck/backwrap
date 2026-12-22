@@ -1710,6 +1710,27 @@ pub struct WatchdogExchangeEvidence {
     pub watchdog_result: Option<io::Result<WatchdogOutcome>>,
 }
 
+/// Separate observations from watchdog recovery and its terminal payload result.
+/// Neither observation alone authorizes unmounting or proves crash recovery.
+#[must_use = "inspect both watchdog recovery and payload result"]
+pub struct WatchdogResultEvidence {
+    pub recovery: WatchdogRecoveryEvidence,
+    /// Present only when direct watchdog wait and cgroup cleanup succeeded.
+    /// A missing or malformed frame is returned as an error, not success.
+    pub watchdog_result: Option<io::Result<WatchdogOutcome>>,
+}
+
+fn result_evidence(
+    recovery: WatchdogRecoveryEvidence,
+    receive: impl FnOnce() -> io::Result<WatchdogOutcome>,
+) -> WatchdogResultEvidence {
+    let watchdog_result = recovery.watchdog_result_permitted().then(receive);
+    WatchdogResultEvidence {
+        recovery,
+        watchdog_result,
+    }
+}
+
 /// Observations retained after a publication callback unwinds.
 /// These do not establish quiescence or authorize storage cleanup.
 #[must_use = "inspect watchdog and cgroup recovery separately"]
@@ -1826,6 +1847,21 @@ impl WatchdogProcess {
             return Err(io::Error::other(format!("watchdog failed: {status}")));
         }
         receive_watchdog_outcome(channel, timeout)
+    }
+
+    /// Collect separate recovery and result observations without consuming the
+    /// watchdog owner. On any ambiguity retain the owner and storage for
+    /// independent recovery. The timeout applies per operation, not globally.
+    /// This does not prove mount quiescence, migration prevention, or recovery
+    /// of descendants that escaped the caller-protected cgroup.
+    pub fn wait_result_and_recover_evidence(
+        &mut self,
+        channel: &mut std::os::unix::net::UnixStream,
+        timeout: Duration,
+    ) -> WatchdogResultEvidence {
+        result_evidence(self.wait_and_recover_evidence(timeout), || {
+            receive_watchdog_outcome(channel, timeout)
+        })
     }
 
     /// Complete a launch-bound publication exchange and attempt watchdog and
@@ -2074,6 +2110,101 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn result_evidence_keeps_cleanup_and_missing_result_distinct() {
+        use super::{WatchdogRecoveryEvidence, result_evidence};
+        use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus};
+
+        for cleanup_ok in [false, true] {
+            let status = ExitStatus::from_raw(0);
+            let recovery = WatchdogRecoveryEvidence {
+                wait: Ok(status),
+                termination_error: None,
+                reaped_status: Some(status),
+                cgroup_cleanup: if cleanup_ok {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("cleanup failed"))
+                },
+            };
+            let mut called = false;
+            let evidence = result_evidence(recovery, || {
+                called = true;
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "missing result",
+                ))
+            });
+            assert_eq!(called, cleanup_ok);
+            assert_eq!(evidence.recovery.cgroup_cleanup.is_ok(), cleanup_ok);
+            if cleanup_ok {
+                assert_eq!(
+                    evidence.watchdog_result.unwrap().unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof
+                );
+            } else {
+                assert!(evidence.watchdog_result.is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn result_evidence_preserves_payload_result_and_missing_frame() {
+        use super::{Cgroup, WatchdogOutcome, WatchdogProcess, send_watchdog_outcome};
+        use std::{
+            os::unix::process::ExitStatusExt,
+            process::{Command, ExitStatus},
+            time::Duration,
+        };
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        for with_frame in [false, true] {
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-evidence-")
+                .tempdir_in(&parent)
+                .unwrap();
+            // SAFETY: this test exclusively owns the disposable cgroup and child.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut command = Command::new("/bin/busybox");
+            command.arg("true");
+            // SAFETY: the test owns wait state and keeps the child outside the cgroup.
+            let mut watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+            let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            if with_frame {
+                send_watchdog_outcome(
+                    &mut writer,
+                    &WatchdogOutcome {
+                        payload_status: ExitStatus::from_raw(3 << 8),
+                        worker_status: ExitStatus::from_raw(0),
+                    },
+                )
+                .unwrap();
+            }
+            drop(writer);
+            let evidence =
+                watchdog.wait_result_and_recover_evidence(&mut reader, Duration::from_secs(3));
+            assert!(evidence.recovery.wait.unwrap().success());
+            assert!(evidence.recovery.reaped_status.unwrap().success());
+            assert!(evidence.recovery.cgroup_cleanup.is_ok());
+            if with_frame {
+                assert_eq!(
+                    evidence
+                        .watchdog_result
+                        .unwrap()
+                        .unwrap()
+                        .payload_status
+                        .code(),
+                    Some(3)
+                );
+            } else {
+                assert_eq!(
+                    evidence.watchdog_result.unwrap().unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+            }
+        }
+    }
     #[test]
     fn recovery_evidence_preserves_wait_and_cleanup_failures_separately() {
         use super::wait_and_recover_evidence_with;
