@@ -818,6 +818,14 @@ ambiguous and requires cleanup. Existing terminal outcomes do not provide
 this event. A kernel exec transition is not executable identity or payload
 initialization proof.
 
+The current worker now reports a fixed versioned exec-observed frame and the
+watchdog monitor can forward a launch-nonce-bound frame over a dedicated
+channel. The event is separate from the terminal result and cleanup. The
+caller must provide a fresh nonce and exclusive channel, enforce one event per
+launch and correct journal ordering, and retain recovery authority. There is
+not yet an acknowledgement protocol or transaction-runner integration; a
+successful write is not evidence that the storage owner received the event.
+
 Only after verified cgroup quiescence, worker and watchdog termination, and
 the required descendant reaping may the storage owner publish Finalizing,
 unmount, and publish Retained. Any uncertain operation, channel failure,

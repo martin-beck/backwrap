@@ -618,7 +618,14 @@ unsafe fn continue_gated_worker(
     let event = observer
         .wait_for_exec(timeout)
         .map_err(WorkerFailure::observation)?;
-    let (_, child) = event.resume().map_err(WorkerFailure::observation)?;
+    let (evidence, child) = event.resume().map_err(WorkerFailure::observation)?;
+    match evidence {
+        crate::exec_observation::StartEvidence::KernelExecTransition => {
+            if let Err(error) = channel.write_all(b"BWE1") {
+                return Err(WorkerFailure::Untraced { error, child });
+            }
+        }
+    }
     let status = wait_owned_child(child, Child::wait)?;
     // Send the native wait status only after wait has completed. The watchdog
     // still requires a successful worker exit and successful cleanup.
@@ -732,6 +739,74 @@ pub unsafe fn take_watchdog_result_channel() -> io::Result<std::os::unix::net::U
     Ok(channel)
 }
 
+/// Send a versioned exec observation bound to a caller-supplied launch nonce.
+/// This is only evidence that the trusted worker reported a kernel transition;
+/// it does not prove executable identity, initialization or successful work.
+pub fn send_exec_observed(
+    channel: &mut std::os::unix::net::UnixStream,
+    nonce: [u8; 16],
+    timeout: Duration,
+) -> io::Result<()> {
+    use std::io::Write;
+    if nonce == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch nonce must be nonzero",
+        ));
+    }
+    channel.set_write_timeout(Some(timeout))?;
+    let mut frame = [0; 20];
+    frame[..4].copy_from_slice(b"BWO1");
+    frame[4..].copy_from_slice(&nonce);
+    channel.write_all(&frame)
+}
+
+/// Receive one launch-bound observation using a single deadline. The caller
+/// owns the channel and must reject duplicates and enforce protocol ordering.
+pub fn receive_exec_observed(
+    channel: &mut std::os::unix::net::UnixStream,
+    expected: [u8; 16],
+    timeout: Duration,
+) -> io::Result<()> {
+    if expected == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch nonce must be nonzero",
+        ));
+    }
+    let start = Instant::now();
+    let mut frame = [0; 20];
+    let mut offset = 0;
+    while offset < frame.len() {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "exec observation timed out",
+            ));
+        }
+        channel.set_read_timeout(Some(remaining))?;
+        match channel.read(&mut frame[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete exec observation",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if &frame[..4] != b"BWO1" || frame[4..] != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "exec observation does not match launch",
+        ));
+    }
+    Ok(())
+}
+
 /// Run a trusted worker under a dedicated ancestor subreaper. This operation
 /// always attempts cgroup termination and child reaping, including after a
 /// successful payload. The caller must retain an outer watchdog that can
@@ -749,6 +824,22 @@ pub unsafe fn run_watchdog(
     cgroup: &Cgroup,
     spec: &WorkerLaunchSpec,
     timeout: Duration,
+) -> io::Result<WatchdogOutcome> {
+    // SAFETY: this wrapper retains the same process ownership contract.
+    unsafe { run_watchdog_with_event(cgroup, spec, timeout, || Ok(())) }
+}
+
+/// Run the watchdog and report one verified worker exec-observed frame before
+/// accepting its terminal result. The callback runs synchronously and must be
+/// bounded by the caller; an error triggers transaction cleanup.
+///
+/// # Safety
+/// The caller must meet all requirements of `run_watchdog`.
+pub unsafe fn run_watchdog_with_event(
+    cgroup: &Cgroup,
+    spec: &WorkerLaunchSpec,
+    timeout: Duration,
+    on_exec: impl FnMut() -> io::Result<()>,
 ) -> io::Result<WatchdogOutcome> {
     // SAFETY: the caller supplies the dedicated process and wait ownership.
     let reaper = unsafe { Subreaper::enable() }?;
@@ -840,10 +931,45 @@ pub unsafe fn run_watchdog(
         cleanup.and(Err(error))
     } else {
         // SAFETY: this dedicated watchdog exclusively owns the worker.
-        unsafe { reaper.monitor_result(cgroup, &mut worker.child, &mut worker.channel, timeout) }
+        unsafe {
+            reaper.monitor_result_with_event(
+                cgroup,
+                &mut worker.child,
+                &mut worker.channel,
+                timeout,
+                on_exec,
+            )
+        }
     };
     drop(identity);
     result
+}
+
+/// Forward the observation over a dedicated launch-bound stream. An I/O
+/// failure or timeout triggers the same cleanup as any monitoring failure.
+///
+/// # Safety
+/// The caller must meet `run_watchdog` requirements and exclusively own a
+/// private event channel and fresh nonzero nonce for this launch.
+pub unsafe fn run_watchdog_with_exec_channel(
+    cgroup: &Cgroup,
+    spec: &WorkerLaunchSpec,
+    timeout: Duration,
+    channel: &mut std::os::unix::net::UnixStream,
+    nonce: [u8; 16],
+) -> io::Result<WatchdogOutcome> {
+    if nonce == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch nonce must be nonzero",
+        ));
+    }
+    // SAFETY: this wrapper retains the same process ownership contract.
+    unsafe {
+        run_watchdog_with_event(cgroup, spec, timeout, || {
+            send_exec_observed(channel, nonce, timeout)
+        })
+    }
 }
 
 /// A dedicated process that owns all children and becomes their subreaper.
@@ -870,11 +996,29 @@ impl Subreaper {
         channel: &mut std::os::unix::net::UnixStream,
         timeout: Duration,
     ) -> io::Result<WatchdogOutcome> {
+        // SAFETY: this wrapper retains the same process ownership contract.
+        unsafe { self.monitor_result_with_event(cgroup, worker, channel, timeout, || Ok(())) }
+    }
+
+    /// Like `monitor_result`, reporting a single bounded protocol transition.
+    /// The callback must be bounded and must not consume worker wait state.
+    ///
+    /// # Safety
+    /// The caller must meet the requirements of `monitor_result`.
+    pub unsafe fn monitor_result_with_event(
+        &self,
+        cgroup: &Cgroup,
+        worker: &mut Child,
+        channel: &mut std::os::unix::net::UnixStream,
+        timeout: Duration,
+        mut on_exec: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<WatchdogOutcome> {
         use std::os::unix::process::ExitStatusExt;
         let started = Instant::now();
         let mut bytes = Vec::new();
         let mut eof = false;
         let mut terminal = false;
+        let mut observed = false;
         let monitoring = channel.set_nonblocking(true).and_then(|_| {
             loop {
                 if !terminal {
@@ -901,11 +1045,21 @@ impl Subreaper {
                         Ok(0) => eof = true,
                         Ok(count) => {
                             bytes.extend_from_slice(&buffer[..count]);
-                            if bytes.len() > 5 {
+                            if bytes.len() > 9 {
                                 break Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "extra worker result bytes",
                                 ));
+                            }
+                            if bytes.len() >= 4 && !observed {
+                                if &bytes[..4] != b"BWE1" {
+                                    break Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "invalid exec-observed frame",
+                                    ));
+                                }
+                                on_exec()?;
+                                observed = true;
                             }
                         }
                         Err(error)
@@ -916,14 +1070,20 @@ impl Subreaper {
                         Err(error) => break Err(error),
                     }
                 }
+                if bytes.len() >= 5 && bytes[4] != b'X' {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "worker result is duplicated or out of order",
+                    ));
+                }
                 if terminal && eof {
-                    if bytes.len() != 5 || bytes[0] != b'X' {
+                    if bytes.len() != 9 || &bytes[..4] != b"BWE1" || bytes[4] != b'X' {
                         break Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "worker exited without a complete payload result",
                         ));
                     }
-                    let raw = i32::from_be_bytes(bytes[1..5].try_into().unwrap());
+                    let raw = i32::from_be_bytes(bytes[5..9].try_into().unwrap());
                     if !libc::WIFEXITED(raw) && !libc::WIFSIGNALED(raw) {
                         break Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -2047,6 +2207,53 @@ mod tests {
     }
 
     #[test]
+    fn exec_observation_rejects_wrong_launch_version_and_truncation() {
+        use std::io::Write;
+        for bytes in [
+            &b"bad"[..],
+            &b"BWO2abcdefghijklmnop"[..],
+            &b"BWO1abcdefghijklmnop"[..],
+        ] {
+            let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            writer.write_all(bytes).unwrap();
+            drop(writer);
+            assert!(
+                super::receive_exec_observed(&mut reader, [7; 16], Duration::from_secs(1)).is_err()
+            );
+        }
+        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        super::send_exec_observed(&mut writer, [7; 16], Duration::from_secs(1)).unwrap();
+        super::receive_exec_observed(&mut reader, [7; 16], Duration::from_secs(1)).unwrap();
+        assert!(super::send_exec_observed(&mut writer, [0; 16], Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn exec_observation_uses_one_deadline_for_fragmented_frames() {
+        use std::io::Write;
+        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            for byte in b"BWO1abcdefghijklmnop" {
+                if writer.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = std::time::Instant::now();
+        assert!(
+            super::receive_exec_observed(
+                &mut reader,
+                *b"abcdefghijklmnop",
+                Duration::from_millis(80)
+            )
+            .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_millis(300));
+        drop(reader);
+        sender.join().unwrap();
+    }
+
+    #[test]
     #[ignore = "requires a disposable cgroup"]
     fn monitor_drains_split_results_and_rejects_extra_bytes() {
         use std::io::Write;
@@ -2084,7 +2291,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 let thread = std::thread::spawn(move || {
-                    peer.write_all(b"X").unwrap();
+                    peer.write_all(b"BWE1X").unwrap();
                     std::thread::sleep(Duration::from_millis(30));
                     peer.write_all(&[0, 0, 0, 0]).unwrap();
                     if extra {
@@ -2549,9 +2756,15 @@ mod tests {
                 let mut command = Command::new(std::env::current_exe().unwrap());
                 command.args(["--exact", "supervisor_recovery::tests::production_watchdog_runs_real_worker_and_cleans_up", "--ignored", "--nocapture"])
                     .env(MODE, "worker").stdout(Stdio::null());
+                let marker = std::env::var_os("BACKWRAP_EXEC_EVENT_MARKER").unwrap();
                 // SAFETY: this dedicated process exclusively owns worker waits.
                 let outcome = unsafe {
-                    run_watchdog(&cgroup, &worker_spec(&command), Duration::from_secs(3))
+                    run_watchdog_with_event(
+                        &cgroup,
+                        &worker_spec(&command),
+                        Duration::from_secs(3),
+                        || std::fs::write(&marker, b"observed"),
+                    )
                 }
                 .unwrap();
                 send_watchdog_outcome(&mut outer, &outcome).unwrap();
@@ -2566,6 +2779,8 @@ mod tests {
             .unwrap();
         // SAFETY: the test exclusively owns the disposable cgroup.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("exec-observed");
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -2575,6 +2790,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(MODE, "watchdog")
+            .env("BACKWRAP_EXEC_EVENT_MARKER", &marker)
             .env("BACKWRAP_TEST_CGROUP", directory.path())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -2584,6 +2800,7 @@ mod tests {
         let outcome = watchdog
             .wait_result_and_recover(&mut result, Duration::from_secs(5))
             .unwrap();
+        assert_eq!(std::fs::read(marker).unwrap(), b"observed");
         let mut diagnostic = String::new();
         watchdog
             .child
@@ -2927,7 +3144,7 @@ mod tests {
             // This child is deliberately adopted and reaped by the subreaper.
             #[allow(clippy::zombie_processes)]
             let _descendant = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-            channel.write_all(b"X\0\0\0\0").unwrap();
+            channel.write_all(b"BWE1X\0\0\0\0").unwrap();
             return;
         }
         let output = Command::new(std::env::current_exe().unwrap())
