@@ -1072,7 +1072,13 @@ mod tests {
         assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
         rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
         // SAFETY: the retained view deliberately keeps this fixture mount busy.
-        assert!(unsafe { owner.retry_failed_retained_after_unmount_error("task") }.is_err());
+        let error = unsafe { owner.retry_failed_retained_after_unmount_error("task") }
+            .expect_err("held view must prevent unmount");
+        assert!(matches!(
+            error,
+            crate::transaction_record::PublishError::BeforePublication(error)
+                if error.raw_os_error() == Some(libc::EBUSY)
+        ));
         assert_eq!(owner.head()?.unwrap().state, State::FailedFinalizing);
         assert_eq!(
             std::fs::read(target.join("preparing-evidence"))?,
