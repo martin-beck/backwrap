@@ -213,7 +213,7 @@ impl RetainedUpper<'_> {
     }
 }
 
-fn read_upper(upper: &OwnedFd, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_upper(upper: &OwnedFd, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     if max_bytes > 16 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
