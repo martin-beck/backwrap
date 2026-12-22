@@ -4979,7 +4979,7 @@ mod tests {
     }
 
     fn mounted_fixture_watchdog(btrfs: bool) {
-        use crate::offline_fixture::MountedFixtureOwner;
+        use crate::offline_fixture::{LaunchBoundFixture, MountedFixtureOwner};
         use crate::overlay_mount::PrivateMountNamespace;
         use crate::storage::{BtrfsOverlayStorage, OverlayStorage, StorageBackend};
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
@@ -5059,7 +5059,10 @@ mod tests {
         // This guest test is a dedicated process with no shared filesystem context.
         let namespace = PrivateMountNamespace::enter().unwrap();
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
-        for case in ["success", "reject", "lost-ack"] {
+        for case in ["success", "reject", "lost-ack", "owned-success"] {
+            if case == "owned-success" && !btrfs {
+                continue;
+            }
             let reject = case == "reject";
             let lost_ack = case == "lost-ack";
             let root = if btrfs {
@@ -5156,6 +5159,67 @@ mod tests {
             }
             if lost_ack {
                 command.env("BACKWRAP_TEST_LOST_ACK", "1");
+            }
+            if case == "owned-success" {
+                // Every rejected launch leaves the original cgroup and fixture accessible.
+                for (id, nonce, program) in [
+                    ("task", [0; 16], "/bin/busybox"),
+                    ("wrong", [29; 16], "/bin/busybox"),
+                    ("task", [29; 16], "/no-such-backwrap-watchdog"),
+                ] {
+                    // SAFETY: this disposable guest owns the fixture and cgroup.
+                    assert!(
+                        unsafe {
+                            LaunchBoundFixture::spawn(
+                                &mut owner,
+                                Command::new(program),
+                                &cgroup,
+                                id.into(),
+                                nonce,
+                            )
+                        }
+                        .is_err()
+                    );
+                    assert_eq!(owner.head().unwrap().unwrap().state, State::Preparing);
+                    assert!(owner.matches_merged_root(&merged_view).unwrap());
+                }
+                // SAFETY: the command, cgroup, journal and mount are guest-owned.
+                let mut launch = unsafe {
+                    LaunchBoundFixture::spawn(&mut owner, command, &cgroup, "task".into(), [29; 16])
+                }
+                .unwrap();
+                // SAFETY: this checks an absent exchange; no unmount is attempted.
+                assert!(unsafe { launch.finalize_retained() }.is_err());
+                assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
+                launch.exchange(Duration::from_secs(5)).unwrap();
+                assert!(launch.evidence().is_some());
+                assert!(launch.exchange(Duration::from_secs(5)).is_err());
+                assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"changed");
+                let events =
+                    std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+                assert!(events.lines().any(|line| line == "populated 0"));
+                drop(merged_view);
+                drop(unrelated_view);
+                // SAFETY: the test independently checked its cgroup and owns all mount users.
+                unsafe { launch.finalize_retained() }.unwrap();
+                assert_eq!(launch.head().unwrap().unwrap().state, State::Retained);
+                // SAFETY: this only exercises the one-shot guard, without unmounting again.
+                assert!(unsafe { launch.finalize_retained() }.is_err());
+                drop(launch);
+                drop(owner);
+                // SAFETY: this guest owns the protected, quiescent container.
+                let upper = unsafe {
+                    crate::storage::reopen_retained_btrfs_overlay(root.path(), &mut journal)
+                }
+                .unwrap();
+                assert_eq!(
+                    upper
+                        .read_file(std::path::Path::new("marker"), 128)
+                        .unwrap(),
+                    b"changed"
+                );
+                continue;
             }
             // SAFETY: the test retains the channels, cgroup and direct-child wait.
             let (mut watchdog, mut result, mut event) =
