@@ -1732,6 +1732,22 @@ impl<'a, T> RetainedCopyStorage<'a, T> {
 }
 
 impl TrustedCopyOwner {
+    /// Spawn using a duplicate cgroup handle while the caller retains recovery
+    /// authority even when descriptor setup or watchdog spawn fails.
+    ///
+    /// # Safety
+    /// The caller must meet `spawn` requirements, coordinate exclusive access
+    /// to the retained cgroup, and preserve storage independently. A returned
+    /// owner or retained cgroup does not prove process or mount quiescence.
+    pub unsafe fn spawn_with_retained_cgroup(
+        command: &mut std::process::Command,
+        cgroup: &Cgroup,
+    ) -> io::Result<Self> {
+        let owned = cgroup.try_clone()?;
+        // SAFETY: the caller accepts the same watchdog and cgroup obligations.
+        unsafe { Self::spawn(command, owned) }
+    }
+
     /// Start a trusted watchdog outside the copy cgroup. The watchdog must run
     /// the gated trusted-copy protocol and send its outcome on the result channel.
     /// On spawn failure no owner is returned and no copy may have been started.
@@ -2206,6 +2222,38 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn copy_spawn_failure_preserves_caller_cgroup() {
+        use super::{Cgroup, TrustedCopyOwner};
+        use std::{process::Command, time::Duration};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-spawn-retain-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut missing = Command::new("/no-such-backwrap-watchdog");
+        // SAFETY: no child can start, and the caller retains recovery authority.
+        let result = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut missing, &cgroup) };
+        assert!(matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::NotFound));
+        cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
+        let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+        assert!(events.lines().any(|line| line == "populated 0"));
+
+        let mut success = Command::new("/bin/busybox");
+        success.arg("true");
+        // SAFETY: the caller keeps the child outside the dedicated cgroup and owns its wait.
+        let mut owner =
+            unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut success, &cgroup) }.unwrap();
+        let evidence = owner.wait(Duration::from_secs(3)).unwrap();
+        assert!(evidence.recovery.reaped_status.unwrap().success());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(evidence.watchdog_result.unwrap().is_err());
+        cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
+    }
+
     #[test]
     #[ignore = "requires a disposable cgroup"]
     fn copy_storage_owner_retains_both_handles_on_cleanup_failure() {
