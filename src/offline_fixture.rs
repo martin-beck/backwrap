@@ -231,6 +231,40 @@ impl<'a> MountedFixtureOwner<'a> {
         Ok(())
     }
 
+    /// Resume controlled finalization after a previously confirmed unmount error.
+    /// This does not resolve an ambiguous journal publication or a crash.
+    ///
+    /// # Safety
+    /// The caller must meet all obligations of finalize_retained, establish
+    /// that this live owner previously published Finalizing and received a
+    /// definite unmount error, and exclude all intervening remounts or writes.
+    /// Never call after an ambiguous publication, lost handle, or process crash.
+    pub unsafe fn retry_retained_after_unmount_error(
+        &mut self,
+        transaction_id: &str,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        use crate::transaction_record::{Backend, State};
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Finalizing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixture retry does not match finalizing journal",
+            )
+            .into());
+        }
+        // SAFETY: the caller independently verified quiescence and the prior error.
+        unsafe { self.unmount() }?;
+        // SAFETY: the unmount completed and the caller protects the layer.
+        unsafe { self.journal.append(State::Retained) }?;
+        Ok(())
+    }
+
     /// Attempt unmount after all fixture users have stopped.
     ///
     /// # Safety
@@ -840,9 +874,18 @@ mod tests {
         // SAFETY: no processes use the mount; the nested mount forces failure.
         assert!(unsafe { owner3.finalize_retained("task") }.is_err());
         assert_eq!(owner3.head()?.unwrap().state, State::Finalizing);
+        // SAFETY: the incorrect ID must not unmount or publish.
+        assert!(unsafe { owner3.retry_retained_after_unmount_error("other") }.is_err());
+        assert_eq!(owner3.head()?.unwrap().state, State::Finalizing);
+        // SAFETY: the nested mount still forces the same definite unmount error.
+        assert!(unsafe { owner3.retry_retained_after_unmount_error("task") }.is_err());
+        assert_eq!(owner3.head()?.unwrap().state, State::Finalizing);
         rustix::mount::unmount(&nested3, rustix::mount::UnmountFlags::empty())?;
-        // SAFETY: the test establishes that no users remain.
-        unsafe { owner3.unmount() }?;
+        // SAFETY: the test owns the prior error and establishes no users remain.
+        unsafe { owner3.retry_retained_after_unmount_error("task") }?;
+        assert_eq!(owner3.head()?.unwrap().state, State::Retained);
+        // SAFETY: a retained journal cannot be retried again.
+        assert!(unsafe { owner3.retry_retained_after_unmount_error("task") }.is_err());
         drop(owner3);
         layer3.discard()?;
         Ok(())
