@@ -7,7 +7,7 @@
 //! and retains an independent cgroup recovery authority outside that process.
 
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
@@ -769,6 +769,46 @@ pub fn receive_watchdog_outcome(
     })
 }
 
+fn validate_watchdog_channel(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    let mut kind: libc::c_int = 0;
+    let mut length = std::mem::size_of_val(&kind) as libc::socklen_t;
+    // SAFETY: fd is borrowed and the option buffer is valid and writable.
+    if unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut kind as *mut libc::c_int).cast(),
+            &mut length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of_val(&kind) || kind != libc::SOCK_STREAM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "watchdog channel must be a stream socket",
+        ));
+    }
+    let mut address = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: address and length are valid output buffers.
+    if unsafe { libc::getpeername(fd.as_raw_fd(), address.as_mut_ptr().cast(), &mut length) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: getpeername initialized the address and reported its length.
+    if length < std::mem::size_of::<libc::sa_family_t>() as libc::socklen_t
+        || unsafe { address.assume_init().ss_family as i32 } != libc::AF_UNIX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "watchdog channel must be a connected Unix stream",
+        ));
+    }
+    Ok(())
+}
+
 /// Take the result channel passed by `spawn_with_result`.
 ///
 /// # Safety
@@ -787,6 +827,7 @@ pub unsafe fn take_watchdog_result_channel() -> io::Result<std::os::unix::net::U
         })?;
     // SAFETY: caller guarantees unique ownership of the inherited socket.
     let channel = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    validate_watchdog_channel(channel.as_fd())?;
     // SAFETY: fd is an open descriptor owned by channel.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
@@ -812,6 +853,7 @@ pub unsafe fn take_watchdog_exec_channel() -> io::Result<std::os::unix::net::Uni
         })?;
     // SAFETY: caller guarantees unique ownership of the inherited socket.
     let channel = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    validate_watchdog_channel(channel.as_fd())?;
     // SAFETY: fd is an open descriptor owned by channel.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
@@ -2817,6 +2859,27 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn watchdog_channels_require_connected_unix_streams() {
+        use std::{
+            net::{TcpListener, TcpStream},
+            os::{
+                fd::AsFd,
+                unix::net::{UnixDatagram, UnixStream},
+            },
+        };
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        assert!(super::validate_watchdog_channel(stream.as_fd()).is_ok());
+        let (datagram, _peer) = UnixDatagram::pair().unwrap();
+        assert!(super::validate_watchdog_channel(datagram.as_fd()).is_err());
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(super::validate_watchdog_channel(file.as_fd()).is_err());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
+        assert!(super::validate_watchdog_channel(tcp.as_fd()).is_err());
     }
 
     #[test]
