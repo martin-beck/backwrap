@@ -630,6 +630,52 @@ mod tests {
         );
         assert_ne!(source_identity.tree_id, sibling_identity.tree_id);
         assert_ne!(source_identity.uuid, sibling_identity.uuid);
+        // SAFETY: this test owns and protects the disposable guest filesystem.
+        let mut container = unsafe {
+            crate::storage::BtrfsOverlayStorage.prepare_named(&parent, "overlay-container")
+        }?;
+        assert!(container.upper().is_dir());
+        assert!(container.work().is_dir());
+        let container_identity = subvolume_identity(container.directory())?;
+        assert_eq!(
+            container_identity.filesystem_id,
+            source_identity.filesystem_id
+        );
+        assert_ne!(container_identity.uuid, source_identity.uuid);
+        std::fs::write(container.upper().join("evidence"), b"preserve")?;
+        assert!(container.discard().is_err());
+        assert_eq!(
+            std::fs::read(container.upper().join("evidence"))?,
+            b"preserve"
+        );
+        // SAFETY: an existing container must never be replaced.
+        assert!(
+            unsafe {
+                crate::storage::BtrfsOverlayStorage.prepare_named(&parent, "overlay-container")
+            }
+            .is_err()
+        );
+        for stage in ["created", "upper", "work"] {
+            let name = format!("partial-{stage}");
+            let result =
+                crate::storage::BtrfsOverlayStorage.prepare_named_with(&parent, &name, &mut |at| {
+                    if at == stage {
+                        Err(io::Error::other("injected failure"))
+                    } else {
+                        Ok(())
+                    }
+                });
+            assert!(result.is_err());
+            let partial = parent.join(&name);
+            assert!(subvolume_identity(&partial).is_ok());
+            assert_eq!(partial.join("upper").exists(), stage != "created");
+            assert_eq!(partial.join("work").exists(), stage == "work");
+            // SAFETY: existing partial containers must never be reused.
+            assert!(
+                unsafe { crate::storage::BtrfsOverlayStorage.prepare_named(&parent, &name) }
+                    .is_err()
+            );
+        }
         let journal_root = parent.join("journal");
         std::fs::create_dir(&journal_root)?;
         std::fs::create_dir(journal_root.join("entries"))?;

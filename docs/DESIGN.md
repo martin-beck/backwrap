@@ -229,6 +229,11 @@ An error retains the current stage and storage handle for retry; cleanup may be
 partial. Dropping the coordinator does not perform cleanup. This ordering is not
 an enforcement or rollback guarantee.
 
+A separate Btrfs overlay preparation primitive creates a named dedicated
+subvolume containing upper and work directories. It does not journal or mount
+the layer and refuses discard entirely; errors can leave partial subvolumes
+that must be preserved. It is not ownership, durability or rollback proof.
+
 ## Socket policy planning
 
 The standalone Linux abstract-socket primitive uses a hard-required Landlock
