@@ -70,7 +70,14 @@ fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
     timestamp(&source)?;
     // SAFETY: this disposable guest owns the scratch disk and paths exclusively.
     let mut image = unsafe { create_stage(scratch) }?;
-    image.file_mut().set_len(64 * 1024 * 1024)?;
+    // SAFETY: this disposable guest owns the stage and trusted formatter.
+    unsafe {
+        image.format_ext4(
+            Path::new("/usr/sbin/mke2fs"),
+            64 * 1024 * 1024,
+            std::time::Duration::from_secs(30),
+        )
+    }?;
     let image_path = image.path().to_owned();
     image.sync_for_reopen()?;
     drop(image);
@@ -83,7 +90,6 @@ fn staged_image_inspection_uses_read_only_mounted_view() -> io::Result<()> {
     let source_arg = source
         .to_str()
         .ok_or_else(|| io::Error::other("source path"))?;
-    run("/usr/sbin/mke2fs", &["-q", "-t", "ext4", "-F", image_arg])?;
     run(
         "/bin/mount",
         &["-t", "ext4", "-o", "loop,nodev", image_arg, mount_arg],
