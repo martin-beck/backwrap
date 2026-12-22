@@ -102,7 +102,8 @@ unsafe fn verify_helper_gate(
         || !actual.file_type().is_fifo()
         || expected.dev() != actual.dev()
         || expected.ino() != actual.ino()
-        || flags & (libc::O_ACCMODE | libc::O_NONBLOCK) as u32 != libc::O_RDONLY as u32
+        || flags & (libc::O_ACCMODE | libc::O_NONBLOCK | libc::O_PATH) as u32
+            != libc::O_RDONLY as u32
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1273,12 +1274,25 @@ mod tests {
     #[test]
     fn helper_gate_identity_requires_matching_blocking_read_end() {
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
         let (reader, writer) = crate::supervisor::create_gate().unwrap();
         let (other_reader, _other_writer) = crate::supervisor::create_gate().unwrap();
         let expected = writer.metadata().unwrap();
         let pid = std::process::id();
         // SAFETY: this test owns both descriptors and does not mutate them concurrently.
         unsafe { super::verify_helper_gate(pid, reader.as_raw_fd(), &expected) }.unwrap();
+        let path_only = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(format!("/proc/self/fd/{}", reader.as_raw_fd()))
+            .unwrap();
+        // SAFETY: this test owns the path-only descriptor and keeps it stable.
+        assert_eq!(
+            unsafe { super::verify_helper_gate(pid, path_only.as_raw_fd(), &expected) }
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         for fd in [other_reader.as_raw_fd(), writer.as_raw_fd()] {
             // SAFETY: the tested descriptors remain open and stable.
             assert_eq!(
