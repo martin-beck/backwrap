@@ -98,6 +98,21 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         ));
     }
     std::fs::create_dir(&payload)?;
+    let distinct = [
+        libc::timespec {
+            tv_sec: 1_600_000_000,
+            tv_nsec: 456_000_000,
+        },
+        libc::timespec {
+            tv_sec: 1_600_000_000,
+            tv_nsec: 456_000_000,
+        },
+    ];
+    let payload_c = std::ffi::CString::new(payload.as_os_str().as_encoded_bytes())?;
+    // SAFETY: this disposable guest owns the destination and valid timespecs.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, payload_c.as_ptr(), distinct.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let result = (|| {
         let parent = Path::new("/sys/fs/cgroup/backwrap-image-parent");
         let group = tempfile::Builder::new()
