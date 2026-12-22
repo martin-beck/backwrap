@@ -47,6 +47,15 @@ pub struct FinalizingBaselineView<'a> {
     _journal: &'a mut ProtectedJournal,
 }
 
+impl FinalizingBaselineView<'_> {
+    /// Read a bounded regular file without following links or crossing mounts.
+    /// The caller must protect trusted procfs at /proc and permit O_NOATIME;
+    /// filesystem read side effects other than access-time updates are possible.
+    pub fn read_file(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+        crate::storage::read_upper(&self._directory, path, max_bytes)
+    }
+}
+
 /// Observe the recorded baseline of a failed overlay without changing state.
 /// This view cannot be used to construct a mount or authorize recovery.
 ///
@@ -1471,6 +1480,9 @@ mod tests {
             }
             // SAFETY: the guest independently protects and quiesces the baseline.
             let view = unsafe { inspect_failed_baseline(&parent, &mut journal) }?;
+            assert_eq!(view.read_file(Path::new("file"), 8)?, b"baseline");
+            assert!(view.read_file(Path::new("file"), 7).is_err());
+            assert!(view.read_file(Path::new("../file"), 8).is_err());
             drop(view);
             assert_eq!(journal.head()?.unwrap().state, *states.last().unwrap());
             let saved = parent.join("failed-baseline-saved");
@@ -1503,6 +1515,9 @@ mod tests {
             }
             // SAFETY: the guest independently protects and quiesces the baseline.
             let view = unsafe { inspect_finalizing_baseline(&parent, &mut journal) }?;
+            assert_eq!(view.read_file(Path::new("file"), 8)?, b"baseline");
+            assert!(view.read_file(Path::new("file"), 7).is_err());
+            assert!(view.read_file(Path::new("../file"), 8).is_err());
             drop(view);
             assert_eq!(journal.head()?.unwrap().state, *states.last().unwrap());
             let saved = parent.join("unresolved-baseline-saved");
