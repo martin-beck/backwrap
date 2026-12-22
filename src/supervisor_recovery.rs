@@ -1731,6 +1731,34 @@ impl WatchdogProcess {
         receive_watchdog_outcome(channel, timeout)
     }
 
+    /// Complete a launch-bound publication exchange and recover the watchdog
+    /// and cgroup on every return path. On failure the caller must retain any
+    /// mount and journal: publication and cleanup may both be ambiguous.
+    /// The publication callback must be bounded and must not consume wait state.
+    pub fn exchange_exec_and_wait_result(
+        &mut self,
+        event: &mut std::os::unix::net::UnixStream,
+        result: &mut std::os::unix::net::UnixStream,
+        nonce: [u8; 16],
+        timeout: Duration,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<WatchdogOutcome> {
+        let exchange = receive_exec_observed_and_ack(event, nonce, timeout, publish);
+        // Closing the event channel on an ambiguous exchange wakes a watchdog
+        // waiting for an acknowledgement before recovery is attempted.
+        if exchange.is_err() {
+            let _ = event.shutdown(std::net::Shutdown::Both);
+        }
+        let outcome = self.wait_result_and_recover(result, timeout);
+        match (exchange, outcome) {
+            (Ok(()), outcome) => outcome,
+            (Err(error), Ok(_)) => Err(error),
+            (Err(error), Err(recovery)) => Err(io::Error::other(format!(
+                "exec exchange failed: {error}; watchdog recovery failed: {recovery}"
+            ))),
+        }
+    }
+
     /// Spawn a trusted watchdog executable as a separate process.
     ///
     /// # Safety
@@ -3446,7 +3474,7 @@ mod tests {
             _ => {}
         }
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
-        for drop_ack in [false, true] {
+        for case in ["success", "publish-fails", "wrong-nonce", "drop-ack"] {
             let directory = tempfile::Builder::new()
                 .prefix("backwrap-ack-process-")
                 .tempdir_in(&parent)
@@ -3456,7 +3484,7 @@ mod tests {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", "supervisor_recovery::tests::acknowledged_exec_channel_crosses_watchdog_process_boundary", "--ignored", "--nocapture"])
             .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path()).stdout(Stdio::null()).stderr(Stdio::piped());
-            if drop_ack {
+            if case != "success" {
                 command.env("BACKWRAP_DROP_ACK", "1");
             }
             // SAFETY: the outer owner retains recovery authority for this cgroup.
@@ -3464,7 +3492,7 @@ mod tests {
                 WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
             }
             .unwrap();
-            if drop_ack {
+            if case == "drop-ack" {
                 super::receive_exec_observed(&mut event, [11; 16], Duration::from_secs(5)).unwrap();
                 drop(event);
                 assert!(
@@ -3474,23 +3502,32 @@ mod tests {
                 );
             } else {
                 let mut published = false;
-                super::receive_exec_observed_and_ack(
+                let expected = if case == "wrong-nonce" {
+                    [12; 16]
+                } else {
+                    [11; 16]
+                };
+                let outcome = watchdog.exchange_exec_and_wait_result(
                     &mut event,
-                    [11; 16],
+                    &mut result,
+                    expected,
                     Duration::from_secs(5),
                     || {
                         published = true;
-                        Ok(())
+                        if case == "publish-fails" {
+                            Err(io::Error::other("publication failed"))
+                        } else {
+                            Ok(())
+                        }
                     },
-                )
-                .unwrap();
-                assert!(published);
-                assert!(
-                    watchdog
-                        .wait_result_and_recover(&mut result, Duration::from_secs(5))
-                        .unwrap()
-                        .success()
                 );
+                if case == "success" {
+                    assert!(published);
+                    assert!(outcome.unwrap().success());
+                } else {
+                    assert_eq!(published, case == "publish-fails");
+                    assert!(outcome.is_err());
+                }
             }
             let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
             assert!(events.lines().any(|line| line == "populated 0"));
