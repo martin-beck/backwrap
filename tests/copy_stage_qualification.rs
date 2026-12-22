@@ -86,6 +86,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         // SAFETY: this guest owns the disposable cgroup and all child waits.
         let cgroup = unsafe { Cgroup::open(group.path()) }?;
         for fail in [false, true] {
+            let view = std::fs::File::open(&target)?;
             let mut command = Command::new("/backwrap-copy-supervisor");
             command
                 .arg("watchdog")
@@ -100,7 +101,37 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             // SAFETY: the guest protects the stage, cgroup and all recovery authority.
             let copy = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(command, &cgroup) }?;
             // SAFETY: the guest retains both objects and does not change the mount.
-            let mut owner = unsafe { MountedImageCopy::new(copy, &mut stage, &mut mount_handle) };
+            let copy = match unsafe {
+                MountedImageCopy::new_checked_loop(
+                    copy,
+                    &mut stage,
+                    &mut mount_handle,
+                    &loop_device,
+                    &unrelated,
+                )
+            } {
+                Err((copy, _)) => copy,
+                Ok(mut owner) => {
+                    let _recovery = owner.recover(Duration::from_secs(20));
+                    return Err(io::Error::other("unrelated view accepted"));
+                }
+            };
+            // SAFETY: the guest retains both objects and does not change the mount.
+            let mut owner = match unsafe {
+                MountedImageCopy::new_checked_loop(
+                    copy,
+                    &mut stage,
+                    &mut mount_handle,
+                    &loop_device,
+                    &view,
+                )
+            } {
+                Ok(owner) => owner,
+                Err((mut copy, error)) => {
+                    let _recovery = copy.recover(Duration::from_secs(20));
+                    return Err(error);
+                }
+            };
             let evidence = owner.wait(Duration::from_secs(20))?;
             let outcome = evidence
                 .watchdog_result
@@ -120,6 +151,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
                 return Err(io::Error::other("mount descriptor was not retained"));
             }
             drop(copy);
+            drop(view);
             stage.sync_for_reopen()?;
         }
         let marker = target.join("timeout-marker");
