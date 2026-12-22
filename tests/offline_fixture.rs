@@ -116,6 +116,38 @@ fn btrfs_baseline_offline_fixture_in_disposable_guest() {
         b"changed outside"
     );
 
+    for mode in ["btrfs-retained", "btrfs-failure"] {
+        let container_parent = root.join(mode);
+        std::fs::create_dir(&container_parent).unwrap();
+        let output = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--fork"])
+            .arg(std::env::var_os("BACKWRAP_FIXTURE_RUNNER").unwrap())
+            .arg(mode)
+            .arg(std::env::var_os("BACKWRAP_FIXTURE_BWRAP").unwrap())
+            .arg(std::env::var_os("BACKWRAP_FIXTURE_HELPER").unwrap())
+            .arg(&container_parent)
+            .arg(&baseline)
+            .arg(&merged)
+            .env("BACKWRAP_FIXTURE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let container = container_parent.join("fixture-container");
+        assert!(container.is_dir());
+        if mode == "btrfs-retained" {
+            assert_eq!(
+                std::fs::read(container.join("upper/file")).unwrap(),
+                b"changed"
+            );
+        }
+        assert_eq!(std::fs::read(baseline.join("file")).unwrap(), b"before");
+        assert_eq!(std::fs::read_dir(&merged).unwrap().count(), 0);
+    }
+
     let failed = Command::new("unshare")
         .args(["--user", "--map-root-user", "--fork"])
         .arg(std::env::var_os("BACKWRAP_FIXTURE_RUNNER").unwrap())

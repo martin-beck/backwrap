@@ -747,6 +747,11 @@ The opt-in integration test executes its fixture in the separate, test-only
 `offline_fixture_child` executable, not as Rust code after a multithreaded fork.
 The test observes only the successful case and an injected spawn failure; it
 does not establish descendant cleanup or namespace destruction under failures.
+An additional disposable Btrfs guest fixture mounts an overlay backed by the
+named subvolume and checks its retained upper data after unmount, while the
+baseline remains unchanged. Its spawn-failure case preserves the container and
+checks the mount disappears when the disposable child exits. This does not
+establish journal binding, ownership, durable recovery, or rollback.
 
 The standalone `offline_syscalls` module compiles an experimental native
 x86_64/aarch64 default-deny seccomp allowlist. It is not integrated into the
