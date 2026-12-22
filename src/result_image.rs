@@ -43,6 +43,33 @@ pub struct MountedImageCopy<'a, M> {
 }
 
 impl<'a, M> MountedImageCopy<'a, M> {
+    /// Couple the handles after a point-in-time writable loop/view observation.
+    ///
+    /// # Safety
+    /// The caller must meet the obligations of `new`, retain and protect the
+    /// loop and namespace, and independently establish that the view is the
+    /// intended image root. This check is not atomic and does not prove that the
+    /// copy uses the view or that no other users or writable aliases exist.
+    pub unsafe fn new_checked_loop(
+        copy: crate::supervisor_recovery::TrustedCopyOwner,
+        stage: &'a mut StagedImage,
+        mount: &'a mut M,
+        loop_device: &File,
+        view: &File,
+    ) -> Result<Self, (crate::supervisor_recovery::TrustedCopyOwner, io::Error)> {
+        match stage.matches_writable_loop_view(loop_device, view) {
+            Ok(true) => {
+                // SAFETY: the caller accepts all obligations of the underlying constructor.
+                Ok(unsafe { Self::new(copy, stage, mount) })
+            }
+            Ok(false) => Err((
+                copy,
+                io::Error::other("staged image and writable loop view do not match"),
+            )),
+            Err(error) => Err((copy, error)),
+        }
+    }
+
     /// Couple handles that the caller has independently associated and protected.
     ///
     /// # Safety
