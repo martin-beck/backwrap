@@ -10,6 +10,7 @@
 
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
 
+use crate::transaction_record::{ProtectedJournal, State};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -27,6 +28,79 @@ pub struct SubvolumeIdentity {
     pub uuid: [u8; 16],
 }
 
+/// A checked, live Btrfs directory held while its journal lock remains held.
+/// No raw descriptor or destructive operations are exposed.
+pub struct RetainedSubvolume<'a> {
+    _directory: std::os::fd::OwnedFd,
+    _journal: &'a mut ProtectedJournal,
+}
+
+/// Reopen a journal-associated Btrfs subvolume without destructive operations.
+///
+/// # Safety
+/// The caller must protect the parent, journal and ancestors, select the
+/// intended filesystem, prevent mount changes and writers, resolve ambiguous
+/// publications, and independently establish quiescence. Cloned filesystems
+/// can duplicate identities; this does not authenticate ownership or allow
+/// deletion, rollback or recovery. Filesystem read side effects are possible.
+///
+/// ```compile_fail
+/// # fn example(parent: &std::path::Path, journal: &mut backwrap::transaction_record::ProtectedJournal) {
+/// let view = unsafe { backwrap::storage_snapshot::reopen_retained(parent, journal) }.unwrap();
+/// unsafe { journal.append(backwrap::transaction_record::State::RollbackPending) }.unwrap();
+/// drop(view);
+/// # }
+/// ```
+pub unsafe fn reopen_retained<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+) -> io::Result<RetainedSubvolume<'a>> {
+    if !parent.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Btrfs parent must be absolute",
+        ));
+    }
+    let head = journal
+        .head()?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+    if head.state != State::Retained {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "journal does not describe retained storage",
+        ));
+    }
+    let recorded = journal.btrfs_identity()?;
+    let root = fs::openat2(
+        fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let directory = fs::openat2(
+        &root,
+        &recorded.name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?;
+    let observed = subvolume_identity_fd(&directory)?;
+    if observed.filesystem_id != recorded.filesystem_id
+        || observed.tree_id != recorded.tree_id
+        || observed.uuid != recorded.uuid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Btrfs subvolume identity does not match journal",
+        ));
+    }
+    Ok(RetainedSubvolume {
+        _directory: directory,
+        _journal: journal,
+    })
+}
+
 /// Observe identifiers of a Btrfs subvolume root.
 ///
 /// The caller must protect the path and its ancestors, select the intended
@@ -42,8 +116,13 @@ pub fn subvolume_identity(path: &Path) -> io::Result<SubvolumeIdentity> {
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     )?;
-    let stat = fs::fstat(&root)?;
-    if fs::fstatfs(&root)?.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 || stat.st_ino != 256 {
+    subvolume_identity_fd(&root)
+}
+
+pub(crate) fn subvolume_identity_fd(root: &impl AsFd) -> io::Result<SubvolumeIdentity> {
+    ensure_supported_architecture()?;
+    let stat = fs::fstat(root)?;
+    if fs::fstatfs(root)?.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 || stat.st_ino != 256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path must be a Btrfs subvolume root",
@@ -66,7 +145,7 @@ pub fn subvolume_identity(path: &Path) -> io::Result<SubvolumeIdentity> {
     // SAFETY: the aligned, zeroed structure matches the documented UAPI.
     if unsafe {
         libc::ioctl(
-            root.as_raw_fd(),
+            root.as_fd().as_raw_fd(),
             0x81f8_943c_u64 as libc::c_ulong,
             &mut info,
         )
@@ -76,11 +155,11 @@ pub fn subvolume_identity(path: &Path) -> io::Result<SubvolumeIdentity> {
     }
     let tree_id = info.tree_id;
     let uuid = info.uuid;
-    let filesystem_id = btrfs_filesystem_id(&root)?;
+    let filesystem_id = btrfs_filesystem_id(root)?;
     if tree_id == 0
         || uuid == [0; 16]
         || filesystem_id == [0; 16]
-        || tree_id != btrfs_tree_id(&root)?
+        || tree_id != btrfs_tree_id(root)?
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -473,6 +552,45 @@ mod tests {
         );
         assert_ne!(source_identity.tree_id, sibling_identity.tree_id);
         assert_ne!(source_identity.uuid, sibling_identity.uuid);
+        let journal_root = parent.join("journal");
+        std::fs::create_dir(&journal_root)?;
+        std::fs::create_dir(journal_root.join("entries"))?;
+        std::fs::create_dir(journal_root.join("staging"))?;
+        std::fs::write(journal_root.join("lock"), b"")?;
+        // SAFETY: this guest owns the disposable filesystem and journal.
+        let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
+        let record = crate::transaction_record::Record {
+            version: 1,
+            transaction_id: "task".into(),
+            backend: crate::transaction_record::Backend::Btrfs,
+            state: State::Preparing,
+        };
+        // SAFETY: the synthetic journal is private to this test.
+        unsafe { journal.initialize(&record) }.map_err(io::Error::other)?;
+        let identity = crate::transaction_record::BtrfsIdentityRecord {
+            version: 1,
+            transaction_id: "task".into(),
+            name: "source".into(),
+            filesystem_id: source_identity.filesystem_id,
+            tree_id: source_identity.tree_id,
+            uuid: source_identity.uuid,
+        };
+        // SAFETY: the guest owns and binds the source and journal.
+        unsafe { journal.publish_btrfs_identity(&identity) }.map_err(io::Error::other)?;
+        // SAFETY: preparing is not retained and must fail closed.
+        assert!(unsafe { reopen_retained(&parent, &mut journal) }.is_err());
+        for state in [State::Active, State::Finalizing, State::Retained] {
+            // SAFETY: these are synthetic transitions in a disposable guest.
+            unsafe { journal.append(state) }.map_err(io::Error::other)?;
+        }
+        // SAFETY: this guest owns and has quiesced the source.
+        drop(unsafe { reopen_retained(&parent, &mut journal) }?);
+        std::fs::rename(&source, parent.join("source-saved"))?;
+        std::fs::rename(&sibling, &source)?;
+        // SAFETY: replacement is test-owned and must be rejected.
+        assert!(unsafe { reopen_retained(&parent, &mut journal) }.is_err());
+        std::fs::rename(&source, &sibling)?;
+        std::fs::rename(parent.join("source-saved"), &source)?;
         std::fs::create_dir(sibling.join("child"))?;
         assert!(subvolume_identity(&sibling.join("child")).is_err());
         if let Some(other) = std::env::var_os("BACKWRAP_BTRFS_TEST_OTHER") {

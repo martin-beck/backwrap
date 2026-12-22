@@ -152,6 +152,12 @@ A separate observation primitive reads the filesystem ID, tree ID and UUID of a
 Btrfs subvolume root using its opened descriptor. The caller must protect paths
 and select the intended filesystem; clones may duplicate identifiers. These
 values are not authentication, durable ownership or rollback authorization.
+A protected journal can publish a bounded, versioned Btrfs identity sidecar
+without replacement, and reopen a matching retained subvolume under a trusted
+parent while retaining the journal lock. The caller must bind the sidecar to
+the actual subvolume, select the intended filesystem, protect paths, establish
+quiescence and resolve ambiguous syncs. This is non-destructive identification,
+not an authenticated ownership proof, export, rollback or crash recovery.
 
 Source-directory inspection requires `O_NOATIME` permission and fails if it is
 unavailable; filesystems with read side effects are not supported.

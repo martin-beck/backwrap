@@ -25,12 +25,150 @@ pub struct JournalLock {
 #[cfg(target_os = "linux")]
 pub struct ProtectedJournal {
     lock: JournalLock,
+    root: std::path::PathBuf,
     directory: std::path::PathBuf,
     staging: std::path::PathBuf,
 }
 
+/// Bounded association between a journal and a named Btrfs subvolume. This
+/// record is not proof of ownership and does not authorize destructive work.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BtrfsIdentityRecord {
+    pub version: u32,
+    pub transaction_id: String,
+    pub name: String,
+    pub filesystem_id: [u8; 16],
+    pub tree_id: u64,
+    pub uuid: [u8; 16],
+}
+
+#[cfg(target_os = "linux")]
+impl BtrfsIdentityRecord {
+    fn validate(&self) -> io::Result<()> {
+        let valid_name = !self.name.is_empty()
+            && self.name.len() <= 255
+            && self.name != "."
+            && self.name != ".."
+            && self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        let inventory = Record {
+            version: 1,
+            transaction_id: self.transaction_id.clone(),
+            backend: Backend::Btrfs,
+            state: State::Preparing,
+        };
+        inventory.validate()?;
+        if self.version != 1
+            || !valid_name
+            || self.filesystem_id == [0; 16]
+            || self.uuid == [0; 16]
+            || self.tree_id == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Btrfs identity record",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl ProtectedJournal {
+    /// Publish one no-clobber Btrfs identity sidecar while holding the lock.
+    /// A sync failure after publication is ambiguous and must be preserved.
+    ///
+    /// # Safety
+    /// The caller must establish the association with the actual subvolume,
+    /// protect all paths, and resolve any earlier ambiguous publication.
+    pub unsafe fn publish_btrfs_identity(
+        &self,
+        identity: &BtrfsIdentityRecord,
+    ) -> Result<(), PublishError> {
+        self.publish_btrfs_identity_with(identity, &mut |_| Ok(()))
+    }
+
+    fn publish_btrfs_identity_with(
+        &self,
+        identity: &BtrfsIdentityRecord,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        identity.validate()?;
+        let head = self
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != identity.transaction_id
+            || head.backend != Backend::Btrfs
+            || head.state != State::Preparing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "identity does not match preparing Btrfs journal",
+            )
+            .into());
+        }
+        publish_staged(
+            &self.root.join("btrfs-identity.json"),
+            &self.staging,
+            identity,
+            inject,
+        )
+    }
+
+    /// Read and validate the bounded Btrfs sidecar and its journal binding.
+    pub fn btrfs_identity(&self) -> io::Result<BtrfsIdentityRecord> {
+        let head = self
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        let mut bytes = Vec::new();
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.root.join("btrfs-identity.json");
+        let inspected = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)?;
+        if !inspected.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Btrfs identity must be a regular file",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        use std::os::unix::fs::MetadataExt;
+        let prior = inspected.metadata()?;
+        let actual = file.metadata()?;
+        if !actual.is_file() || prior.dev() != actual.dev() || prior.ino() != actual.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Btrfs identity must be a regular file",
+            ));
+        }
+        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Btrfs identity exceeds size limit",
+            ));
+        }
+        let identity: BtrfsIdentityRecord = serde_json::from_slice(&bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid Btrfs identity record")
+        })?;
+        identity.validate()?;
+        if head.transaction_id != identity.transaction_id || head.backend != Backend::Btrfs {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Btrfs identity does not match journal",
+            ));
+        }
+        Ok(identity)
+    }
     /// Open a journal whose fixed lock and entries reside under a private root.
     ///
     /// # Safety
@@ -87,6 +225,7 @@ impl ProtectedJournal {
         }
         Ok(Self {
             lock,
+            root: root.to_owned(),
             directory,
             staging,
         })
@@ -643,6 +782,15 @@ fn publish_record_staged(
     record: &Record,
     inject: &mut impl FnMut(Stage) -> io::Result<()>,
 ) -> Result<(), PublishError> {
+    publish_staged(path, staging, record, inject)
+}
+
+fn publish_staged<T: Serialize>(
+    path: &Path,
+    staging: &Path,
+    record: &T,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> Result<(), PublishError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -673,6 +821,117 @@ fn publish_record_staged(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn btrfs_sidecar_failures_preserve_publication_state() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for stage in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+            Stage::StagingSync,
+        ] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            // SAFETY: this test exclusively owns the temporary paths.
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            let record = Record {
+                version: 1,
+                transaction_id: "task".into(),
+                backend: Backend::Btrfs,
+                state: State::Preparing,
+            };
+            // SAFETY: this synthetic journal is private to the test.
+            unsafe { journal.initialize(&record) }?;
+            let identity = BtrfsIdentityRecord {
+                version: 1,
+                transaction_id: "task".into(),
+                name: "volume".into(),
+                filesystem_id: [1; 16],
+                tree_id: 256,
+                uuid: [2; 16],
+            };
+            let error = journal
+                .publish_btrfs_identity_with(&identity, &mut |at| {
+                    if at == stage {
+                        Err(io::Error::other("injected failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            if matches!(stage, Stage::DirectorySync | Stage::StagingSync) {
+                assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+                assert_eq!(journal.btrfs_identity()?, identity);
+            } else {
+                assert!(matches!(error, PublishError::BeforePublication(_)));
+                assert!(!root.join("btrfs-identity.json").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn btrfs_sidecar_is_bounded_bound_and_never_replaced() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the temporary paths.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let record = Record {
+            version: 1,
+            transaction_id: "task".into(),
+            backend: Backend::Btrfs,
+            state: State::Preparing,
+        };
+        // SAFETY: this synthetic journal is private to the test.
+        unsafe { journal.initialize(&record) }?;
+        let identity = BtrfsIdentityRecord {
+            version: 1,
+            transaction_id: "task".into(),
+            name: "volume".into(),
+            filesystem_id: [1; 16],
+            tree_id: 256,
+            uuid: [2; 16],
+        };
+        let mut invalid = identity.clone();
+        for name in ["", ".", "..", "../escape", "nested/name"] {
+            invalid.name = name.into();
+            // SAFETY: validation rejects the malformed synthetic record.
+            assert!(unsafe { journal.publish_btrfs_identity(&invalid) }.is_err());
+        }
+        invalid = identity.clone();
+        invalid.transaction_id = "other".into();
+        // SAFETY: mismatched journal binding is rejected.
+        assert!(unsafe { journal.publish_btrfs_identity(&invalid) }.is_err());
+        // SAFETY: this synthetic identity and journal are test-owned.
+        unsafe { journal.publish_btrfs_identity(&identity) }?;
+        assert_eq!(journal.btrfs_identity()?, identity);
+        // SAFETY: duplicate publication must not replace the record.
+        assert!(unsafe { journal.publish_btrfs_identity(&identity) }.is_err());
+        let path = root.join("btrfs-identity.json");
+        std::fs::remove_file(&path)?;
+        symlink(root.join("lock"), &path)?;
+        assert!(journal.btrfs_identity().is_err());
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, vec![b'x'; MAX_RECORD_SIZE as usize + 1])?;
+        assert!(journal.btrfs_identity().is_err());
+        std::fs::write(&path, b"{\"version\":1,\"unknown\":true}")?;
+        assert!(journal.btrfs_identity().is_err());
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
