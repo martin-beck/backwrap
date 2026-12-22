@@ -597,6 +597,7 @@ impl Subreaper {
     /// children. No signal handler or other thread may wait for its children,
     /// ignore SIGCHLD, or enable automatic reaping until cleanup completes.
     pub unsafe fn enable() -> io::Result<Self> {
+        crate::offline_fixture::ensure_exclusive_reaping_disposition()?;
         // SAFETY: this changes only the current process subreaper flag.
         if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
             return Err(io::Error::last_os_error());
@@ -1014,6 +1015,51 @@ fn wait_and_recover_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subreaper_rejects_inherited_auto_reaping() {
+        const MODE: &str = "BACKWRAP_SUBREAPER_DISPOSITION_TEST";
+        if let Ok(mode) = std::env::var(MODE) {
+            // SAFETY: this subprocess changes only its own SIGCHLD disposition.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                libc::sigemptyset(&mut action.sa_mask);
+                action.sa_sigaction = if mode == "ignored" {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                action.sa_flags = if mode == "nocldwait" {
+                    libc::SA_NOCLDWAIT
+                } else {
+                    0
+                };
+                assert_eq!(
+                    libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()),
+                    0
+                );
+                match super::Subreaper::enable() {
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput),
+                    Ok(_) => panic!("auto-reaping disposition was accepted"),
+                }
+            }
+            return;
+        }
+        for mode in ["ignored", "nocldwait"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "supervisor_recovery::tests::subreaper_rejects_inherited_auto_reaping",
+                ])
+                .env(MODE, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
     use super::*;
     use std::process::{Command, Stdio};
 

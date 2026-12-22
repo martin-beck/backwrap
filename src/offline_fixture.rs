@@ -173,7 +173,7 @@ pub unsafe fn run_controlled_fixture(
     Ok(())
 }
 
-fn ensure_exclusive_reaping_disposition() -> io::Result<()> {
+pub(crate) fn ensure_exclusive_reaping_disposition() -> io::Result<()> {
     let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
     // SAFETY: sigaction initializes the supplied output on success and does not change it.
     if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) } != 0 {
