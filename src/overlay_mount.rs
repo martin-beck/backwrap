@@ -81,7 +81,7 @@ impl PrivateMountNamespace {
         self.mount_overlay_fd(&lower.directory(), layer, target)
     }
 
-    fn mount_overlay_fd<'a>(
+    pub(crate) fn mount_overlay_fd<'a>(
         &'a self,
         lower: &impl AsFd,
         layer: &'a mut OverlayTransaction,

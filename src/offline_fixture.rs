@@ -142,6 +142,37 @@ pub struct MountedFixtureOwner<'a> {
 }
 
 impl<'a> MountedFixtureOwner<'a> {
+    /// Mount a checked guest baseline and transfer its journal into the owner.
+    /// The mount pins the baseline; no payload is started by this operation.
+    ///
+    /// # Safety
+    /// The caller must meet the checked baseline and mount obligations, protect
+    /// the namespace, paths, journal and layer, and prevent outside mutations.
+    /// The layer is not checked against the journal. Keep the owner alive until
+    /// all users stop and unmount succeeds; this does not establish quiescence,
+    /// crash recovery, baseline ownership, or layer durability.
+    ///
+    /// The owner keeps the journal exclusively borrowed while it is live:
+    ///
+    /// ```compile_fail
+    /// # fn example(ns: &backwrap::overlay_mount::PrivateMountNamespace, parent: &std::path::Path, journal: &mut backwrap::transaction_record::ProtectedJournal, layer: &mut backwrap::storage::OverlayTransaction, target: &std::path::Path) {
+    /// let baseline = unsafe { backwrap::storage_snapshot::reopen_guest_baseline(parent, journal) }.unwrap();
+    /// let owner = unsafe { backwrap::offline_fixture::MountedFixtureOwner::mount_checked_baseline(ns, baseline, layer, target) }.unwrap();
+    /// let _ = journal.head();
+    /// drop(owner);
+    /// # }
+    /// ```
+    pub unsafe fn mount_checked_baseline(
+        namespace: &'a crate::overlay_mount::PrivateMountNamespace,
+        baseline: crate::storage_snapshot::GuestBaselineView<'a>,
+        layer: &'a mut crate::storage::OverlayTransaction,
+        target: &std::path::Path,
+    ) -> io::Result<Self> {
+        let (directory, journal) = baseline.into_parts();
+        let mount = namespace.mount_overlay_fd(&directory, layer, target)?;
+        Ok(Self { journal, mount })
+    }
+
     /// Couple already-created fixture handles; no payload is started.
     ///
     /// # Safety

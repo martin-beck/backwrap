@@ -955,6 +955,11 @@ OverlayFS while the journal is held through mount construction. The descriptor
 must be opened in the mounting namespace; callers still protect the filesystem,
 paths, namespace and baseline. The sidecar and mount do not prove snapshot
 crash-durability, detect outside writers, or establish baseline ownership.
+For controlled fixtures, a separate constructor transfers the checked view
+journal to the mount owner, allowing synthetic lifecycle transitions without an
+intervening journal release. The caller still establishes handle correspondence,
+process quiescence and recovery after ambiguous failures; dropping the owner
+does not unmount an active layer.
 
 ## Disposable transaction integration target
 

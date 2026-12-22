@@ -41,9 +41,13 @@ pub struct GuestBaselineView<'a> {
     _journal: &'a mut ProtectedJournal,
 }
 
-impl GuestBaselineView<'_> {
+impl<'a> GuestBaselineView<'a> {
     pub(crate) fn directory(&self) -> std::os::fd::BorrowedFd<'_> {
         self.directory.as_fd()
+    }
+
+    pub(crate) fn into_parts(self) -> (std::os::fd::OwnedFd, &'a mut ProtectedJournal) {
+        (self.directory, self._journal)
     }
 }
 
@@ -1140,6 +1144,20 @@ mod tests {
             crate::storage::StorageBackend::prepare(&crate::storage::OverlayStorage, &parent)?;
         let target = parent.join("checked-target");
         std::fs::create_dir(&target)?;
+        std::fs::write(target.join("occupied"), b"preserve")?;
+        // SAFETY: the guest protects the baseline and journal in this namespace.
+        let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
+        // SAFETY: the guest owns the target, layer and namespace.
+        let result = unsafe {
+            crate::offline_fixture::MountedFixtureOwner::mount_checked_baseline(
+                &namespace, checked, &mut layer, &target,
+            )
+        };
+        assert!(matches!(result, Err(ref e) if e.kind() == io::ErrorKind::InvalidInput));
+        drop(result);
+        assert_eq!(checked_journal.head()?.unwrap().state, State::Preparing);
+        assert_eq!(std::fs::read(target.join("occupied"))?, b"preserve");
+        std::fs::remove_file(target.join("occupied"))?;
         // SAFETY: the guest protects the baseline and journal in this namespace.
         let checked = unsafe { reopen_guest_baseline(&parent, &mut checked_journal) }?;
         // The guest owns both paths; replace the name after opening to verify
@@ -1149,16 +1167,25 @@ mod tests {
         std::fs::create_dir(&baseline)?;
         std::fs::write(baseline.join("file"), b"substitute")?;
         // SAFETY: the same trusted namespace and protected layer are used.
-        let mut mounted =
-            unsafe { namespace.mount_checked_baseline(&checked, &mut layer, &target) }?;
+        let mut owner = unsafe {
+            crate::offline_fixture::MountedFixtureOwner::mount_checked_baseline(
+                &namespace, checked, &mut layer, &target,
+            )
+        }?;
+        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        assert!(unsafe { owner.record_exec_observed("wrong") }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        // SAFETY: this test simulates a trusted launch observation.
+        unsafe { owner.record_exec_observed("checked-baseline") }.map_err(io::Error::other)?;
         assert_eq!(std::fs::read(target.join("file"))?, b"baseline");
         std::fs::write(target.join("file"), b"overlay")?;
         assert_eq!(std::fs::read(target.join("file"))?, b"overlay");
         assert_eq!(std::fs::read(saved_baseline.join("file"))?, b"baseline");
         assert_eq!(std::fs::read(baseline.join("file"))?, b"substitute");
-        mounted.unmount()?;
-        drop(mounted);
-        drop(checked);
+        // SAFETY: no process uses this disposable fixture mount.
+        unsafe { owner.finalize_retained("checked-baseline") }.map_err(io::Error::other)?;
+        assert_eq!(owner.head()?.unwrap().state, State::Retained);
+        drop(owner);
         layer.discard()?;
         std::fs::remove_file(baseline.join("file"))?;
         std::fs::remove_dir(&baseline)?;
