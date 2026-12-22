@@ -119,10 +119,7 @@ fn supervised_helper_starts_with_empty_environment() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "supervised_helper_starts_with_empty_environment",
-        ])
+        .args(["--exact", "supervised_helper_starts_with_empty_environment"])
         .env(MODE, "1")
         .env("BACKWRAP_ENV_SENTINEL", "not-for-the-helper")
         .env("BACKWRAP_HELPER_PROBE", &script)
