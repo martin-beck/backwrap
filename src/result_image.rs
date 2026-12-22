@@ -342,6 +342,39 @@ pub unsafe fn inspect_image_view(
     Ok(InspectedImage { image })
 }
 
+/// Compare a caller-protected tree after observing that its open directory is
+/// on the same read-only loop device as the image. This is not a root-path or
+/// immutability proof, and a same-filesystem bind subtree can pass the check.
+///
+/// # Safety
+/// In addition to `inspect_image_view` requirements, the caller must keep the
+/// supplied device and view descriptors, their paths, the mount namespace and
+/// loop configuration stable and protected throughout the comparison, and
+/// ensure `candidate` denotes the same directory as `view` without races.
+pub unsafe fn inspect_loop_image_view(
+    image: ReopenedImage,
+    device: &File,
+    view: &File,
+    source: &Path,
+    candidate: &Path,
+    limits: crate::export_fidelity::Limits,
+) -> Result<InspectedImage, InspectionFailure> {
+    match image.matches_read_only_loop_view(device, view) {
+        Ok(true) => {
+            // SAFETY: the caller supplies the protected-tree and view contract.
+            unsafe { inspect_image_view(image, source, candidate, limits) }
+        }
+        Ok(false) => Err(InspectionFailure::Io {
+            image,
+            error: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "candidate view does not match the read-only image loop device",
+            ),
+        }),
+        Err(error) => Err(InspectionFailure::Io { image, error }),
+    }
+}
+
 /// Reopen an existing staging file without following its final symlink.
 ///
 /// # Safety

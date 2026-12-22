@@ -107,7 +107,11 @@ block device and observes read-only mount flags. It still requires protected
 paths, a stable mount and loop configuration, and absence of writable aliases.
 It does not distinguish the filesystem root from another directory or bind
 mounted subtree on the same filesystem.
-neither this association nor complete filesystem fidelity is established.
+An opt-in inspection composition requires this observation before running the
+existing tree comparator. It retains the image on failed checks, but still
+relies on the caller to bind the compared path to the observed descriptor and
+to protect the image and namespace throughout.
+Neither this association nor complete filesystem fidelity is established.
 An optional inspected-image publication path compares the staged file identity
 with the retained inspection handle before no-replace publication. This does
 not detect writes through aliases, authenticate the mounted view, or establish
