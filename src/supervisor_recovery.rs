@@ -2251,6 +2251,56 @@ fn wait_and_recover_evidence_with(
 mod tests {
     #[test]
     #[ignore = "requires a disposable cgroup"]
+    fn failed_copy_spawn_does_not_leak_hook_into_fresh_command() {
+        use super::{Cgroup, TrustedCopyOwner};
+        use std::{
+            os::fd::AsRawFd, os::unix::process::CommandExt, process::Command, time::Duration,
+        };
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-command-reuse-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this disposable guest owns the cgroup and all child waits.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let probe = std::os::unix::net::UnixStream::pair().unwrap();
+        let expected_fd = probe.1.as_raw_fd();
+        drop(probe);
+        let missing = Command::new("/no-such-backwrap-watchdog");
+        // SAFETY: the command is fresh and the retained cgroup remains owned here.
+        let result = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(missing, &cgroup) };
+        assert!(matches!(result, Err(ref e) if e.kind() == std::io::ErrorKind::NotFound));
+
+        let reused = std::fs::File::open("/dev/null").unwrap();
+        let extra = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(
+            extra.as_raw_fd(),
+            expected_fd,
+            "test did not reuse the channel descriptor"
+        );
+        let fd = extra.as_raw_fd();
+        let mut fresh = Command::new("/bin/busybox");
+        fresh.arg("true");
+        // SAFETY: F_GETFD observes the inherited descriptor flags in the child.
+        unsafe {
+            fresh.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || flags & libc::FD_CLOEXEC == 0 {
+                    return Err(std::io::Error::other(
+                        "fresh command inherited a stale hook",
+                    ));
+                }
+                Ok(())
+            });
+        }
+        assert!(fresh.status().unwrap().success());
+        drop((reused, extra));
+        cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
     fn copy_spawn_failure_preserves_caller_cgroup() {
         use super::{Cgroup, TrustedCopyOwner};
         use std::{process::Command, time::Duration};
