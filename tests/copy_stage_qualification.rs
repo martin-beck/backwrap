@@ -10,7 +10,7 @@ use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 #[ignore = "requires a disposable ext4 guest with cgroup v2, loop and rsync"]
@@ -85,6 +85,54 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             drop(copy);
             stage.sync_for_reopen()?;
         }
+        let marker = target.join("timeout-marker");
+        let mut command = Command::new("/backwrap-copy-supervisor");
+        command
+            .arg("watchdog")
+            .arg(group.path())
+            .arg("/backwrap-exec-helper")
+            .arg("/bin/sh")
+            .args([
+                "30000",
+                "-c",
+                "(printf started > \"$1\"; /bin/busybox sleep 30) & wait",
+                "backwrap-test",
+            ])
+            .arg(&marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: this guest owns the stage, cgroup and all child waits.
+        let copy = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut command, &cgroup) }?;
+        // SAFETY: all borrowed handles and independent recovery authority remain protected.
+        let mut owner = unsafe { MountedImageCopy::new(copy, &mut stage, &mut mount_handle) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("copy descendant did not become ready"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let evidence = owner.wait(Duration::from_millis(100))?;
+        assert_eq!(
+            evidence.recovery.wait.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(evidence.recovery.termination_error.is_none());
+        assert!(evidence.recovery.reaped_status.is_some());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(evidence.watchdog_result.is_none());
+        assert!(owner.wait(Duration::from_secs(1)).is_err());
+        let recovery = owner.recover(Duration::from_secs(3));
+        assert!(recovery.reaped_status.is_some());
+        assert!(recovery.cgroup_cleanup.is_ok());
+        let (copy, stage, mount) = owner.into_parts();
+        assert_eq!(std::fs::read(&marker)?, b"started");
+        assert!(stage.path().is_file());
+        assert!(mount.metadata()?.is_dir());
+        let events = std::fs::read_to_string(group.path().join("cgroup.events"))?;
+        assert!(events.lines().any(|line| line == "populated 0"));
+        drop(copy);
+        cgroup.terminate_and_wait(Duration::from_secs(3))?;
         Ok(())
     })();
     // On failure the disposable guest exits without asserting that users stopped.
