@@ -467,8 +467,9 @@ unsafe fn continue_gated_worker(
     }
     // SAFETY: the caller owns the child and tracing state on this thread.
     let helper_pid = child.id();
-    let observer = unsafe { crate::exec_observation::ArmedExec::attach(child, timeout) }
-        .map_err(WorkerFailure::observation)?;
+    let observer =
+        unsafe { crate::exec_observation::ArmedExec::attach_at_gate(child, gate_fd, timeout) }
+            .map_err(WorkerFailure::observation)?;
     if let Err(error) = crate::supervisor_gate::send_ready(channel, helper_pid, gate_fd) {
         return match observer.abort() {
             Some(child) => Err(WorkerFailure::Traced { error, child }),
@@ -1548,6 +1549,51 @@ mod tests {
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
         child
             .terminate_and_reap(std::time::Duration::from_secs(5))
+            .unwrap();
+    }
+
+    #[test]
+    fn gate_rendezvous_rejects_wrong_descriptor_and_retains_child() {
+        use std::os::fd::AsRawFd;
+        let (reader, _writer) = crate::supervisor::create_gate().unwrap();
+        let gate_fd = reader.as_raw_fd();
+        let helper_path = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("backwrap-exec-helper");
+        // SAFETY: this test owns the helper and its gate exclusively.
+        let helper = unsafe {
+            crate::supervisor::spawn_helper_with_gate(
+                &helper_path,
+                "offline-seccomp",
+                std::path::Path::new("/bin/true"),
+                &[],
+                reader,
+                std::time::Duration::from_secs(3),
+            )
+        }
+        .unwrap_or_else(|_| panic!("helper launch failed"));
+        // SAFETY: this test owns the helper wait and tracing state.
+        let failure = match unsafe {
+            crate::exec_observation::ArmedExec::attach_at_gate(
+                helper,
+                gate_fd + 1,
+                std::time::Duration::from_secs(3),
+            )
+        } {
+            Err(error) => error,
+            Ok(_) => panic!("wrong gate accepted"),
+        };
+        assert!(matches!(
+            failure.error,
+            crate::exec_observation::ObservationError::Failed(_)
+        ));
+        let mut child = failure.child.expect("child retained for cleanup");
+        child
+            .terminate_and_reap(std::time::Duration::from_secs(3))
             .unwrap();
     }
     extern "C" fn test_sigchld_handler(_: libc::c_int) {}
