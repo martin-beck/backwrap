@@ -65,6 +65,16 @@ disclosure, network effects, external services, or other non-owned changes.
 
 ## Validation
 
+An opt-in disposable x86-64 guest qualification runs `mke2fs -d`, mounts its
+image read-only and compares it with a controlled source tree. With e2fsprogs
+1.47.0 and Linux 7.0.14, the fixture observed mtime differences and an extra
+`lost+found` entry. Ordinary contents, numeric ownership, modes, hard links,
+symlink targets and one user xattr matched in that run; this is not a general
+preservation guarantee. Symlink xattrs remain unverified, and sparse-extent
+queries may be unsupported. A different-tree negative control confirms entry
+differences are detected. The script retains its scratch image and guest log;
+it is a test harness, not a result exporter or rollback mechanism.
+
 The Linux `export_fidelity` qualification helper compares two caller-protected,
 quiescent local directory trees without selecting an image format. It reports
 entry types, regular-file contents, nanosecond mtime, modes, numeric ownership,
