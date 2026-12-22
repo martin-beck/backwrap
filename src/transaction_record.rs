@@ -109,6 +109,29 @@ impl JournalLock {
         // SAFETY: the caller accepts lock, path and operation evidence obligations.
         unsafe { self.publish_next(&path, &previous, next) }
     }
+
+    /// Append a validated recovery edge from the discovered failed head.
+    ///
+    /// # Safety
+    /// The caller must meet `append_discovered` obligations and independently
+    /// verify recovery ownership, quiescence and the failed-phase prerequisites.
+    pub unsafe fn append_discovered_recovery(
+        &self,
+        directory: &Path,
+        next: State,
+    ) -> Result<Record, PublishError> {
+        let (index, previous) = discover_journal(directory)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        let next_index = index + 1;
+        if next_index >= MAX_JOURNAL_ENTRIES {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "journal entry limit exceeded").into(),
+            );
+        }
+        let path = directory.join(format!("{next_index:020}.json"));
+        // SAFETY: the caller accepts all recovery and publication obligations.
+        unsafe { self.publish_recovery(&path, &previous, next) }
+    }
 }
 
 /// A durable description of transaction-owned storage.
@@ -730,6 +753,28 @@ mod tests {
         // SAFETY: malformed journal is rejected before publication.
         assert!(unsafe { lock.append_discovered(&journal, State::Finalizing) }.is_err());
         assert!(!journal.join("00000000000000000002.json").exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_append_requires_discovered_failed_head() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let journal = parent.path().join("journal");
+        std::fs::create_dir(&journal)?;
+        let lock_path = parent.path().join("lock");
+        std::fs::write(&lock_path, b"")?;
+        let lock = JournalLock::acquire(&lock_path)?;
+        // SAFETY: this test owns the journal and creates no real storage.
+        assert!(unsafe { lock.append_discovered_recovery(&journal, State::Preparing) }.is_err());
+        publish(&journal.join("00000000000000000000.json"), &record())?;
+        // SAFETY: invalid recovery is rejected before publication.
+        assert!(unsafe { lock.append_discovered_recovery(&journal, State::Preparing) }.is_err());
+        // SAFETY: this test controls the journal and represents no real operation.
+        unsafe { lock.append_discovered(&journal, State::PreparingFailed) }?;
+        // SAFETY: no processes or storage exist in this isolated test.
+        let recovered = unsafe { lock.append_discovered_recovery(&journal, State::Preparing) }?;
+        assert_eq!(lock.discover_head(&journal)?, Some(recovered));
         Ok(())
     }
 
