@@ -1684,6 +1684,53 @@ pub struct TrustedCopyOwner {
     result_attempted: bool,
 }
 
+/// Keeps caller-owned storage borrowed while copy-process recovery is in progress.
+/// Dropping this value does not stop processes or unmount storage.
+///
+/// The borrow prevents concurrent access while this value remains live; it does
+/// not prevent the caller from dropping or splitting the owner prematurely.
+///
+/// ```compile_fail
+/// # fn example(copy: backwrap::supervisor_recovery::TrustedCopyOwner, storage: &mut Vec<u8>) {
+/// let owner = unsafe { backwrap::supervisor_recovery::RetainedCopyStorage::new(copy, storage) };
+/// storage.clear();
+/// drop(owner);
+/// # }
+/// ```
+#[must_use = "retain the owner and storage until independent recovery is complete"]
+pub struct RetainedCopyStorage<'a, T> {
+    copy: TrustedCopyOwner,
+    storage: &'a mut T,
+}
+
+impl<'a, T> RetainedCopyStorage<'a, T> {
+    /// Couple an existing copy owner to its caller-protected storage handle.
+    /// This does not verify that the copy actually accesses this storage.
+    ///
+    /// # Safety
+    /// The caller must protect the storage, mount and paths, prevent cgroup
+    /// migration, and retain independent recovery authority if either owner
+    /// dies. No result or recovery observation alone authorizes unmounting.
+    pub unsafe fn new(copy: TrustedCopyOwner, storage: &'a mut T) -> Self {
+        Self { copy, storage }
+    }
+
+    /// Observe the copy result once, preserving both handles on every return.
+    pub fn wait(&mut self, timeout: Duration) -> io::Result<WatchdogResultEvidence> {
+        self.copy.wait(timeout)
+    }
+
+    /// Retry process recovery without consuming a possibly partial result.
+    pub fn recover(&mut self, timeout: Duration) -> WatchdogRecoveryEvidence {
+        self.copy.recover(timeout)
+    }
+
+    /// Recover both handles without authorizing storage cleanup or publication.
+    pub fn into_parts(self) -> (TrustedCopyOwner, &'a mut T) {
+        (self.copy, self.storage)
+    }
+}
+
 impl TrustedCopyOwner {
     /// Start a trusted watchdog outside the copy cgroup. The watchdog must run
     /// the gated trusted-copy protocol and send its outcome on the result channel.
@@ -2159,6 +2206,42 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn copy_storage_owner_retains_both_handles_on_cleanup_failure() {
+        use super::{Cgroup, RetainedCopyStorage, TrustedCopyOwner};
+        use std::{process::Command, time::Duration};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-storage-owner-")
+            .tempdir_in(parent)
+            .unwrap();
+        let mut storage = tempfile::tempfile().unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup and wait state.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new("/bin/busybox");
+        command.arg("true");
+        // SAFETY: the child remains outside the protected disposable cgroup.
+        let copy = unsafe { TrustedCopyOwner::spawn(&mut command, cgroup) }.unwrap();
+        // SAFETY: the test retains its file and independent recovery authority.
+        let mut owner = unsafe { RetainedCopyStorage::new(copy, &mut storage) };
+        std::fs::remove_dir(directory.path()).unwrap();
+        let evidence = owner.wait(Duration::from_secs(3)).unwrap();
+        assert!(evidence.recovery.reaped_status.unwrap().success());
+        assert!(evidence.recovery.cgroup_cleanup.is_err());
+        assert!(evidence.watchdog_result.is_none());
+        assert!(owner.wait(Duration::from_secs(3)).is_err());
+        assert!(
+            owner
+                .recover(Duration::from_secs(3))
+                .cgroup_cleanup
+                .is_err()
+        );
+        let (mut copy, storage) = owner.into_parts();
+        assert!(storage.metadata().is_ok());
+        assert!(copy.recover(Duration::from_secs(3)).cgroup_cleanup.is_err());
+    }
+
     #[test]
     #[ignore = "requires a disposable cgroup"]
     fn trusted_copy_owner_retains_recovery_after_missing_result() {
