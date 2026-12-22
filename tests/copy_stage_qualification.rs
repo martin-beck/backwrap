@@ -192,6 +192,22 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         assert!(mismatch.is_err());
         assert!(!never_started.exists());
         let view = std::fs::File::open(&target)?;
+        // SAFETY: this guest owns all paths, handles and wait state.
+        let failed_spawn = unsafe {
+            MountedImageCopy::spawn_checked_loop(
+                Command::new("/backwrap-missing-copy-supervisor"),
+                &cgroup,
+                &mut stage,
+                &mut mount_handle,
+                &loop_device,
+                &view,
+            )
+        };
+        assert!(matches!(failed_spawn, Err(ref error) if error.kind() == io::ErrorKind::NotFound));
+        assert!(!cgroup.populated()?);
+        assert!(stage.path().is_file());
+        assert!(mount_handle.metadata()?.is_dir());
+        assert_eq!(std::fs::read(target.join("file"))?, b"stage copy");
         let mut command = Command::new("/backwrap-copy-supervisor");
         command
             .arg("watchdog")
