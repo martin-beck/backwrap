@@ -739,6 +739,31 @@ pub unsafe fn take_watchdog_result_channel() -> io::Result<std::os::unix::net::U
     Ok(channel)
 }
 
+/// Take the private exec-observation channel inherited by a trusted watchdog.
+///
+/// # Safety
+/// The descriptor must be uniquely owned and supplied by the trusted launcher.
+pub unsafe fn take_watchdog_exec_channel() -> io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::FromRawFd;
+    let fd = std::env::var("BACKWRAP_WATCHDOG_EXEC_FD")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|fd| *fd >= 3)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing watchdog exec descriptor",
+            )
+        })?;
+    // SAFETY: caller guarantees unique ownership of the inherited socket.
+    let channel = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    // SAFETY: fd is an open descriptor owned by channel.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(channel)
+}
+
 /// Send a versioned exec observation bound to a caller-supplied launch nonce.
 /// This is only evidence that the trusted worker reported a kernel transition;
 /// it does not prove executable identity, initialization or successful work.
@@ -1629,6 +1654,42 @@ pub struct WatchdogProcess {
 }
 
 impl WatchdogProcess {
+    /// Spawn a trusted watchdog with separate result and exec-event channels.
+    /// The caller retains the event channel and must complete its exchange
+    /// before waiting for the result, or recover on any ambiguous failure.
+    ///
+    /// # Safety
+    /// The caller must meet `spawn_with_result` requirements and invoke only a
+    /// trusted watchdog that uniquely owns and never leaks the event channel.
+    /// The command must be fresh: failed spawn attempts leave descriptor-related
+    /// pre-exec hooks in the command and it must not be reused afterwards.
+    pub unsafe fn spawn_with_result_and_exec_channel(
+        command: &mut std::process::Command,
+        cgroup: Cgroup,
+    ) -> io::Result<(
+        Self,
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    )> {
+        use std::os::unix::process::CommandExt;
+        let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+        let fd = child.as_raw_fd();
+        command.env("BACKWRAP_WATCHDOG_EXEC_FD", fd.to_string());
+        // SAFETY: this pre-exec closure only changes the event descriptor.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        // SAFETY: the caller provides the required watchdog ownership.
+        let (watchdog, result) = unsafe { Self::spawn_with_result(command, cgroup) }?;
+        drop(child);
+        Ok((watchdog, result, parent))
+    }
+
     /// Spawn a watchdog with a private result channel inherited by that process.
     ///
     /// # Safety
@@ -3332,6 +3393,108 @@ mod tests {
             .read_to_string(&mut diagnostic)
             .unwrap();
         assert!(outcome.success(), "watchdog failed: {diagnostic}");
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn acknowledged_exec_channel_crosses_watchdog_process_boundary() {
+        const MODE: &str = "BACKWRAP_ACK_PROCESS_TEST";
+        match std::env::var(MODE).as_deref() {
+            Ok("worker") => {
+                let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                // SAFETY: this dedicated worker owns launcher-provided descriptors.
+                let status = unsafe {
+                    run_gated_worker(
+                        std::path::Path::new(&helper),
+                        "offline-seccomp",
+                        std::path::Path::new("/bin/busybox"),
+                        &["true".into()],
+                        Duration::from_secs(3),
+                    )
+                }
+                .unwrap();
+                assert!(status.success());
+                return;
+            }
+            Ok("watchdog") => {
+                // SAFETY: this trusted watchdog uniquely owns the inherited channels.
+                let mut result = unsafe { take_watchdog_result_channel() }.unwrap();
+                let mut event = unsafe { super::take_watchdog_exec_channel() }.unwrap();
+                let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+                // SAFETY: the parent exclusively owns this disposable cgroup.
+                let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", "supervisor_recovery::tests::acknowledged_exec_channel_crosses_watchdog_process_boundary", "--ignored", "--nocapture"])
+                    .env(MODE, "worker").stdout(Stdio::null());
+                // SAFETY: dedicated watchdog owns waits, cgroup and private event channel.
+                let outcome = unsafe {
+                    super::run_watchdog_with_exec_ack(
+                        &cgroup,
+                        &worker_spec(&command),
+                        Duration::from_secs(3),
+                        &mut event,
+                        [11; 16],
+                    )
+                };
+                if std::env::var_os("BACKWRAP_DROP_ACK").is_some() {
+                    assert!(outcome.is_err());
+                    return;
+                }
+                send_watchdog_outcome(&mut result, &outcome.unwrap()).unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        for drop_ack in [false, true] {
+            let directory = tempfile::Builder::new()
+                .prefix("backwrap-ack-process-")
+                .tempdir_in(&parent)
+                .unwrap();
+            // SAFETY: the test exclusively owns the disposable cgroup.
+            let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "supervisor_recovery::tests::acknowledged_exec_channel_crosses_watchdog_process_boundary", "--ignored", "--nocapture"])
+            .env(MODE, "watchdog").env("BACKWRAP_TEST_CGROUP", directory.path()).stdout(Stdio::null()).stderr(Stdio::piped());
+            if drop_ack {
+                command.env("BACKWRAP_DROP_ACK", "1");
+            }
+            // SAFETY: the outer owner retains recovery authority for this cgroup.
+            let (mut watchdog, mut result, mut event) = unsafe {
+                WatchdogProcess::spawn_with_result_and_exec_channel(&mut command, cgroup)
+            }
+            .unwrap();
+            if drop_ack {
+                super::receive_exec_observed(&mut event, [11; 16], Duration::from_secs(5)).unwrap();
+                drop(event);
+                assert!(
+                    watchdog
+                        .wait_result_and_recover(&mut result, Duration::from_secs(5))
+                        .is_err()
+                );
+            } else {
+                let mut published = false;
+                super::receive_exec_observed_and_ack(
+                    &mut event,
+                    [11; 16],
+                    Duration::from_secs(5),
+                    || {
+                        published = true;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(published);
+                assert!(
+                    watchdog
+                        .wait_result_and_recover(&mut result, Duration::from_secs(5))
+                        .unwrap()
+                        .success()
+                );
+            }
+            let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+            assert!(events.lines().any(|line| line == "populated 0"));
+        }
     }
 
     #[test]
