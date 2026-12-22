@@ -4868,7 +4868,17 @@ mod tests {
                 assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
                 assert!(!lower.join("marker").exists());
             }
-            if reject || lost_ack {
+            let retained_marker = if reject || lost_ack {
+                Some(std::fs::read(target.join("marker")).unwrap())
+            } else {
+                None
+            };
+            if (reject || lost_ack) && btrfs {
+                // SAFETY: this dedicated guest owns the fixture and verified its users stopped.
+                unsafe { owner.finalize_failed_retained("task") }.unwrap();
+                assert_eq!(owner.head().unwrap().unwrap().state, State::FailedRetained);
+                assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+            } else if reject || lost_ack {
                 // SAFETY: the dedicated guest test has no other fixture users.
                 unsafe { owner.unmount() }.unwrap();
             } else {
@@ -4879,6 +4889,27 @@ mod tests {
                 assert!(std::fs::read_dir(&target).unwrap().next().is_none());
             }
             drop(owner);
+            if btrfs {
+                // SAFETY: the guest protects the journal and container and has stopped fixture users.
+                let upper = if reject || lost_ack {
+                    unsafe {
+                        crate::storage::inspect_failed_btrfs_overlay(root.path(), &mut journal)
+                    }
+                } else {
+                    unsafe {
+                        crate::storage::reopen_retained_btrfs_overlay(root.path(), &mut journal)
+                    }
+                }
+                .unwrap();
+                let expected = retained_marker.as_deref().unwrap_or(b"changed");
+                assert_eq!(
+                    upper
+                        .read_file(std::path::Path::new("marker"), 128)
+                        .unwrap(),
+                    expected
+                );
+                drop(upper);
+            }
             if !btrfs {
                 layer.discard().unwrap();
             }
