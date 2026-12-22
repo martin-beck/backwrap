@@ -136,6 +136,35 @@ pub struct MountedImageCopyRecovery<'a, M> {
     cgroup: &'a crate::process_lifecycle::Cgroup,
 }
 
+/// Diagnostic classification of one supervised copy result.
+/// A completed copy is not proof of filesystem fidelity or quiescence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyResult {
+    Completed,
+    Failed,
+    Unknown,
+}
+
+/// Classify all available observations without consuming the recovery evidence.
+/// Callers must still retain recovery authority and independently establish
+/// quiescence before unmount, inspection or publication.
+pub fn classify_copy_result(
+    evidence: &crate::supervisor_recovery::WatchdogResultEvidence,
+) -> CopyResult {
+    let recovery = &evidence.recovery;
+    if !matches!(&recovery.wait, Ok(status) if status.success())
+        || recovery.termination_error.is_some()
+        || recovery.cgroup_cleanup.is_err()
+    {
+        return CopyResult::Unknown;
+    }
+    match &evidence.watchdog_result {
+        Some(Ok(outcome)) if outcome.success() => CopyResult::Completed,
+        Some(Ok(_)) => CopyResult::Failed,
+        Some(Err(_)) | None => CopyResult::Unknown,
+    }
+}
+
 impl<'a, M> MountedImageCopyRecovery<'a, M> {
     /// Observe the copy outcome without releasing any borrowed handle.
     pub fn wait(
@@ -906,6 +935,70 @@ fn publish_with_identity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_result_requires_complete_successful_observations() {
+        use super::{CopyResult, classify_copy_result};
+        use crate::supervisor_recovery::{
+            WatchdogOutcome, WatchdogRecoveryEvidence, WatchdogResultEvidence,
+        };
+        use std::os::unix::process::ExitStatusExt;
+        let status = |code| std::process::ExitStatus::from_raw(code << 8);
+        let mut evidence = WatchdogResultEvidence {
+            recovery: WatchdogRecoveryEvidence {
+                wait: Ok(status(0)),
+                termination_error: None,
+                reaped_status: Some(status(0)),
+                cgroup_cleanup: Ok(()),
+            },
+            watchdog_result: Some(Ok(WatchdogOutcome {
+                payload_status: status(0),
+                worker_status: status(0),
+            })),
+        };
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Completed);
+        evidence
+            .watchdog_result
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .payload_status = status(1);
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Failed);
+        evidence
+            .watchdog_result
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .payload_status = status(0);
+        evidence
+            .watchdog_result
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .worker_status = status(1);
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Failed);
+        evidence.watchdog_result = None;
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+        evidence.watchdog_result = Some(Err(std::io::Error::other("bad frame")));
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+        evidence.watchdog_result = Some(Ok(WatchdogOutcome {
+            payload_status: status(0),
+            worker_status: status(0),
+        }));
+        evidence.recovery.wait = Err(std::io::Error::other("wait"));
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+        evidence.recovery.wait = Ok(status(1));
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+        evidence.recovery.wait = Ok(status(0));
+        evidence.recovery.termination_error = Some(std::io::Error::other("termination"));
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+        evidence.recovery.termination_error = None;
+        evidence.recovery.cgroup_cleanup = Err(std::io::Error::other("cleanup"));
+        assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+    }
+
     #[test]
     fn format_ext4_validates_inputs_and_preserves_failed_stage() {
         use super::create_stage;
