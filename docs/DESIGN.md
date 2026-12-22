@@ -642,6 +642,12 @@ streams to the null device rather than forwarding worker streams. This prototype
 therefore provides no payload input or output; future mediated streams require
 an explicit external-effects contract. Other direct helper launch paths do not
 inherit this default automatically.
+The gated supervisor also starts the helper with an empty environment, before
+the helper dynamic loader executes; the helper passes that empty environment
+to the payload. This prevents inherited loader variables from affecting this
+helper launch, but does not sanitize the earlier worker launch or provide a
+configurable payload environment. Other direct helper launch paths must select
+their own environment explicitly.
 
 For an initial bounded implementation, the owner can start the helper only
 after the watchdog has confirmed subreaper setup and exclusive gate ownership.

@@ -28,6 +28,115 @@ fn helper() -> std::ffi::OsString {
 }
 
 #[test]
+fn supervised_payload_does_not_inherit_environment() {
+    const MODE: &str = "BACKWRAP_ENV_INHERIT_TEST";
+    if std::env::var_os(MODE).is_some() {
+        let (reader, mut writer) = backwrap::supervisor::create_gate().unwrap();
+        // SAFETY: this dedicated subprocess owns the helper and gate.
+        let mut child = match unsafe {
+            backwrap::supervisor::spawn_helper_with_gate(
+                std::path::Path::new(&helper()),
+                "offline-seccomp",
+                std::path::Path::new("/bin/sh"),
+                &["-c".into(), "[ -z \"${BACKWRAP_ENV_SENTINEL+x}\" ]".into()],
+                reader,
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(child) => child,
+            Err(backwrap::supervisor::HelperSpawnError::BeforeSpawn(error)) => {
+                panic!("spawn failed: {error}")
+            }
+            Err(backwrap::supervisor::HelperSpawnError::AfterSpawn(mut failure)) => {
+                let error = failure.error;
+                failure.child.kill().unwrap();
+                failure.child.wait().unwrap();
+                panic!("readiness failed: {error}");
+            }
+        };
+        writer.write_all(b"G").unwrap();
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "supervised_payload_does_not_inherit_environment",
+            "--nocapture",
+        ])
+        .env(MODE, "1")
+        .env("BACKWRAP_ENV_SENTINEL", "not-for-the-helper")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn supervised_helper_starts_with_empty_environment() {
+    const MODE: &str = "BACKWRAP_HELPER_ENV_PROBE";
+    if std::env::var_os(MODE).is_some() {
+        let script = std::env::var_os("BACKWRAP_HELPER_PROBE").unwrap();
+        let (reader, writer) = backwrap::supervisor::create_gate().unwrap();
+        // SAFETY: this dedicated subprocess owns the helper and gate.
+        let mut child = match unsafe {
+            backwrap::supervisor::spawn_helper_with_gate(
+                std::path::Path::new(&script),
+                "offline-seccomp",
+                std::path::Path::new("/bin/true"),
+                &[],
+                reader,
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(child) => child,
+            Err(backwrap::supervisor::HelperSpawnError::BeforeSpawn(error)) => {
+                panic!("spawn failed: {error}")
+            }
+            Err(backwrap::supervisor::HelperSpawnError::AfterSpawn(mut failure)) => {
+                let error = failure.error;
+                failure.child.kill().unwrap();
+                failure.child.wait().unwrap();
+                panic!("readiness failed: {error}");
+            }
+        };
+        drop(writer);
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("helper-environment");
+    let script = temp.path().join("helper-probe");
+    let probe = format!(
+        "#!/bin/sh\nif [ -z \"${{BACKWRAP_ENV_SENTINEL+x}}\" ]; then printf clean > \"{}\"; else printf inherited > \"{}\"; fi\necho READY >&\"$4\"\nread gate <&\"$2\" || :\n",
+        marker.display(),
+        marker.display(),
+    );
+    std::fs::write(&script, probe).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "supervised_helper_starts_with_empty_environment",
+        ])
+        .env(MODE, "1")
+        .env("BACKWRAP_ENV_SENTINEL", "not-for-the-helper")
+        .env("BACKWRAP_HELPER_PROBE", &script)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(marker).unwrap(), b"clean");
+}
+
+#[test]
 fn supervised_helper_does_not_inherit_external_standard_streams() {
     const MODE: &str = "BACKWRAP_STDIO_INHERIT_TEST";
     if std::env::var_os(MODE).is_some() {
