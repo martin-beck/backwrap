@@ -139,7 +139,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: this guest owns the stage, cgroup and all child waits.
-        let copy = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(&mut command, &cgroup) }?;
+        let copy = unsafe { TrustedCopyOwner::spawn_with_retained_cgroup(command, &cgroup) }?;
         // SAFETY: all borrowed handles and independent recovery authority remain protected.
         let mut owner = unsafe { MountedImageCopy::new(copy, &mut stage, &mut mount_handle) };
         let deadline = Instant::now() + Duration::from_secs(10);
