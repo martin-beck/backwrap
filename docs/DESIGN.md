@@ -527,6 +527,14 @@ acknowledgement prevents execution; the independent owner must still recover
 the process and retain the transaction on uncertain cleanup. The runtime has
 not yet integrated this transport or established channel provenance.
 
+The disposable offline fixture composes that transport with bubblewrap and a
+gate owned by the fixture process. Its pre-exec descriptor setup keeps only
+the intended sender endpoint available to the trusted fixed helper path; the
+fixture assumes bubblewrap and all intermediate code are trusted. This is
+not proof that an arbitrary namespace launch has exclusive channel provenance,
+and the fixture does not establish ptrace ownership, cgroup containment or
+crash-safe teardown.
+
 For an initial bounded implementation, the owner can start the helper only
 after the watchdog has confirmed subreaper setup and exclusive gate ownership.
 The worker receives the gate read end, never a writer. The watchdog must close

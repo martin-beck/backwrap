@@ -6,11 +6,12 @@
 //! This module has no security or rollback guarantee and must never run untrusted
 //! commands. It exists solely to exercise the existing primitives together.
 
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use crate::overlay_mount::PrivateMountNamespace;
 use crate::storage::{OverlayStorage, StorageBackend};
@@ -22,6 +23,8 @@ use crate::storage::{OverlayStorage, StorageBackend};
 /// with an unshared filesystem context, own the disposable VM and user namespace, ensure the
 /// absolute tool paths, directory ancestors and system image are trusted and
 /// stable, and ensure the fixture and all available executables are benign.
+/// No other thread, signal handler, or library may change the SIGCHLD disposition
+/// or wait for or reap the fixture child from before spawn through its reaping.
 /// The kernel-interface profile and atomic cgroup ownership are not implemented;
 /// never use this API for untrusted or general workloads. Errors may leave a
 /// mounted layer without a recoverable handle; terminate the disposable process
@@ -33,6 +36,7 @@ pub unsafe fn run_controlled_fixture(
     lower: &Path,
     merged: &Path,
 ) -> io::Result<()> {
+    ensure_exclusive_reaping_disposition()?;
     for path in [bwrap, helper, parent, lower, merged] {
         if !path.is_absolute() {
             return Err(io::Error::new(
@@ -53,6 +57,12 @@ pub unsafe fn run_controlled_fixture(
     let status_reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
     let status_writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
     let fd = status_writer.as_raw_fd();
+    let (gate_reader, mut gate_writer) = crate::supervisor::create_gate()?;
+    let gate_fd = gate_reader.as_raw_fd();
+    let (receiver, sender) = UnixDatagram::pair()?;
+    receiver.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    receiver.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let identity_fd = sender.as_raw_fd();
     let mut command = Command::new(bwrap);
     command
         .args([
@@ -90,6 +100,10 @@ pub unsafe fn run_controlled_fixture(
             "--",
             "/backwrap-helper",
             "--drop-capabilities",
+            "--identity-fd",
+            &identity_fd.to_string(),
+            "--gate-fd",
+            &gate_fd.to_string(),
             "offline-restricted",
             &fd.to_string(),
             "/bin/sh",
@@ -99,24 +113,48 @@ pub unsafe fn run_controlled_fixture(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: only the dedicated status fd is altered in the child before exec.
+    // SAFETY: only the dedicated fixture descriptors are altered before exec.
     unsafe {
         command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
+            for descriptor in [fd, gate_fd, identity_fd] {
+                if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
-    let child = command.spawn().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("bubblewrap spawn after overlay mount: {error}"),
         )
     })?;
-    drop(status_writer);
+    drop((status_writer, gate_reader, sender));
+    // SAFETY: the disposable fixture owns the channel and trusts bubblewrap
+    // and the fixed helper. This is not a production sender authentication.
+    let mut status_reader = status_reader;
+    let handshake = (|| {
+        let identity =
+            unsafe { crate::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }?;
+        release_after_readiness(
+            &mut status_reader,
+            &mut gate_writer,
+            std::time::Duration::from_secs(5),
+        )?;
+        Ok::<_, io::Error>(identity)
+    })();
+    let identity = match handshake {
+        Ok(identity) => identity,
+        Err(error) => {
+            drop(gate_writer);
+            return Err(cleanup_failed_handshake(&mut child, error));
+        }
+    };
+    drop(gate_writer);
     let output = child.wait_with_output()?;
-    let mut status = String::new();
+    drop(identity);
+    let mut status = String::from("READY\n");
     status_reader.take(1024).read_to_string(&mut status)?;
     if !output.status.success() || status != "READY\n" || output.stdout != b"payload-ran" {
         return Err(io::Error::other(format!(
@@ -133,4 +171,231 @@ pub unsafe fn run_controlled_fixture(
     drop(mounted);
     layer.discard()?;
     Ok(())
+}
+
+fn ensure_exclusive_reaping_disposition() -> io::Result<()> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: sigaction initializes the supplied output on success and does not change it.
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful sigaction call initialized the output.
+    let action = unsafe { action.assume_init() };
+    if action.sa_sigaction != libc::SIG_DFL || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fixture requires default SIGCHLD disposition without SA_NOCLDWAIT",
+        ));
+    }
+    Ok(())
+}
+
+// This only owns the direct child; it does not establish descendant quiescence.
+fn cleanup_failed_handshake(child: &mut Child, error: io::Error) -> io::Error {
+    let kill = child.kill();
+    let wait = child.wait();
+    match (kill, wait) {
+        (_, Ok(_)) => error,
+        (kill, Err(wait)) => io::Error::other(format!(
+            "{error}; direct fixture child cleanup failed (kill: {kill:?}, wait: {wait})"
+        )),
+    }
+}
+
+fn release_after_readiness(
+    status: &mut std::fs::File,
+    gate: &mut std::fs::File,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    let mut ready = [0; 6];
+    let mut offset = 0;
+    while offset < ready.len() {
+        let left = timeout
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "fixture helper readiness timed out",
+                )
+            })?;
+        let mut poll = libc::pollfd {
+            fd: status.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll references one initialized descriptor while the file remains open.
+        let result = unsafe {
+            libc::poll(
+                &mut poll,
+                1,
+                left.as_millis().clamp(1, i32::MAX as u128) as i32,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if result == 0 {
+            continue;
+        }
+        let read = status.read(&mut ready[offset..])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "fixture helper closed readiness channel",
+            ));
+        }
+        offset += read;
+    }
+    if ready != *b"READY\n" {
+        return Err(io::Error::other("fixture helper failed before readiness"));
+    }
+    gate.write_all(b"G")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_auto_reaping_is_rejected_before_setup() {
+        const CHILD: &str = "BACKWRAP_TEST_AUTO_REAP_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            // SAFETY: this isolated test subprocess changes only its own disposition.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                libc::sigemptyset(&mut action.sa_mask);
+                action.sa_sigaction = if mode == "ignored" {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                action.sa_flags = if mode == "nocldwait" {
+                    libc::SA_NOCLDWAIT
+                } else {
+                    0
+                };
+                assert_eq!(
+                    libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()),
+                    0
+                );
+                let error = run_controlled_fixture(
+                    Path::new("/missing-bwrap"),
+                    Path::new("/missing-helper"),
+                    Path::new("/missing-parent"),
+                    Path::new("/missing-lower"),
+                    Path::new("/missing-merged"),
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert!(error.to_string().contains("SIGCHLD"));
+            }
+            return;
+        }
+        for mode in ["ignored", "nocldwait"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "offline_fixture::tests::inherited_auto_reaping_is_rejected_before_setup",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn stalled_readiness_does_not_release_gate() {
+        use std::os::unix::process::CommandExt;
+        let (mut status_reader, stalled_status_writer) = crate::supervisor::create_gate().unwrap();
+        let (mut gate_reader, mut gate_writer) = crate::supervisor::create_gate().unwrap();
+        let fd = stalled_status_writer.as_raw_fd();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        // SAFETY: the child changes only the test-owned descriptor flag before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut stalled_helper = command.spawn().unwrap();
+        drop(stalled_status_writer);
+        let error = release_after_readiness(
+            &mut status_reader,
+            &mut gate_writer,
+            std::time::Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(gate_writer);
+        let error = cleanup_failed_handshake(&mut stalled_helper, error);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(stalled_helper.try_wait().unwrap().is_some());
+        let mut byte = [0];
+        assert_eq!(gate_reader.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn identity_failure_reaps_direct_child() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let error = cleanup_failed_handshake(
+            &mut child,
+            io::Error::new(io::ErrorKind::InvalidData, "invalid helper identity"),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn fragmented_readiness_releases_once() {
+        let (mut status_reader, mut status_writer) = crate::supervisor::create_gate().unwrap();
+        let (mut gate_reader, mut gate_writer) = crate::supervisor::create_gate().unwrap();
+        let writer = std::thread::spawn(move || {
+            status_writer.write_all(b"REA").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            status_writer.write_all(b"DY\n").unwrap();
+        });
+        release_after_readiness(
+            &mut status_reader,
+            &mut gate_writer,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        drop(gate_writer);
+        let mut bytes = Vec::new();
+        gate_reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"G");
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_readiness_does_not_release_gate() {
+        let (mut status_reader, mut status_writer) = crate::supervisor::create_gate().unwrap();
+        let (mut gate_reader, mut gate_writer) = crate::supervisor::create_gate().unwrap();
+        status_writer.write_all(b"ERROR\n").unwrap();
+        assert!(
+            release_after_readiness(
+                &mut status_reader,
+                &mut gate_writer,
+                std::time::Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        drop(gate_writer);
+        let mut byte = [0];
+        assert_eq!(gate_reader.read(&mut byte).unwrap(), 0);
+    }
 }
