@@ -542,6 +542,12 @@ The watchdog rejects a wrong version, wrong PID, invalid descriptor, incomplete
 frame or already-buffered extra bytes before releasing the gate. Framing does
 not authenticate the sender or protect against later duplicate bytes.
 
+The watchdog configures a timeout for worker setup authorization and uses one
+elapsed-time budget for the helper PID frame and pidfd handoff socket operations;
+fragmented PID bytes do not restart that budget. This is not a global deadline
+for kernel inspection, cleanup or the complete launch, and a blocked kernel call
+still requires the independent outer recovery authority.
+
 Before release, the watchdog compares the helper descriptor through procfs to
 its own gate pipe identity and requires a blocking read end. This is only a
 point-in-time consistency check: it requires trustworthy procfs, an unreaped
