@@ -2401,6 +2401,7 @@ mod tests {
     fn fixture_supervisor_runs_acknowledged_real_worker_and_rejects_bad_nonce() {
         use super::{Cgroup, WatchdogProcess};
         use std::{
+            os::unix::process::ExitStatusExt,
             process::{Command, Stdio},
             time::Duration,
         };
@@ -2408,7 +2409,13 @@ mod tests {
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
         let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
         let supervisor = std::env::var_os("BACKWRAP_FIXTURE_SUPERVISOR").unwrap();
-        for case in ["success", "wrong-nonce", "publish-fails"] {
+        for case in [
+            "success",
+            "nonzero",
+            "signal",
+            "wrong-nonce",
+            "publish-fails",
+        ] {
             let directory = tempfile::Builder::new()
                 .prefix("backwrap-fixture-entry-")
                 .tempdir_in(&parent)
@@ -2420,14 +2427,20 @@ mod tests {
                 .arg("watchdog")
                 .arg(directory.path())
                 .arg(&helper)
-                .args([
-                    "/bin/busybox",
-                    "3000",
-                    "01010101010101010101010101010101",
-                    "true",
-                ])
+                .args(["/bin/busybox", "3000", "01010101010101010101010101010101"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
+            match case {
+                "nonzero" => {
+                    command.args(["sh", "-c", "exit 23"]);
+                }
+                "signal" => {
+                    command.args(["sh", "-c", "kill -TERM $$"]);
+                }
+                _ => {
+                    command.arg("true");
+                }
+            }
             // SAFETY: this guest owns both channels, the child and protected cgroup.
             let (mut owner, mut result, mut event) =
                 unsafe { WatchdogProcess::spawn_with_result_and_exec_channel(command, cgroup) }
@@ -2452,11 +2465,27 @@ mod tests {
                 },
             );
             assert_eq!(published, case != "wrong-nonce");
-            assert_eq!(evidence.exchange.is_ok(), case == "success");
+            assert_eq!(
+                evidence.exchange.is_ok(),
+                !matches!(case, "wrong-nonce" | "publish-fails")
+            );
             assert!(evidence.recovery.cgroup_cleanup.is_ok());
             assert!(evidence.recovery.reaped_status.is_some());
-            if case == "success" {
-                assert!(evidence.watchdog_result.unwrap().unwrap().success());
+            if matches!(case, "success" | "nonzero" | "signal") {
+                let outcome = evidence.watchdog_result.unwrap().unwrap();
+                assert!(outcome.worker_status.success());
+                match case {
+                    "success" => assert!(outcome.success()),
+                    "nonzero" => {
+                        assert!(!outcome.success());
+                        assert_eq!(outcome.payload_status.code(), Some(23));
+                    }
+                    "signal" => {
+                        assert!(!outcome.success());
+                        assert_eq!(outcome.payload_status.signal(), Some(libc::SIGTERM));
+                    }
+                    _ => unreachable!(),
+                }
             }
             let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
             assert!(events.lines().any(|line| line == "populated 0"));
