@@ -167,7 +167,11 @@ records without overwriting prior entries, but must verify the latest entry and
 actual operation itself. A separate advisory lock can coordinate cooperating
 writers on a trusted stable lock file and exposes guarded publication methods;
 it does not fence uncooperative writers or independently verify the supplied
-journal head. Journal discovery is not provided.
+journal head when publishing. A separate bounded discovery operation validates
+contiguous numbered records and their structural transitions while holding the
+caller-selected lock. It assumes a stable trusted directory and the correct
+lock, and does not establish operation evidence or resolve ambiguous syncs.
+Entry sizes and counts are bounded; filesystem calls have no time bound.
 
 ## Pathname Unix-socket primitive
 
