@@ -4727,6 +4727,10 @@ mod tests {
                 // SAFETY: this test exclusively owns both disposable fixture handles.
                 unsafe { MountedFixtureOwner::new(&mut journal, mount) }
             };
+            let merged_view = std::fs::File::open(&target).unwrap();
+            let unrelated_view = std::fs::File::open(&lower).unwrap();
+            assert!(owner.matches_merged_root(&merged_view).unwrap());
+            assert!(!owner.matches_merged_root(&unrelated_view).unwrap());
             let directory = tempfile::Builder::new()
                 .prefix("backwrap-mounted-")
                 .tempdir_in(&parent)
@@ -4786,6 +4790,9 @@ mod tests {
                     // SAFETY: the trusted, private launch channel belongs to this fixture.
                     unsafe { owner.record_exec_observed(id) }.map_err(io::Error::other)?;
                     assert_eq!(owner.head()?.unwrap().state, State::Active);
+                    if !owner.matches_merged_root(&merged_view)? {
+                        return Err(io::Error::other("merged fixture identity changed"));
+                    }
                     if lost_ack {
                         close_event.shutdown(std::net::Shutdown::Both)?;
                     }
@@ -4831,6 +4838,7 @@ mod tests {
             assert!(watchdog.child.try_wait().unwrap().is_some());
             let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
             assert!(events.lines().any(|line| line == "populated 0"));
+            assert!(owner.matches_merged_root(&merged_view).unwrap());
             if reject {
                 // This post-exec failure can already have changed the overlay.
                 let marker = std::fs::read(target.join("marker")).unwrap();
@@ -4873,6 +4881,9 @@ mod tests {
             } else {
                 None
             };
+            // The caller must release every view before requesting unmount.
+            drop(merged_view);
+            drop(unrelated_view);
             if (reject || lost_ack) && btrfs {
                 // SAFETY: this dedicated guest owns the fixture and verified its users stopped.
                 unsafe { owner.finalize_failed_retained("task") }.unwrap();
