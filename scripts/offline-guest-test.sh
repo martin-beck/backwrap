@@ -59,7 +59,15 @@ if [ -n "$disk" ]; then
 else
     set --
 fi
-if [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
+if [ -n "${BACKWRAP_BTRFS_CONTROL:-}" ]; then
+    case "$BACKWRAP_BTRFS_CONTROL" in mount-only|subvolume) ;; *) echo "invalid Btrfs control" >&2; exit 1 ;; esac
+    [ -n "$disk" ] || { echo "Btrfs control requires a disposable image" >&2; exit 1; }
+    timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \
+        -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
+        -append "console=ttyS0 panic=-1 rdinit=/init backwrap_control=$BACKWRAP_BTRFS_CONTROL" > "$work_dir/control.log" 2>&1
+    grep -q "BACKWRAP_CONTROL=$BACKWRAP_BTRFS_CONTROL RESULT=0" "$work_dir/control.log"
+    echo "Btrfs control passed: $work_dir"
+elif [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
     [ -n "$disk" ] || { echo "two-boot test requires a disposable Btrfs image" >&2; exit 1; }
     for phase in prepare verify; do
         timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \

@@ -8,6 +8,28 @@ mount -t tmpfs tmpfs /tmp
 mount -t devtmpfs devtmpfs /dev
 insmod /overlay.ko
 export PATH=/bin:/usr/bin
+control=$(sed -n "s/.*backwrap_control=\([^ ]*\).*/\1/p" /proc/cmdline)
+if [ -n "$control" ]; then
+    result=0
+    mounted=0
+    for module in libblake2b raid6_pq xor btrfs; do
+        insmod "/$module.ko" || { code=$?; [ "$result" -ne 0 ] || result=$code; }
+    done
+    mkdir /btrfs
+    if [ "$result" -eq 0 ]; then
+        if mount -t btrfs /dev/vda /btrfs; then mounted=1; else result=$?; fi
+    fi
+    if [ "$result" -eq 0 ] && [ "$control" = subvolume ]; then
+        /usr/bin/btrfs subvolume create /btrfs/control || result=$?
+    fi
+    if [ "$mounted" -eq 1 ]; then
+        sync || { code=$?; [ "$result" -ne 0 ] || result=$code; }
+        umount /btrfs || { code=$?; [ "$result" -ne 0 ] || result=$code; }
+    fi
+    sleep 1
+    echo "BACKWRAP_CONTROL=$control RESULT=$result"
+    poweroff -f
+fi
 phase=$(sed -n "s/.*backwrap_phase=\([^ ]*\).*/\1/p" /proc/cmdline)
 if [ -n "$phase" ]; then
     result=0
