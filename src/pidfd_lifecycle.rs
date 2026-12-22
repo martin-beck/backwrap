@@ -13,6 +13,52 @@ pub struct ChildIdentity {
     pid: u32,
 }
 
+/// A direct child and its stable identity, retained together until reaped.
+/// This does not authenticate a channel or establish process-tree containment.
+#[must_use = "retain the child for recovery until it has been reaped"]
+pub struct OwnedChild {
+    child: Child,
+    identity: ChildIdentity,
+}
+
+/// Identity acquisition failed; ownership of the child remains with the caller.
+#[must_use = "recover or reap the returned child"]
+pub struct AcquireError {
+    pub child: Child,
+    pub error: io::Error,
+}
+
+impl OwnedChild {
+    /// Retain the child and its pidfd without discarding wait ownership on failure.
+    ///
+    /// # Safety
+    /// The caller must prevent SIGCHLD auto-reaping from before spawn, must not
+    /// have reaped the child, and must exclude all competing waiters and signal
+    /// handlers through the final wait. This does not contain descendants.
+    pub unsafe fn acquire(child: Child) -> Result<Self, AcquireError> {
+        // SAFETY: the caller supplies the same exclusive ownership contract.
+        match unsafe { ChildIdentity::open(&child) } {
+            Ok(identity) => Ok(Self { child, identity }),
+            Err(error) => Err(AcquireError { child, error }),
+        }
+    }
+
+    /// Borrow the stable identity for operations that do not consume ownership.
+    pub fn identity(&self) -> &ChildIdentity {
+        &self.identity
+    }
+
+    /// Wait for this exact owned child; a timeout retains both handles.
+    pub fn wait(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
+        self.identity.wait(&mut self.child, timeout)
+    }
+
+    /// Signal the retained pidfd. Wait separately to confirm reaping.
+    pub fn kill(&self) -> io::Result<()> {
+        self.identity.kill()
+    }
+}
+
 impl ChildIdentity {
     /// Borrow the pidfd for transfer to an independently owned watchdog.
     pub fn as_fd(&self) -> BorrowedFd<'_> {

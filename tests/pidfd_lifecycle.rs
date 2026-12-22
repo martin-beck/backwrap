@@ -46,7 +46,7 @@ fn auto_reaping_removes_child_before_pidfd_open() {
     );
 }
 
-use backwrap::pidfd_lifecycle::ChildIdentity;
+use backwrap::pidfd_lifecycle::{ChildIdentity, OwnedChild};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -87,4 +87,21 @@ fn rejects_mismatched_child_without_signalling_it() {
     identity.wait(&mut first, Duration::from_secs(5)).unwrap();
     second.kill().unwrap();
     second.wait().unwrap();
+}
+
+#[test]
+fn owned_child_retains_wait_authority_after_timeout() {
+    let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    // SAFETY: this test exclusively owns the child and its waits.
+    let mut owned = unsafe { OwnedChild::acquire(child) }
+        .unwrap_or_else(|failure| panic!("pidfd acquisition failed: {}", failure.error));
+    assert_eq!(
+        owned.wait(Duration::ZERO).unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    owned.kill().unwrap();
+    assert_eq!(
+        owned.wait(Duration::from_secs(5)).unwrap().signal(),
+        Some(libc::SIGKILL)
+    );
 }
