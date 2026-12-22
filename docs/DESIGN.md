@@ -65,6 +65,15 @@ disclosure, network effects, external services, or other non-owned changes.
 
 ## Validation
 
+The Linux result-image publication primitive accepts a caller-verified,
+quiescent regular file in a protected directory and atomically renames it to a
+new name without replacement. It syncs the file and then the directory; a
+post-rename sync error is reported as ambiguous and requires inspection. The
+caller must protect paths and exclude aliases, independently construct and
+verify the image, and keep it outside transaction-owned state. The primitive
+does not create or validate images, prove ownership or quiescence, authorize
+rollback, or establish power-loss durability.
+
 An opt-in disposable x86-64 guest qualification runs `mke2fs -d`, mounts its
 image read-only and compares it with a controlled source tree. With e2fsprogs
 1.47.0 and Linux 7.0.14, the fixture observed mtime differences and an extra
