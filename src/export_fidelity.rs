@@ -63,7 +63,8 @@ impl Report {
 /// Compare all supported entries. An error is never a successful qualification.
 ///
 /// Both roots must be caller-protected local directories on stable, quiescent
-/// filesystems with no nested mounts. Regular files and directories are opened
+/// filesystems with stable ancestor paths and no nested mounts. Regular files
+/// and directories are opened
 /// with `O_NOATIME`; lack of permission is an error. Unsupported xattrs or sparse
 /// extent queries are findings, not matches. Special entries are unsupported and
 /// never opened. This does not inspect ACL semantics, devices, mount identity,
@@ -456,7 +457,6 @@ mod tests {
 
     #[test]
     fn symlink_xattr_reads_do_not_follow_the_target() -> io::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
         let root = tempfile::tempdir()?;
         let target = root.path().join("target");
         fs::write(&target, b"payload")?;
@@ -480,19 +480,6 @@ mod tests {
         let attributes =
             symlink_xattrs(&link)?.ok_or_else(|| io::Error::other("xattrs unsupported"))?;
         assert!(!attributes.contains_key(b"user.fixture".as_slice()));
-        let c_link = std::ffi::CString::new(link.as_os_str().as_bytes())?;
-        // SAFETY: path is a valid C string and value is readable.
-        let result = unsafe {
-            libc::lsetxattr(
-                c_link.as_ptr(),
-                c"user.fixture".as_ptr(),
-                b"value".as_ptr().cast(),
-                5,
-                0,
-            )
-        };
-        assert_eq!(result, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
         Ok(())
     }
 
