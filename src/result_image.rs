@@ -43,6 +43,7 @@ impl StagedImage {
 }
 
 /// A reopened read-only handle; its contents have not yet been verified.
+#[derive(Debug)]
 pub struct ReopenedImage {
     file: File,
 }
@@ -52,6 +53,62 @@ impl ReopenedImage {
     pub fn file_mut(&mut self) -> &mut File {
         &mut self.file
     }
+}
+
+/// A reopened image associated with a matching, caller-supplied tree view.
+/// This association is not kernel-verified and is not publication authority.
+pub struct InspectedImage {
+    image: ReopenedImage,
+}
+
+/// A failed inspection retains both the image and actionable failure detail.
+#[derive(Debug)]
+pub enum InspectionFailure {
+    /// The comparison could not be completed.
+    Io {
+        image: ReopenedImage,
+        error: io::Error,
+    },
+    /// The comparison found differences or unsupported observations.
+    Findings {
+        image: ReopenedImage,
+        report: crate::export_fidelity::Report,
+    },
+}
+
+impl InspectedImage {
+    /// Access the same read-only handle used during inspection.
+    pub fn file_mut(&mut self) -> &mut File {
+        self.image.file_mut()
+    }
+}
+
+/// Compare a source tree against an image view and retain the image handle.
+///
+/// Any comparison finding, including unsupported metadata, rejects the image.
+/// Matching covers only the comparator documented features and is not proof
+/// of complete filesystem fidelity or a later publication of these bytes.
+///
+/// # Safety
+/// The caller must exclusively protect the source, candidate and staged file
+/// against changes, exclude nested mounts and writable aliases, and ensure the
+/// candidate is a read-only mount of the filesystem in this exact image. The
+/// association is not verified by this function. The caller must also meet
+/// every requirement of `export_fidelity::compare` until inspection completes.
+pub unsafe fn inspect_image_view(
+    image: ReopenedImage,
+    source: &Path,
+    candidate: &Path,
+    limits: crate::export_fidelity::Limits,
+) -> Result<InspectedImage, InspectionFailure> {
+    let report = match crate::export_fidelity::compare(source, candidate, limits) {
+        Ok(report) => report,
+        Err(error) => return Err(InspectionFailure::Io { image, error }),
+    };
+    if !report.is_match() {
+        return Err(InspectionFailure::Findings { image, report });
+    }
+    Ok(InspectedImage { image })
 }
 
 /// Reopen an existing staging file without following its final symlink.
@@ -431,6 +488,98 @@ mod tests {
         }
         assert!(unsafe { reopen_stage(Path::new("."), "target") }.is_err());
         assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn image_inspection_rejects_mismatch_and_unsupported() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let stage_dir = tempfile::tempdir().unwrap();
+        let image = unsafe { create_stage(stage_dir.path()) }.unwrap();
+        let path = image.path().to_owned();
+        drop(image);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        fs::write(left.path().join("file"), b"left").unwrap();
+        fs::write(right.path().join("file"), b"right").unwrap();
+        let image = unsafe { reopen_stage(stage_dir.path(), name) }.unwrap();
+        match unsafe {
+            inspect_image_view(
+                image,
+                left.path(),
+                right.path(),
+                crate::export_fidelity::Limits::default(),
+            )
+        } {
+            Err(InspectionFailure::Findings { image, report }) => {
+                assert!(report.findings.iter().any(
+                    |finding| finding.path == Path::new("file") && finding.feature == "content"
+                ));
+                assert!(image.file.metadata().unwrap().is_file());
+            }
+            _ => panic!("expected retained image and mismatch findings"),
+        }
+        symlink("file", left.path().join("link")).unwrap();
+        symlink("file", right.path().join("link")).unwrap();
+        let image = unsafe { reopen_stage(stage_dir.path(), name) }.unwrap();
+        match unsafe {
+            inspect_image_view(
+                image,
+                left.path(),
+                right.path(),
+                crate::export_fidelity::Limits::default(),
+            )
+        } {
+            Err(InspectionFailure::Findings { image, report }) => {
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.path == Path::new("link") && finding.unsupported)
+                );
+                assert!(image.file.metadata().unwrap().is_file());
+            }
+            _ => panic!("expected retained image and unsupported findings"),
+        }
+        let image = unsafe { reopen_stage(stage_dir.path(), name) }.unwrap();
+        match unsafe {
+            inspect_image_view(
+                image,
+                left.path(),
+                right.path(),
+                crate::export_fidelity::Limits {
+                    entries: 0,
+                    depth: 1,
+                    bytes: 1,
+                },
+            )
+        } {
+            Err(InspectionFailure::Io { image, error }) => {
+                assert!(error.to_string().contains("limit"));
+                assert!(image.file.metadata().unwrap().is_file());
+            }
+            _ => panic!("expected retained image and comparison error"),
+        }
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn synthetic_matching_view_retains_same_read_only_handle() {
+        let root = tempfile::tempdir().unwrap();
+        let image = unsafe { create_stage(root.path()) }.unwrap();
+        let path = image.path().to_owned();
+        drop(image);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let image = unsafe { reopen_stage(root.path(), name) }.unwrap();
+        let mut inspected = unsafe {
+            inspect_image_view(
+                image,
+                root.path(),
+                root.path(),
+                crate::export_fidelity::Limits::default(),
+            )
+        }
+        .unwrap();
+        assert!(inspected.file_mut().write_all(b"no").is_err());
     }
 
     #[test]

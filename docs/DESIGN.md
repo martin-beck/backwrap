@@ -81,6 +81,10 @@ later reopening; callers must report that failure rather than publish blindly.
 The separate sync and read-only reopen helpers do not themselves verify an
 image or bind a later publication to the verified bytes; callers must close
 the writable handle and prevent writes and path replacement throughout.
+An image inspection primitive retains the reopened image handle only when the
+bounded tree comparator reports no differences or unsupported features. The
+caller must bind the supplied read-only view to that image and prevent writes;
+neither this association nor complete filesystem fidelity is established.
 
 An opt-in disposable x86-64 guest qualification runs `mke2fs -d`, mounts its
 image read-only and compares it with a controlled source tree. With e2fsprogs
