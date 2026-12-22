@@ -364,13 +364,52 @@ fn read_helper_pid(
     Ok(pid)
 }
 
+fn receive_worker_authorization(
+    control: &mut std::os::unix::net::UnixStream,
+    timeout: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let mut byte = [0];
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "worker setup authorization timed out",
+            ));
+        }
+        control.set_read_timeout(Some(remaining))?;
+        match control.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "worker setup authorization channel closed",
+                ));
+            }
+            Ok(_) if byte == *b"S" => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "worker setup not authorized",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Take the descriptors passed to the trusted worker and wait for placement.
+/// The timeout bounds this authorization read, not the complete launch or
+/// ancestor recovery. On failure the ancestor retains cleanup responsibility.
 ///
 /// # Safety
 /// These environment variables must be supplied only by the trusted launcher
 /// and name uniquely owned, live descriptors of the expected types. Invoke
 /// this once in the dedicated worker before spawning any descendants.
-pub unsafe fn receive_worker_setup() -> io::Result<(
+pub unsafe fn receive_worker_setup(
+    timeout: Duration,
+) -> io::Result<(
     std::fs::File,
     std::os::unix::net::UnixStream,
     std::os::unix::net::UnixDatagram,
@@ -406,14 +445,7 @@ pub unsafe fn receive_worker_setup() -> io::Result<(
             return Err(io::Error::last_os_error());
         }
     }
-    let mut byte = [0];
-    control.read_exact(&mut byte)?;
-    if byte != *b"S" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "worker setup not authorized",
-        ));
-    }
+    receive_worker_authorization(&mut control, timeout)?;
     Ok((gate, control, transfer))
 }
 
@@ -561,7 +593,7 @@ unsafe fn run_gated_worker_inner(
 ) -> Result<std::process::ExitStatus, WorkerFailure> {
     // SAFETY: the caller guarantees launcher-provided unique descriptors.
     let (reader, mut channel, transfer) =
-        unsafe { receive_worker_setup() }.map_err(WorkerFailure::BeforeOrReaped)?;
+        unsafe { receive_worker_setup(timeout) }.map_err(WorkerFailure::BeforeOrReaped)?;
     let gate_fd = reader.as_raw_fd();
     channel
         .set_write_timeout(Some(timeout))
@@ -2883,6 +2915,53 @@ mod tests {
     }
 
     #[test]
+    fn worker_authorization_bounds_stalled_and_rejects_bad_channels() {
+        use std::{
+            io::Write,
+            os::unix::net::UnixStream,
+            time::{Duration, Instant},
+        };
+
+        let (mut control, mut ancestor) = UnixStream::pair().unwrap();
+        ancestor.write_all(b"S").unwrap();
+        super::receive_worker_authorization(&mut control, Duration::from_secs(1)).unwrap();
+
+        let (mut control, mut ancestor) = UnixStream::pair().unwrap();
+        ancestor.write_all(b"X").unwrap();
+        assert_eq!(
+            super::receive_worker_authorization(&mut control, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let (mut control, ancestor) = UnixStream::pair().unwrap();
+        drop(ancestor);
+        assert_eq!(
+            super::receive_worker_authorization(&mut control, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+
+        let (mut control, _ancestor) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let error = super::receive_worker_authorization(&mut control, Duration::from_millis(100))
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            super::receive_worker_authorization(&mut control, Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
     fn watchdog_result_uses_one_deadline_for_frame_and_eof() {
         use std::{
             io::Write,
@@ -2935,7 +3014,7 @@ mod tests {
         if std::env::var_os(WORKER).is_some() {
             // SAFETY: this dedicated worker inherited the launcher channels.
             let (_reader, mut channel, _transfer) =
-                unsafe { super::receive_worker_setup() }.unwrap();
+                unsafe { super::receive_worker_setup(Duration::from_secs(5)) }.unwrap();
             channel.write_all(&[0]).unwrap();
             std::thread::sleep(Duration::from_secs(30));
             return;
@@ -3028,7 +3107,8 @@ mod tests {
         const WORKER: &str = "BACKWRAP_UNTRACED_READY_TEST";
         if std::env::var_os(WORKER).is_some() {
             // SAFETY: this dedicated worker inherited the launcher channels.
-            let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let (reader, mut channel, transfer) =
+                unsafe { receive_worker_setup(Duration::from_secs(5)) }.unwrap();
             let gate_fd = reader.as_raw_fd();
             let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
             // SAFETY: this worker owns the live unreaped helper.
@@ -3088,7 +3168,8 @@ mod tests {
         const WORKER: &str = "BACKWRAP_WRONG_GATE_TEST";
         if std::env::var_os(WORKER).is_some() {
             // SAFETY: this dedicated worker inherited the launcher channels.
-            let (original, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let (original, mut channel, transfer) =
+                unsafe { receive_worker_setup(Duration::from_secs(5)) }.unwrap();
             let (reader, _writer) = crate::supervisor::create_gate().unwrap();
             let gate_fd = reader.as_raw_fd();
             let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
@@ -3971,7 +4052,8 @@ mod tests {
         const WORKER: &str = "BACKWRAP_ANCESTOR_GATE_TEST";
         if std::env::var_os(WORKER).is_some() {
             // SAFETY: this dedicated subprocess received only launcher-owned fds.
-            let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let (reader, mut channel, transfer) =
+                unsafe { receive_worker_setup(Duration::from_secs(5)) }.unwrap();
             let gate_fd = reader.as_raw_fd();
             let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
             // SAFETY: this worker owns helper waits and never owns the gate writer.
@@ -4088,7 +4170,8 @@ mod tests {
         const WORKER: &str = "BACKWRAP_OUTSIDE_IDENTITY_TEST";
         if std::env::var_os(WORKER).is_some() {
             // SAFETY: this dedicated process received launcher-owned fds.
-            let (_gate, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+            let (_gate, mut channel, transfer) =
+                unsafe { receive_worker_setup(Duration::from_secs(5)) }.unwrap();
             let pid: libc::pid_t = std::env::var("BACKWRAP_OUTSIDE_IDENTITY_PID")
                 .unwrap()
                 .parse()
@@ -5556,7 +5639,8 @@ mod tests {
             Ok("worker") => {
                 let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
                 // SAFETY: this is a dedicated launcher-owned worker.
-                let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+                let (reader, mut channel, transfer) =
+                    unsafe { receive_worker_setup(Duration::from_secs(5)) }.unwrap();
                 // SAFETY: the worker exclusively owns the helper child.
                 let helper = match unsafe {
                     crate::supervisor::spawn_helper_with_gate(
@@ -5657,7 +5741,8 @@ mod tests {
             Ok("worker") => {
                 let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
                 // SAFETY: this dedicated worker received launcher-owned fds.
-                let (reader, mut channel, transfer) = unsafe { receive_worker_setup() }.unwrap();
+                let (reader, mut channel, transfer) =
+                    unsafe { receive_worker_setup(Duration::from_secs(5)) }.unwrap();
                 // SAFETY: this worker owns the helper and child wait state.
                 let helper = match unsafe {
                     crate::supervisor::spawn_helper_with_gate(
