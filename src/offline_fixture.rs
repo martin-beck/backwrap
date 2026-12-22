@@ -161,6 +161,38 @@ impl<'a> MountedFixtureOwner<'a> {
         self.journal.head()
     }
 
+    /// Record the exec observation for a controlled fixture before its ACK.
+    /// Publication errors can leave the journal in an indeterminate state.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the trusted launch channel and mount,
+    /// verify that the launch-bound event represents the intended fixture,
+    /// prevent other mutations, and resolve any earlier ambiguous publication.
+    /// The journal and mount are not automatically checked for correspondence.
+    pub unsafe fn record_exec_observed(
+        &mut self,
+        transaction_id: &str,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        use crate::transaction_record::{Backend, State};
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Preparing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixture exec does not match preparing journal",
+            )
+            .into());
+        }
+        // SAFETY: the caller accepts the launch and journal obligations.
+        unsafe { self.journal.append(State::Active) }?;
+        Ok(())
+    }
+
     /// Attempt unmount after all fixture users have stopped.
     ///
     /// # Safety
@@ -756,6 +788,83 @@ mod tests {
         drop(owner2);
         assert!(layer2.discard().is_err());
         rustix::mount::unmount(&target2, rustix::mount::UnmountFlags::empty())?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable user and mount namespace"]
+    fn mounted_fixture_exec_event_publishes_before_ack() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        if std::env::var_os("BACKWRAP_EXEC_OWNER_CHILD").is_none() {
+            let status = Command::new("unshare")
+                .args(["--user", "--map-root-user", "--fork"])
+                .env("BACKWRAP_EXEC_OWNER_CHILD", "1")
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "offline_fixture::tests::mounted_fixture_exec_event_publishes_before_ack",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path();
+        let lower = root.join("lower");
+        let target = root.join("target");
+        let journal_root = root.join("journal");
+        std::fs::create_dir(&lower)?;
+        std::fs::create_dir(&target)?;
+        std::fs::create_dir(&journal_root)?;
+        std::fs::create_dir(journal_root.join("entries"))?;
+        std::fs::create_dir(journal_root.join("staging"))?;
+        std::fs::write(journal_root.join("lock"), b"")?;
+        // SAFETY: this test owns the journal and the disposable namespace.
+        let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "task".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        // SAFETY: this test owns the synthetic journal.
+        unsafe { journal.initialize(&initial) }?;
+        let mut layer = OverlayStorage.prepare(root)?;
+        let namespace = PrivateMountNamespace::enter()?;
+        let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
+        // SAFETY: both handles are protected by this disposable test.
+        let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+        // SAFETY: the negative check cannot publish for another transaction.
+        assert!(unsafe { owner.record_exec_observed("other") }.is_err());
+        assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+        let (mut receive, mut send) = UnixStream::pair()?;
+        let sender = std::thread::spawn(move || {
+            crate::supervisor_recovery::send_exec_observed_and_wait_ack(
+                &mut send,
+                [7; 16],
+                Duration::from_secs(5),
+            )
+        });
+        crate::supervisor_recovery::receive_exec_observed_and_ack(
+            &mut receive,
+            [7; 16],
+            Duration::from_secs(5),
+            || {
+                // SAFETY: this synthetic event is exclusively owned by the test.
+                unsafe { owner.record_exec_observed("task") }.map_err(io::Error::other)?;
+                assert_eq!(owner.head()?.unwrap().state, State::Active);
+                Ok(())
+            },
+        )?;
+        sender.join().expect("event sender panicked")?;
+        // SAFETY: the completed test sender has no access to the mount.
+        unsafe { owner.unmount() }?;
+        drop(owner);
+        layer.discard()?;
         Ok(())
     }
 
