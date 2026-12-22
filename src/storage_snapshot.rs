@@ -474,6 +474,84 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    #[ignore = "requires a disposable Btrfs guest image and explicit two-boot phase"]
+    fn retained_identity_survives_guest_reboot() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transaction_record::{Backend, BtrfsIdentityRecord, Record};
+        let parent = std::path::PathBuf::from(
+            std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").ok_or("missing test parent")?,
+        );
+        let phase = std::env::var("BACKWRAP_BTRFS_REBOOT_PHASE")?;
+        let root = parent.join("reboot-fixture");
+        let journal_root = root.join("journal");
+        if phase == "prepare" {
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(&journal_root)?;
+            std::fs::create_dir(journal_root.join("entries"))?;
+            std::fs::create_dir(journal_root.join("staging"))?;
+            std::fs::write(journal_root.join("lock"), b"")?;
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(root.join("volume"))
+                    .status()?
+                    .success()
+            );
+            std::fs::write(root.join("volume/evidence"), b"retained")?;
+            let identity = subvolume_identity(&root.join("volume"))?;
+            // SAFETY: this test owns the disposable guest filesystem.
+            let journal = unsafe { ProtectedJournal::open(&journal_root) }?;
+            // SAFETY: this synthetic journal belongs to the test volume.
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "reboot".into(),
+                    backend: Backend::Btrfs,
+                    state: State::Preparing,
+                })
+            }?;
+            // SAFETY: the test binds its own volume and journal.
+            unsafe {
+                journal.publish_btrfs_identity(&BtrfsIdentityRecord {
+                    version: 1,
+                    transaction_id: "reboot".into(),
+                    name: "volume".into(),
+                    filesystem_id: identity.filesystem_id,
+                    tree_id: identity.tree_id,
+                    uuid: identity.uuid,
+                })
+            }?;
+            for state in [State::Active, State::Finalizing, State::Retained] {
+                // SAFETY: synthetic transitions are controlled in this guest.
+                unsafe { journal.append(state) }?;
+            }
+        } else if phase == "verify" {
+            // SAFETY: this test owns the same disposable guest filesystem.
+            let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
+            // SAFETY: the guest is quiescent and its filesystem is trusted.
+            drop(unsafe { reopen_retained(&root, &mut journal) }?);
+            assert_eq!(std::fs::read(root.join("volume/evidence"))?, b"retained");
+            std::fs::rename(root.join("volume"), root.join("saved"))?;
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(root.join("volume"))
+                    .status()?
+                    .success()
+            );
+            // SAFETY: the replacement is guest-owned and must be rejected.
+            assert!(unsafe { reopen_retained(&root, &mut journal) }.is_err());
+            assert_eq!(std::fs::read(root.join("saved/evidence"))?, b"retained");
+            std::fs::rename(root.join("volume"), root.join("replacement"))?;
+            std::fs::rename(root.join("saved"), root.join("volume"))?;
+            // SAFETY: the original guest-owned volume is restored.
+            drop(unsafe { reopen_retained(&root, &mut journal) }?);
+        } else {
+            return Err("invalid test phase".into());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refuses_ordinary_directories_and_existing_destinations() -> io::Result<()> {
         let source = tempfile::tempdir()?;
         let parent = tempfile::tempdir()?;
