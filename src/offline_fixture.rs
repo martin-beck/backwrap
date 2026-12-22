@@ -141,6 +141,154 @@ pub struct MountedFixtureOwner<'a> {
     mount: OverlayMount<'a>,
 }
 
+/// A single trusted watchdog exchange bound to a borrowed fixture owner.
+/// Dropping this value does not stop processes or unmount the fixture.
+#[must_use = "retain independent recovery authority until cleanup is verified"]
+pub struct LaunchBoundFixture<'a, 'mount> {
+    fixture: &'a mut MountedFixtureOwner<'mount>,
+    watchdog: crate::supervisor_recovery::WatchdogProcess,
+    event: std::os::unix::net::UnixStream,
+    result: std::os::unix::net::UnixStream,
+    transaction_id: String,
+    nonce: [u8; 16],
+    evidence: Option<crate::supervisor_recovery::WatchdogExchangeEvidence>,
+    attempted: bool,
+    finalization_attempted: bool,
+}
+
+impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
+    /// Spawn one trusted watchdog and retain its channels with the fixture.
+    ///
+    /// # Safety
+    /// The caller must satisfy `WatchdogProcess::spawn_with_result_and_exec_channel`
+    /// requirements and protect the fixture, journal, cgroup and all paths.
+    /// The trusted command must launch the intended fixture in that cgroup,
+    /// use this fresh nonzero nonce, and not leak either private channel. The
+    /// caller must prevent migration and mount changes and retain independent
+    /// recovery authority. This does not authenticate peers or establish process
+    /// or mount-user quiescence. The consumed command must be fresh and have no
+    /// stale pre-exec hooks.
+    pub unsafe fn spawn(
+        fixture: &'a mut MountedFixtureOwner<'mount>,
+        command: Command,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        transaction_id: String,
+        nonce: [u8; 16],
+    ) -> io::Result<Self> {
+        if nonce == [0; 16] || transaction_id.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fixture launch requires an id and nonzero nonce",
+            ));
+        }
+        let head = fixture
+            .head()?
+            .ok_or_else(|| io::Error::other("fixture journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != crate::transaction_record::Backend::BtrfsOverlay
+            || head.state != crate::transaction_record::State::Preparing
+        {
+            return Err(io::Error::other(
+                "fixture journal is not the requested preparing overlay",
+            ));
+        }
+        let owned_cgroup = cgroup.try_clone()?;
+        // SAFETY: the caller accepts the watchdog and cgroup ownership obligations.
+        let (watchdog, result, event) = unsafe {
+            crate::supervisor_recovery::WatchdogProcess::spawn_with_result_and_exec_channel(
+                command,
+                owned_cgroup,
+            )
+        }?;
+        Ok(Self {
+            fixture,
+            watchdog,
+            event,
+            result,
+            transaction_id,
+            nonce,
+            evidence: None,
+            attempted: false,
+            finalization_attempted: false,
+        })
+    }
+
+    /// Return the current journal head without releasing the fixture borrow.
+    pub fn head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.fixture.head()
+    }
+
+    /// Read the retained exchange observations, if an exchange returned normally.
+    pub fn evidence(&self) -> Option<&crate::supervisor_recovery::WatchdogExchangeEvidence> {
+        self.evidence.as_ref()
+    }
+
+    /// Read observations retained by watchdog cleanup when a callback unwound.
+    pub fn unwind_recovery_evidence(
+        &self,
+    ) -> Option<&crate::supervisor_recovery::WatchdogUnwindRecoveryEvidence> {
+        self.watchdog.unwind_recovery_evidence()
+    }
+
+    /// Retry process recovery without retrying an ambiguous channel exchange.
+    pub fn recover(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> crate::supervisor_recovery::WatchdogRecoveryEvidence {
+        self.watchdog.wait_and_recover_evidence(timeout)
+    }
+
+    /// Exchange once, publish Active before acknowledging, and retain observations.
+    /// A callback panic still requires independent recovery; no retry is allowed.
+    pub fn exchange(&mut self, timeout: std::time::Duration) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "fixture exchange already attempted; retain recovery authority",
+            ));
+        }
+        self.attempted = true;
+        let fixture = &mut self.fixture;
+        let transaction_id = &self.transaction_id;
+        let evidence = self.watchdog.exchange_exec_and_wait_result_evidence(
+            &mut self.event,
+            &mut self.result,
+            self.nonce,
+            timeout,
+            || unsafe { fixture.record_exec_observed(transaction_id) }.map_err(io::Error::other),
+        );
+        let valid = validate_successful_fixture_observations(&evidence);
+        self.evidence = Some(evidence);
+        valid
+    }
+
+    /// Finalize only after a successful exchange and independently verified quiescence.
+    ///
+    /// # Safety
+    /// The caller must satisfy [`MountedFixtureOwner::finalize_retained`] and
+    /// independently establish every process and mount user has stopped. The
+    /// retained observations are not proof of mount quiescence or crash recovery.
+    pub unsafe fn finalize_retained(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        if self.finalization_attempted {
+            return Err(io::Error::other(
+                "fixture finalization already attempted; inspect retained state",
+            )
+            .into());
+        }
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        self.finalization_attempted = true;
+        // SAFETY: the caller accepts the remaining quiescence obligations.
+        unsafe {
+            self.fixture
+                .finalize_retained_after_watchdog(&self.transaction_id, evidence)
+        }
+    }
+}
+
 impl<'a> MountedFixtureOwner<'a> {
     /// Finalize a controlled successful fixture after checking watchdog observations.
     /// These observations do not authenticate the launch or prove mount quiescence.
