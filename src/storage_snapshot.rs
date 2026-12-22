@@ -41,6 +41,12 @@ pub struct GuestBaselineView<'a> {
     _journal: &'a mut ProtectedJournal,
 }
 
+/// A checked baseline observation that cannot be used to construct a mount.
+pub struct FinalizingBaselineView<'a> {
+    _directory: std::os::fd::OwnedFd,
+    _journal: &'a mut ProtectedJournal,
+}
+
 impl<'a> GuestBaselineView<'a> {
     pub(crate) fn directory(&self) -> std::os::fd::BorrowedFd<'_> {
         self.directory.as_fd()
@@ -74,12 +80,19 @@ pub unsafe fn reopen_guest_baseline<'a>(
 /// The caller must meet all obligations of [`reopen_guest_baseline`],
 /// independently establish that every process and mount user has stopped, and
 /// preserve the journal and storage for a separately authorized recovery.
+///
+/// ```compile_fail
+/// # fn example(ns: &backwrap::overlay_mount::PrivateMountNamespace, parent: &std::path::Path, journal: &mut backwrap::transaction_record::ProtectedJournal, layer: &mut backwrap::storage::OverlayTransaction, target: &std::path::Path) {
+/// let view = unsafe { backwrap::storage_snapshot::inspect_finalizing_baseline(parent, journal) }.unwrap();
+/// let _ = unsafe { backwrap::offline_fixture::MountedFixtureOwner::mount_checked_baseline(ns, view, layer, target) };
+/// # }
+/// ```
 pub unsafe fn inspect_finalizing_baseline<'a>(
     parent: &Path,
     journal: &'a mut ProtectedJournal,
-) -> io::Result<GuestBaselineView<'a>> {
+) -> io::Result<FinalizingBaselineView<'a>> {
     // SAFETY: the caller accepts the protected and quiescent inspection scope.
-    unsafe {
+    let view = unsafe {
         reopen_baseline_at_states(
             parent,
             journal,
@@ -89,7 +102,11 @@ pub unsafe fn inspect_finalizing_baseline<'a>(
                 State::FinalizingFailed,
             ],
         )
-    }
+    }?;
+    Ok(FinalizingBaselineView {
+        _directory: view.directory,
+        _journal: view._journal,
+    })
 }
 
 unsafe fn reopen_baseline_at_states<'a>(
