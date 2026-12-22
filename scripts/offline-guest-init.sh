@@ -84,6 +84,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     fi
 fi
 if [ "$result" -eq 0 ]; then
+    /identity-test --ignored --exact offline_fixture::tests::mounted_fixture_owner_retains_handles_after_busy_unmount --nocapture > /tmp/owner-test.log 2>&1 || result=$?
+    cat /tmp/owner-test.log
+    grep -q 'test offline_fixture::tests::mounted_fixture_owner_retains_handles_after_busy_unmount ... ok' /tmp/owner-test.log || result=1
+    grep -q 'test result: ok. 1 passed; 0 failed' /tmp/owner-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     /identity-test --ignored --test-threads=1 supervisor_transfer::tests::kernel_sender_reports_outer_pid_for_nested_pid_namespace
     result=$?
 fi
