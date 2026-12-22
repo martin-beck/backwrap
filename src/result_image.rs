@@ -187,6 +187,55 @@ impl ReopenedImage {
     pub fn file_mut(&mut self) -> &mut File {
         &mut self.file
     }
+
+    /// Observe whether an open loop block device references this exact file.
+    /// This does not establish that any mount uses the loop device or that
+    /// writable aliases cannot mutate its backing file.
+    pub fn matches_read_only_loop(&self, device: &File) -> io::Result<bool> {
+        use std::os::unix::fs::FileTypeExt;
+        if !device.metadata()?.file_type().is_block_device() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "loop device must be a block device",
+            ));
+        }
+        let mut info = LoopInfo64::default();
+        // SAFETY: LOOP_GET_STATUS64 writes exactly one Linux loop_info64.
+        if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c05, &mut info) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let image = self.file.metadata()?;
+        Ok(info.device == image.dev()
+            && info.inode == image.ino()
+            && info.offset == 0
+            && info.size_limit == 0
+            && info.flags & 1 != 0)
+    }
+}
+
+// Linux uapi linux/loop.h loop_info64; no key material is interpreted.
+#[repr(C)]
+struct LoopInfo64 {
+    device: u64,
+    inode: u64,
+    rdevice: u64,
+    offset: u64,
+    size_limit: u64,
+    number: u32,
+    encrypt_type: u32,
+    encrypt_key_size: u32,
+    flags: u32,
+    file_name: [u8; 64],
+    crypt_name: [u8; 64],
+    encrypt_key: [u8; 32],
+    init: [u64; 2],
+}
+
+impl Default for LoopInfo64 {
+    fn default() -> Self {
+        // SAFETY: every field is an integer or integer array.
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 /// A reopened image associated with a matching, caller-supplied tree view.
@@ -604,6 +653,28 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::metadata(path).unwrap().len(), 16 << 20);
+    }
+
+    #[test]
+    fn loop_identity_rejects_regular_file_and_matches_linux_layout() {
+        use super::{LoopInfo64, create_stage, reopen_stage};
+        assert_eq!(std::mem::size_of::<LoopInfo64>(), 232);
+        let directory = tempfile::tempdir().unwrap();
+        let stage = unsafe { create_stage(directory.path()) }.unwrap();
+        let name = stage
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        drop(stage);
+        let image = unsafe { reopen_stage(directory.path(), &name) }.unwrap();
+        let regular = std::fs::File::open(directory.path().join(name)).unwrap();
+        assert_eq!(
+            image.matches_read_only_loop(&regular).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

@@ -90,6 +90,10 @@ deadline for an uninterruptible kernel operation.
 An image inspection primitive retains the reopened image handle only when the
 bounded tree comparator reports no differences or unsupported features. The
 caller must bind the supplied read-only view to that image and prevent writes;
+an optional Linux loop-status observation checks the backing file identity,
+read-only flag, zero offset and unlimited size on a supplied open loop device.
+It does not prove that the candidate mount uses that device or exclude writable
+aliases, replacement of the loop configuration, or changes after observation.
 neither this association nor complete filesystem fidelity is established.
 An optional inspected-image publication path compares the staged file identity
 with the retained inspection handle before no-replace publication. This does
