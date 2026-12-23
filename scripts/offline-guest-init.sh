@@ -96,6 +96,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     fi
 fi
 if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::journal_handoff_retains_authority_on_failure --nocapture > /tmp/journal-handoff-test.log 2>&1 || result=$?
+    cat /tmp/journal-handoff-test.log
+    grep -q "^test supervisor_recovery::tests::journal_handoff_retains_authority_on_failure ... ok$" /tmp/journal-handoff-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/journal-handoff-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::owner_monitor_invalid_descriptor_does_not_kill_cgroup --nocapture > /tmp/invalid-owner-pidfd-test.log 2>&1 || result=$?
     cat /tmp/invalid-owner-pidfd-test.log
     grep -q "^test supervisor_recovery::tests::owner_monitor_invalid_descriptor_does_not_kill_cgroup ... ok$" /tmp/invalid-owner-pidfd-test.log || result=1
