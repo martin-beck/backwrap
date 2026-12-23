@@ -10105,7 +10105,7 @@ mod tests {
                 root.path(),
                 root.path(),
                 "service",
-                Duration::from_secs(8),
+                Duration::from_secs(1),
             )
         }
         .unwrap();
@@ -10113,6 +10113,9 @@ mod tests {
         let mut handoff = unsafe { PreparingJournalHandoff::new(&journal, &group, "service") };
         unsafe { guardian.handoff(&mut handoff) }.unwrap();
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(guardian.child_mut().try_wait().unwrap().is_none());
+        assert_eq!(journal.head().unwrap().unwrap().state, State::Preparing);
         identity.kill().unwrap();
         owner.wait().unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
