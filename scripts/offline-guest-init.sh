@@ -132,6 +132,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-combined-test.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::nested_guardian_retains_mounted_storage_after_payload_exec --nocapture > /tmp/nested-mounted-storage-test.log 2>&1 || result=$?
+    cat /tmp/nested-mounted-storage-test.log
+    grep -q "^test supervisor_recovery::tests::nested_guardian_retains_mounted_storage_after_payload_exec ... ok$" /tmp/nested-mounted-storage-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/nested-mounted-storage-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::guardian_retains_owner_created_mounted_transaction --nocapture > /tmp/guardian-mounted-test.log 2>&1 || result=$?
     cat /tmp/guardian-mounted-test.log
     grep -q "^test supervisor_recovery::tests::guardian_retains_owner_created_mounted_transaction ... ok$" /tmp/guardian-mounted-test.log || result=1
