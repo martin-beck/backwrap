@@ -89,7 +89,7 @@ impl RsyncCopySpec<'_> {
             .arg(self.helper)
             .arg(self.rsync)
             .arg(milliseconds.to_string())
-            .args(["-aHAXS", "--numeric-ids", "--modify-window=-1", "--"])
+            .args(["-aHAXSI", "--numeric-ids", "--modify-window=-1", "--"])
             .arg(source_arg)
             .arg(self.destination)
             .env_clear()
@@ -1073,7 +1073,7 @@ mod tests {
                 "/helper",
                 "/rsync",
                 "42",
-                "-aHAXS",
+                "-aHAXSI",
                 "--numeric-ids",
                 "--modify-window=-1",
                 "--",
