@@ -14,6 +14,7 @@ fn btrfs_overlay_retained_across_guest_reboot() {
     let root = parent.join("overlay-reboot");
     let journal_root = root.join("journal");
     let baseline_journal_root = root.join("baseline-journal");
+    let interrupted_journal_root = root.join("interrupted-journal");
     let phase = std::env::var("BACKWRAP_BTRFS_REBOOT_PHASE").unwrap();
     if phase == "prepare" {
         std::fs::create_dir(&root).unwrap();
@@ -132,6 +133,23 @@ fn btrfs_overlay_retained_across_guest_reboot() {
         }
         .unwrap();
         drop(baseline_journal);
+        std::fs::create_dir(&interrupted_journal_root).unwrap();
+        std::fs::create_dir(interrupted_journal_root.join("entries")).unwrap();
+        std::fs::create_dir(interrupted_journal_root.join("staging")).unwrap();
+        std::fs::write(interrupted_journal_root.join("lock"), b"").unwrap();
+        // SAFETY: this isolated guest owns the synthetic interrupted journal.
+        let mut interrupted = unsafe { ProtectedJournal::open(&interrupted_journal_root) }.unwrap();
+        unsafe { interrupted.initialize(&record) }.unwrap();
+        unsafe {
+            backwrap::offline_fixture::prepare_guest_baseline(
+                &root.join("source"),
+                &root.join("interrupted-lower"),
+                &mut interrupted,
+                "reboot-task",
+            )
+        }
+        .unwrap();
+        drop(interrupted);
         // SAFETY: an existing baseline must never be replaced.
         assert!(
             unsafe {
@@ -176,7 +194,33 @@ fn btrfs_overlay_retained_across_guest_reboot() {
             // SAFETY: synthetic fixture transitions do not claim a production lifecycle.
             unsafe { journal.append(state) }.unwrap();
         }
+        // Preserve the actual fixture upper identity in a second synthetic journal.
+        let identity = journal.btrfs_identity().unwrap();
+        drop(journal);
+        let interrupted = unsafe { ProtectedJournal::open(&interrupted_journal_root) }.unwrap();
+        unsafe { interrupted.publish_btrfs_identity(&identity) }.unwrap();
+        unsafe { interrupted.append(State::Active) }.unwrap();
+        unsafe { interrupted.append(State::ExecutionUnknown) }.unwrap();
     } else if phase == "verify" {
+        // SAFETY: the rebooted guest owns and protects this stopped fixture.
+        let mut interrupted = unsafe { ProtectedJournal::open(&interrupted_journal_root) }.unwrap();
+        assert_eq!(
+            interrupted.head().unwrap().unwrap().state,
+            State::ExecutionUnknown
+        );
+        let view =
+            unsafe { backwrap::storage::inspect_interrupted_btrfs_pair(&root, &mut interrupted) }
+                .unwrap();
+        assert_eq!(view.read_baseline(Path::new("file"), 7).unwrap(), b"before");
+        assert_eq!(view.read_upper(Path::new("file"), 7).unwrap(), b"changed");
+        drop(view);
+        assert!(unsafe { interrupted.append(State::Finalizing) }.is_err());
+        assert!(unsafe { interrupted.append(State::RollbackPending) }.is_err());
+        assert_eq!(
+            interrupted.head().unwrap().unwrap().state,
+            State::ExecutionUnknown
+        );
+        drop(interrupted);
         // SAFETY: this independent journal remains Preparing across clean boots.
         let mut baseline_journal =
             unsafe { ProtectedJournal::open(&baseline_journal_root) }.unwrap();
