@@ -1019,6 +1019,10 @@ publication, and lost acknowledgement while checking retained writes and
 direct watchdog/cgroup observations. Its dedicated guest assumptions are not
 an independent proof of general process or mount quiescence, durable recovery,
 or a production transaction runner.
+The launch-bound fixture can retain its watchdog observations while retrying a
+definite unmount failure. The caller must independently verify quiescence and
+exclude intervening changes; the retry does not resolve an ambiguous journal
+publication, lost owner, or crash.
 
 The current worker now reports a fixed versioned exec-observed frame and the
 watchdog monitor can forward a launch-nonce-bound frame over a dedicated

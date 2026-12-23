@@ -325,6 +325,33 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
                 .finalize_retained_after_watchdog(&self.transaction_id, evidence)
         }
     }
+
+    /// Retry after this live fixture owner observed a definite unmount error.
+    /// The launch observations remain attached to this owner. An ambiguous
+    /// publication, lost owner, or crash is not resolved by this operation.
+    ///
+    /// # Safety
+    /// The caller must meet `MountedFixtureOwner::retry_retained_after_unmount_error`
+    /// obligations, independently establish all users are stopped, and exclude
+    /// intervening remounts or writes. The observations do not authenticate the
+    /// launch or establish mount quiescence.
+    pub unsafe fn retry_retained_after_unmount_error(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        if !self.finalization_attempted {
+            return Err(io::Error::other("fixture finalization was not attempted").into());
+        }
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_successful_fixture_observations(evidence)?;
+        // SAFETY: the caller accepts the same retry and quiescence obligations.
+        unsafe {
+            self.fixture
+                .retry_retained_after_unmount_error(&self.transaction_id)
+        }
+    }
 }
 
 impl<'a> MountedFixtureOwner<'a> {
