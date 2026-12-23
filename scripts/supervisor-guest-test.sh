@@ -11,10 +11,15 @@ copy_supervisor=${4:?provide absolute path to backwrap-copy-supervisor}
 fixture_supervisor=${5:?provide absolute path to backwrap-fixture-supervisor}
 restricted_payload=${6:?provide absolute path to the restricted syscall probe}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-supervisor-guest.XXXXXX")
-mkdir -p "$work_dir/root/bin" "$work_dir/root/usr/bin" "$work_dir/root/dev" "$work_dir/root/proc" "$work_dir/root/sys" "$work_dir/root/tmp" \
+mkdir -p "$work_dir/root/bin" "$work_dir/root/usr/bin" "$work_dir/root/dev" "$work_dir/root/proc" "$work_dir/root/sys" "$work_dir/root/tmp" "$work_dir/root/btrfs" \
     "$work_dir/root/lib/x86_64-linux-gnu" "$work_dir/root/lib64"
 cp /usr/bin/busybox "$work_dir/root/bin/busybox"
 cp /usr/bin/rsync "$work_dir/root/usr/bin/rsync"
+cp /usr/bin/bwrap "$work_dir/root/usr/bin/bwrap"
+cp /usr/bin/busybox "$work_dir/root/usr/bin/busybox"
+for lib in $(ldd /usr/bin/bwrap | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'); do
+    cp "$lib" "$work_dir/root/lib/x86_64-linux-gnu/"
+done
 for lib in $(ldd /usr/bin/rsync | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'); do
     cp "$lib" "$work_dir/root/lib/x86_64-linux-gnu/"
 done

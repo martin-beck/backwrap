@@ -29,6 +29,12 @@ class GuestSuiteSelectionTests(unittest.TestCase):
             self.assertIn(f"test {fixture} ... ok", btrfs)
         self.assertIn("trusted_copy_watchdog_kills_descendant_on_timeout", generic)
 
+    def test_generic_guest_provides_nested_fixture_dependencies(self):
+        script = (Path(__file__).parent / "supervisor-guest-test.sh").read_text()
+        self.assertIn("$work_dir/root/btrfs", script)
+        self.assertIn("cp /usr/bin/bwrap", script)
+        self.assertIn('cp /usr/bin/busybox "$work_dir/root/usr/bin/busybox"', script)
+
 
 if __name__ == "__main__":
     unittest.main()
