@@ -2779,6 +2779,22 @@ pub struct GuardianDeathRecovery {
     unknown_attempted: bool,
 }
 
+/// Direct owner and guardian, retained together until the owner is fenced.
+#[must_use = "retain owner and guardian recovery authority"]
+pub struct GuardianOwnerRecovery {
+    recovery: GuardianDeathRecovery,
+    owner: crate::pidfd_lifecycle::OwnedChild,
+    guardian_status: Option<std::process::ExitStatus>,
+    owner_status: Option<std::process::ExitStatus>,
+}
+
+/// Observations are separate: an error never proves that cleanup is safe.
+pub struct GuardianOwnerEvidence {
+    pub guardian: io::Result<std::process::ExitStatus>,
+    pub owner: io::Result<std::process::ExitStatus>,
+    pub recovery: Option<GuardianDeathEvidence>,
+}
+
 /// Distinct guardian wait, cgroup cleanup and journal publication results.
 #[must_use = "inspect all recovery outcomes and retain authority on failure"]
 pub struct GuardianDeathEvidence {
@@ -2889,6 +2905,102 @@ impl GuardianDeathRecovery {
         }
         self.journal.verify_cgroup_identity(&self.cgroup)?;
         self.cgroup.terminate_and_wait(timeout)
+    }
+}
+
+impl GuardianOwnerRecovery {
+    /// Retain the guardian recovery and the exact direct owner child.
+    ///
+    /// # Safety
+    /// The caller must establish the requirements of `GuardianDeathRecovery::new`,
+    /// authenticate this owner as the only possible competing journal writer,
+    /// exclude other writers and waiters, and retain separate recovery if this
+    /// outer process dies. Descendants must not retain publication authority.
+    pub unsafe fn new(
+        recovery: GuardianDeathRecovery,
+        owner: crate::pidfd_lifecycle::OwnedChild,
+    ) -> Self {
+        Self {
+            recovery,
+            owner,
+            guardian_status: None,
+            owner_status: None,
+        }
+    }
+
+    /// Observe guardian death, kill and reap the exact owner, then recover.
+    /// Each timeout is a separate best-effort budget; all handles are retained.
+    ///
+    /// # Safety
+    /// The constructor obligations must remain true; execution must be
+    /// unresolved, cgroup migration excluded, and prior ambiguous writes
+    /// independently resolved after the owner has been fenced.
+    pub unsafe fn fence_and_recover(&mut self, timeout: Duration) -> GuardianOwnerEvidence {
+        if self.recovery.unknown_attempted {
+            let error =
+                || io::Error::other("guardian recovery already attempted; retain authority");
+            return GuardianOwnerEvidence {
+                guardian: Err(error()),
+                owner: Err(error()),
+                recovery: None,
+            };
+        }
+        let guardian = match self.guardian_status {
+            Some(status) => Ok(status),
+            None => self
+                .recovery
+                .guardian
+                .child
+                .try_wait()
+                .and_then(|status| match status {
+                    Some(status) => Ok(status),
+                    None => unsafe {
+                        crate::pidfd_lifecycle::ChildIdentity::open(&self.recovery.guardian.child)
+                    }
+                    .and_then(|identity| identity.wait(&mut self.recovery.guardian.child, timeout)),
+                }),
+        };
+        let status = match guardian {
+            Ok(status) => status,
+            Err(error) => {
+                return GuardianOwnerEvidence {
+                    guardian: Err(error),
+                    owner: Err(io::Error::other("guardian death not established")),
+                    recovery: None,
+                };
+            }
+        };
+        self.guardian_status = Some(status);
+        let owner = match self.owner_status {
+            Some(status) => Ok(status),
+            None => {
+                let signal = self.owner.kill();
+                match signal {
+                    Ok(()) => self.owner.wait(timeout),
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                        self.owner.wait(timeout)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let owner_status = match owner {
+            Ok(status) => status,
+            Err(error) => {
+                return GuardianOwnerEvidence {
+                    guardian: Ok(status),
+                    owner: Err(error),
+                    recovery: None,
+                };
+            }
+        };
+        self.owner_status = Some(owner_status);
+        let recovery = unsafe { self.recovery.recover_after_death(timeout) };
+        GuardianOwnerEvidence {
+            guardian: Ok(status),
+            owner: Ok(owner_status),
+            recovery: Some(recovery),
+        }
     }
 }
 
@@ -10229,6 +10341,121 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         recovery.guardian.child.kill().unwrap();
         recovery.guardian.child.wait().unwrap();
+    }
+
+    #[test]
+    fn guardian_owner_timeout_does_not_fence_live_owner() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "fence".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("fence", &group) }.unwrap();
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let guardian = TransactionGuardianProcess {
+            child: Command::new("sleep").arg("30").spawn().unwrap(),
+            channel,
+        };
+        let owner = unsafe {
+            crate::pidfd_lifecycle::OwnedChild::acquire(
+                Command::new("sleep").arg("30").spawn().unwrap(),
+            )
+        }
+        .unwrap_or_else(|_| panic!("pidfd unavailable"));
+        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        let evidence = unsafe { monitor.fence_and_recover(Duration::from_millis(50)) };
+        assert_eq!(
+            evidence.guardian.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(evidence.owner.is_err() && evidence.recovery.is_none());
+        assert_eq!(
+            monitor.recovery.journal_head().unwrap().unwrap().state,
+            State::Preparing
+        );
+        assert!(monitor.owner.wait(Duration::from_millis(10)).is_err());
+        monitor.owner.kill().unwrap();
+        monitor.owner.wait(Duration::from_secs(2)).unwrap();
+        monitor.recovery.guardian.child.kill().unwrap();
+        monitor.recovery.guardian.child.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and actual guardian executable"]
+    fn guardian_owner_death_fences_owner_before_unknown() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-owner-fence-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "owner-fence".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        unsafe { journal.publish_cgroup_identity("owner-fence", &group) }.unwrap();
+        let owner = unsafe {
+            crate::pidfd_lifecycle::OwnedChild::acquire(
+                Command::new("/bin/busybox")
+                    .args(["sleep", "30"])
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+        .unwrap_or_else(|_| panic!("pidfd unavailable"));
+        let mut guardian = unsafe {
+            TransactionGuardianProcess::spawn(
+                std::path::Path::new("/backwrap-transaction-guardian"),
+                &group,
+                owner.identity().as_fd(),
+                root.path(),
+                root.path(),
+                "owner-fence",
+                Duration::from_secs(3),
+            )
+        }
+        .unwrap();
+        let mut handoff = unsafe { PreparingJournalHandoff::new(&journal, &group, "owner-fence") };
+        unsafe { guardian.handoff(&mut handoff) }.unwrap();
+        let guardian_id =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(guardian.child_mut()) }.unwrap();
+        guardian_id.kill().unwrap();
+        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        let evidence = unsafe { monitor.fence_and_recover(Duration::from_secs(3)) };
+        assert!(!evidence.guardian.unwrap().success());
+        assert!(!evidence.owner.unwrap().success());
+        let recovery = evidence.recovery.unwrap();
+        recovery.cleanup.unwrap();
+        assert_eq!(recovery.publication.unwrap().state, State::ExecutionUnknown);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        let repeated = unsafe { monitor.fence_and_recover(Duration::from_secs(3)) };
+        assert!(
+            repeated.guardian.is_err() && repeated.owner.is_err() && repeated.recovery.is_none()
+        );
     }
 
     #[test]

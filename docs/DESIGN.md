@@ -1368,6 +1368,15 @@ after a payload marker appears, the outer owner kills the watchdog, attempts
 cgroup cleanup and records ExecutionUnknown. This controlled test does not
 establish authenticated authority, mount quiescence, durable restart recovery,
 or a supported production launch path.
+
+An experimental outer owner monitor may retain the guardian recovery handle
+and an exclusively owned direct owner child. It observes guardian death before
+signalling and reaping that owner, and only then attempts recovery. Timeouts
+and errors retain the handles; each wait has its own best-effort deadline.
+This requires caller-authenticated identities, exclusive journal writers and
+waiters, protected paths, and independent recovery if the monitor dies. It
+does not fence owner descendants that possess journal authority, resolve prior
+ambiguous writes, prove mount quiescence, or implement a production launcher.
 Another controlled guest test leaves the journal preparing and the exec event
 unacknowledged, observes an actual payload marker, kills the watchdog, and
 records ExecutionUnknown. It demonstrates the release-to-publication gap,
