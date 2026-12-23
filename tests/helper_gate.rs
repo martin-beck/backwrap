@@ -711,49 +711,55 @@ fn helper_transfers_pidfd_from_nested_pid_namespace() {
 #[test]
 #[ignore = "requires a disposable guest with user and PID namespaces and ptrace"]
 fn outer_tracer_observes_nested_helper_exec() {
-    nested_tracer_fixture(false, false, false, false, false, false);
+    nested_tracer_fixture(false, false, false, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_bwrap_helper_in_cgroup() {
-    nested_tracer_fixture(true, false, false, false, false, false);
+    nested_tracer_fixture(true, false, false, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_preplaced_bwrap_helper() {
-    nested_tracer_fixture(true, true, false, false, false, false);
+    nested_tracer_fixture(true, true, false, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn preplaced_bwrap_helper_gate_closure_denies_exec() {
-    nested_tracer_fixture(true, true, true, false, false, false);
+    nested_tracer_fixture(true, true, true, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_tracee_timeout_retains_identity_for_recovery() {
-    nested_tracer_fixture(true, true, false, true, false, false);
+    nested_tracer_fixture(true, true, false, true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_death_before_release_is_recovered() {
-    nested_tracer_fixture(true, true, true, true, false, false);
+    nested_tracer_fixture(true, true, true, true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_death_after_release_is_recovered() {
-    nested_tracer_fixture(true, true, true, false, true, false);
+    nested_tracer_fixture(true, true, true, false, true, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_lost_ack_is_recovered() {
-    nested_tracer_fixture(true, true, true, false, true, true);
+    nested_tracer_fixture(true, true, true, false, true, true, false);
+}
+
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_observer_lost_event_is_recovered() {
+    nested_tracer_fixture(true, true, true, false, true, false, true);
 }
 
 fn nested_tracer_fixture(
@@ -763,6 +769,7 @@ fn nested_tracer_fixture(
     timeout_case: bool,
     post_release_case: bool,
     lost_ack_case: bool,
+    lost_event_case: bool,
 ) {
     use std::os::fd::IntoRawFd;
     const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
@@ -1064,6 +1071,10 @@ fn nested_tracer_fixture(
                             && byte == *b"G"
                             && tracee.wait_for_exec(Duration::from_secs(5)).is_ok();
                         if observed {
+                            if lost_event_case {
+                                // Exit after observing exec but before sending the event.
+                                unsafe { libc::_exit(42) }
+                            }
                             if lost_ack_case {
                                 let result =
                                     backwrap::supervisor_recovery::send_exec_observed_and_wait_ack(
@@ -1100,7 +1111,17 @@ fn nested_tracer_fixture(
             if post_release {
                 gate_writer.as_mut().unwrap().write_all(b"G")?;
                 owner.write_all(b"G")?;
-                if lost_ack_case {
+                if lost_event_case {
+                    let error = backwrap::supervisor_recovery::receive_exec_observed(
+                        &mut owner,
+                        [41; 16],
+                        Duration::from_secs(5),
+                    )
+                    .expect_err("missing event must not be accepted");
+                    if error.kind() != std::io::ErrorKind::UnexpectedEof {
+                        return Err(error.into());
+                    }
+                } else if lost_ack_case {
                     // This test deliberately withholds the ACK after receiving
                     // the private-channel event. It does not publish state.
                     backwrap::supervisor_recovery::receive_exec_observed(
@@ -1110,22 +1131,29 @@ fn nested_tracer_fixture(
                     )?;
                     owner.set_read_timeout(Some(Duration::from_secs(5)))?;
                 }
-                owner.read_exact(&mut ready)?;
-                if ready != if lost_ack_case { *b"F" } else { *b"E" } {
-                    return Err(std::io::Error::other(
-                        "observer did not report the expected exec outcome",
-                    )
-                    .into());
+                if !lost_event_case {
+                    owner.read_exact(&mut ready)?;
+                    if ready != if lost_ack_case { *b"F" } else { *b"E" } {
+                        return Err(std::io::Error::other(
+                            "observer did not report the expected exec outcome",
+                        )
+                        .into());
+                    }
                 }
             }
-            // SAFETY: observer is our live, unreaped direct child.
-            if unsafe { libc::kill(observer_pid, libc::SIGKILL) } != 0 {
+            // SAFETY: observer is our unreaped direct child; in the lost-event
+            // case it has already exited and must not be signalled.
+            if !lost_event_case && unsafe { libc::kill(observer_pid, libc::SIGKILL) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
             let mut observer_status = 0;
             // SAFETY: this test is the sole waiter for the observer child.
             if unsafe { libc::waitpid(observer_pid, &mut observer_status, 0) } != observer_pid
-                || !libc::WIFSIGNALED(observer_status)
+                || if lost_event_case {
+                    !libc::WIFEXITED(observer_status) || libc::WEXITSTATUS(observer_status) != 42
+                } else {
+                    !libc::WIFSIGNALED(observer_status)
+                }
             {
                 return Err(std::io::Error::other("observer death not confirmed").into());
             }
