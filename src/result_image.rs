@@ -744,6 +744,88 @@ impl StagedImageMount<'_, '_> {
     }
 }
 
+/// Keeps a supervised copy and its retained staged mount together. Dropping
+/// or splitting this value does not stop processes or authorize cleanup.
+#[must_use = "retain copy recovery and storage until independently safe"]
+pub struct MountedStagedCopy<'a, 'b, 'c> {
+    copy: crate::supervisor_recovery::TrustedCopyOwner,
+    mount: &'a mut StagedImageMount<'b, 'c>,
+    cgroup: &'a crate::process_lifecycle::Cgroup,
+}
+
+impl<'a, 'b, 'c> MountedStagedCopy<'a, 'b, 'c> {
+    /// Start rsync only after observing that the retained stage and view match.
+    /// On error the caller keeps the mount and cgroup handles.
+    ///
+    /// # Safety
+    /// Protect all paths, handles and aliases, and satisfy the contracts of
+    /// `RsyncCopySpec` and `TrustedCopyOwner::spawn_with_retained_cgroup`.
+    /// The caller must ensure the destination names the intended view, the
+    /// cgroup path names the retained cgroup, source and destination are stable
+    /// and disjoint, and independent recovery authority remains available.
+    /// This observation does not establish quiescence or exclusive ownership.
+    pub unsafe fn spawn_rsync(
+        spec: RsyncCopySpec<'_>,
+        cgroup: &'a crate::process_lifecycle::Cgroup,
+        mount: &'a mut StagedImageMount<'b, 'c>,
+        view: &File,
+    ) -> io::Result<Self> {
+        let command = spec.command()?;
+        if !mount.active {
+            return Err(io::Error::other("staged image mount is not active"));
+        }
+        let (device, stage) = mount.parts();
+        if !stage.matches_writable_loop_view(device, view)? {
+            return Err(io::Error::other(
+                "staged image and writable loop view do not match",
+            ));
+        }
+        // SAFETY: the caller accepts the retained watchdog recovery contract.
+        let copy = unsafe {
+            crate::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(
+                command, cgroup,
+            )
+        }?;
+        Ok(Self {
+            copy,
+            mount,
+            cgroup,
+        })
+    }
+
+    /// Observe one result without releasing recovery or storage handles.
+    pub fn wait(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogResultEvidence> {
+        self.copy.wait(timeout)
+    }
+
+    /// Retry process recovery without authorizing storage cleanup.
+    pub fn recover(
+        &mut self,
+        timeout: Duration,
+    ) -> crate::supervisor_recovery::WatchdogRecoveryEvidence {
+        self.copy.recover(timeout)
+    }
+
+    /// Observe cgroup population at one instant, not proof of quiescence.
+    pub fn populated(&self) -> io::Result<bool> {
+        self.cgroup.populated()
+    }
+
+    /// Return handles without authorizing cleanup or publication.
+    pub fn into_parts(
+        self,
+    ) -> (
+        crate::supervisor_recovery::TrustedCopyOwner,
+        &'a mut StagedImageMount<'b, 'c>,
+        &'a crate::process_lifecycle::Cgroup,
+    ) {
+        (self.copy, self.mount, self.cgroup)
+    }
+}
+
 /// A reopened image associated with a matching, caller-supplied tree view.
 /// This association is not kernel-verified and is not publication authority.
 pub struct InspectedImage {
