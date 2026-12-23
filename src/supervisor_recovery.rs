@@ -2769,6 +2769,129 @@ pub struct TransactionGuardianProcess {
     channel: std::os::unix::net::UnixDatagram,
 }
 
+/// Outer recovery owner for an independently launched guardian.
+/// Dropping this value does not stop or recover either process tree.
+#[must_use = "retain guardian, journal and cgroup authority until recovery completes"]
+pub struct GuardianDeathRecovery {
+    guardian: TransactionGuardianProcess,
+    journal: crate::transaction_record::ProtectedJournal,
+    cgroup: Cgroup,
+    unknown_attempted: bool,
+}
+
+/// Distinct guardian wait, cgroup cleanup and journal publication results.
+#[must_use = "inspect all recovery outcomes and retain authority on failure"]
+pub struct GuardianDeathEvidence {
+    pub guardian: io::Result<std::process::ExitStatus>,
+    pub cleanup: io::Result<()>,
+    pub publication:
+        Result<crate::transaction_record::Record, crate::transaction_record::PublishError>,
+}
+
+impl GuardianDeathRecovery {
+    /// Retain independently established outer authority.
+    ///
+    /// # Safety
+    /// The caller must authenticate and protect all handles as belonging to
+    /// one transaction, retain the journal lock independently of the guardian,
+    /// exclude competing writers and waiters, and retain further recovery if
+    /// this outer process dies. The guardian must not already have been reaped,
+    /// and SIGCHLD auto-reaping must have been disabled before its spawn.
+    /// This does not establish those conditions.
+    pub unsafe fn new(
+        guardian: TransactionGuardianProcess,
+        journal: crate::transaction_record::ProtectedJournal,
+        cgroup: Cgroup,
+    ) -> Self {
+        Self {
+            guardian,
+            journal,
+            cgroup,
+            unknown_attempted: false,
+        }
+    }
+
+    /// Wait for guardian death, attempt cgroup cleanup and record an unresolved
+    /// execution only after death was observed. All handles remain retained.
+    /// A timeout or observation error does not authorize either action.
+    ///
+    /// # Safety
+    /// The caller must meet `new` requirements, establish that execution is
+    /// unresolved, prevent further publication by the original owner, prevent
+    /// cgroup migration, and independently resolve earlier ambiguous writes.
+    /// None of these observations proves mount or process-tree quiescence.
+    pub unsafe fn recover_after_death(&mut self, timeout: Duration) -> GuardianDeathEvidence {
+        if self.unknown_attempted {
+            let error =
+                || io::Error::other("guardian recovery already attempted; retain authority");
+            return GuardianDeathEvidence {
+                guardian: Err(error()),
+                cleanup: Err(error()),
+                publication: Err(error().into()),
+            };
+        }
+        let guardian = match self
+            .guardian
+            .child
+            .try_wait()
+            .and_then(|status| match status {
+                Some(status) => Ok(status),
+                None => {
+                    unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&self.guardian.child) }
+                        .and_then(|identity| identity.wait(&mut self.guardian.child, timeout))
+                }
+            }) {
+            Ok(status) => status,
+            Err(error) => {
+                return GuardianDeathEvidence {
+                    guardian: Err(error),
+                    cleanup: Err(io::Error::other("guardian death not established")),
+                    publication: Err(io::Error::other("guardian death not established").into()),
+                };
+            }
+        };
+        self.unknown_attempted = true;
+        let association = self.journal.verify_cgroup_identity(&self.cgroup);
+        let cleanup = match &association {
+            Ok(()) => self.cgroup.terminate_and_wait(timeout),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                "journal and cgroup association unavailable",
+            )),
+        };
+        let publication = match association {
+            Ok(()) => unsafe {
+                self.journal
+                    .append(crate::transaction_record::State::ExecutionUnknown)
+            },
+            Err(error) => Err(error.into()),
+        };
+        GuardianDeathEvidence {
+            guardian: Ok(guardian),
+            cleanup,
+            publication,
+        }
+    }
+
+    /// Observe the retained journal without relinquishing recovery authority.
+    pub fn journal_head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.journal.head()
+    }
+
+    /// Retry cgroup cleanup after guardian death without retrying publication.
+    ///
+    /// # Safety
+    /// The caller must continue to satisfy the obligations of
+    /// `recover_after_death`, including exclusion of cgroup migration.
+    pub unsafe fn retry_cleanup(&self, timeout: Duration) -> io::Result<()> {
+        if !self.unknown_attempted {
+            return Err(io::Error::other("guardian death not established"));
+        }
+        self.journal.verify_cgroup_identity(&self.cgroup)?;
+        self.cgroup.terminate_and_wait(timeout)
+    }
+}
+
 impl TransactionGuardianProcess {
     /// Spawn the trusted guardian with its private channel, cgroup and owner pidfd.
     ///
@@ -10062,6 +10185,108 @@ mod tests {
         let retained = guardian.join().unwrap();
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         assert_eq!(retained.head().unwrap().unwrap().state, State::Preparing);
+    }
+
+    #[test]
+    fn guardian_death_recovery_timeout_retains_journal_without_publication() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        // SAFETY: this test protects its temporary journal and excludes writers.
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "outer".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        // SAFETY: the live group is observed only; the timeout path never terminates it.
+        let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("outer", &group) }.unwrap();
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let guardian = TransactionGuardianProcess { child, channel };
+        // SAFETY: the test owns the journal, child wait state and temporary association.
+        let mut recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        // SAFETY: the timeout path cannot publish or touch the group.
+        let evidence = unsafe { recovery.recover_after_death(Duration::from_millis(50)) };
+        assert_eq!(
+            evidence.guardian.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(evidence.cleanup.is_err());
+        assert!(evidence.publication.is_err());
+        assert!(unsafe { recovery.retry_cleanup(Duration::from_millis(50)) }.is_err());
+        assert_eq!(
+            recovery.journal_head().unwrap().unwrap().state,
+            State::Preparing
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        recovery.guardian.child.kill().unwrap();
+        recovery.guardian.child.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup"]
+    fn guardian_death_recovery_terminates_group_and_retains_unknown() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-guardian-death-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this disposable guest exclusively owns the test cgroup.
+        let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        // SAFETY: this guest protects its journal and cgroup association.
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "outer-death".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        unsafe { journal.publish_cgroup_identity("outer-death", &group) }.unwrap();
+        let mut payload = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            payload.id().to_string(),
+        )
+        .unwrap();
+        assert!(group.populated().unwrap());
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut child = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        child.kill().unwrap();
+        let guardian = TransactionGuardianProcess { child, channel };
+        // SAFETY: this isolated test owns all handles and excludes publication races.
+        let mut recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let evidence = unsafe { recovery.recover_after_death(Duration::from_secs(3)) };
+        assert!(!evidence.guardian.unwrap().success());
+        evidence.cleanup.unwrap();
+        unsafe { recovery.retry_cleanup(Duration::from_secs(3)) }.unwrap();
+        assert_eq!(evidence.publication.unwrap().state, State::ExecutionUnknown);
+        assert!(!recovery.cgroup.populated().unwrap());
+        assert!(!payload.wait().unwrap().success());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        let second = unsafe { recovery.recover_after_death(Duration::from_secs(1)) };
+        assert!(second.guardian.is_err() && second.cleanup.is_err() && second.publication.is_err());
     }
 
     #[test]
