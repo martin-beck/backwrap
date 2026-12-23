@@ -440,4 +440,87 @@ mod tests {
         launch.owner_mut().kill().unwrap();
         launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
     }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and dedicated owner/guardian executables"]
+    fn guardian_and_owner_handoff_gate_and_death() {
+        for scenario in ["release", "guardian-death", "owner-death"] {
+            let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let group_dir = tempfile::Builder::new()
+                .prefix("backwrap-gated-owner-success-")
+                .tempdir_in(parent)
+                .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("entries")).unwrap();
+            std::fs::create_dir(root.path().join("staging")).unwrap();
+            std::fs::write(root.path().join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "owner".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .unwrap();
+            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("owner", &group) }.unwrap();
+            let mut launch = match unsafe {
+                GatedOwnerLaunch::spawn(
+                    Path::new("/backwrap-transaction-owner"),
+                    root.path(),
+                    group_dir.path(),
+                    "owner",
+                    Duration::from_secs(3),
+                    journal,
+                    group,
+                )
+            } {
+                Ok(launch) => launch,
+                Err(_) => panic!("owner launch failed"),
+            };
+            unsafe {
+                launch.handoff_once(
+                    Path::new("/backwrap-transaction-guardian"),
+                    root.path(),
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap();
+            assert!(launch.handed_off());
+            assert!(launch.gate_is_pending());
+            assert!(launch.guardian_alive().unwrap());
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            if scenario == "guardian-death" {
+                launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while launch.guardian_alive().unwrap() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(unsafe { launch.release_preparation() }.is_err());
+                assert!(launch.gate_is_pending());
+            } else if scenario == "owner-death" {
+                launch.owner_mut().kill().unwrap();
+                launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
+                assert!(unsafe { launch.release_preparation() }.is_err());
+                assert!(!launch.gate_is_pending());
+                assert!(unsafe { launch.release_preparation() }.is_err());
+            } else {
+                unsafe { launch.release_preparation() }.unwrap();
+                assert!(!launch.gate_is_pending());
+                assert!(unsafe { launch.release_preparation() }.is_err());
+            }
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            if scenario != "guardian-death" {
+                launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+            }
+            launch.guardian_mut().unwrap().child_mut().wait().unwrap();
+            if scenario != "owner-death" {
+                launch.owner_mut().kill().unwrap();
+                launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
+            }
+        }
+    }
 }
