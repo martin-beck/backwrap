@@ -22,6 +22,17 @@ pub struct Cgroup {
 }
 
 impl Cgroup {
+    /// Observe whether a directory path names this retained cgroup.
+    /// This point-in-time comparison does not protect the path or hierarchy.
+    pub fn matches_path(&self, path: &Path) -> io::Result<bool> {
+        let opened = fs::open(
+            path,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        crate::overlay_mount::same_live_directory(&self.directory, &opened)
+    }
+
     /// Duplicate the held directory descriptor for an independent owner.
     ///
     /// The caller must coordinate exclusive lifecycle authority between owners;

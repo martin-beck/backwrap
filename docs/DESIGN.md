@@ -97,6 +97,8 @@ Before a copy starts, the owner compares the source and destination paths to
 its retained directory handles using live mount and inode observations. The
 caller must still prevent path, mount and descriptor changes throughout use;
 these checks cannot authenticate ownership or prevent later replacement.
+The requested copy cgroup path is also compared to the retained cgroup handle
+before spawning; this does not protect it from replacement or migration.
 This is not yet a complete runtime exporter or crash-recovery mechanism.
 For controlled fixtures, a borrowed adapter checks that the export source is
 the retained fixture merged root and keeps the teardown owner borrowed

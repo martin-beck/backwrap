@@ -286,9 +286,9 @@ impl ExportOwner {
     ///
     /// # Safety
     /// Meet MountedStagedCopy::spawn_rsync obligations. The caller must
-    /// protect the spec paths and ensure its cgroup names the retained cgroup,
-    /// and preserve independent recovery authority. Directory checks below are
-    /// snapshots and do not prevent replacement before or during execution.
+    /// protect the spec paths and cgroup hierarchy, and preserve independent
+    /// recovery authority. Directory checks below are snapshots and do not
+    /// prevent replacement before or during execution.
     pub unsafe fn spawn_rsync(
         &mut self,
         spec: RsyncCopySpec<'_>,
@@ -312,6 +312,11 @@ impl ExportOwner {
             .ok_or_else(|| io::Error::other("retained loop device missing"))?;
         validate_copy_view(&self.stage, device, mount, view)?;
         validate_copy_paths(&self.source, view, spec.source, spec.destination)?;
+        if !cgroup.matches_path(spec.cgroup_path)? {
+            return Err(io::Error::other(
+                "copy cgroup path does not match retained cgroup",
+            ));
+        }
         // SAFETY: the caller accepts the trusted watchdog and recovery contract.
         self.copy = Some(unsafe {
             crate::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(
