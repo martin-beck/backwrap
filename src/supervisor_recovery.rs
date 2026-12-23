@@ -5323,6 +5323,7 @@ mod tests {
             "owned-payload-failure",
             "owned-real-supervisor",
             "owned-real-supervisor-failure",
+            "owned-real-supervisor-restricted",
             "owned-real-supervisor-signal",
         ] {
             if case.starts_with("owned-") && !btrfs {
@@ -5425,7 +5426,11 @@ mod tests {
                     "printf changed > \"$1\""
                 };
                 command
-                    .arg("watchdog")
+                    .arg(if case == "owned-real-supervisor-restricted" {
+                        "restricted-watchdog"
+                    } else {
+                        "watchdog"
+                    })
                     .arg(directory.path())
                     .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap())
                     .args([
