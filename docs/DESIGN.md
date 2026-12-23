@@ -1328,6 +1328,13 @@ cgroup cleanup observations while the owner retains both handles on failure.
 This composition does not authenticate their association, preserve authority
 if the outer owner dies, reap unrelated descendants, or establish mount
 quiescence. It is not yet a production guardian launch or restart protocol.
+A one-shot sender retains its preparing journal and cgroup handles while it
+checks the transaction association, transfers the lock and waits for an exact
+acknowledgement. Failed or ambiguous transfers cannot be retried on that
+sender. A disposable guest exercises this transfer between distinct owner and
+guardian processes before releasing a gated payload. The caller must protect
+the channel and paths and retain independent recovery authority; the reply
+neither authenticates the guardian nor proves it survives the transfer.
 For an independently established unresolved execution, the outer owner
 can attempt recovery and append ExecutionUnknown while retaining both results
 and all handles. The publication is single-attempt, including pre-publication
