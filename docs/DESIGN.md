@@ -1107,6 +1107,12 @@ is one privileged guest configuration, not the bubblewrap topology, a gate
 provenance check, cgroup integration, or a portable ptrace guarantee. Failure
 or unsupported tracing must not trigger a fallback to an unobserved launch.
 
+A separate privileged KVM fixture also observes the gated helper exec through
+bubblewrap after placing the wrapper and helper in a dedicated cgroup. That
+placement happens after trusted bubblewrap setup, not atomically before its
+forks, and does not prove complete descendant coverage, gate provenance,
+crash recovery, migration prevention or a production isolation boundary.
+
 After the real helper kernel exec stop, only a versioned launch-bound event may
 be forwarded to the storage owner. That event is post-exec, can precede
 publication, and does not attest executable identity or absence of effects.
