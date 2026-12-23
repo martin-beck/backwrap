@@ -1322,6 +1322,11 @@ cgroup cleanup observations while the owner retains both handles on failure.
 This composition does not authenticate their association, preserve authority
 if the outer owner dies, reap unrelated descendants, or establish mount
 quiescence. It is not yet a production guardian launch or restart protocol.
+For an independently established unresolved active execution, the outer owner
+can attempt recovery and append ExecutionUnknown while retaining both results
+and all handles. The publication is single-attempt, including pre-publication
+failures, and an ambiguous sync requires independent reconciliation. This record
+does not attest guardian death, process or mount quiescence, or permit cleanup.
 
 Before any integration claim, disposable stable-kernel KVM tests must exercise
 distinct outer and inner PID namespaces and prove the observed exec belongs to
