@@ -657,6 +657,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     {
         return Err(io::Error::other("export inspection unmount failed"));
     }
+    let held_merged_root = std::fs::File::open(&source)?;
     let published = match bound_export.into_published() {
         Ok(published) => published,
         Err(_) => return Err(io::Error::other("published export was rejected")),
@@ -1340,8 +1341,12 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     };
     result?;
     drop(unrelated);
-    // SAFETY: the guest has stopped every copy and closed merged-view handles.
-    unsafe { launch.finalize_retained() }.map_err(io::Error::other)?;
+    // SAFETY: the retained descriptor deliberately causes a definite unmount error.
+    assert!(unsafe { launch.finalize_retained() }.is_err());
+    assert_eq!(launch.head()?.unwrap().state, State::Finalizing);
+    drop(held_merged_root);
+    // SAFETY: the guest has now closed its remaining merged-view descriptor.
+    unsafe { launch.retry_retained_after_unmount_error() }.map_err(io::Error::other)?;
     assert_eq!(launch.head()?.unwrap().state, State::Retained);
     drop(launch);
     drop(owner);
