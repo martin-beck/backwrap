@@ -2572,6 +2572,7 @@ mod tests {
     fn fixture_supervisor_restricted_mode_filters_final_payload() {
         use super::{Cgroup, WatchdogProcess};
         use std::{
+            os::{fd::AsRawFd, unix::process::CommandExt},
             process::{Command, Stdio},
             time::Duration,
         };
@@ -2583,6 +2584,8 @@ mod tests {
             .unwrap();
         let marker = tempfile::tempdir().unwrap();
         let marker_path = marker.path().join("probe-passed");
+        let inherited = std::fs::File::open("/dev/null").unwrap();
+        let inherited_fd = inherited.as_raw_fd();
         // SAFETY: this disposable guest owns the cgroup and all child waits.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
         let mut command = Command::new(std::env::var_os("BACKWRAP_FIXTURE_SUPERVISOR").unwrap());
@@ -2597,8 +2600,18 @@ mod tests {
                 "--probe",
             ])
             .arg(&marker_path)
+            .arg("--check-fd-900")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        // SAFETY: this duplicates only the test descriptor before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(inherited_fd, 900) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         // SAFETY: this guest owns both channels, the child and protected cgroup.
         let (mut owner, mut result, mut event) =
             unsafe { WatchdogProcess::spawn_with_result_and_exec_channel(command, cgroup) }
