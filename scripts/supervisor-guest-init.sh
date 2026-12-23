@@ -16,6 +16,14 @@ export BACKWRAP_FIXTURE_SUPERVISOR=/backwrap-fixture-supervisor
 /test-binary --ignored --test-threads=1 process_lifecycle::tests::
 result=$?
 if [ "$result" -eq 0 ]; then
+    /test-binary --ignored --exact transaction_record::tests::cgroup_association_matches_only_the_retained_live_group --nocapture > /tmp/cgroup-association.log 2>&1
+    result=$?
+    cat /tmp/cgroup-association.log
+    if [ "$result" -eq 0 ]; then
+        grep -q "^test transaction_record::tests::cgroup_association_matches_only_the_retained_live_group \.\.\. ok$" /tmp/cgroup-association.log || result=1
+    fi
+fi
+if [ "$result" -eq 0 ]; then
     /test-binary --ignored --test-threads=1 supervisor::tests::
     result=$?
 fi

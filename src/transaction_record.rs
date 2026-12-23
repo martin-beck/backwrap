@@ -52,6 +52,47 @@ pub struct BtrfsIdentityRecord {
     pub uuid: [u8; 16],
 }
 
+/// A journal association with one observed live cgroup, not cleanup authority.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CgroupIdentityRecord {
+    pub version: u32,
+    pub transaction_id: String,
+    pub observation: crate::process_lifecycle::CgroupObservation,
+}
+
+#[cfg(target_os = "linux")]
+impl CgroupIdentityRecord {
+    fn validate(&self) -> io::Result<()> {
+        Record {
+            version: 1,
+            transaction_id: self.transaction_id.clone(),
+            backend: Backend::Btrfs,
+            state: State::Preparing,
+        }
+        .validate()?;
+        let boot = self.observation.boot_id.as_bytes();
+        if self.version != 1
+            || self.observation.inode == 0
+            || boot.len() != 36
+            || !boot.iter().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    *byte == b'-'
+                } else {
+                    byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
+                }
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid cgroup identity record",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl BtrfsIdentityRecord {
     pub(crate) fn validate(&self) -> io::Result<()> {
@@ -87,6 +128,139 @@ impl BtrfsIdentityRecord {
 
 #[cfg(target_os = "linux")]
 impl ProtectedJournal {
+    /// Publish an observed cgroup association before payload release. It does
+    /// not authenticate the cgroup, protect it, or authorize cleanup.
+    ///
+    /// # Safety
+    /// The caller must protect the journal and cgroup paths and ensure this
+    /// retained cgroup belongs exclusively to the transaction. Preserve any
+    /// ambiguous publication and resolve it before proceeding.
+    pub unsafe fn publish_cgroup_identity(
+        &self,
+        transaction_id: &str,
+        cgroup: &crate::process_lifecycle::Cgroup,
+    ) -> Result<CgroupIdentityRecord, PublishError> {
+        let identity = CgroupIdentityRecord {
+            version: 1,
+            transaction_id: transaction_id.to_owned(),
+            observation: cgroup.observe_identity()?,
+        };
+        self.publish_cgroup_identity_with(&identity, &mut |_| Ok(()))?;
+        Ok(identity)
+    }
+
+    fn publish_cgroup_identity_with(
+        &self,
+        identity: &CgroupIdentityRecord,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        identity.validate()?;
+        let head = self
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != identity.transaction_id || head.state != State::Preparing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cgroup identity does not match preparing journal",
+            )
+            .into());
+        }
+        publish_staged(
+            &self.root.join("cgroup-identity.json"),
+            &self.staging,
+            identity,
+            inject,
+        )
+    }
+
+    /// Compare a bounded association with a retained live cgroup. Matching is
+    /// only an observation: inode reuse, altered procfs or unprotected paths
+    /// can defeat it, and it does not authorize recovery or destruction.
+    pub fn verify_cgroup_identity(
+        &self,
+        cgroup: &crate::process_lifecycle::Cgroup,
+    ) -> io::Result<()> {
+        self.verify_cgroup_observation(&cgroup.observe_identity()?)
+    }
+
+    fn verify_cgroup_observation(
+        &self,
+        observation: &crate::process_lifecycle::CgroupObservation,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let head = self
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        let path = self.root.join("cgroup-identity.json");
+        let inspected = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)?;
+        let prior = inspected.metadata()?;
+        if !prior.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cgroup identity must be a regular file",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let actual = file.metadata()?;
+        if !actual.is_file() || prior.dev() != actual.dev() || prior.ino() != actual.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cgroup identity changed during inspection",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cgroup identity exceeds size limit",
+            ));
+        }
+        let identity: CgroupIdentityRecord = serde_json::from_slice(&bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid cgroup identity record")
+        })?;
+        identity.validate()?;
+        if identity.transaction_id != head.transaction_id || identity.observation != *observation {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cgroup identity does not match journal and retained cgroup",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve a possibly published association only after independently
+    /// retaining the expected cgroup and matching both journal and observation.
+    /// The caller must protect the journal paths, exclude noncooperating
+    /// writers, independently identify the expected cgroup, and retain it
+    /// across the comparison and sync. A failed sync remains unresolved and
+    /// does not authorize recovery.
+    pub fn sync_expected_cgroup_identity(
+        &self,
+        cgroup: &crate::process_lifecycle::Cgroup,
+    ) -> io::Result<()> {
+        self.sync_expected_cgroup_observation_with(&cgroup.observe_identity()?, &mut |_| Ok(()))
+    }
+
+    fn sync_expected_cgroup_observation_with(
+        &self,
+        observation: &crate::process_lifecycle::CgroupObservation,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.verify_cgroup_observation(observation)?;
+        inject(Stage::DirectorySync)?;
+        std::fs::File::open(&self.root)?.sync_all()?;
+        inject(Stage::StagingSync)?;
+        std::fs::File::open(&self.staging)?.sync_all()?;
+        Ok(())
+    }
+
     /// Duplicate the held lock description for a trusted recovery guardian.
     /// The guardian must not unlock it and must protect the paired paths.
     pub fn duplicate_lock_for_guardian(&self) -> io::Result<std::os::fd::OwnedFd> {
@@ -1053,6 +1227,175 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn cgroup_association_rejects_mismatch_and_uncertain_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::process_lifecycle::CgroupObservation;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the temporary journal paths.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let initial = record();
+        unsafe { journal.initialize(&initial) }?;
+        let observation = CgroupObservation {
+            boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            device: 42,
+            inode: 99,
+        };
+        let identity = CgroupIdentityRecord {
+            version: 1,
+            transaction_id: initial.transaction_id.clone(),
+            observation: observation.clone(),
+        };
+        assert_eq!(
+            journal
+                .verify_cgroup_observation(&observation)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let mut wrong_transaction = identity.clone();
+        wrong_transaction.transaction_id = "other".into();
+        assert!(
+            journal
+                .publish_cgroup_identity_with(&wrong_transaction, &mut |_| Ok(()))
+                .is_err()
+        );
+        let mut invalid = identity.clone();
+        invalid.observation.boot_id = "not-a-boot-id".into();
+        assert!(
+            journal
+                .publish_cgroup_identity_with(&invalid, &mut |_| Ok(()))
+                .is_err()
+        );
+        let result = journal.publish_cgroup_identity_with(&identity, &mut |stage| {
+            if stage == Stage::DirectorySync {
+                Err(io::Error::other("injected sync failure"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(PublishError::PublishedButNotDurable(_))
+        ));
+        assert!(
+            journal
+                .publish_cgroup_identity_with(&identity, &mut |_| Ok(()))
+                .is_err()
+        );
+        // Visibility alone does not resolve publication durability.
+        journal.verify_cgroup_observation(&observation)?;
+        let mut different_boot = observation.clone();
+        different_boot.boot_id = "11234567-89ab-cdef-0123-456789abcdef".into();
+        assert_eq!(
+            journal
+                .verify_cgroup_observation(&different_boot)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut different_inode = observation.clone();
+        different_inode.inode += 1;
+        assert_eq!(
+            journal
+                .verify_cgroup_observation(&different_inode)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut different_device = observation.clone();
+        different_device.device += 1;
+        assert_eq!(
+            journal
+                .verify_cgroup_observation(&different_device)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(
+            journal
+                .sync_expected_cgroup_observation_with(&different_boot, &mut |_| Ok(()))
+                .is_err()
+        );
+        for failure in [Stage::DirectorySync, Stage::StagingSync] {
+            let error = journal
+                .sync_expected_cgroup_observation_with(&observation, &mut |stage| {
+                    if stage == failure {
+                        Err(io::Error::other("injected resync failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "injected resync failure");
+        }
+        journal.sync_expected_cgroup_observation_with(&observation, &mut |_| Ok(()))?;
+        let path = root.join("cgroup-identity.json");
+        std::fs::write(&path, b"{\"unexpected\":true}")?;
+        assert_eq!(
+            journal
+                .verify_cgroup_observation(&observation)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::write(&path, vec![b'x'; MAX_RECORD_SIZE as usize + 1])?;
+        assert_eq!(
+            journal
+                .verify_cgroup_observation(&observation)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(root.join("lock"), &path)?;
+        assert!(journal.verify_cgroup_observation(&observation).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn cgroup_association_matches_only_the_retained_live_group()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::process_lifecycle::Cgroup;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+            .expect("set a delegated disposable cgroup parent");
+        let first = tempfile::Builder::new()
+            .prefix("backwrap-binding-a-")
+            .tempdir_in(&parent)?;
+        let second = tempfile::Builder::new()
+            .prefix("backwrap-binding-b-")
+            .tempdir_in(&parent)?;
+        // SAFETY: this test exclusively owns both disposable cgroups.
+        let group = unsafe { Cgroup::open(first.path()) }?;
+        let other = unsafe { Cgroup::open(second.path()) }?;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: the test owns and protects this journal and cgroup.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let initial = record();
+        unsafe { journal.initialize(&initial) }?;
+        let association =
+            unsafe { journal.publish_cgroup_identity(&initial.transaction_id, &group) }?;
+        assert_eq!(association.observation, group.observe_identity()?);
+        journal.verify_cgroup_identity(&group)?;
+        journal.sync_expected_cgroup_identity(&group)?;
+        assert!(journal.verify_cgroup_identity(&other).is_err());
+        assert!(journal.sync_expected_cgroup_identity(&other).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn identity_resync_requires_expected_bound_sidecar_and_propagates_failures()
     -> Result<(), Box<dyn std::error::Error>> {
         for baseline in [false, true] {
@@ -1511,7 +1854,20 @@ mod tests {
         assert_eq!(adopted.head()?.unwrap(), record);
         assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
         drop(adopted);
-        assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
+        // A concurrent fork may briefly retain the close-on-exec lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match unsafe { ProtectedJournal::open(&root) } {
+                Ok(_) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 
