@@ -1264,10 +1264,12 @@ mod tests {
                     state: State::Preparing,
                 })
             }?;
-            let directory = std::fs::File::open(&root)?;
-            let renamed = parent.path().join(format!("renamed-{index}"));
-            std::fs::rename(&root, &renamed)?;
-            std::fs::create_dir(&root)?;
+            let layer_parent = root.join("layers");
+            std::fs::create_dir(&layer_parent)?;
+            let directory = std::fs::File::open(&layer_parent)?;
+            let renamed = root.join("renamed-layers");
+            std::fs::rename(&layer_parent, &renamed)?;
+            std::fs::create_dir(&layer_parent)?;
             // SAFETY: journal, parent and mount namespace are test-owned.
             let mut owner = unsafe { DescriptorStorageOwner::new(journal, "task".into()) };
             // SAFETY: this test protects the descriptor and retains all failures.
@@ -1287,7 +1289,7 @@ mod tests {
                 .expect("created layer remains retained")
                 .identity()?;
             assert!(renamed.join("overlay/upper").is_dir());
-            assert!(!root.join("overlay").exists());
+            assert!(!layer_parent.join("overlay").exists());
             if failure != Some(Stage::Write) {
                 let record = owner.journal().btrfs_identity()?;
                 assert_eq!(record.uuid, identity.uuid);
