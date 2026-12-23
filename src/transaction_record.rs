@@ -168,6 +168,50 @@ impl ProtectedJournal {
         self.read_btrfs_identity("baseline-identity.json", true)
     }
 
+    /// Re-sync a visible overlay association after an indeterminate publication.
+    ///
+    /// The caller must protect the journal paths, independently identify the
+    /// expected record, exclude other writers, and preserve the associated
+    /// storage. This does not establish ownership, verify operation completion,
+    /// or authorize a transition. A mismatch or sync failure remains unresolved.
+    pub fn sync_expected_btrfs_identity(&self, expected: &BtrfsIdentityRecord) -> io::Result<()> {
+        self.sync_expected_identity_with(expected, false, &mut |_| Ok(()))
+    }
+
+    /// Re-sync a visible baseline association under the same obligations as
+    /// [`Self::sync_expected_btrfs_identity`].
+    pub fn sync_expected_baseline_identity(
+        &self,
+        expected: &BtrfsIdentityRecord,
+    ) -> io::Result<()> {
+        self.sync_expected_identity_with(expected, true, &mut |_| Ok(()))
+    }
+
+    fn sync_expected_identity_with(
+        &self,
+        expected: &BtrfsIdentityRecord,
+        baseline: bool,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        expected.validate()?;
+        let actual = if baseline {
+            self.baseline_identity()?
+        } else {
+            self.btrfs_identity()?
+        };
+        if actual != *expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Btrfs identity differs from expected record",
+            ));
+        }
+        inject(Stage::DirectorySync)?;
+        std::fs::File::open(&self.root)?.sync_all()?;
+        inject(Stage::StagingSync)?;
+        std::fs::File::open(&self.staging)?.sync_all()?;
+        Ok(())
+    }
+
     fn read_btrfs_identity(&self, name: &str, baseline: bool) -> io::Result<BtrfsIdentityRecord> {
         let head = self
             .head()?
@@ -928,6 +972,107 @@ fn publish_staged<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_resync_requires_expected_bound_sidecar_and_propagates_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for baseline in [false, true] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            // SAFETY: this test owns the journal paths and its single writer.
+            let mut journal = unsafe { ProtectedJournal::open(&root) }?;
+            let mut initial = record();
+            initial.backend = Backend::BtrfsOverlay;
+            unsafe { journal.initialize(&initial) }?;
+            let identity = BtrfsIdentityRecord {
+                version: 1,
+                transaction_id: initial.transaction_id.clone(),
+                name: "subvolume".into(),
+                filesystem_id: [1; 16],
+                tree_id: 256,
+                uuid: [2; 16],
+            };
+            let sync = |journal: &ProtectedJournal, expected: &BtrfsIdentityRecord| {
+                if baseline {
+                    journal.sync_expected_baseline_identity(expected)
+                } else {
+                    journal.sync_expected_btrfs_identity(expected)
+                }
+            };
+            assert_eq!(
+                sync(&journal, &identity).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            let fail = &mut |stage| {
+                if stage == Stage::DirectorySync {
+                    Err(io::Error::other("injected publication sync failure"))
+                } else {
+                    Ok(())
+                }
+            };
+            let publication = if baseline {
+                journal.publish_baseline_identity_with(&identity, fail)
+            } else {
+                journal.publish_btrfs_identity_with(&identity, fail)
+            };
+            assert!(matches!(
+                publication,
+                Err(PublishError::PublishedButNotDurable(_))
+            ));
+            let mut wrong = identity.clone();
+            wrong.uuid = [3; 16];
+            assert_eq!(
+                sync(&journal, &wrong).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let mut invalid = identity.clone();
+            invalid.tree_id = 0;
+            assert_eq!(
+                sync(&journal, &invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            sync(&journal, &identity)?;
+            for failure in [Stage::DirectorySync, Stage::StagingSync] {
+                let mut observed = Vec::new();
+                let error = journal
+                    .sync_expected_identity_with(&identity, baseline, &mut |stage| {
+                        observed.push(stage);
+                        if stage == failure {
+                            Err(io::Error::other("injected identity resync failure"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "injected identity resync failure");
+                assert_eq!(
+                    observed.len(),
+                    if failure == Stage::DirectorySync {
+                        1
+                    } else {
+                        2
+                    }
+                );
+                assert_eq!(journal.head()?, Some(initial.clone()));
+            }
+            let name = if baseline {
+                "baseline-identity.json"
+            } else {
+                "btrfs-identity.json"
+            };
+            std::fs::write(root.join(name), b"malformed")?;
+            assert_eq!(
+                sync(&journal, &identity).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
