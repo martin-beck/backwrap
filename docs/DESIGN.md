@@ -423,6 +423,11 @@ unmount without a reaped watchdog, successful cgroup cleanup and no termination
 error; the caller must still independently establish quiescence and protect
 the namespace. It does not update the journal, discard storage, or provide
 durable or crash recovery. Failed unmount keeps the same owner for inspection.
+The same teardown owner can invoke the existing successful-fixture journal
+finalization only after complete process-recovery observations and separately
+validated successful launch evidence. Definite unmount and pre-publication
+failures retain the owner for the corresponding checked retry. Ambiguous
+publication, lost owners and crash recovery remain outside this path.
 For a failed or unwound exchange, the launch owner can record a failed
 preparing or active phase according to the visible head without releasing its
 watchdog and fixture handles. The caller must independently resolve ambiguous

@@ -224,6 +224,71 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         Ok(())
     }
 
+    /// Finalize a successful fixture after a complete process recovery
+    /// observation. The original owner remains available on every error.
+    ///
+    /// # Safety
+    /// The caller must meet `unmount_after_recovery` and
+    /// `LaunchBoundFixture::finalize_retained` obligations. Neither observation
+    /// proves quiescence, launch association or durable ownership.
+    pub unsafe fn finalize_retained_after_recovery(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        if self.unmounted {
+            return Err(
+                io::Error::other("fixture was already unmounted without finalization").into(),
+            );
+        }
+        // SAFETY: the caller accepts the same fixture and quiescence obligations.
+        unsafe { self.launch.finalize_retained() }?;
+        self.unmounted = true;
+        Ok(())
+    }
+
+    /// Retry after this live owner observed a definite unmount error.
+    ///
+    /// # Safety
+    /// The caller must meet `LaunchBoundFixture::retry_retained_after_unmount_error`
+    /// obligations and independently maintain quiescence and protected paths.
+    pub unsafe fn retry_retained_after_unmount_error(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        // SAFETY: the caller accepts the same live-owner obligations.
+        unsafe { self.launch.retry_retained_after_unmount_error() }?;
+        self.unmounted = true;
+        Ok(())
+    }
+
+    /// Retry a definitely unpublished retained record without repeating unmount.
+    ///
+    /// # Safety
+    /// The caller must meet `LaunchBoundFixture::retry_retained_after_unpublished_record`
+    /// obligations and independently maintain quiescence and protected paths.
+    pub unsafe fn retry_retained_after_unpublished_record(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        // SAFETY: the caller accepts the same live-owner obligations.
+        unsafe { self.launch.retry_retained_after_unpublished_record() }?;
+        self.unmounted = true;
+        Ok(())
+    }
+
+    fn require_recovery(&self) -> io::Result<()> {
+        let recovery = self
+            .recovery
+            .as_ref()
+            .ok_or_else(|| io::Error::other("process recovery has not been attempted"))?;
+        if !complete_process_recovery(recovery) {
+            return Err(io::Error::other(
+                "process recovery is incomplete; retain fixture ownership",
+            ));
+        }
+        Ok(())
+    }
+
     /// Return all original handles without further cleanup or authority claims.
     pub fn into_launch(self) -> LaunchBoundFixture<'a, 'mount> {
         self.launch
