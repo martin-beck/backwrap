@@ -2177,6 +2177,31 @@ impl Subreaper {
         tree.and(reaped)
     }
 
+    /// Monitor a retained owner and reap transaction children after stopping the cgroup.
+    ///
+    /// This does not create or authenticate the owner, bind the cgroup to a
+    /// transaction, authorize execution, or recover from this process dying.
+    /// Monitoring and cleanup each have their own timeout budget. An error is
+    /// not proof of quiescence; retain independent recovery state.
+    ///
+    /// # Safety
+    /// This dedicated subreaper must own all child wait states, the owner pidfd
+    /// must identify the intended owner, and the protected cgroup must contain
+    /// every transaction process before untrusted execution can begin. A
+    /// separate recovery authority must outlive this subreaper.
+    pub unsafe fn monitor_owner_and_reap(
+        &self,
+        cgroup: &Cgroup,
+        owner_pidfd: &std::os::fd::OwnedFd,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        // Validate before cleanup: an unrelated descriptor must not kill a cgroup.
+        validate_owner_pidfd(owner_pidfd)?;
+        let monitored = monitor_validated_owner_pidfd(owner_pidfd, timeout);
+        let cleanup = self.terminate_and_reap(cgroup, timeout);
+        monitored.and(cleanup)
+    }
+
     /// Process a gated release request and then monitor the worker for loss.
     /// This is not a self-contained launcher: the caller must establish the
     /// separate watchdog process, child identity transfer, cgroup placement and
@@ -2375,8 +2400,17 @@ pub fn monitor_owner_pidfd(
     timeout: Duration,
 ) -> io::Result<()> {
     validate_owner_pidfd(owner_pidfd)?;
+    let monitored = monitor_validated_owner_pidfd(owner_pidfd, timeout);
+    let cleanup = cgroup.terminate_and_wait(timeout);
+    monitored.and(cleanup)
+}
+
+fn monitor_validated_owner_pidfd(
+    owner_pidfd: &std::os::fd::OwnedFd,
+    timeout: Duration,
+) -> io::Result<()> {
     let started = Instant::now();
-    let monitored = loop {
+    loop {
         let left = timeout.saturating_sub(started.elapsed());
         if left.is_zero() {
             break Err(io::Error::new(
@@ -2404,9 +2438,7 @@ pub fn monitor_owner_pidfd(
         if fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             break Ok(());
         }
-    };
-    let cleanup = cgroup.terminate_and_wait(timeout);
-    monitored.and(cleanup)
+    }
 }
 
 fn validate_owner_pidfd(owner_pidfd: &std::os::fd::OwnedFd) -> io::Result<()> {
@@ -8605,17 +8637,39 @@ mod tests {
             .unwrap();
         let helper_pid: libc::pid_t = line.trim().parse().unwrap();
         assert!(cgroup.populated().unwrap());
-        owner.kill().unwrap();
-        owner.wait().unwrap();
-        // The helper has reparented to this subreaper before cleanup.
+        // SAFETY: this dedicated subreaper exclusively owns the owner child.
+        let owner_identity =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let pidfd = owner_identity.as_fd().try_clone_to_owned().unwrap();
+        let invalid: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        // SAFETY: protected cgroup and all child waits belong to this subprocess.
+        assert!(
+            unsafe { reaper.monitor_owner_and_reap(&cgroup, &invalid, Duration::from_secs(1)) }
+                .is_err()
+        );
+        assert!(cgroup.populated().unwrap());
+        // Preserve wait ownership until the helper has reparented to this process.
+        owner_identity.kill().unwrap();
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    owner.id(),
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
         let mut status = 0;
         assert_eq!(
             unsafe { libc::waitpid(helper_pid, &mut status, libc::WNOHANG) },
             0
         );
-        reaper
-            .terminate_and_reap(&cgroup, Duration::from_secs(3))
-            .unwrap();
+        // SAFETY: owner identity and child ownership are retained through cleanup.
+        unsafe { reaper.monitor_owner_and_reap(&cgroup, &pidfd, Duration::from_secs(3)) }.unwrap();
+        assert_eq!(owner.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
         assert!(!cgroup.populated().unwrap());
         assert_eq!(
             unsafe { libc::waitpid(helper_pid, &mut status, libc::WNOHANG) },
