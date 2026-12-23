@@ -68,9 +68,27 @@ pub fn decide_release_with<W: Write>(
     timeout: std::time::Duration,
     verify: impl FnOnce(i32) -> io::Result<()>,
 ) -> io::Result<()> {
+    decide_release_with_writer(gate, peer, prerequisites, expected_pid, timeout, |fd, _| {
+        verify(fd)
+    })
+}
+
+/// Like `decide_release_with`, exposing only a borrowed pending writer to the
+/// verification callback. The callback must not write or duplicate it.
+pub(crate) fn decide_release_with_writer<W: Write>(
+    gate: &mut Gate<W>,
+    peer: &std::os::unix::net::UnixStream,
+    prerequisites: ReleasePrerequisites,
+    expected_pid: u32,
+    timeout: std::time::Duration,
+    verify: impl FnOnce(i32, &W) -> io::Result<()>,
+) -> io::Result<()> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::time::Instant;
+    if gate.decision() != GateDecision::Pending {
+        return Err(io::Error::other("gate decision is already terminal"));
+    }
     if let Err(error) = peer.set_nonblocking(true) {
         gate.revoke()?;
         return Err(error);
@@ -141,8 +159,9 @@ pub fn decide_release_with<W: Write>(
                             "release request does not match helper identity",
                         ));
                     }
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verify(gate_fd)))
-                    {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        verify(gate_fd, gate.writer().expect("pending gate owns writer"))
+                    })) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
                             gate.revoke()?;
