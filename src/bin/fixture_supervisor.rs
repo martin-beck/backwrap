@@ -42,9 +42,9 @@ fn parse_nonce(value: &std::ffi::OsStr) -> Result<[u8; 16], String> {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::process_lifecycle::Cgroup;
     use backwrap::supervisor_recovery::{
-        WorkerLaunchSpec, run_gated_worker, run_restricted_gated_worker,
-        run_watchdog_with_exec_ack, send_watchdog_outcome, take_watchdog_exec_channel,
-        take_watchdog_result_channel,
+        WorkerLaunchSpec, run_gated_worker, run_nested_watchdog_with_event,
+        run_restricted_gated_worker, run_watchdog_with_exec_ack, send_exec_observed_and_wait_ack,
+        send_watchdog_outcome, take_watchdog_exec_channel, take_watchdog_result_channel,
     };
     use std::{ffi::OsString, io, path::Path, time::Duration};
 
@@ -68,6 +68,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let timeout = Duration::from_millis(timeout);
+    if mode == "nested-worker" {
+        return nested_worker(&helper, &executable, &trailing, timeout);
+    }
     if mode == "worker" || mode == "restricted-worker" {
         // SAFETY: this internal mode requires dedicated launcher-owned channels and waits.
         let result = if mode == "restricted-worker" {
@@ -93,9 +96,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         result.map_err(|error| io::Error::other(format!("fixture worker failed: {error:?}")))?;
         return Ok(());
     }
-    if mode != "watchdog" && mode != "restricted-watchdog" {
+    if mode != "watchdog" && mode != "restricted-watchdog" && mode != "nested-watchdog" {
         return Err(
-            "mode must be watchdog, restricted-watchdog, worker or restricted-worker".into(),
+            "mode must be watchdog, restricted-watchdog, nested-watchdog, worker, restricted-worker or nested-worker".into(),
         );
     }
     // SAFETY: the trusted owner uniquely supplies both separate channels.
@@ -105,7 +108,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cgroup = unsafe { Cgroup::open(Path::new(&group)) }?;
     let mut spec = WorkerLaunchSpec::new(std::env::current_exe()?)?;
     spec.args([
-        OsString::from(if mode == "restricted-watchdog" {
+        OsString::from(if mode == "nested-watchdog" {
+            "nested-worker"
+        } else if mode == "restricted-watchdog" {
             "restricted-worker"
         } else {
             "worker"
@@ -118,10 +123,124 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ]);
     spec.args(trailing);
     // SAFETY: the dedicated watchdog owns its worker, private channel and wait state.
-    let outcome =
-        unsafe { run_watchdog_with_exec_ack(&cgroup, &spec, timeout, &mut event, nonce) }?;
+    let outcome = if mode == "nested-watchdog" {
+        let owner = event.try_clone()?;
+        // SAFETY: this dedicated watchdog and its trusted worker own the launch.
+        unsafe {
+            run_nested_watchdog_with_event(&cgroup, &spec, timeout, &owner, || {
+                send_exec_observed_and_wait_ack(&mut event, nonce, timeout)
+            })
+        }?
+    } else {
+        unsafe { run_watchdog_with_exec_ack(&cgroup, &spec, timeout, &mut event, nonce) }?
+    };
     send_watchdog_outcome(&mut result, &outcome)?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn nested_worker(
+    helper: &std::ffi::OsStr,
+    executable: &std::ffi::OsStr,
+    args: &[std::ffi::OsString],
+    timeout: std::time::Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    // SAFETY: this internal mode receives uniquely owned watchdog channels.
+    let (gate, mut control, transfer) =
+        unsafe { backwrap::supervisor_recovery::receive_worker_setup(timeout) }?;
+    transfer.set_read_timeout(Some(timeout))?;
+    transfer.set_write_timeout(Some(timeout))?;
+    let mut pipe = [0; 2];
+    // SAFETY: pipe contains space for two descriptors.
+    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: pipe2 returned two distinct owned descriptors.
+    let (reader, writer) = unsafe {
+        (
+            std::fs::File::from_raw_fd(pipe[0]),
+            std::fs::File::from_raw_fd(pipe[1]),
+        )
+    };
+    control.write_all(&gate.as_raw_fd().to_be_bytes())?;
+    let gate_fd = gate.as_raw_fd();
+    let identity_fd = transfer.as_raw_fd();
+    let status_fd = writer.as_raw_fd();
+    let mut command = std::process::Command::new("/usr/bin/bwrap");
+    command
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-net",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--die-with-parent",
+            "--clearenv",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind",
+            "/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--bind",
+            "/tmp",
+            "/tmp",
+            "--bind",
+            "/btrfs",
+            "/btrfs",
+            "--ro-bind",
+        ])
+        .arg(helper)
+        .arg("/backwrap-helper")
+        .args([
+            "--",
+            "/backwrap-helper",
+            "--identity-fd",
+            &identity_fd.to_string(),
+            "--gate-fd",
+            &gate_fd.to_string(),
+            "offline-seccomp",
+            &status_fd.to_string(),
+        ])
+        .arg(executable)
+        .args(args);
+    // SAFETY: this dedicated worker changes flags only on owned descriptors.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [gate_fd, identity_fd, status_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut wrapper = command.spawn()?;
+    drop((gate, transfer, writer));
+    let mut reader = reader;
+    let mut ready = [0; 6];
+    reader.read_exact(&mut ready)?;
+    control.write_all(&ready)?;
+    drop(control);
+    let status = wrapper.wait()?;
+    std::process::exit(
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]
