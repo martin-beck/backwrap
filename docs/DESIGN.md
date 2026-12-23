@@ -1058,6 +1058,68 @@ all mounts are gone. The controlled integration requires tests for
 each failed phase, surviving descendants, busy unmount, owner death, and
 reboot, and remains neither a general sandbox nor rollback authorization.
 
+### Namespace-aware supervised launch: design under review
+
+The gated worker directly spawns and traces its helper. The separate
+bubblewrap fixture instead spawns a namespace launcher and receives a pidfd
+from a helper that can be nested below it. Passing bubblewrap as the direct
+helper would observe the launcher rather than the payload exec. A pidfd from
+the nested helper identifies a process but does not confer parenthood, wait
+ownership, permission to trace, or an indefinitely stable numeric PID. These
+paths are not yet composed and this design does not establish a boundary.
+
+The proposed controlled-guest topology is an independently retained outer
+owner, an exclusive cgroup and a dedicated watchdog outside that cgroup. The
+watchdog places a trusted, gated launcher in the cgroup before allowing it to
+start bubblewrap. The launcher retains ownership of its direct child and
+waits; all descendants must remain in the protected cgroup. A private,
+single-use channel transfers the gated inner helper pidfd to the designated
+observer. The observer retains that pidfd and a supported wait/tracing
+relationship until it has detached or recovered the tracee. A fresh launch
+nonce binds the identity, readiness, exec and result channels; nonce equality
+does not authenticate a sender or prove the intended executable.
+
+Before releasing the gate, independently establish that the launcher and
+helper are the intended trusted processes; their stable identities and cgroup
+membership correspond to this launch; the channel endpoints and sole gate
+writer are protected; the helper gate descriptor and stopped gate-read
+operation match; and the observer has actual tracing and wait ownership.
+Numeric PID inspection is permitted only while a separately established
+unreaped ownership relationship prevents reuse and procfs reflects the
+observer PID namespace. A transferred pidfd, sender credentials, an empty
+cgroup or a matching pathname is not sufficient by itself. Any missing or
+ambiguous prerequisite fails closed, without releasing the gate.
+
+The observer placement is unresolved. An outer tracer must demonstrate that
+it can attach to and wait for the nested helper across the selected user and
+PID namespace topology without competing with bubblewrap child management.
+A tracer inside the namespace instead needs a trusted route to retain identity
+and communicate its evidence to the outer watchdog. Existing direct-child
+`ArmedExec` and the transferred-pidfd helper cannot be combined by assuming
+either relationship. Kernel ptrace permissions, parentage, subreaper behavior
+and PID translation must be tested, not inferred. If exclusive ownership
+cannot be established, report unsupported and retain independent recovery.
+
+After the real helper kernel exec stop, only a versioned launch-bound event may
+be forwarded to the storage owner. That event is post-exec, can precede
+publication, and does not attest executable identity or absence of effects.
+Publication failure, lost acknowledgement, duplicate or reordered messages,
+tracee exit, observer or launcher death, timeout and cleanup failure all
+retain the journal, mount and independent cgroup recovery authority; errors
+are not evidence of no effects. Recovery must terminate and observe the cgroup,
+wait or reap only owned children, and leave ambiguous storage intact. An empty
+cgroup does not prove mount or namespace quiescence.
+
+Before any integration claim, disposable stable-kernel KVM tests must exercise
+distinct outer and inner PID namespaces and prove the observed exec belongs to
+the intended helper, not the wrapper. Include a successful restricted payload
+with a retained marker; a wrong pidfd or channel; early helper, launcher and
+observer death; rejected and lost acknowledgements; a live descendant; timeout
+and cleanup failure; and PID reuse or reaping ambiguity. Confirm no release on
+failed prerequisites and retain process and mount recovery evidence on every
+ambiguous path. Cover unsupported ptrace or namespace configurations and
+verify there is no automatic weakening of the selected profile.
+
 The standalone `offline_syscalls` module compiles an experimental native
 x86_64/aarch64 default-deny seccomp allowlist. It is not integrated into the
 launcher and is not the profile described below: it does not establish or
