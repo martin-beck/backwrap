@@ -5626,6 +5626,17 @@ mod tests {
                     if case == "owned-real-supervisor-restricted-failure-busy" {
                         // SAFETY: retained views deliberately force a busy unmount.
                         assert!(unsafe { owner.finalize_failed_retained("task") }.is_err());
+                        // SAFETY: the retained views still prevent unmount; the
+                        // live owner preserves the same failed-finalizing state.
+                        assert!(
+                            unsafe { owner.retry_failed_retained_after_unmount_error("task") }
+                                .is_err()
+                        );
+                        assert_eq!(
+                            owner.head().unwrap().unwrap().state,
+                            State::FailedFinalizing
+                        );
+                        assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"failed");
                         assert_eq!(
                             owner.head().unwrap().unwrap().state,
                             State::FailedFinalizing
