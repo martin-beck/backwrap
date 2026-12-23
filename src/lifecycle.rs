@@ -51,13 +51,31 @@ pub struct Transaction<T: Teardown> {
     inner: Coordinator<OverlayTransaction, T>,
 }
 
+/// A failed preparation retains the teardown adapter and its recovery handles.
+/// Partial storage may have been created and still needs independent inspection.
+pub struct PrepareError<T> {
+    pub error: io::Error,
+    pub teardown: T,
+}
+
 impl<T: Teardown> Transaction<T> {
     /// Prepare private storage. No process is started and no mount is created.
     pub fn prepare(parent: &Path, teardown: T) -> io::Result<Self> {
-        let layer = OverlayStorage.prepare(parent)?;
-        Ok(Self {
-            inner: Coordinator::new(layer, teardown),
-        })
+        Self::prepare_retaining(parent, teardown).map_err(|failure| failure.error)
+    }
+
+    /// Prepare private storage without losing the adapter on failure.
+    ///
+    /// A failed preparation can leave partial filesystem state. The returned
+    /// adapter does not prove ownership or quiescence and does not authorize
+    /// cleanup; the caller must protect and inspect any such state separately.
+    pub fn prepare_retaining(parent: &Path, teardown: T) -> Result<Self, PrepareError<T>> {
+        match OverlayStorage.prepare(parent) {
+            Ok(layer) => Ok(Self {
+                inner: Coordinator::new(layer, teardown),
+            }),
+            Err(error) => Err(PrepareError { error, teardown }),
+        }
     }
 
     /// The storage layer, accessible only before teardown begins.
@@ -222,6 +240,36 @@ mod tests {
             Transaction::prepare(&parent.path().join("missing"), Fake(harness.clone())).is_err()
         );
         assert!(harness.borrow().calls.is_empty());
+    }
+
+    #[test]
+    fn retaining_preparation_returns_adapter_after_failure() {
+        let parent = tempfile::tempdir().unwrap();
+        let harness = Rc::new(RefCell::new(Harness::default()));
+        let failure = match Transaction::prepare_retaining(
+            &parent.path().join("missing"),
+            Fake(harness.clone()),
+        ) {
+            Ok(_) => panic!("missing parent unexpectedly succeeded"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.error.kind(), io::ErrorKind::NotFound);
+        assert!(Rc::ptr_eq(&failure.teardown.0, &harness));
+        assert!(harness.borrow().calls.is_empty());
+    }
+
+    #[test]
+    fn retaining_preparation_keeps_adapter_until_successful_teardown() {
+        let parent = tempfile::tempdir().unwrap();
+        let harness = Rc::new(RefCell::new(Harness::default()));
+        let mut transaction =
+            match Transaction::prepare_retaining(parent.path(), Fake(harness.clone())) {
+                Ok(transaction) => transaction,
+                Err(_) => panic!("valid parent failed"),
+            };
+        assert!(Rc::ptr_eq(&transaction.teardown_mut().unwrap().0, &harness));
+        transaction.discard().unwrap();
+        assert_eq!(harness.borrow().calls, ["stop", "unmount"]);
     }
 
     #[test]
