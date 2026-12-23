@@ -644,6 +644,17 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         self.exchange_with(timeout, || after_publish(&lifetime))
     }
 
+    #[cfg(test)]
+    pub(crate) fn exchange_with_watchdog_test_fault(
+        &mut self,
+        timeout: std::time::Duration,
+        after_publish: impl FnOnce(u32, std::os::unix::net::UnixStream) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let watchdog = self.watchdog.test_child_id();
+        let event = self.event.try_clone()?;
+        self.exchange_with(timeout, || after_publish(watchdog, event))
+    }
+
     fn exchange_with(
         &mut self,
         timeout: std::time::Duration,
