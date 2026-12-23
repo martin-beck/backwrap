@@ -141,6 +141,43 @@ pub unsafe fn observe_nested_gate(
     unsafe { observer.attach_at_gate(gate_fd, timeout) }
 }
 
+/// Verify nested gate prerequisites and make the sole-writer release decision.
+/// Any pre-release failure revokes the gate; a failed write is ambiguous.
+/// The caller retains the observer, cgroup and independent transaction recovery.
+/// This is not a watchdog process, peer-liveness protocol or crash recovery.
+///
+/// # Safety
+/// The caller must meet `observe_nested_gate` obligations, serialize all
+/// release and owner-death decisions, and retain an independent recovery
+/// process and transaction state on every failure, including post-release.
+pub unsafe fn release_nested_gate(
+    cgroup: &Cgroup,
+    observer: &mut crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate_fd: i32,
+    gate: &mut crate::supervisor_gate::Gate<std::fs::File>,
+    timeout: Duration,
+) -> io::Result<()> {
+    let prepared = match gate.writer() {
+        Some(writer) => {
+            // SAFETY: the caller retains exclusive gate and recovery ownership.
+            unsafe { observe_nested_gate(cgroup, observer, helper_pid, gate_fd, writer, timeout) }
+        }
+        None => Err(io::Error::other("nested gate has no pending writer")),
+    };
+    if let Err(error) = prepared {
+        if gate.decision() == crate::supervisor_gate::GateDecision::Pending {
+            gate.revoke()?;
+        }
+        return Err(error);
+    }
+    gate.release(crate::supervisor_gate::ReleasePrerequisites {
+        identity_retained: true,
+        placement_verified: true,
+        observer_attached: true,
+    })
+}
+
 /// A worker blocked before it can create a helper. The ancestor retains the
 /// only execution-gate writer and must explicitly resolve the worker launch.
 #[must_use = "retain the worker and clean it up before discarding recovery state"]

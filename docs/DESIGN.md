@@ -1249,6 +1249,10 @@ membership, pipe identity and the gate-read stop while retaining the caller
 owned observer on failure. These are point-in-time observations under explicit
 unsafe caller obligations; they do not themselves authorize gate release or
 establish crash-safe transaction recovery.
+An additional sole-writer gate operation composes these observations with a
+release or revocation decision. It retains caller-owned observer and recovery
+handles, but is not a watchdog process, peer-liveness protocol, transaction
+owner, or crash-safe launch. A failed gate write remains ambiguous.
 
 Timeout, unexpected stop, tracer death, lost wait ownership and failed detach
 are ambiguous: retain the exact pidfd and independent cgroup recovery; do not
