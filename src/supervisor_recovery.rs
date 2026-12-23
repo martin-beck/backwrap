@@ -5324,6 +5324,7 @@ mod tests {
             "reject",
             "lost-ack",
             "owned-success",
+            "owned-teardown",
             "owned-unpublished-retained",
             "owned-ambiguous-retained",
             "owned-bad-nonce",
@@ -5706,6 +5707,35 @@ mod tests {
                 let events =
                     std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                 assert!(events.lines().any(|line| line == "populated 0"));
+                if case == "owned-teardown" {
+                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    // SAFETY: this exercises the missing-recovery guard only.
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
+                    let evidence = teardown.recover_processes(Duration::from_secs(3));
+                    assert!(evidence.reaped_status.is_some());
+                    assert!(evidence.termination_error.is_none());
+                    assert!(evidence.cgroup_cleanup.is_ok());
+                    // SAFETY: retained views deliberately keep the mount busy.
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
+                    assert_eq!(teardown.head().unwrap().unwrap().state, State::Active);
+                    assert_eq!(std::fs::read(target.join("marker")).unwrap(), expected);
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    // SAFETY: the guest owns all users, cgroup and mount namespace.
+                    unsafe { teardown.unmount_after_recovery() }.unwrap();
+                    unsafe { teardown.unmount_after_recovery() }.unwrap();
+                    assert!(teardown.recovery().is_some());
+                    let launch = teardown.into_launch();
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                    drop(launch);
+                    drop(owner);
+                    // The coordinator does not discard or claim retention.
+                    assert_eq!(
+                        std::fs::read(layer.upper().join("marker")).unwrap(),
+                        expected
+                    );
+                    continue;
+                }
                 if matches!(
                     case,
                     "owned-unpublished-retained" | "owned-ambiguous-retained"

@@ -416,6 +416,12 @@ and finalizing a completed failed payload. It checks exchange, watchdog wait,
 cgroup cleanup and failed payload observations, but the caller must establish
 their association with the protected fixture and independently establish
 quiescence; these observations are not authentication or recovery authority.
+An experimental fixture teardown owner retains the original launch, watchdog,
+channels and mount while recording process-recovery observations. It refuses
+unmount without a reaped watchdog, successful cgroup cleanup and no termination
+error; the caller must still independently establish quiescence and protect
+the namespace. It does not update the journal, discard storage, or provide
+durable or crash recovery. Failed unmount keeps the same owner for inspection.
 For a failed or unwound exchange, the launch owner can record a failed
 preparing or active phase according to the visible head without releasing its
 watchdog and fixture handles. The caller must independently resolve ambiguous
