@@ -2700,6 +2700,11 @@ impl WatchdogRecoveryEvidence {
 }
 
 impl WatchdogProcess {
+    #[cfg(test)]
+    pub(crate) fn test_child_id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Spawn with an additional private owner-lifetime channel. The caller
     /// must keep the returned endpoint exclusively owned for the entire run.
     ///
@@ -6149,6 +6154,7 @@ mod tests {
             "owned-real-supervisor-nested-lost-ack",
             "owned-real-supervisor-nested-owner-death",
             "owned-real-supervisor-nested-lifetime-loss",
+            "owned-real-supervisor-nested-watchdog-death",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -6247,6 +6253,7 @@ mod tests {
                     case,
                     "owned-real-supervisor-nested-lost-ack"
                         | "owned-real-supervisor-nested-lifetime-loss"
+                        | "owned-real-supervisor-nested-watchdog-death"
                 ) {
                     "/bin/busybox sleep 30 & echo $! > \"$1\"; wait"
                 } else if case == "owned-real-supervisor-nested-owner-death" {
@@ -6382,24 +6389,95 @@ mod tests {
                 assert!(unsafe { launch.finalize_retained() }.is_err());
                 assert!(unsafe { launch.record_failed_exchange() }.is_err());
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
-                if case == "owned-real-supervisor-nested-lifetime-loss" {
+                if matches!(
+                    case,
+                    "owned-real-supervisor-nested-lifetime-loss"
+                        | "owned-real-supervisor-nested-watchdog-death"
+                ) {
                     let start = Instant::now();
-                    let outcome = launch.exchange_with_lifetime_test_fault(
-                        Duration::from_secs(5),
-                        |lifetime| {
-                            let deadline = Instant::now() + Duration::from_secs(2);
-                            while !target.join("marker").exists() {
-                                if Instant::now() >= deadline {
-                                    return Err(io::Error::other("descendant readiness timed out"));
-                                }
-                                std::thread::sleep(Duration::from_millis(10));
+                    let wait_for_descendant = || -> io::Result<()> {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !target.join("marker").exists() {
+                            if Instant::now() >= deadline {
+                                return Err(io::Error::other("descendant readiness timed out"));
                             }
-                            lifetime.shutdown(std::net::Shutdown::Both)
-                        },
-                    );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(())
+                    };
+                    let mut killer = None;
+                    let outcome = if case == "owned-real-supervisor-nested-lifetime-loss" {
+                        launch.exchange_with_lifetime_test_fault(
+                            Duration::from_secs(5),
+                            |lifetime| {
+                                wait_for_descendant()?;
+                                lifetime.shutdown(std::net::Shutdown::Both)
+                            },
+                        )
+                    } else {
+                        launch.exchange_with_watchdog_test_fault(
+                            Duration::from_secs(5),
+                            |pid, event| {
+                                wait_for_descendant()?;
+                                killer = Some(std::thread::spawn(move || {
+                                    let deadline = Instant::now() + Duration::from_secs(2);
+                                    loop {
+                                        let mut poll = libc::pollfd {
+                                            fd: event.as_raw_fd(),
+                                            events: libc::POLLIN,
+                                            revents: 0,
+                                        };
+                                        // SAFETY: this test owns a live clone of the private event socket.
+                                        let ready = unsafe { libc::poll(&mut poll, 1, 10) };
+                                        assert!(ready >= 0);
+                                        let mut byte = [0u8; 1];
+                                        // SAFETY: this nonblocking peek does not consume protocol data.
+                                        let n = unsafe {
+                                            libc::recv(
+                                                event.as_raw_fd(),
+                                                byte.as_mut_ptr().cast(),
+                                                1,
+                                                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                                            )
+                                        };
+                                        if n == 0 {
+                                            // SAFETY: the watchdog is an unreaped direct child of the test.
+                                            assert_eq!(
+                                                unsafe {
+                                                    libc::kill(pid as libc::pid_t, libc::SIGKILL)
+                                                },
+                                                0
+                                            );
+                                            break;
+                                        }
+                                        assert!(
+                                            Instant::now() < deadline,
+                                            "acknowledgement barrier timed out"
+                                        );
+                                    }
+                                }));
+                                Ok(())
+                            },
+                        )
+                    };
+                    if let Some(killer) = killer {
+                        killer.join().unwrap();
+                    }
                     assert!(outcome.is_err());
                     assert!(start.elapsed() < Duration::from_secs(4));
                     assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                    if case == "owned-real-supervisor-nested-watchdog-death" {
+                        assert!(launch.evidence().unwrap().exchange.is_ok());
+                        assert!(
+                            !launch
+                                .evidence()
+                                .unwrap()
+                                .recovery
+                                .reaped_status
+                                .unwrap()
+                                .success()
+                        );
+                    }
                     assert!(launch.evidence().unwrap().recovery.cgroup_cleanup.is_ok());
                     assert!(launch.matches_merged_root(&merged_view).unwrap());
                     let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
