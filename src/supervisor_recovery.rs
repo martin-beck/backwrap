@@ -5180,6 +5180,7 @@ mod tests {
             "owned-payload-failure",
             "owned-real-supervisor",
             "owned-real-supervisor-failure",
+            "owned-real-supervisor-signal",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -5275,6 +5276,8 @@ mod tests {
                 let mut command = Command::new("/backwrap-fixture-supervisor");
                 let script = if case == "owned-real-supervisor-failure" {
                     "printf failed > \"$1\"; exit 23"
+                } else if case == "owned-real-supervisor-signal" {
+                    "printf failed > \"$1\"; kill -TERM $$"
                 } else {
                     "printf changed > \"$1\""
                 };
@@ -5422,14 +5425,21 @@ mod tests {
                 assert!(launch.exchange(Duration::from_secs(5)).is_err());
                 if matches!(
                     case,
-                    "owned-payload-failure" | "owned-real-supervisor-failure"
+                    "owned-payload-failure"
+                        | "owned-real-supervisor-failure"
+                        | "owned-real-supervisor-signal"
                 ) {
                     assert!(exchanged.is_err());
                     let evidence = launch.evidence().unwrap();
                     assert!(evidence.exchange.is_ok());
                     assert!(evidence.recovery.cgroup_cleanup.is_ok());
                     let outcome = evidence.watchdog_result.as_ref().unwrap().as_ref().unwrap();
-                    assert_eq!(outcome.payload_status.code(), Some(23));
+                    if case == "owned-real-supervisor-signal" {
+                        use std::os::unix::process::ExitStatusExt;
+                        assert_eq!(outcome.payload_status.signal(), Some(libc::SIGTERM));
+                    } else {
+                        assert_eq!(outcome.payload_status.code(), Some(23));
+                    }
                     assert!(!outcome.success());
                     assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
                     // SAFETY: this checks failure evidence and must not unmount.
