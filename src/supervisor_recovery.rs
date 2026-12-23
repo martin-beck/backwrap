@@ -2769,6 +2769,139 @@ pub struct TransactionGuardianProcess {
     channel: std::os::unix::net::UnixDatagram,
 }
 
+/// Retains the outer authority while preparing one gated transaction owner.
+/// Dropping this value neither stops children nor resolves partial handoffs.
+#[must_use = "retain all transaction authority on every launch outcome"]
+pub struct TransactionOwnerLaunch {
+    journal: crate::transaction_record::ProtectedJournal,
+    cgroup: Cgroup,
+    owner: crate::pidfd_lifecycle::OwnedChild,
+    guardian: Option<TransactionGuardianProcess>,
+    attempted: bool,
+    handed_off: bool,
+}
+
+impl TransactionOwnerLaunch {
+    /// Retain independently established, protected journal and child authority.
+    ///
+    /// # Safety
+    /// The caller must protect and authenticate all handles and paths, exclude
+    /// competing journal writers and child waiters, keep the owner and payload
+    /// gated, and retain independent recovery if this process fails.
+    pub unsafe fn new(
+        journal: crate::transaction_record::ProtectedJournal,
+        cgroup: Cgroup,
+        owner: crate::pidfd_lifecycle::OwnedChild,
+    ) -> Self {
+        Self {
+            journal,
+            cgroup,
+            owner,
+            guardian: None,
+            attempted: false,
+            handed_off: false,
+        }
+    }
+
+    /// Launch the guardian and transfer the preparing journal to both children.
+    /// An error retains any spawned guardian and all original handles; it may
+    /// reflect an ambiguous handoff and this operation is never retried.
+    /// Success does not authorize or release a payload.
+    ///
+    /// # Safety
+    /// The caller must satisfy the constructor and handoff requirements, keep
+    /// the owner gated until both handoffs complete, protect the exact guardian
+    /// against replacement, and resolve all prior ambiguous publications.
+    pub unsafe fn handoff_once(
+        &mut self,
+        executable: &std::path::Path,
+        journal_root: &std::path::Path,
+        storage_parent: &std::path::Path,
+        transaction_id: &str,
+        owner_channel: &std::os::unix::net::UnixDatagram,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "transaction owner handoff already attempted",
+            ));
+        }
+        self.attempted = true;
+        let guardian = unsafe {
+            TransactionGuardianProcess::spawn(
+                executable,
+                &self.cgroup,
+                self.owner.identity().as_fd(),
+                journal_root,
+                storage_parent,
+                transaction_id,
+                timeout,
+            )
+        }?;
+        self.guardian = Some(guardian);
+        let mut guardian_handoff =
+            unsafe { PreparingJournalHandoff::new(&self.journal, &self.cgroup, transaction_id) };
+        unsafe {
+            self.guardian
+                .as_mut()
+                .expect("guardian retained")
+                .handoff(&mut guardian_handoff)
+        }?;
+        let mut owner_handoff =
+            unsafe { PreparingJournalHandoff::new(&self.journal, &self.cgroup, transaction_id) };
+        unsafe { owner_handoff.send_once(owner_channel) }?;
+        self.handed_off = true;
+        Ok(())
+    }
+
+    /// Observe the retained owner to drain output or coordinate its gate.
+    pub fn owner_mut(&mut self) -> &mut crate::pidfd_lifecycle::OwnedChild {
+        &mut self.owner
+    }
+
+    /// Observe a spawned guardian without relinquishing wait ownership.
+    pub fn guardian_mut(&mut self) -> Option<&mut TransactionGuardianProcess> {
+        self.guardian.as_mut()
+    }
+
+    /// Retained journal, including after an unsuccessful or ambiguous handoff.
+    pub fn journal(&self) -> &crate::transaction_record::ProtectedJournal {
+        &self.journal
+    }
+
+    /// Borrow the retained cgroup without authorizing cleanup.
+    pub fn cgroup(&self) -> &Cgroup {
+        &self.cgroup
+    }
+
+    /// Whether both handoffs acknowledged; this is not launch authorization.
+    pub fn handed_off(&self) -> bool {
+        self.handed_off
+    }
+
+    /// Move retained authority into the separately fenced recovery monitor.
+    ///
+    /// # Safety
+    /// All `GuardianDeathRecovery::new` and `GuardianOwnerRecovery::new`
+    /// obligations must hold, including independent recovery and exclusive waits.
+    pub unsafe fn into_recovery(self) -> Result<GuardianOwnerRecovery, Box<Self>> {
+        if !self.handed_off {
+            return Err(Box::new(self));
+        }
+        let Self {
+            journal,
+            cgroup,
+            owner,
+            guardian,
+            ..
+        } = self;
+        let recovery = unsafe {
+            GuardianDeathRecovery::new(guardian.expect("handoff retains guardian"), journal, cgroup)
+        };
+        Ok(unsafe { GuardianOwnerRecovery::new(recovery, owner) })
+    }
+}
+
 /// Outer recovery owner for an independently launched guardian.
 /// Dropping this value does not stop or recover either process tree.
 #[must_use = "retain guardian, journal and cgroup authority until recovery completes"]
@@ -11093,6 +11226,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires disposable cgroup and transaction guardian executable"]
+    fn transaction_owner_launch_retains_failed_handoff() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group_dir = tempfile::Builder::new()
+            .prefix("backwrap-launch-fail-")
+            .tempdir_in(parent)
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "launch-fail".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("launch-fail", &group) }.unwrap();
+        let owner = unsafe {
+            crate::pidfd_lifecycle::OwnedChild::acquire(
+                Command::new("/bin/busybox")
+                    .args(["sleep", "30"])
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+        .unwrap_or_else(|_| panic!("pidfd unavailable"));
+        let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        sender
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut launch = unsafe { TransactionOwnerLaunch::new(journal, group, owner) };
+        assert!(
+            unsafe {
+                launch.handoff_once(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    root.path(),
+                    root.path(),
+                    "launch-fail",
+                    &sender,
+                    Duration::from_secs(2),
+                )
+            }
+            .is_err()
+        );
+        assert!(!launch.handed_off());
+        assert!(launch.guardian_mut().is_some());
+        assert_eq!(
+            launch.journal().head().unwrap().unwrap().state,
+            State::Preparing
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert!(
+            unsafe {
+                launch.handoff_once(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    root.path(),
+                    root.path(),
+                    "launch-fail",
+                    &sender,
+                    Duration::from_secs(2),
+                )
+            }
+            .is_err()
+        );
+        let mut launch = match unsafe { launch.into_recovery() } {
+            Err(launch) => launch,
+            Ok(_) => panic!("partial handoff accepted"),
+        };
+        launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+        launch.guardian_mut().unwrap().child_mut().wait().unwrap();
+        launch.owner_mut().kill().unwrap();
+        launch.owner_mut().wait(Duration::from_secs(2)).unwrap();
+        drop(receiver);
+    }
+
+    #[test]
     #[ignore = "requires disposable Btrfs, cgroup and transaction guardian executable"]
     fn guardian_owner_fences_active_mounted_transaction() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
@@ -11241,27 +11460,24 @@ mod tests {
                 Ok(())
             })
         };
-        let mut owner =
+        let owner =
             unsafe { crate::pidfd_lifecycle::OwnedChild::acquire(command.spawn().unwrap()) }
                 .unwrap_or_else(|_| panic!("owner pidfd unavailable"));
         drop(receiver);
-        let mut guardian = unsafe {
-            TransactionGuardianProcess::spawn(
+        let mut launch = unsafe { TransactionOwnerLaunch::new(journal, group, owner) };
+        unsafe {
+            launch.handoff_once(
                 std::path::Path::new("/backwrap-transaction-guardian"),
-                &group,
-                owner.identity().as_fd(),
                 root.path(),
                 storage.path(),
                 ID,
+                &sender,
                 Duration::from_secs(8),
             )
         }
         .unwrap();
-        let mut guardian_handoff = unsafe { PreparingJournalHandoff::new(&journal, &group, ID) };
-        unsafe { guardian.handoff(&mut guardian_handoff) }.unwrap();
-        let mut owner_handoff = unsafe { PreparingJournalHandoff::new(&journal, &group, ID) };
-        unsafe { owner_handoff.send_once(&sender) }.unwrap();
-        let mut output = BufReader::new(owner.take_stderr().unwrap());
+        assert!(launch.handed_off());
+        let mut output = BufReader::new(launch.owner_mut().take_stderr().unwrap());
         let mut line = String::new();
         output.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "active");
@@ -11273,13 +11489,18 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(group.populated().unwrap());
-        assert_eq!(journal.head().unwrap().unwrap().state, State::Active);
-        let guardian_id =
-            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(guardian.child_mut()) }.unwrap();
+        assert!(launch.cgroup().populated().unwrap());
+        assert_eq!(
+            launch.journal().head().unwrap().unwrap().state,
+            State::Active
+        );
+        let guardian_id = unsafe {
+            crate::pidfd_lifecycle::ChildIdentity::open(launch.guardian_mut().unwrap().child_mut())
+        }
+        .unwrap();
         guardian_id.kill().unwrap();
-        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
-        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        let mut monitor =
+            unsafe { launch.into_recovery() }.unwrap_or_else(|_| panic!("handoff lost"));
         let fence = unsafe { monitor.fence_owner(Duration::from_secs(8)) };
         assert!(!fence.guardian.unwrap().success());
         assert!(!fence.owner.unwrap().success());
