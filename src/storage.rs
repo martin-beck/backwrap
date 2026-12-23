@@ -80,6 +80,7 @@ pub struct PreparingStorageOwner {
     journal: ProtectedJournal,
     transaction_id: String,
     layer: Option<OverlayTransaction>,
+    partial_layer: Option<PrepareError>,
     attempted: bool,
     ready: bool,
 }
@@ -95,6 +96,7 @@ impl PreparingStorageOwner {
             journal,
             transaction_id,
             layer: None,
+            partial_layer: None,
             attempted: false,
             ready: false,
         }
@@ -149,7 +151,19 @@ impl PreparingStorageOwner {
             )
         }?;
         // SAFETY: the caller protects the target parent and preserves partial results.
-        let layer = BtrfsOverlayStorage.prepare_named_with(parent, "overlay", layer_create)?;
+        let layer =
+            match BtrfsOverlayStorage.prepare_named_retaining_with(parent, "overlay", layer_create)
+            {
+                Ok(layer) => layer,
+                Err(error) => {
+                    let report = match error.error.raw_os_error() {
+                        Some(code) => io::Error::from_raw_os_error(code),
+                        None => io::Error::new(error.error.kind(), error.error.to_string()),
+                    };
+                    self.partial_layer = Some(error);
+                    return Err(report.into());
+                }
+            };
         self.layer = Some(layer);
         // SAFETY: the caller protects the journal and retained layer association.
         self.layer
@@ -168,6 +182,12 @@ impl PreparingStorageOwner {
     /// Whether a layer handle has been retained, not whether preparation completed.
     pub fn has_layer(&self) -> bool {
         self.layer.is_some()
+    }
+
+    /// A failed layer creation and any retained partial path or handle.
+    /// A handle does not authorize deletion or prove durable identity.
+    pub fn partial_layer(&self) -> Option<&PrepareError> {
+        self.partial_layer.as_ref()
     }
 
     /// Whether any preparation attempt has started, including failed attempts.
@@ -593,20 +613,52 @@ impl BtrfsOverlayStorage {
     /// The caller must exclusively protect the absolute parent and its
     /// ancestors, select the intended filesystem and prevent mount changes.
     /// Failure can leave a partial subvolume; preserve it for inspection. This
-    /// does not journal, mount, prove ownership or authorize deletion.
+    /// returns any created path or opened handle in the underlying
+    /// [`PrepareError`] carried by the returned I/O error. It does not journal,
+    /// mount, prove ownership or authorize deletion.
     pub unsafe fn prepare_named(
         &self,
         parent: &Path,
         name: &str,
     ) -> io::Result<OverlayTransaction> {
-        self.prepare_named_with(parent, name, &mut |_| Ok(()))
+        self.prepare_named_retaining_with(parent, name, &mut |_| Ok(()))
+            .map_err(io::Error::from)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_named_with(
         &self,
         parent: &Path,
         name: &str,
         inject: &mut impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<OverlayTransaction> {
+        self.prepare_named_retaining_with(parent, name, inject)
+            .map_err(io::Error::from)
+    }
+
+    pub(crate) fn prepare_named_retaining_with(
+        &self,
+        parent: &Path,
+        name: &str,
+        inject: &mut impl FnMut(&str) -> io::Result<()>,
+    ) -> Result<OverlayTransaction, PrepareError> {
+        let mut created = false;
+        let mut handle = None;
+        let result = self.prepare_named_inner(parent, name, inject, &mut created, &mut handle);
+        result.map_err(|error| PrepareError {
+            error,
+            partial_directory: created.then(|| parent.join(name)),
+            partial_handle: handle,
+        })
+    }
+
+    fn prepare_named_inner(
+        &self,
+        parent: &Path,
+        name: &str,
+        inject: &mut impl FnMut(&str) -> io::Result<()>,
+        created: &mut bool,
+        retained: &mut Option<OwnedFd>,
     ) -> io::Result<OverlayTransaction> {
         use std::os::fd::AsRawFd;
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
@@ -670,6 +722,7 @@ impl BtrfsOverlayStorage {
         {
             return Err(io::Error::last_os_error());
         }
+        *created = true;
         inject("created")?;
         let handle = fs::openat2(
             &parent_fd,
@@ -678,15 +731,19 @@ impl BtrfsOverlayStorage {
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )?;
-        crate::storage_snapshot::subvolume_identity_fd(&handle)?;
-        fs::fchmod(&handle, Mode::from_bits_truncate(0o700))?;
+        *retained = Some(handle);
+        let handle = retained.as_ref().expect("created handle retained");
+        crate::storage_snapshot::subvolume_identity_fd(handle)?;
+        fs::fchmod(handle, Mode::from_bits_truncate(0o700))?;
         for child in ["upper", "work"] {
-            fs::mkdirat(&handle, child, Mode::from_bits_truncate(0o700))?;
+            fs::mkdirat(handle, child, Mode::from_bits_truncate(0o700))?;
             inject(child)?;
         }
         Ok(OverlayTransaction {
             directory: parent.join(name),
-            handle,
+            handle: retained
+                .take()
+                .expect("successful preparation retained handle"),
             mounted: false,
             btrfs_container: true,
         })
@@ -1169,6 +1226,23 @@ mod tests {
             assert!(owner.attempted());
             assert!(owner.prepared_parts().is_none());
             assert_eq!(owner.has_layer(), case == "layer-publish");
+            let partial = owner.partial_layer();
+            if matches!(case, "created" | "upper" | "work") {
+                let partial = partial.expect("partial layer is retained");
+                assert_eq!(
+                    partial.partial_directory.as_deref(),
+                    Some(root.join("overlay").as_path())
+                );
+                assert_eq!(partial.partial_handle.is_some(), case != "created");
+                if let Some(handle) = &partial.partial_handle {
+                    use std::os::unix::fs::MetadataExt;
+                    let opened = std::fs::File::from(handle.try_clone()?).metadata()?;
+                    let path = std::fs::metadata(root.join("overlay"))?;
+                    assert_eq!((opened.dev(), opened.ino()), (path.dev(), path.ino()));
+                }
+            } else {
+                assert!(partial.is_none());
+            }
             assert!(root.join("baseline").exists());
             let baseline_visible =
                 case != "baseline-created" && (case != "baseline-publish" || published);
