@@ -140,7 +140,8 @@ pub unsafe fn inspect_btrfs_pair<'a>(
 }
 
 /// Inspect recorded layers after the owner of a preparing or active overlay
-/// has been lost. The recorded state does not establish what actually ran.
+/// has been lost, or its execution outcome was recorded as unknown. The
+/// recorded state does not establish what actually ran.
 ///
 /// # Safety
 /// The caller must independently stop all process and mount users, protect
@@ -161,7 +162,7 @@ pub unsafe fn inspect_interrupted_btrfs_pair<'a>(
     parent: &Path,
     journal: &'a mut ProtectedJournal,
 ) -> io::Result<PairedInspection<'a>> {
-    const STATES: &[State] = &[State::Preparing, State::Active];
+    const STATES: &[State] = &[State::Preparing, State::Active, State::ExecutionUnknown];
     // SAFETY: the caller accepts the same protected, quiescent inspection scope.
     let baseline =
         unsafe { crate::storage_snapshot::open_baseline_at_states(parent, journal, STATES) }?;

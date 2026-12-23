@@ -421,6 +421,12 @@ is lost. It requires independently established process and mount quiescence,
 protected paths and resolved ambiguous publications. Missing or mismatched
 identities fail inspection; the operation preserves the journal and does not
 authorize recovery, mounting, deletion or infer what the lost owner completed.
+An active transaction whose execution result cannot be established may be
+recorded as `execution-unknown` by a trusted caller after resolving publication
+ambiguities. This terminal inventory state is not a failed payload result and
+has no transition to cleanup or retry; its recorded layers remain inspectable
+under the same independently established quiescence and protection obligations.
+The record itself cannot determine whether processes or mount users stopped.
 
 For a controlled mounted fixture, a failed execution can be finalized through
 `failed-finalizing` and `failed-retained`, preserving the failed outcome rather
