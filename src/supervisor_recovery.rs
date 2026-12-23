@@ -2792,7 +2792,6 @@ pub struct GuardianOwnerRecovery {
 pub struct GuardianOwnerEvidence {
     pub guardian: io::Result<std::process::ExitStatus>,
     pub owner: io::Result<std::process::ExitStatus>,
-    pub recovery: Option<GuardianDeathEvidence>,
 }
 
 /// Distinct guardian wait, cgroup cleanup and journal publication results.
@@ -2928,21 +2927,20 @@ impl GuardianOwnerRecovery {
         }
     }
 
-    /// Observe guardian death, kill and reap the exact owner, then recover.
+    /// Observe guardian death, then kill and reap the exact owner.
     /// Each timeout is a separate best-effort budget; all handles are retained.
     ///
     /// # Safety
     /// The constructor obligations must remain true; execution must be
-    /// unresolved, cgroup migration excluded, and prior ambiguous writes
-    /// independently resolved after the owner has been fenced.
-    pub unsafe fn fence_and_recover(&mut self, timeout: Duration) -> GuardianOwnerEvidence {
+    /// unresolved and cgroup migration excluded. This does not resolve any
+    /// interrupted journal write or authorize recovery.
+    pub unsafe fn fence_owner(&mut self, timeout: Duration) -> GuardianOwnerEvidence {
         if self.recovery.unknown_attempted {
             let error =
                 || io::Error::other("guardian recovery already attempted; retain authority");
             return GuardianOwnerEvidence {
                 guardian: Err(error()),
                 owner: Err(error()),
-                recovery: None,
             };
         }
         let guardian = match self.guardian_status {
@@ -2966,7 +2964,6 @@ impl GuardianOwnerRecovery {
                 return GuardianOwnerEvidence {
                     guardian: Err(error),
                     owner: Err(io::Error::other("guardian death not established")),
-                    recovery: None,
                 };
             }
         };
@@ -2990,17 +2987,34 @@ impl GuardianOwnerRecovery {
                 return GuardianOwnerEvidence {
                     guardian: Ok(status),
                     owner: Err(error),
-                    recovery: None,
                 };
             }
         };
         self.owner_status = Some(owner_status);
-        let recovery = unsafe { self.recovery.recover_after_death(timeout) };
         GuardianOwnerEvidence {
             guardian: Ok(status),
             owner: Ok(owner_status),
-            recovery: Some(recovery),
         }
+    }
+
+    /// Recover only after a separate reconciliation of the fenced writer.
+    ///
+    /// # Safety
+    /// The caller must meet the constructor requirements, independently resolve
+    /// every prior ambiguous write after fencing, and satisfy all obligations of
+    /// `GuardianDeathRecovery::recover_after_death`.
+    pub unsafe fn recover_after_reconciliation(
+        &mut self,
+        timeout: Duration,
+        reconcile: impl FnOnce(&crate::transaction_record::ProtectedJournal) -> io::Result<()>,
+    ) -> io::Result<GuardianDeathEvidence> {
+        if self.guardian_status.is_none() || self.owner_status.is_none() {
+            return Err(io::Error::other(
+                "guardian and owner have not both been fenced",
+            ));
+        }
+        reconcile(&self.recovery.journal)?;
+        Ok(unsafe { self.recovery.recover_after_death(timeout) })
     }
 }
 
@@ -10375,12 +10389,16 @@ mod tests {
         .unwrap_or_else(|_| panic!("pidfd unavailable"));
         let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
         let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
-        let evidence = unsafe { monitor.fence_and_recover(Duration::from_millis(50)) };
+        assert!(
+            unsafe { monitor.recover_after_reconciliation(Duration::from_millis(50), |_| Ok(())) }
+                .is_err()
+        );
+        let evidence = unsafe { monitor.fence_owner(Duration::from_millis(50)) };
         assert_eq!(
             evidence.guardian.unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
-        assert!(evidence.owner.is_err() && evidence.recovery.is_none());
+        assert!(evidence.owner.is_err());
         assert_eq!(
             monitor.recovery.journal_head().unwrap().unwrap().state,
             State::Preparing
@@ -10390,6 +10408,74 @@ mod tests {
         monitor.owner.wait(Duration::from_secs(2)).unwrap();
         monitor.recovery.guardian.child.kill().unwrap();
         monitor.recovery.guardian.child.wait().unwrap();
+    }
+
+    #[test]
+    fn guardian_owner_requires_reconciliation_for_ambiguous_prior_write() {
+        use crate::transaction_record::{
+            Backend, ProtectedJournal, PublishError, Record, Stage, State,
+        };
+        for stage in [Stage::FileSync, Stage::DirectorySync, Stage::StagingSync] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("entries")).unwrap();
+            std::fs::create_dir(root.path().join("staging")).unwrap();
+            std::fs::write(root.path().join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "ambiguous".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .unwrap();
+            let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("ambiguous", &group) }.unwrap();
+            let failure = unsafe {
+                journal.append_with(State::Active, &mut |at| {
+                    if at == stage {
+                        Err(io::Error::other("injected interrupted sync"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            .unwrap_err();
+            if stage == Stage::FileSync {
+                assert!(!matches!(failure, PublishError::PublishedButNotDurable(_)));
+            } else {
+                assert!(matches!(failure, PublishError::PublishedButNotDurable(_)));
+            }
+            let expected = journal.head().unwrap().unwrap().state;
+            let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+            child.kill().unwrap();
+            let guardian = TransactionGuardianProcess { child, channel };
+            let owner = unsafe {
+                crate::pidfd_lifecycle::OwnedChild::acquire(
+                    Command::new("sleep").arg("30").spawn().unwrap(),
+                )
+            }
+            .unwrap_or_else(|_| panic!("pidfd unavailable"));
+            let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+            let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+            let fence = unsafe { monitor.fence_owner(Duration::from_secs(2)) };
+            assert!(fence.guardian.is_ok() && fence.owner.is_ok());
+            assert!(
+                unsafe {
+                    monitor.recover_after_reconciliation(Duration::from_secs(2), |_| {
+                        Err(io::Error::other("unresolved"))
+                    })
+                }
+                .is_err()
+            );
+            assert_eq!(
+                monitor.recovery.journal_head().unwrap().unwrap().state,
+                expected
+            );
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        }
     }
 
     #[test]
@@ -10445,17 +10531,33 @@ mod tests {
         guardian_id.kill().unwrap();
         let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
         let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
-        let evidence = unsafe { monitor.fence_and_recover(Duration::from_secs(3)) };
+        let evidence = unsafe { monitor.fence_owner(Duration::from_secs(3)) };
         assert!(!evidence.guardian.unwrap().success());
         assert!(!evidence.owner.unwrap().success());
-        let recovery = evidence.recovery.unwrap();
+        assert_eq!(
+            monitor.recovery.journal_head().unwrap().unwrap().state,
+            State::Preparing
+        );
+        assert!(
+            unsafe {
+                monitor.recover_after_reconciliation(Duration::from_secs(3), |_| {
+                    Err(io::Error::other("unresolved write"))
+                })
+            }
+            .is_err()
+        );
+        assert_eq!(
+            monitor.recovery.journal_head().unwrap().unwrap().state,
+            State::Preparing
+        );
+        let recovery =
+            unsafe { monitor.recover_after_reconciliation(Duration::from_secs(3), |_| Ok(())) }
+                .unwrap();
         recovery.cleanup.unwrap();
         assert_eq!(recovery.publication.unwrap().state, State::ExecutionUnknown);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
-        let repeated = unsafe { monitor.fence_and_recover(Duration::from_secs(3)) };
-        assert!(
-            repeated.guardian.is_err() && repeated.owner.is_err() && repeated.recovery.is_none()
-        );
+        let repeated = unsafe { monitor.fence_owner(Duration::from_secs(3)) };
+        assert!(repeated.guardian.is_err() && repeated.owner.is_err());
     }
 
     #[test]
