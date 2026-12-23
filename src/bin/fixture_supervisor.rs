@@ -42,8 +42,9 @@ fn parse_nonce(value: &std::ffi::OsStr) -> Result<[u8; 16], String> {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::process_lifecycle::Cgroup;
     use backwrap::supervisor_recovery::{
-        WorkerLaunchSpec, run_gated_worker, run_watchdog_with_exec_ack, send_watchdog_outcome,
-        take_watchdog_exec_channel, take_watchdog_result_channel,
+        WorkerLaunchSpec, run_gated_worker, run_restricted_gated_worker,
+        run_watchdog_with_exec_ack, send_watchdog_outcome, take_watchdog_exec_channel,
+        take_watchdog_result_channel,
     };
     use std::{ffi::OsString, io, path::Path, time::Duration};
 
@@ -67,22 +68,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let timeout = Duration::from_millis(timeout);
-    if mode == "worker" {
+    if mode == "worker" || mode == "restricted-worker" {
         // SAFETY: this internal mode requires dedicated launcher-owned channels and waits.
-        unsafe {
-            run_gated_worker(
-                Path::new(&helper),
-                "offline-seccomp",
-                Path::new(&executable),
-                &trailing,
-                timeout,
-            )
-        }
-        .map_err(|error| io::Error::other(format!("fixture worker failed: {error:?}")))?;
+        let result = if mode == "restricted-worker" {
+            unsafe {
+                run_restricted_gated_worker(
+                    Path::new(&helper),
+                    Path::new(&executable),
+                    &trailing,
+                    timeout,
+                )
+            }
+        } else {
+            unsafe {
+                run_gated_worker(
+                    Path::new(&helper),
+                    "offline-seccomp",
+                    Path::new(&executable),
+                    &trailing,
+                    timeout,
+                )
+            }
+        };
+        result.map_err(|error| io::Error::other(format!("fixture worker failed: {error:?}")))?;
         return Ok(());
     }
-    if mode != "watchdog" {
-        return Err("mode must be watchdog or worker".into());
+    if mode != "watchdog" && mode != "restricted-watchdog" {
+        return Err(
+            "mode must be watchdog, restricted-watchdog, worker or restricted-worker".into(),
+        );
     }
     // SAFETY: the trusted owner uniquely supplies both separate channels.
     let mut result = unsafe { take_watchdog_result_channel() }?;
@@ -91,7 +105,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cgroup = unsafe { Cgroup::open(Path::new(&group)) }?;
     let mut spec = WorkerLaunchSpec::new(std::env::current_exe()?)?;
     spec.args([
-        OsString::from("worker"),
+        OsString::from(if mode == "restricted-watchdog" {
+            "restricted-worker"
+        } else {
+            "worker"
+        }),
         group,
         helper,
         executable,
