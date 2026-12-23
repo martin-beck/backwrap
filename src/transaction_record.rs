@@ -1854,7 +1854,20 @@ mod tests {
         assert_eq!(adopted.head()?.unwrap(), record);
         assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
         drop(adopted);
-        assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
+        // A concurrent fork may briefly retain the close-on-exec lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match unsafe { ProtectedJournal::open(&root) } {
+                Ok(_) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 
