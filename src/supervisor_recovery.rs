@@ -2737,14 +2737,15 @@ impl OuterGuardianRecovery {
         self.watchdog.wait_and_recover_evidence(timeout)
     }
 
-    /// Attempt guardian recovery and record an unresolved active execution.
+    /// Attempt guardian recovery and record an unresolved execution.
     /// The two outcomes remain separate, and all owned handles remain held.
     /// Publication is attempted once; even a pre-publication error requires
     /// independent inspection before another attempt or state transition.
     ///
     /// # Safety
     /// In addition to `new` requirements, the caller must establish that the
-    /// execution outcome is unresolved, protect journal and cgroup paths,
+    /// execution outcome is unresolved even if the journal still says
+    /// preparing, protect journal and cgroup paths,
     /// exclude other writers, and resolve any earlier ambiguous publication.
     /// This operation neither proves guardian death nor authorizes cleanup,
     /// unmount, rollback, or a later journal transition.
@@ -6765,7 +6766,7 @@ mod tests {
             "/backwrap-exec-helper",
             "/bin/busybox",
             "12000",
-            "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+            "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
             "sh",
             "-c",
             "echo started > \"$1\"; exec /bin/busybox sleep 30",
