@@ -1468,6 +1468,71 @@ mod tests {
             parent.join("checked-container/upper/pair-evidence"),
             b"upper",
         )?;
+        for (index, states) in [vec![], vec![State::Active]].into_iter().enumerate() {
+            let root = parent.join(format!("interrupted-journal-{index}"));
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let mut journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&checked_record) }.map_err(io::Error::other)?;
+            let identity = checked_journal.baseline_identity()?;
+            let overlay_identity = checked_journal.btrfs_identity()?;
+            assert!(
+                unsafe { crate::storage::inspect_interrupted_btrfs_pair(&parent, &mut journal) }
+                    .is_err()
+            );
+            unsafe { journal.publish_baseline_identity(&identity) }.map_err(io::Error::other)?;
+            assert!(
+                unsafe { crate::storage::inspect_interrupted_btrfs_pair(&parent, &mut journal) }
+                    .is_err()
+            );
+            unsafe { journal.publish_btrfs_identity(&overlay_identity) }
+                .map_err(io::Error::other)?;
+            for state in &states {
+                unsafe { journal.append(*state) }.map_err(io::Error::other)?;
+            }
+            let expected = journal.head()?;
+            let view =
+                unsafe { crate::storage::inspect_interrupted_btrfs_pair(&parent, &mut journal) }?;
+            assert_eq!(view.read_baseline(Path::new("file"), 8)?, b"baseline");
+            assert_eq!(view.read_upper(Path::new("pair-evidence"), 5)?, b"upper");
+            assert!(view.read_upper(Path::new("pair-evidence"), 4).is_err());
+            assert!(view.read_baseline(Path::new("../file"), 8).is_err());
+            drop(view);
+            assert_eq!(journal.head()?, expected);
+            let saved = parent.join("interrupted-baseline-saved");
+            std::fs::rename(&baseline, &saved)?;
+            std::fs::rename(&sibling, &baseline)?;
+            assert!(
+                unsafe { crate::storage::inspect_interrupted_btrfs_pair(&parent, &mut journal) }
+                    .is_err()
+            );
+            std::fs::rename(&baseline, &sibling)?;
+            std::fs::rename(&saved, &baseline)?;
+            let container = parent.join("checked-container");
+            let saved = parent.join("interrupted-container-saved");
+            std::fs::rename(&container, &saved)?;
+            std::fs::rename(other_parent.join("checked-container"), &container)?;
+            assert!(
+                unsafe { crate::storage::inspect_interrupted_btrfs_pair(&parent, &mut journal) }
+                    .is_err()
+            );
+            std::fs::rename(&container, other_parent.join("checked-container"))?;
+            std::fs::rename(&saved, &container)?;
+            unsafe {
+                journal.append(if states.is_empty() {
+                    State::PreparingFailed
+                } else {
+                    State::ActiveFailed
+                })
+            }
+            .map_err(io::Error::other)?;
+            assert!(
+                unsafe { crate::storage::inspect_interrupted_btrfs_pair(&parent, &mut journal) }
+                    .is_err()
+            );
+        }
         for (index, states) in [
             vec![State::PreparingFailed],
             vec![State::Active, State::ActiveFailed],

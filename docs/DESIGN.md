@@ -415,6 +415,13 @@ contiguous numbered records and their structural transitions while holding the
 caller-selected lock. It assumes a stable trusted directory and the correct
 lock, and does not establish operation evidence or resolve ambiguous syncs.
 
+A read-only interrupted-overlay inspection can reopen both recorded Btrfs
+layers while the journal is still preparing or active, including after an owner
+is lost. It requires independently established process and mount quiescence,
+protected paths and resolved ambiguous publications. Missing or mismatched
+identities fail inspection; the operation preserves the journal and does not
+authorize recovery, mounting, deletion or infer what the lost owner completed.
+
 For a controlled mounted fixture, a failed execution can be finalized through
 `failed-finalizing` and `failed-retained`, preserving the failed outcome rather
 than recording an ordinary successful retention. These are additional version-1
