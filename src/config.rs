@@ -9,10 +9,8 @@ use std::{fmt, io, path::Path};
 /// Maximum size of a configuration file accepted by the CLI.
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
-/// Read a bounded regular file without blocking on FIFOs on Linux.
 #[cfg(target_os = "linux")]
-pub fn read_file(path: &Path) -> io::Result<String> {
-    use std::io::Read;
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -21,9 +19,24 @@ pub fn read_file(path: &Path) -> io::Result<String> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "configuration must be a regular file",
+            "input must be a regular file",
         ));
     }
+    Ok(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn open_regular_file(_: &Path) -> io::Result<std::fs::File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "reading input files is currently supported only on Linux",
+    ))
+}
+
+/// Read a bounded regular file without blocking on FIFOs on Linux.
+pub fn read_file(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let file = open_regular_file(path)?;
     let mut bytes = Vec::new();
     file.take((MAX_CONFIG_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -35,15 +48,6 @@ pub fn read_file(path: &Path) -> io::Result<String> {
     }
     String::from_utf8(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "configuration must be UTF-8"))
-}
-
-/// Non-Linux builds do not yet provide nonblocking file-type validation.
-#[cfg(not(target_os = "linux"))]
-pub fn read_file(_: &Path) -> io::Result<String> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "reading configuration files is currently supported only on Linux",
-    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

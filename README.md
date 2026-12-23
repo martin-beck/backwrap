@@ -43,6 +43,10 @@ network messages or charges cannot be undone by this plan.
 for a record marked quiescent, without deleting anything. Records and request
 directories must be trusted. A recorded state is not proof of quiescence, and
 no backend currently consumes the request or performs a rollback.
+Record input must be a regular file on Linux and at most 16 KiB; non-Linux
+record-file reading is not yet supported. Nonblocking acquisition avoids
+waiting for FIFO writers, but cannot guarantee device or remote filesystem
+operations never stall.
 
 ## Experimental adversarial tests
 
