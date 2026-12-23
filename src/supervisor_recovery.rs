@@ -8171,7 +8171,7 @@ mod tests {
             let root = std::env::var_os("BACKWRAP_COMBINED_JOURNAL").unwrap();
             // SAFETY: this isolated test protects both paths and transferred handles.
             let group = unsafe { Cgroup::from_owned_fd(group) }.unwrap();
-            let journal = unsafe {
+            let mut journal = unsafe {
                 crate::transaction_record::ProtectedJournal::adopt_lock(
                     std::path::Path::new(&root),
                     lock,
@@ -8195,6 +8195,24 @@ mod tests {
                 .is_err()
             );
             assert!(!group.populated().unwrap());
+            let storage = std::env::var_os("BACKWRAP_COMBINED_STORAGE").unwrap();
+            // SAFETY: this isolated guest protects the stopped storage and journal.
+            let view = unsafe {
+                crate::storage::inspect_interrupted_btrfs_pair(
+                    std::path::Path::new(&storage),
+                    &mut journal,
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                view.read_baseline(std::path::Path::new("file"), 16)
+                    .unwrap(),
+                b"baseline"
+            );
+            assert_eq!(
+                view.read_upper(std::path::Path::new("file"), 16).unwrap(),
+                b"changed"
+            );
             return;
         }
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
@@ -8203,11 +8221,24 @@ mod tests {
             .tempdir_in(parent)
             .unwrap();
         let journal_root = tempfile::tempdir().unwrap();
+        let storage_parent = tempfile::Builder::new()
+            .prefix("backwrap-guardian-storage-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())
+            .unwrap();
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(storage_parent.path().join("source"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(storage_parent.path().join("source/file"), b"baseline").unwrap();
         std::fs::create_dir(journal_root.path().join("entries")).unwrap();
         std::fs::create_dir(journal_root.path().join("staging")).unwrap();
         std::fs::write(journal_root.path().join("lock"), b"").unwrap();
         // SAFETY: the isolated test owns the journal and cgroup throughout.
-        let journal =
+        let mut journal =
             unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
                 .unwrap();
         let record = crate::transaction_record::Record {
@@ -8217,6 +8248,22 @@ mod tests {
             state: crate::transaction_record::State::Preparing,
         };
         unsafe { journal.initialize(&record) }.unwrap();
+        // SAFETY: this guest owns and quiesces its disposable storage.
+        unsafe {
+            crate::offline_fixture::prepare_guest_baseline(
+                &storage_parent.path().join("source"),
+                &storage_parent.path().join("baseline"),
+                &mut journal,
+                "combined-guardian",
+            )
+        }
+        .unwrap();
+        let layer = unsafe {
+            crate::storage::BtrfsOverlayStorage.prepare_named(storage_parent.path(), "overlay")
+        }
+        .unwrap();
+        unsafe { layer.bind_btrfs_journal(&journal, "combined-guardian") }.unwrap();
+        std::fs::write(storage_parent.path().join("overlay/upper/file"), b"changed").unwrap();
         unsafe { journal.append(crate::transaction_record::State::Active) }.unwrap();
         let lock = journal.duplicate_lock_for_guardian().unwrap();
         let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
@@ -8249,6 +8296,7 @@ mod tests {
             .env("BACKWRAP_COMBINED_OWNER_FD", owner_fd.to_string())
             .env("BACKWRAP_COMBINED_LOCK_FD", lock_fd.to_string())
             .env("BACKWRAP_COMBINED_JOURNAL", journal_root.path())
+            .env("BACKWRAP_COMBINED_STORAGE", storage_parent.path())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: only the dedicated child copies become inheritable.
