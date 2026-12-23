@@ -68,6 +68,12 @@ if [ "$result" -eq 0 ]; then
         grep -q "^test supervised_copy_populates_retained_stage ... ok$" /tmp/copy-stage-test.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/copy-stage-test.log || result=1
     fi
+    if [ "$result" -eq 0 ]; then
+        /copy-stage-test --exact supervised_copy_retains_both_directories_after_replacement --ignored --nocapture > /tmp/copy-replacement-test.log 2>&1 || result=$?
+        cat /tmp/copy-replacement-test.log
+        grep -q "^test supervised_copy_retains_both_directories_after_replacement ... ok$" /tmp/copy-replacement-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/copy-replacement-test.log || result=1
+    fi
     sync
     umount /scratch || result=$?
 fi

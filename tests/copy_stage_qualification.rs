@@ -19,6 +19,90 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[test]
+#[ignore = "requires a disposable guest with cgroup v2 and rsync"]
+fn supervised_copy_retains_both_directories_after_replacement() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = Path::new("/scratch/copy-directory-replacement");
+    std::fs::create_dir(root)?;
+    let source = root.join("source");
+    let destination = root.join("destination");
+    let held_source = root.join("held-source");
+    let held_destination = root.join("held-destination");
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(&destination)?;
+    std::fs::write(source.join("original"), b"original source")?;
+    let source_handle = std::fs::File::open(&source)?;
+    let destination_handle = std::fs::File::open(&destination)?;
+    let group = tempfile::Builder::new()
+        .prefix("backwrap-directory-copy-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    // SAFETY: this disposable guest owns the dedicated cgroup and its children.
+    let cgroup = unsafe { Cgroup::open(group.path()) }?;
+    let ready = root.join("ready");
+    let proceed = root.join("proceed");
+    let delayed = root.join("delayed-copy");
+    std::fs::write(
+        &delayed,
+        format!(
+            "#!/bin/sh\n: > {}\nwhile [ ! -e {} ]; do /bin/busybox sleep 0.01; done\nexec /usr/bin/rsync \"$@\"\n",
+            ready.display(),
+            proceed.display()
+        ),
+    )?;
+    std::fs::set_permissions(&delayed, std::fs::Permissions::from_mode(0o700))?;
+    let mut command = Command::new("/backwrap-copy-supervisor");
+    command
+        .args([
+            "--copy-directory-fds".to_owned(),
+            source_handle.as_raw_fd().to_string(),
+            destination_handle.as_raw_fd().to_string(),
+            "watchdog".to_owned(),
+        ])
+        .arg(group.path())
+        .arg("/backwrap-exec-helper")
+        .arg(&delayed)
+        .args(["12000", "-a", "--"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the guest protects the fresh command, cgroup, handles, and tool.
+    let mut owner = unsafe {
+        TrustedCopyOwner::spawn_with_copy_directories(
+            command,
+            &cgroup,
+            [&source_handle, &destination_handle],
+        )
+    }?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("copy barrier did not become ready"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::rename(&source, &held_source)?;
+    std::fs::rename(&destination, &held_destination)?;
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(&destination)?;
+    std::fs::write(source.join("replacement"), b"replacement source")?;
+    std::fs::write(&proceed, b"continue")?;
+    let result = owner.wait(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&result), CopyResult::Completed);
+    assert_eq!(
+        std::fs::read(held_destination.join("original"))?,
+        b"original source"
+    );
+    assert!(!held_destination.join("replacement").exists());
+    assert!(!destination.join("original").exists());
+    assert!(!destination.join("replacement").exists());
+    assert!(!cgroup.populated()?);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a disposable ext4 guest with cgroup v2, loop and rsync"]
 fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     let root = Path::new("/scratch/copy-stage");
