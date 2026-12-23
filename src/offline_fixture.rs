@@ -156,6 +156,10 @@ pub struct FixtureWatchdogSpec<'a> {
 
 impl FixtureWatchdogSpec<'_> {
     fn command(&self) -> io::Result<Command> {
+        self.command_with_mode("watchdog")
+    }
+
+    fn command_with_mode(&self, mode: &'static str) -> io::Result<Command> {
         use std::fmt::Write as _;
         if [
             self.supervisor,
@@ -180,7 +184,7 @@ impl FixtureWatchdogSpec<'_> {
         }
         let mut command = Command::new(self.supervisor);
         command
-            .arg("watchdog")
+            .arg(mode)
             .arg(self.cgroup_path)
             .arg(self.helper)
             .arg(self.executable)
@@ -457,7 +461,39 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         cgroup: &crate::process_lifecycle::Cgroup,
         transaction_id: String,
     ) -> io::Result<Self> {
-        let command = spec.command()?;
+        // SAFETY: the caller accepts the direct watchdog ownership obligations.
+        unsafe { Self::spawn_fixture_mode(fixture, spec, cgroup, transaction_id, false) }
+    }
+
+    /// Start a nested-helper watchdog while retaining fixture recovery authority.
+    ///
+    /// # Safety
+    /// Meet all `spawn_fixture_watchdog` obligations, and protect the trusted
+    /// nested launcher, helper, tracing thread, channels and process identities.
+    /// A wrapper status does not independently establish nested payload status.
+    /// This does not establish quiescence or crash recovery.
+    pub unsafe fn spawn_nested_fixture_watchdog(
+        fixture: &'a mut MountedFixtureOwner<'mount>,
+        spec: FixtureWatchdogSpec<'_>,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        transaction_id: String,
+    ) -> io::Result<Self> {
+        // SAFETY: the caller accepts the nested watchdog ownership obligations.
+        unsafe { Self::spawn_fixture_mode(fixture, spec, cgroup, transaction_id, true) }
+    }
+
+    unsafe fn spawn_fixture_mode(
+        fixture: &'a mut MountedFixtureOwner<'mount>,
+        spec: FixtureWatchdogSpec<'_>,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        transaction_id: String,
+        nested: bool,
+    ) -> io::Result<Self> {
+        let command = if nested {
+            spec.command_with_mode("nested-watchdog")?
+        } else {
+            spec.command()?
+        };
         if !cgroup.matches_path(spec.cgroup_path)? {
             return Err(io::Error::other(
                 "fixture watchdog cgroup path does not match retained cgroup",
@@ -1929,6 +1965,8 @@ mod tests {
         };
         let command = spec.command().unwrap();
         assert_eq!(command.get_program(), "/watchdog");
+        let nested = spec.command_with_mode("nested-watchdog").unwrap();
+        assert_eq!(nested.get_args().next().unwrap(), "nested-watchdog");
         let actual: Vec<_> = command.get_args().collect();
         assert_eq!(
             actual,
@@ -1949,6 +1987,14 @@ mod tests {
                 ..spec
             }
             .command()
+            .is_err()
+        );
+        assert!(
+            FixtureWatchdogSpec {
+                nonce: [0; 16],
+                ..spec
+            }
+            .command_with_mode("nested-watchdog")
             .is_err()
         );
         assert!(
