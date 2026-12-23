@@ -312,6 +312,11 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
     assert!(evidence.recovery.wait.is_err());
     assert!(evidence.recovery.cgroup_cleanup.is_ok());
+    assert_eq!(launch.head()?.unwrap().state, State::Active);
+    let retained_source = std::fs::File::open(&source)?;
+    assert!(launch.matches_merged_root(&retained_source)?);
+    assert_eq!(std::fs::read(source.join("file"))?, b"stage copy");
+    assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
     let recovery = timed.recover(Duration::from_secs(3));
     assert!(recovery.cgroup_cleanup.is_ok());
     assert!(!timed.populated()?);
@@ -319,6 +324,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(mount.parts().1.path().is_file());
     assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
     drop(copy);
+    drop(retained_source);
     drop(view);
     let internal_stage_path = image_mount.parts().1.path().to_owned();
     let internal_stage_name = internal_stage_path
