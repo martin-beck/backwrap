@@ -191,7 +191,11 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         self.evidence.as_ref()
     }
 
-    /// Return the observed payload outcome after a completed exchange.
+    /// Return the wrapper outcome after a completed exchange.
+    ///
+    /// The nested wrapper maps signal death to 128 plus the signal number. Its
+    /// status cannot distinguish that from an ordinary exit with the same code.
+    /// It is not an independently observed wait status of the nested payload.
     pub fn outcome(&self) -> io::Result<&crate::supervisor_recovery::WatchdogOutcome> {
         match self
             .evidence
@@ -449,6 +453,57 @@ mod tests {
             "gg010101010101010101010101010101",
         ] {
             assert!(parse_nonce(OsStr::new(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup, bubblewrap and offline supervisor in the guest"]
+    fn offline_watchdog_reports_nonzero_and_encoded_signal_exit_status() {
+        use std::process::Stdio;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        for (index, script) in ["exit 37", "kill -TERM $$"].iter().enumerate() {
+            let group = tempfile::Builder::new()
+                .prefix("backwrap-offline-exit-")
+                .tempdir_in(&parent)
+                .unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            // SAFETY: this disposable guest protects the cgroup and all launch paths.
+            let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+            let mut command = Command::new("/backwrap-offline-supervisor");
+            command.args([
+                "watchdog",
+                group.path().to_str().unwrap(),
+                "/backwrap-exec-helper",
+                workspace.path().to_str().unwrap(),
+                "/bin/busybox",
+                "12000",
+                "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+                "sh",
+                "-c",
+                script,
+            ]);
+            command.stdout(Stdio::null());
+            // SAFETY: this test owns the watchdog and private channels.
+            let (mut watchdog, mut result, mut event, lifetime) =
+                unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+            let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+                &mut event,
+                &mut result,
+                [30; 16],
+                Duration::from_secs(12),
+                || Ok(()),
+            );
+            assert!(evidence.exchange.is_ok());
+            assert!(evidence.recovery.wait.as_ref().unwrap().success());
+            assert!(evidence.recovery.cgroup_cleanup.is_ok());
+            let outcome = evidence.watchdog_result.unwrap().unwrap();
+            assert!(!outcome.success());
+            if index == 0 {
+                assert_eq!(outcome.payload_status.code(), Some(37));
+            } else {
+                assert_eq!(outcome.payload_status.code(), Some(128 + libc::SIGTERM));
+            }
+            drop(lifetime);
         }
     }
 
