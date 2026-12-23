@@ -211,6 +211,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/descriptor-layer-test.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact storage::tests::descriptor_owner_retains_layer_across_publication_failure --nocapture > /tmp/descriptor-owner-test.log 2>&1 || result=$?
+    cat /tmp/descriptor-owner-test.log
+    grep -q "^test storage::tests::descriptor_owner_retains_layer_across_publication_failure ... ok$" /tmp/descriptor-owner-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/descriptor-owner-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact storage_snapshot::tests::descriptor_baseline_publication_retains_parent_and_ambiguous_evidence --nocapture > /tmp/descriptor-baseline-publication-test.log 2>&1 || result=$?
     cat /tmp/descriptor-baseline-publication-test.log
     grep -q "^test storage_snapshot::tests::descriptor_baseline_publication_retains_parent_and_ambiguous_evidence ... ok$" /tmp/descriptor-baseline-publication-test.log || result=1
