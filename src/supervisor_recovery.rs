@@ -8338,6 +8338,96 @@ mod tests {
 
     #[test]
     #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn ancestor_subreaper_reaps_gated_helper_after_owner_death() {
+        use std::io::{BufRead, BufReader, Write};
+        const MODE: &str = "BACKWRAP_ANCESTOR_REAPER_MODE";
+        const TEST: &str =
+            "supervisor_recovery::tests::ancestor_subreaper_reaps_gated_helper_after_owner_death";
+        if std::env::var(MODE).as_deref() == Ok("owner") {
+            let group = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+            let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+            // SAFETY: this disposable guest protects the cgroup and gated child.
+            let cgroup = unsafe { Cgroup::open(std::path::Path::new(&group)) }.unwrap();
+            let helper = match unsafe {
+                crate::supervisor::spawn_helper(
+                    std::path::Path::new(&helper_path),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/sleep"),
+                    &["30".into()],
+                    Duration::from_secs(3),
+                )
+            } {
+                Ok(helper) => helper,
+                Err(_) => panic!("helper readiness failed"),
+            };
+            // SAFETY: this owner exclusively controls the unreaped gated child.
+            let identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
+            unsafe { cgroup.attach_gated_child(&identity, &helper.child) }.unwrap();
+            writeln!(std::io::stderr(), "{}", helper.child.id()).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        if std::env::var(MODE).as_deref() != Ok("reaper") {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(MODE, "reaper")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "subreaper subprocess failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-ancestor-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this dedicated subprocess owns all children and their wait state.
+        let reaper = unsafe { Subreaper::enable() }.unwrap();
+        // SAFETY: the guest protects the dedicated cgroup and prevents migration.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(MODE, "owner")
+            .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(owner.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let helper_pid: libc::pid_t = line.trim().parse().unwrap();
+        assert!(cgroup.populated().unwrap());
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        // The helper has reparented to this subreaper before cleanup.
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(helper_pid, &mut status, libc::WNOHANG) },
+            0
+        );
+        reaper
+            .terminate_and_reap(&cgroup, Duration::from_secs(3))
+            .unwrap();
+        assert!(!cgroup.populated().unwrap());
+        assert_eq!(
+            unsafe { libc::waitpid(helper_pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
     fn reaps_adopted_descendant_after_worker_death() {
         const CHILD: &str = "BACKWRAP_SUBREAPER_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
