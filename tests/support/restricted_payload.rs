@@ -21,6 +21,14 @@ fn main() {
             Some(libc::EPERM)
         );
     }
+    if std::env::args_os().any(|arg| arg == "--check-fd-900") {
+        // SAFETY: F_GETFD only observes the chosen descriptor.
+        assert_eq!(unsafe { libc::fcntl(900, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+    }
     if let Some(path) = std::env::args_os().nth(2) {
         std::fs::write(path, b"RESTRICTED_PAYLOAD_PASSED").unwrap();
     }
