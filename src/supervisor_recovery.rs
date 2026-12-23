@@ -2561,6 +2561,47 @@ pub struct OuterGuardianRecovery {
     journal: crate::transaction_record::ProtectedJournal,
 }
 
+/// Keeps a watchdog and transaction recovery handles together across failures.
+/// Dropping it neither stops processes nor establishes storage quiescence.
+#[must_use = "retain independent recovery authority until transaction recovery is complete"]
+pub struct OuterTransactionRecovery {
+    watchdog: WatchdogProcess,
+    transaction: GuardianTransaction,
+}
+
+impl OuterTransactionRecovery {
+    /// Bundle independently established outer and transaction authority.
+    ///
+    /// # Safety
+    /// The caller must protect and authenticate all handles as belonging to
+    /// the same transaction, retain the journal lock before payload release,
+    /// coordinate exclusive ownership, and retain further recovery authority
+    /// if this owner dies. The watchdog and workload cgroups may be distinct.
+    /// This does not establish those conditions or mount quiescence.
+    pub unsafe fn new(watchdog: WatchdogProcess, transaction: GuardianTransaction) -> Self {
+        Self {
+            watchdog,
+            transaction,
+        }
+    }
+
+    /// Recover the watchdog without discarding the transaction handles.
+    /// The separate result does not authorize storage inspection or cleanup.
+    pub fn wait_and_recover(&mut self, timeout: Duration) -> WatchdogRecoveryEvidence {
+        self.watchdog.wait_and_recover_evidence(timeout)
+    }
+
+    /// Borrow the retained transaction for independently authorized recovery.
+    pub fn transaction(&mut self) -> &mut GuardianTransaction {
+        &mut self.transaction
+    }
+
+    /// Transfer both retained owners without authorizing cleanup.
+    pub fn into_parts(self) -> (WatchdogProcess, GuardianTransaction) {
+        (self.watchdog, self.transaction)
+    }
+}
+
 impl OuterGuardianRecovery {
     /// Bundle independently established outer recovery handles.
     ///
@@ -8598,8 +8639,27 @@ mod tests {
             }
             .unwrap();
             // SAFETY: this isolated test establishes and protects the association.
-            let mut guardian =
+            let guardian =
                 unsafe { GuardianTransaction::new(journal, group, owner, storage.into()) };
+            let watchdog_parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let watchdog_group = tempfile::Builder::new()
+                .prefix("backwrap-outer-watchdog-")
+                .tempdir_in(watchdog_parent)
+                .unwrap();
+            // SAFETY: this fixture exclusively owns this separate watchdog cgroup.
+            let watchdog_cgroup = unsafe { Cgroup::open(watchdog_group.path()) }.unwrap();
+            let mut command = Command::new("/bin/busybox");
+            command.args(["sleep", "30"]);
+            let watchdog =
+                unsafe { WatchdogProcess::spawn(&mut command, watchdog_cgroup) }.unwrap();
+            // SAFETY: this fixture protects and coordinates the transaction handles.
+            let mut outer = unsafe { OuterTransactionRecovery::new(watchdog, guardian) };
+            outer.watchdog.child.kill().unwrap();
+            let evidence = outer.wait_and_recover(Duration::from_secs(3));
+            assert!(evidence.wait.as_ref().is_ok_and(|status| !status.success()));
+            assert!(evidence.termination_error.is_none());
+            assert!(evidence.cgroup_cleanup.is_ok());
+            let guardian = outer.transaction();
             assert_eq!(
                 guardian.journal_head().unwrap().unwrap().state,
                 crate::transaction_record::State::Active
