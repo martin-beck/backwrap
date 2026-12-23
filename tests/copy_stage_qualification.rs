@@ -314,6 +314,14 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     let repeated = export.wait_copy(Duration::from_secs(20))?;
     assert_eq!(classify_copy_result(&repeated), CopyResult::Completed);
     let repeated_owner = unsafe { export.take_copy() }?;
+    let failed_retry = RsyncCopySpec {
+        rsync: Path::new("/bin/false"),
+        ..export_spec()
+    };
+    unsafe { export.spawn_rsync(failed_retry, &export_cgroup, &export_view) }?;
+    let failed_again = export.wait_copy(Duration::from_secs(20))?;
+    assert_ne!(classify_copy_result(&failed_again), CopyResult::Completed);
+    let failed_again_owner = unsafe { export.take_copy() }?;
     drop(export_view);
     let held = std::fs::File::open(&export_mount)?;
     assert!(unsafe { export.unmount() }.is_err());
@@ -323,10 +331,38 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     unsafe { export.unmount() }?;
     drop(copy_owner);
     drop(repeated_owner);
+    drop(failed_again_owner);
     assert_eq!(export.phase(), ExportPhase::LoopAttached);
     // SAFETY: no mount or other user has used the retained loop device.
     unsafe { export.detach_loop() }?;
     assert_eq!(export.phase(), ExportPhase::Formatted);
+    let failed_view = std::fs::File::open(&source)?;
+    let failure = unsafe {
+        export.inspect_open_loop(
+            &failed_view,
+            &failed_view,
+            backwrap::export_fidelity::Limits::default(),
+        )
+    };
+    assert!(
+        matches!(failure, Err(backwrap::result_image::InspectionFailure::Owner(error)) if error.to_string().contains("successful supervised copy"))
+    );
+    drop(failed_view);
+    let export_device = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/loop7")?;
+    unsafe { export.attach_loop(export_device) }.map_err(|(error, _)| error)?;
+    unsafe { export.mount_ext4(Path::new("/dev/loop7"), &export_mount) }?;
+    let export_view = std::fs::File::open(&export_payload)?;
+    unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &export_view) }?;
+    let recovered = export.wait_copy(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&recovered), CopyResult::Completed);
+    let recovered_owner = unsafe { export.take_copy() }?;
+    drop(export_view);
+    unsafe { export.unmount() }?;
+    drop(recovered_owner);
+    unsafe { export.detach_loop() }?;
     let export_stage_path = export.stage_path().to_owned();
     let export_readonly = root.join("export-readonly");
     std::fs::create_dir(&export_readonly)?;
