@@ -201,6 +201,12 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
     drop(copy);
     drop(view);
+    let internal_stage_path = image_mount.parts().1.path().to_owned();
+    let internal_stage_name = internal_stage_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("invalid staged image name"))?
+        .to_owned();
     let nested = internal_mount.join("nested");
     std::fs::create_dir(&nested)?;
     let nested_status = Command::new("/bin/mount")
@@ -235,6 +241,68 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     }
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ENXIO));
     drop(attached);
+    stage.sync_for_reopen()?;
+    let readonly_target = root.join("internal-readonly");
+    std::fs::create_dir(&readonly_target)?;
+    if !Command::new("/bin/mount")
+        .args(["-t", "ext4", "-o", "loop,ro,noload,nodev"])
+        .arg(&internal_stage_path)
+        .arg(&readonly_target)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("internal image read-only mount failed"));
+    }
+    let inspected_internal = (|| {
+        // SAFETY: this disposable guest protects the stage and read-only view.
+        let reopened = unsafe { backwrap::result_image::reopen_stage(root, &internal_stage_name) }?;
+        let candidate = std::fs::File::open(readonly_target.join("owned-copy-payload"))?;
+        let source_root = std::fs::File::open(&source)?;
+        let number = std::os::unix::fs::MetadataExt::dev(&candidate.metadata()?);
+        let device_path = root.join("internal-readonly-loop");
+        let device_path_c = std::ffi::CString::new(device_path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: this guest owns the scratch device path.
+        if unsafe { libc::mknod(device_path_c.as_ptr(), libc::S_IFBLK | 0o600, number) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let device = std::fs::File::open(device_path)?;
+        // SAFETY: both stable trees and all image paths are guest-owned.
+        let inspected = unsafe {
+            inspect_open_loop_image_view(
+                reopened,
+                &device,
+                &source_root,
+                &candidate,
+                backwrap::export_fidelity::Limits::default(),
+            )
+        }
+        .map_err(|error| {
+            io::Error::other(format!("internal image inspection failed: {error:?}"))
+        })?;
+        // SAFETY: the guest protects the image and excludes writable aliases.
+        unsafe { inspected.publish(root, &internal_stage_name, "owned-result.ext4") }
+            .map_err(|error| io::Error::other(format!("internal publication failed: {error:?}")))?;
+        assert_eq!(
+            std::fs::read(readonly_target.join("owned-copy-payload/file"))?,
+            b"stage copy"
+        );
+        Ok(())
+    })();
+    let readonly_unmount = Command::new("/bin/umount").arg(&readonly_target).status();
+    match (inspected_internal, readonly_unmount) {
+        (Ok(()), Ok(status)) if status.success() => {}
+        (inspection, unmount) => {
+            return Err(io::Error::other(format!(
+                "internal inspection: {inspection:?}; unmount: {unmount:?}"
+            )));
+        }
+    }
+    assert!(root.join("owned-result.ext4").is_file());
+    // Continue the remaining probes with a separate stage; publication consumed
+    // the original name while its descriptor remains open.
+    drop(stage);
+    let mut stage = unsafe { create_stage(root) }?;
+    std::fs::copy(root.join("owned-result.ext4"), stage.path())?;
     let status = Command::new("/bin/mount")
         .args(["-t", "ext4", "-o", "loop,nodev"])
         .arg(stage.path())
