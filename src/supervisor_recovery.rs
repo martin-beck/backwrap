@@ -1140,6 +1140,34 @@ pub unsafe fn take_watchdog_exec_channel() -> io::Result<std::os::unix::net::Uni
     Ok(channel)
 }
 
+/// Take the separate private owner-lifetime channel. It carries no messages;
+/// EOF or unexpected input indicates that the trusted owner is unavailable.
+///
+/// # Safety
+/// The descriptor must be unique and supplied by the trusted launcher. The
+/// owner endpoint must not be duplicated or leaked to other processes.
+pub unsafe fn take_watchdog_lifetime_channel() -> io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::FromRawFd;
+    let fd = std::env::var("BACKWRAP_WATCHDOG_LIFETIME_FD")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|fd| *fd >= 3)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing watchdog lifetime descriptor",
+            )
+        })?;
+    // SAFETY: the caller guarantees a uniquely owned inherited descriptor.
+    let channel = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    validate_watchdog_channel(channel.as_fd())?;
+    // SAFETY: fd is owned by channel and remains open.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(channel)
+}
+
 /// Send a versioned exec observation bound to a caller-supplied launch nonce.
 /// This is only evidence that the trusted worker reported a kernel transition;
 /// it does not prove executable identity, initialization or successful work.
@@ -1566,20 +1594,20 @@ pub unsafe fn run_watchdog_with_event(
 /// single-threaded launcher and helper, protect the channels, cgroup and
 /// process identities, prevent helper reaping and migration before detach,
 /// and retain independent transaction and process recovery on every outcome.
-/// The owner stream must be an authenticated, exclusively owned connection to
-/// that transaction owner. Its liveness check is point-in-time and can race
-/// death or disconnect with gate release; it is not crash recovery.
+/// The lifetime stream must be an authenticated, exclusively owned connection
+/// to that transaction owner and must remain open throughout the launch. Its
+/// liveness checks can race death or disconnect; they are not crash recovery.
 pub unsafe fn run_nested_watchdog_with_event(
     cgroup: &Cgroup,
     spec: &WorkerLaunchSpec,
     timeout: Duration,
-    owner: &std::os::unix::net::UnixStream,
+    lifetime: &std::os::unix::net::UnixStream,
     mut on_exec: impl FnMut() -> io::Result<()>,
 ) -> io::Result<WatchdogOutcome> {
     use std::io::Read;
     // SAFETY: the caller provides a dedicated reaper and protected cgroup.
     let reaper = unsafe { Subreaper::enable() }?;
-    ensure_nested_owner_live(owner)?;
+    ensure_nested_owner_live(lifetime)?;
     // SAFETY: the caller retains this recovery handle independently.
     let mut guard = CgroupAbortGuard::new(cgroup);
     // SAFETY: the trusted worker cannot fork before the setup authorization.
@@ -1655,7 +1683,7 @@ pub unsafe fn run_nested_watchdog_with_event(
         phase = "gate observation and release";
         unsafe {
             release_nested_gate_with_owner(
-                cgroup, tracee, helper_pid, gate_fd, &mut gate, owner, timeout,
+                cgroup, tracee, helper_pid, gate_fd, &mut gate, lifetime, timeout,
             )
         }?;
         phase = "exec observation";
@@ -1668,7 +1696,7 @@ pub unsafe fn run_nested_watchdog_with_event(
         phase = "exec publication";
         on_exec()?;
         phase = "wrapper completion";
-        wait_nested_worker(&worker.child, timeout)
+        wait_nested_worker(&worker.child, lifetime, timeout)
     }));
     drop(gate);
     let trace_recovery = if !matches!(&operation, Ok(Ok(_))) {
@@ -1723,9 +1751,14 @@ pub unsafe fn run_nested_watchdog_with_event(
     })
 }
 
-fn wait_nested_worker(child: &Child, timeout: Duration) -> io::Result<()> {
+fn wait_nested_worker(
+    child: &Child,
+    lifetime: &std::os::unix::net::UnixStream,
+    timeout: Duration,
+) -> io::Result<()> {
     let started = Instant::now();
     loop {
+        ensure_nested_owner_live(lifetime)?;
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         // SAFETY: the watchdog exclusively owns this unreaped direct child.
         if unsafe {
@@ -1752,7 +1785,18 @@ fn wait_nested_worker(child: &Child, timeout: Duration) -> io::Result<()> {
                     "nested wrapper completion timed out",
                 )
             })?;
-        std::thread::sleep(left.min(Duration::from_millis(10)));
+        let mut poll = libc::pollfd {
+            fd: lifetime.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the lifetime descriptor is live and exclusively owned.
+        if unsafe { libc::poll(&mut poll, 1, left.as_millis().clamp(1, 10) as i32) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
 }
 
@@ -2656,6 +2700,42 @@ impl WatchdogRecoveryEvidence {
 }
 
 impl WatchdogProcess {
+    /// Spawn with an additional private owner-lifetime channel. The caller
+    /// must keep the returned endpoint exclusively owned for the entire run.
+    ///
+    /// # Safety
+    /// Meet `spawn_with_result_and_exec_channel` obligations and ensure the
+    /// lifetime endpoint is never duplicated, inherited or leaked. Closure
+    /// is only a liveness signal, not proof of durable transaction recovery.
+    pub unsafe fn spawn_with_lifetime_channel(
+        mut command: std::process::Command,
+        cgroup: Cgroup,
+    ) -> io::Result<(
+        Self,
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    )> {
+        use std::os::unix::process::CommandExt;
+        let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+        let fd = child.as_raw_fd();
+        command.env("BACKWRAP_WATCHDOG_LIFETIME_FD", fd.to_string());
+        // SAFETY: this pre-exec closure only changes the lifetime descriptor.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        // SAFETY: the caller accepts the same watchdog ownership contract.
+        let (watchdog, result, event) =
+            unsafe { Self::spawn_with_result_and_exec_channel(command, cgroup) }?;
+        drop(child);
+        Ok((watchdog, result, event, parent))
+    }
+
     /// Spawn a trusted watchdog with separate result and exec-event channels.
     /// The caller retains the event channel and must complete its exchange
     /// before waiting for the result, or recover on any ambiguous failure.
@@ -5982,6 +6062,7 @@ mod tests {
             "owned-real-supervisor-nested-failure",
             "owned-real-supervisor-nested-lost-ack",
             "owned-real-supervisor-nested-owner-death",
+            "owned-real-supervisor-nested-lifetime-loss",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -6076,7 +6157,11 @@ mod tests {
             let mut command = if case.starts_with("owned-real-supervisor") {
                 let mut command = Command::new("/backwrap-fixture-supervisor");
                 // This namespace mode is a disposable Btrfs guest fixture only.
-                let script = if case == "owned-real-supervisor-nested-lost-ack" {
+                let script = if matches!(
+                    case,
+                    "owned-real-supervisor-nested-lost-ack"
+                        | "owned-real-supervisor-nested-lifetime-loss"
+                ) {
                     "/bin/busybox sleep 30 & echo $! > \"$1\"; wait"
                 } else if case == "owned-real-supervisor-nested-owner-death" {
                     "printf released > \"$1\""
@@ -6211,8 +6296,46 @@ mod tests {
                 assert!(unsafe { launch.finalize_retained() }.is_err());
                 assert!(unsafe { launch.record_failed_exchange() }.is_err());
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
+                if case == "owned-real-supervisor-nested-lifetime-loss" {
+                    let start = Instant::now();
+                    let outcome = launch.exchange_with_lifetime_test_fault(
+                        Duration::from_secs(5),
+                        |lifetime| {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while !target.join("marker").exists() {
+                                if Instant::now() >= deadline {
+                                    return Err(io::Error::other("descendant readiness timed out"));
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            lifetime.shutdown(std::net::Shutdown::Both)
+                        },
+                    );
+                    assert!(outcome.is_err());
+                    assert!(start.elapsed() < Duration::from_secs(4));
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                    assert!(launch.evidence().unwrap().recovery.cgroup_cleanup.is_ok());
+                    assert!(launch.matches_merged_root(&merged_view).unwrap());
+                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    assert!(
+                        teardown
+                            .recover_processes(Duration::from_secs(3))
+                            .cgroup_cleanup
+                            .is_ok()
+                    );
+                    // This is a post-ack watchdog failure, not a failed exchange.
+                    // Keep the unresolved transaction mounted for independent recovery.
+                    assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
+                    let launch = teardown.into_launch();
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                    drop(launch);
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    drop(owner);
+                    continue;
+                }
                 if case == "owned-real-supervisor-nested-owner-death" {
-                    let (fixture, mut watchdog, event, result) = launch.into_parts();
+                    let (fixture, mut watchdog, event, result, lifetime) = launch.into_parts();
                     event.shutdown(std::net::Shutdown::Both).unwrap();
                     let recovery = watchdog.wait_and_recover_evidence(Duration::from_secs(5));
                     assert!(recovery.reaped_status.is_some());
@@ -6220,7 +6343,7 @@ mod tests {
                     assert!(!target.join("marker").exists());
                     assert_eq!(fixture.head().unwrap().unwrap().state, State::Preparing);
                     assert!(fixture.matches_merged_root(&merged_view).unwrap());
-                    drop((watchdog, event, result));
+                    drop((watchdog, event, result, lifetime));
                     drop(merged_view);
                     drop(unrelated_view);
                     drop(owner);
