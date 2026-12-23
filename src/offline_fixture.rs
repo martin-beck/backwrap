@@ -400,7 +400,7 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         unsafe { self.launch.record_execution_unknown() }
     }
 
-    /// Record an interrupted exchange while retaining all teardown handles.
+    /// Record an interrupted exchange as an unknown outcome, retaining all handles.
     ///
     /// # Safety
     /// The caller must meet `LaunchBoundFixture::record_failed_exchange`
@@ -416,8 +416,8 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         unsafe { self.launch.record_failed_exchange() }
     }
 
-    /// Finalize a failed payload or interrupted exchange without releasing
-    /// the teardown owner.
+    /// Finalize an independently observed failed payload without releasing the
+    /// teardown owner. An interrupted exchange is not a failed payload result.
     ///
     /// # Safety
     /// The caller must meet `LaunchBoundFixture::finalize_failed_retained`
@@ -876,13 +876,13 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         unsafe { self.fixture.record_execution_unknown(&self.transaction_id) }
     }
 
-    /// Record a failed exchange without dropping its launch owner. The visible
-    /// journal head determines whether preparation or active execution failed;
-    /// either case may already have produced filesystem side effects.
+    /// Record an interrupted exchange as an unknown execution outcome without
+    /// dropping its launch owner. The journal phase cannot establish whether
+    /// release occurred or whether the payload failed.
     ///
     /// # Safety
     /// The caller must protect the fixture, journal, cgroup and channels,
-    /// independently establish this launch failed and all users are stopped,
+    /// independently establish the outcome is unresolved and all users are stopped,
     /// preserve side effects, and resolve all ambiguous journal publications.
     /// Observations do not establish association, quiescence or authorization.
     pub unsafe fn record_failed_exchange(
@@ -893,26 +893,23 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
             .fixture
             .head()?
             .ok_or_else(|| io::Error::other("fixture journal is empty"))?;
-        match head.state {
-            crate::transaction_record::State::Preparing => {
-                // SAFETY: the caller accepts the failed-exchange obligations.
-                unsafe { self.fixture.record_preparing_failed(&self.transaction_id) }
-            }
-            crate::transaction_record::State::Active => {
-                // SAFETY: the caller accepts the failed-exchange obligations.
-                unsafe { self.fixture.record_active_failed(&self.transaction_id) }
-            }
-            _ => Err(io::Error::other("fixture journal is not preparing or active").into()),
+        if !matches!(
+            head.state,
+            crate::transaction_record::State::Preparing | crate::transaction_record::State::Active
+        ) {
+            return Err(io::Error::other("fixture journal is not preparing or active").into());
         }
+        // SAFETY: the caller accepts the unknown-outcome obligations.
+        unsafe { self.fixture.record_execution_unknown(&self.transaction_id) }
     }
 
-    /// Retain failed output after a failed payload or interrupted exchange,
-    /// without releasing this launch owner.
+    /// Retain failed output after an observed failed payload, without releasing
+    /// this launch owner. An interrupted exchange cannot establish failure.
     ///
     /// # Safety
     /// The caller must independently verify a failed outcome and meet the
-    /// obligations of `record_active_failed` or `record_failed_exchange`, as
-    /// applicable, and `MountedFixtureOwner::finalize_failed_retained`.
+    /// obligations of `record_active_failed` and
+    /// `MountedFixtureOwner::finalize_failed_retained`.
     /// Observations do not establish quiescence, durable ownership or recovery.
     pub unsafe fn finalize_failed_retained(
         &mut self,
@@ -969,9 +966,6 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
     }
 
     fn require_failed_outcome(&self) -> io::Result<()> {
-        if self.require_failed_exchange().is_ok() {
-            return Ok(());
-        }
         let evidence = self
             .evidence
             .as_ref()
@@ -1200,7 +1194,7 @@ impl<'a> MountedFixtureOwner<'a> {
         Ok(())
     }
 
-    /// Record an unknown active execution outcome while preserving the mount.
+    /// Record an unknown execution outcome while preserving the mount.
     ///
     /// # Safety
     /// The caller must own and protect the fixture and journal, establish
@@ -1217,11 +1211,11 @@ impl<'a> MountedFixtureOwner<'a> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         if head.transaction_id != transaction_id
             || head.backend != Backend::BtrfsOverlay
-            || head.state != State::Active
+            || !matches!(head.state, State::Preparing | State::Active)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "fixture outcome does not match active journal",
+                "fixture outcome does not match preparing or active journal",
             )
             .into());
         }

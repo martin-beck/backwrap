@@ -7251,36 +7251,34 @@ mod tests {
                     assert!(recovery.cgroup_cleanup.is_ok());
                     // SAFETY: the guest owns the fixture and has stopped its users.
                     unsafe { teardown.record_failed_exchange_after_recovery() }.unwrap();
-                    assert_eq!(teardown.head().unwrap().unwrap().state, State::ActiveFailed);
-                    assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
-                    // SAFETY: the retained views must prevent unmount.
-                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
                     assert_eq!(
                         teardown.head().unwrap().unwrap().state,
-                        State::FailedFinalizing
+                        State::ExecutionUnknown
+                    );
+                    assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
+                    // SAFETY: an interrupted exchange cannot authorize finalization or unmount.
+                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
+                    assert!(
+                        unsafe { teardown.retry_failed_retained_after_unmount_error() }.is_err()
                     );
                     assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
                     drop(merged_view);
                     drop(unrelated_view);
-                    // SAFETY: guest owns all users, and the same owner observed the unmount error.
-                    unsafe { teardown.retry_failed_retained_after_unmount_error() }.unwrap();
                     assert_eq!(
                         teardown.head().unwrap().unwrap().state,
-                        State::FailedRetained
-                    );
-                    assert!(
-                        unsafe { teardown.retry_failed_retained_after_unmount_error() }.is_err()
+                        State::ExecutionUnknown
                     );
                     drop(teardown.into_launch());
                     drop(owner);
-                    // SAFETY: guest protects this retained failed container.
+                    // SAFETY: the guest independently protects and quiesces the layers.
                     let upper = unsafe {
-                        crate::storage::inspect_failed_btrfs_overlay(root.path(), &mut journal)
+                        crate::storage::inspect_interrupted_btrfs_pair(root.path(), &mut journal)
                     }
                     .unwrap();
                     assert_eq!(
                         upper
-                            .read_file(std::path::Path::new("marker"), 128)
+                            .read_upper(std::path::Path::new("marker"), 128)
                             .unwrap(),
                         marker
                     );
@@ -7405,17 +7403,13 @@ mod tests {
                     unsafe { teardown.record_failed_exchange_after_recovery() }.unwrap();
                     assert_eq!(
                         teardown.head().unwrap().unwrap().state,
-                        State::PreparingFailed
+                        State::ExecutionUnknown
                     );
                     assert!(teardown.matches_merged_root(&merged_view).unwrap());
+                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
                     drop(merged_view);
                     drop(unrelated_view);
-                    // SAFETY: all guest processes and mount views are stopped.
-                    unsafe { teardown.finalize_failed_retained_after_recovery() }.unwrap();
-                    assert_eq!(
-                        teardown.head().unwrap().unwrap().state,
-                        State::FailedRetained
-                    );
                     drop(teardown.into_launch());
                     continue;
                 }

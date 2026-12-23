@@ -1160,6 +1160,10 @@ integration; a successful event write is not evidence of receipt. The owner
 must publish durably before acknowledging when durability is required. An
 acknowledgement is not proof of executable identity, payload success, or
 cleanup; a lost acknowledgement or failed publication is ambiguous.
+An interrupted fixture exchange is recorded as ExecutionUnknown from either
+Preparing or Active; it cannot be finalized as a failed payload merely from
+the journal phase or a channel error. A separately observed failed payload may
+still use the failed-retention path after its independent prerequisites hold.
 All bytes already buffered are validated before forwarding the event, but a
 later duplicate or malformed terminal frame can still arrive after delivery.
 The caller must treat any subsequent protocol failure as ambiguous and retain
