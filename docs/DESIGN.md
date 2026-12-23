@@ -358,6 +358,13 @@ retry a definite unmount error only after the caller re-establishes the stated
 quiescence and excludes intervening changes; ambiguous publications and lost
 owners are not retryable through this path. The fixture does not provide crash
 recovery, production ownership or evidence of process exit.
+For successful fixture finalization only, the same live owner can also retry
+a retained journal entry after it observed a successful unmount and a definite
+failure before that entry was published. It verifies the current finalizing
+head and does not repeat unmount. The caller must keep the layer, journal and
+namespace protected and independently maintain quiescence. A visible but
+unsynced entry, lost owner, crash, or ambiguous filesystem outcome does not
+authorize this retry; this is not general recovery or proof of durability.
 Entry sizes and counts are bounded; filesystem calls have no time bound.
 Append helpers discover the numbered head under the lock before publishing
 normal or recovery transitions; correct lock binding, operation evidence and
