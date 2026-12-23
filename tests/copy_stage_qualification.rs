@@ -178,7 +178,24 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         )
     }?;
     assert_eq!(export.phase(), ExportPhase::Formatted);
-    let (source_handle, mut stage, _) = export.into_parts();
+    let spare_loop = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/loop7")?;
+    // SAFETY: this disposable guest owns the stage and unused loop device.
+    unsafe { export.attach_loop(spare_loop) }.map_err(|(error, _)| error)?;
+    assert_eq!(export.phase(), ExportPhase::LoopAttached);
+    let competing = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/loop6")?;
+    assert!(unsafe { export.attach_loop(competing) }.is_err());
+    assert_eq!(export.phase(), ExportPhase::LoopAttached);
+    // SAFETY: no mount or other user has used the retained loop device.
+    unsafe { export.detach_loop() }?;
+    assert_eq!(export.phase(), ExportPhase::Formatted);
+    let (source_handle, mut stage, _, retained_device) = export.into_parts();
+    assert!(retained_device.is_none());
     assert!(launch.matches_merged_root(&source_handle)?);
     drop(source_handle);
     let spare_loop = std::fs::OpenOptions::new()
