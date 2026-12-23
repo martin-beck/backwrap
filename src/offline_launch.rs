@@ -86,10 +86,15 @@ pub struct OfflinePayloadLaunch<'a, 'mount> {
     watchdog: WatchdogProcess,
     result: std::os::unix::net::UnixStream,
     event: std::os::unix::net::UnixStream,
-    lifetime: std::os::unix::net::UnixStream,
+    lifetime: Lifetime,
     nonce: [u8; 16],
     evidence: Option<WatchdogExchangeEvidence>,
     attempted: bool,
+}
+
+enum Lifetime {
+    Owner(std::os::unix::net::UnixStream),
+    Guardian(crate::execution_authorization::GuardianMonitor),
 }
 
 impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
@@ -136,7 +141,60 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             watchdog,
             result,
             event,
-            lifetime,
+            lifetime: Lifetime::Owner(lifetime),
+            nonce: spec.nonce,
+            evidence: None,
+            attempted: false,
+        })
+    }
+
+    /// Spawn only after the guardian monitor owns the watchdog lifetime writer.
+    ///
+    /// # Safety
+    /// In addition to `spawn` obligations, `guardian` must be authenticated as
+    /// the guardian holding this transaction, the caller must retain external
+    /// guardian-death recovery, and no lifetime descriptor may be duplicated or
+    /// inherited by a payload. Guardian death can still race any operation.
+    pub unsafe fn spawn_guarded(
+        workspace: &'a mut MountedWorkspace<'mount>,
+        spec: OfflineLaunchSpec,
+        cgroup: &Cgroup,
+        transaction_id: &str,
+        guardian: crate::execution_authorization::Guardian,
+    ) -> io::Result<Self> {
+        let command = spec.command(workspace.path())?;
+        let head = workspace
+            .journal()
+            .head()?
+            .ok_or_else(|| io::Error::other("transaction journal is empty"))?;
+        if transaction_id.is_empty()
+            || head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Preparing
+        {
+            return Err(io::Error::other(
+                "workspace is not the requested preparing transaction",
+            ));
+        }
+        if !cgroup.matches_path(&spec.cgroup_path)? {
+            return Err(io::Error::other(
+                "cgroup path does not match retained cgroup",
+            ));
+        }
+        workspace.journal().verify_cgroup_identity(cgroup)?;
+        let owned_cgroup = cgroup.try_clone()?;
+        let (writer, reader) = std::os::unix::net::UnixStream::pair()?;
+        let monitor = crate::execution_authorization::GuardianMonitor::start(guardian, writer)?;
+        // SAFETY: the monitor owns the sole writer before the watchdog starts.
+        let (watchdog, result, event) = unsafe {
+            WatchdogProcess::spawn_with_supplied_lifetime_channel(command, owned_cgroup, reader)
+        }?;
+        Ok(Self {
+            workspace,
+            watchdog,
+            result,
+            event,
+            lifetime: Lifetime::Guardian(monitor),
             nonce: spec.nonce,
             evidence: None,
             attempted: false,
@@ -217,8 +275,14 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
     }
 
     /// Keep the owner lifetime stream available for explicit recovery handling.
-    pub fn lifetime(&self) -> &std::os::unix::net::UnixStream {
-        &self.lifetime
+    pub fn lifetime(&self) -> Option<&std::os::unix::net::UnixStream> {
+        match &self.lifetime {
+            Lifetime::Owner(lifetime) => Some(lifetime),
+            Lifetime::Guardian(monitor) => {
+                std::hint::black_box(monitor);
+                None
+            }
+        }
     }
 }
 
@@ -454,6 +518,72 @@ mod tests {
         ] {
             assert!(parse_nonce(OsStr::new(invalid)).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup, bubblewrap and offline supervisor in the guest"]
+    fn guardian_exit_before_watchdog_spawn_denies_payload() {
+        use std::os::fd::FromRawFd;
+        use std::process::Stdio;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-pre-monitor-")
+            .tempdir_in(parent)
+            .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut guardian = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, guardian.id(), 0) as i32 };
+        assert!(raw >= 0);
+        // SAFETY: this test owns and authenticates the direct guardian child.
+        let guardian_identity = unsafe {
+            crate::execution_authorization::Guardian::from_authenticated_pidfd(
+                std::os::fd::OwnedFd::from_raw_fd(raw),
+            )
+        }
+        .unwrap();
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let monitor =
+            crate::execution_authorization::GuardianMonitor::start(guardian_identity, writer)
+                .unwrap();
+        guardian.kill().unwrap();
+        guardian.wait().unwrap();
+        // Prove the monitor completed before starting the watchdog.
+        monitor.stop().unwrap();
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        let mut command = Command::new("/backwrap-offline-supervisor");
+        command
+            .args([
+                "watchdog",
+                group.path().to_str().unwrap(),
+                "/backwrap-exec-helper",
+                workspace.path().to_str().unwrap(),
+                "/bin/busybox",
+                "12000",
+                "21212121212121212121212121212121",
+                "sh",
+                "-c",
+                "touch /work/marker",
+            ])
+            .stdout(Stdio::null());
+        // SAFETY: this disposable guest owns the cgroup and all descriptors.
+        let (mut watchdog, mut result, mut event) = unsafe {
+            WatchdogProcess::spawn_with_supplied_lifetime_channel(command, cgroup, reader)
+        }
+        .unwrap();
+        let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [33; 16],
+            Duration::from_secs(12),
+            || Ok(()),
+        );
+        assert!(evidence.exchange.is_err());
+        assert!(!workspace.path().join("marker").exists());
+        assert!(evidence.recovery.wait.is_ok());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
     }
 
     #[test]
