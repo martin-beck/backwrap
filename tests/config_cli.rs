@@ -99,6 +99,94 @@ fn configuration_commands_report_redacted_locations() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn configuration_files_are_bounded_and_regular_for_every_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("backwrap.toml");
+    let commands = [
+        vec!["config", "check"],
+        vec!["lifecycle-plan", "--config"],
+        vec!["socket-plan", "--config"],
+    ];
+    let limit = backwrap::config::MAX_CONFIG_BYTES;
+    let mut valid = b"version = 1\n#".to_vec();
+    valid.resize(limit, b'x');
+    fs::write(&file, &valid).unwrap();
+    for args in &commands {
+        let output = command().args(args).arg(&file).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    valid.push(b'x');
+    fs::write(&file, &valid).unwrap();
+    for args in &commands {
+        let output = command().args(args).arg(&file).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("1 MiB size limit"));
+    }
+    fs::write(&file, b"version = 1\n\xffsecret-value").unwrap();
+    for args in &commands {
+        let output = command().args(args).arg(&file).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(error.contains("configuration must be UTF-8"));
+        assert!(!error.contains("secret-value"));
+    }
+    for args in &commands {
+        let output = command().args(args).arg(directory.path()).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
+    }
+    let missing = directory.path().join("missing.toml");
+    for args in &commands {
+        let output = command().args(args).arg(&missing).output().unwrap();
+        assert!(!output.status.success());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configuration_fifo_is_rejected_without_waiting_for_a_writer() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("config-fifo");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a valid NUL-terminated path in our temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    for args in [
+        vec!["config", "check"],
+        vec!["lifecycle-plan", "--config"],
+        vec!["socket-plan", "--config"],
+    ] {
+        let mut child = command()
+            .args(args)
+            .arg(&fifo)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(!status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("configuration command blocked on FIFO");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[test]
 fn lifecycle_preview_defaults_to_retain_and_does_not_create_export() {
     let directory = tempfile::tempdir().unwrap();

@@ -130,7 +130,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 print!("{}", backwrap::config::template()?);
             }
             ConfigCommand::Check { path } => {
-                let content = std::fs::read_to_string(&path).map_err(|error| {
+                let content = backwrap::config::read_file(&path).map_err(|error| {
                     std::io::Error::new(
                         error.kind(),
                         format!("cannot read {}: {error}", path.display()),
@@ -154,7 +154,7 @@ fn lifecycle_plan(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::config::RollbackClass;
     let config = match path {
-        Some(path) => backwrap::config::parse(&std::fs::read_to_string(path)?)?,
+        Some(path) => backwrap::config::parse(&backwrap::config::read_file(&path)?)?,
         None => backwrap::config::Config::default(),
     };
     let selected = match requested {
@@ -199,7 +199,7 @@ fn socket_plan(config: Option<PathBuf>, live: bool) -> Result<(), Box<dyn std::e
     use backwrap::isolation_plan::{NetworkMode, SocketPolicy};
 
     let config = match config {
-        Some(path) => backwrap::config::parse(&std::fs::read_to_string(path)?)?,
+        Some(path) => backwrap::config::parse(&backwrap::config::read_file(&path)?)?,
         None => backwrap::config::Config::default(),
     };
     let observation = backwrap::landlock_probe::observe();

@@ -13,6 +13,8 @@ Build and test with `cargo build --locked` and `cargo test --locked`.
 `backwrap config template` prints a versioned TOML configuration;
 `backwrap config check PATH` validates one. Invalid configurations report the
 line and Unicode-character column when available without printing source values.
+Configuration files must be regular files on Linux and at most 1 MiB in size;
+non-Linux configuration-file reading is not yet supported.
 The `auto` Unix-socket strategy
 will require Landlock pathname isolation when supported and otherwise a more
 restrictive syscall-filter fallback. `landlock` and `seccomp` request one
