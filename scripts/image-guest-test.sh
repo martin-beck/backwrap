@@ -9,6 +9,7 @@ kernel=${2:?provide absolute path to a kernel with ext4 and loop support}
 helper=${3:?provide absolute path to backwrap-exec-helper}
 copy_supervisor=${4:?provide absolute path to backwrap-copy-supervisor}
 copy_test=${5:?provide absolute path to the copy-stage qualification test binary}
+fixture_supervisor=${6:?provide absolute path to backwrap-fixture-supervisor}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-image-guest.XXXXXX")
 disk=$work_dir/scratch.img
 truncate -s 256M "$disk"
@@ -40,6 +41,7 @@ cp /lib64/ld-linux-x86-64.so.2 "$root/usr/lib64/"
 cp "$test_binary" "$root/image-test"
 cp "$helper" "$root/backwrap-exec-helper"
 cp "$copy_supervisor" "$root/backwrap-copy-supervisor"
+cp "$fixture_supervisor" "$root/backwrap-fixture-supervisor"
 cp "$copy_test" "$root/copy-stage-test"
 cp scripts/image-guest-init.sh "$root/init"
 chmod +x "$root/init"

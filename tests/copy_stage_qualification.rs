@@ -102,13 +102,48 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             &namespace, baseline, &mut layer, &source,
         )
     }?;
-    // SAFETY: this is a synthetic fixture transition, not an exec observation.
-    unsafe { owner.record_exec_observed("image-fixture") }.map_err(io::Error::other)?;
+    let payload_group = tempfile::Builder::new()
+        .prefix("backwrap-image-payload-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    // SAFETY: this disposable guest owns the cgroup and all of its children.
+    let payload_cgroup = unsafe { Cgroup::open(payload_group.path()) }?;
+    let mut command = Command::new("/backwrap-fixture-supervisor");
+    command
+        .arg("watchdog")
+        .arg(payload_group.path())
+        .args([
+            "/backwrap-exec-helper",
+            "/bin/busybox",
+            "3000",
+            "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+            "sh",
+            "-c",
+            "printf %s \"stage copy\" > \"$1/file\"; rm \"$1/deleted\"",
+            "fixture",
+        ])
+        .arg(&source)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: the guest protects the channels, cgroup, journal and mount.
+    let mut launch = unsafe {
+        backwrap::offline_fixture::LaunchBoundFixture::spawn(
+            &mut owner,
+            command,
+            &payload_cgroup,
+            "image-fixture".into(),
+            [29; 16],
+        )
+    }?;
+    launch.exchange(Duration::from_secs(5))?;
+    assert_eq!(launch.head()?.unwrap().state, State::Active);
+    let events = std::fs::read_to_string(payload_group.path().join("cgroup.events"))?;
+    assert!(events.lines().any(|line| line == "populated 0"));
+    let (fixture, watchdog, event, result) = launch.into_parts();
+    drop((fixture, watchdog, event, result));
     let merged_root = std::fs::File::open(&source)?;
     assert!(owner.matches_merged_root(&merged_root)?);
     drop(merged_root);
-    std::fs::write(source.join("file"), b"stage copy")?;
-    std::fs::remove_file(source.join("deleted"))?;
+    assert_eq!(std::fs::read(source.join("file"))?, b"stage copy");
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
     assert!(lower.join("deleted").is_file());
     assert!(!source.join("deleted").exists());
