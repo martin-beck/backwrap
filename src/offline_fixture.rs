@@ -218,6 +218,14 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         self.fixture.head()
     }
 
+    /// Observe whether a directory is the currently mounted merged root.
+    ///
+    /// This point-in-time comparison does not establish quiescence, prevent
+    /// mount replacement, or authenticate the caller-supplied descriptor.
+    pub fn matches_merged_root(&self, root: &std::fs::File) -> io::Result<bool> {
+        self.fixture.matches_merged_root(root)
+    }
+
     /// Read the retained exchange observations, if an exchange returned normally.
     pub fn evidence(&self) -> Option<&crate::supervisor_recovery::WatchdogExchangeEvidence> {
         self.evidence.as_ref()
