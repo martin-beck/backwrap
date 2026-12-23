@@ -2374,6 +2374,7 @@ pub fn monitor_owner_pidfd(
     owner_pidfd: &std::os::fd::OwnedFd,
     timeout: Duration,
 ) -> io::Result<()> {
+    validate_owner_pidfd(owner_pidfd)?;
     let started = Instant::now();
     let monitored = loop {
         let left = timeout.saturating_sub(started.elapsed());
@@ -2406,6 +2407,28 @@ pub fn monitor_owner_pidfd(
     };
     let cleanup = cgroup.terminate_and_wait(timeout);
     monitored.and(cleanup)
+}
+
+fn validate_owner_pidfd(owner_pidfd: &std::os::fd::OwnedFd) -> io::Result<()> {
+    // Signal zero checks the descriptor type without changing the process. A
+    // dead or inaccessible process is still a valid pidfd to monitor.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            owner_pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH | libc::EPERM) => Ok(()),
+        _ => Err(error),
+    }
 }
 
 /// A separate watchdog process and independently retained recovery cgroup.
@@ -3095,6 +3118,69 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn owner_monitor_rejects_non_pidfds_and_accepts_live_and_dead_pidfds() {
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::process::Command;
+
+        let file: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(super::validate_owner_pidfd(&file).is_err());
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = socket.as_fd().try_clone_to_owned().unwrap();
+        assert!(super::validate_owner_pidfd(&socket).is_err());
+
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        // SAFETY: this test exclusively owns the child and its wait status.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+        let pidfd = identity.as_fd().try_clone_to_owned().unwrap();
+        assert!(super::validate_owner_pidfd(&pidfd).is_ok());
+        identity.kill().unwrap();
+        child.wait().unwrap();
+        assert!(super::validate_owner_pidfd(&pidfd).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn owner_monitor_invalid_descriptor_does_not_kill_cgroup() {
+        use std::os::fd::OwnedFd;
+        use std::path::Path;
+        use std::time::Duration;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-invalid-pidfd-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this guest test exclusively owns the disposable cgroup.
+        let cgroup = unsafe { super::Cgroup::open(directory.path()) }.unwrap();
+        let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+        // SAFETY: this dedicated test owns and reaps the gated child.
+        let mut helper = match unsafe {
+            crate::supervisor::spawn_helper(
+                Path::new(&helper_path),
+                "offline-seccomp",
+                Path::new("/bin/sleep"),
+                &["30".into()],
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(helper) => helper,
+            Err(_) => panic!("helper readiness failed"),
+        };
+        // SAFETY: the gated child cannot run or be reaped by another thread.
+        let identity =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
+        // SAFETY: this test owns the child and protects the cgroup hierarchy.
+        unsafe { cgroup.attach_gated_child(&identity, &helper.child) }.unwrap();
+        let file: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(super::monitor_owner_pidfd(&cgroup, &file, Duration::from_secs(1)).is_err());
+        assert!(
+            cgroup.populated().unwrap(),
+            "invalid descriptor killed the child"
+        );
+        cgroup.terminate_and_wait(Duration::from_secs(3)).unwrap();
+        helper.child.wait().unwrap();
+    }
+
     #[test]
     #[ignore = "requires a disposable cgroup, helper and fixture supervisor"]
     fn fixture_supervisor_runs_acknowledged_real_worker_and_rejects_bad_nonce() {
