@@ -138,10 +138,8 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(launch.head()?.unwrap().state, State::Active);
     let events = std::fs::read_to_string(payload_group.path().join("cgroup.events"))?;
     assert!(events.lines().any(|line| line == "populated 0"));
-    let (fixture, watchdog, event, result) = launch.into_parts();
-    drop((fixture, watchdog, event, result));
     let merged_root = std::fs::File::open(&source)?;
-    assert!(owner.matches_merged_root(&merged_root)?);
+    assert!(launch.matches_merged_root(&merged_root)?);
     drop(merged_root);
     assert_eq!(std::fs::read(source.join("file"))?, b"stage copy");
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
@@ -804,8 +802,9 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     result?;
     drop(unrelated);
     // SAFETY: the guest has stopped every copy and closed merged-view handles.
-    unsafe { owner.finalize_retained("image-fixture") }.map_err(io::Error::other)?;
-    assert_eq!(owner.head()?.unwrap().state, State::Retained);
+    unsafe { launch.finalize_retained() }.map_err(io::Error::other)?;
+    assert_eq!(launch.head()?.unwrap().state, State::Retained);
+    drop(launch);
     drop(owner);
     assert!(layer.discard().is_err());
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
