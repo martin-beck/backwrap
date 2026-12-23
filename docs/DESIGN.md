@@ -1,5 +1,14 @@
 # Design
 
+The internal transaction-owner launcher now retains a dedicated owner process,
+sole preparation gate, journal, cgroup and guardian handles. It permits its
+one-shot gate release only after both journal handoffs acknowledge and the
+guardian is observed alive. Its internal owner retains the adopted journal but
+does not yet prepare storage or launch a payload. Trusted executable identity,
+protected paths, exclusive wait ownership, independent recovery, process and
+mount quiescence remain caller obligations; guardian liveness is only a
+point-in-time observation. This is not a production sandbox or rollback guarantee.
+
 The gated helper also provides a `trusted-copy` launch mode for a trusted
 tool and protected paths. This mode installs no sandbox policy and requires a
 gate; it is not an isolation boundary. The dedicated worker can reuse the
