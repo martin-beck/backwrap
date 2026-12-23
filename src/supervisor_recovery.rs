@@ -178,6 +178,43 @@ pub unsafe fn release_nested_gate(
     })
 }
 
+/// Verify the nested helper while retaining the owner channel, then recheck
+/// owner liveness immediately before the sole gate write. Death can still
+/// race that write; independent recovery must cover the ambiguous outcome.
+///
+/// # Safety
+/// The caller must meet `release_nested_gate` obligations, exclusively own
+/// the private authenticated owner channel and serialize release decisions.
+pub unsafe fn release_nested_gate_with_owner(
+    cgroup: &Cgroup,
+    observer: &mut crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate_fd: i32,
+    gate: &mut crate::supervisor_gate::Gate<std::fs::File>,
+    owner: &std::os::unix::net::UnixStream,
+    timeout: Duration,
+) -> io::Result<()> {
+    let prepared = match gate.writer() {
+        Some(writer) => {
+            // SAFETY: the caller retains exclusive tracing and gate ownership.
+            unsafe { observe_nested_gate(cgroup, observer, helper_pid, gate_fd, writer, timeout) }
+                .and_then(|_| ensure_nested_owner_live(owner))
+        }
+        None => Err(io::Error::other("nested gate has no pending writer")),
+    };
+    if let Err(error) = prepared {
+        if gate.decision() == crate::supervisor_gate::GateDecision::Pending {
+            gate.revoke()?;
+        }
+        return Err(error);
+    }
+    gate.release(crate::supervisor_gate::ReleasePrerequisites {
+        identity_retained: true,
+        placement_verified: true,
+        observer_attached: true,
+    })
+}
+
 /// Decide a nested gate release against a private live peer after verifying
 /// helper identity, placement, pipe identity and the gate-read stop.
 /// Errors retain the observer and independent transaction recovery authority.
@@ -1403,6 +1440,313 @@ pub unsafe fn run_watchdog_with_event(
     };
     drop(identity);
     result
+}
+
+/// Observe a trusted nested helper from the dedicated watchdog thread and
+/// report its exec before accepting the namespace launcher status. The
+/// launcher passes its gate descriptor number and relays the helper readiness
+/// frame over its private control socket. The helper transfers its own pidfd.
+///
+/// The returned payload status is the trusted wrapper status, not an
+/// independently observed wait status of the nested helper. Every error
+/// requires independent transaction recovery; a released gate, lost event or
+/// interrupted transfer can have ambiguous effects. This is not a complete
+/// isolation runtime or proof of recovery after either owner dies.
+///
+/// # Safety
+/// The caller must satisfy `run_watchdog` requirements, use a trusted
+/// single-threaded launcher and helper, protect the channels, cgroup and
+/// process identities, prevent helper reaping and migration before detach,
+/// and retain independent transaction and process recovery on every outcome.
+/// The owner stream must be an authenticated, exclusively owned connection to
+/// that transaction owner. Its liveness check is point-in-time and can race
+/// death or disconnect with gate release; it is not crash recovery.
+pub unsafe fn run_nested_watchdog_with_event(
+    cgroup: &Cgroup,
+    spec: &WorkerLaunchSpec,
+    timeout: Duration,
+    owner: &std::os::unix::net::UnixStream,
+    mut on_exec: impl FnMut() -> io::Result<()>,
+) -> io::Result<WatchdogOutcome> {
+    use std::io::Read;
+    // SAFETY: the caller provides a dedicated reaper and protected cgroup.
+    let reaper = unsafe { Subreaper::enable() }?;
+    ensure_nested_owner_live(owner)?;
+    // SAFETY: the caller retains this recovery handle independently.
+    let mut guard = CgroupAbortGuard::new(cgroup);
+    // SAFETY: the trusted worker cannot fork before the setup authorization.
+    let mut worker = match unsafe { spawn_gated_worker(cgroup, spec) } {
+        Ok(worker) => worker,
+        Err(WorkerLaunchError::BeforeSpawn(error)) => return Err(error),
+        Err(WorkerLaunchError::AfterSpawn { error, worker }) => {
+            drop(worker.gate);
+            // SAFETY: the caller owns this live direct child and its wait state.
+            let identity = match worker.identity {
+                Some(identity) => identity,
+                None => match unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker.child) }
+                {
+                    Ok(identity) => identity,
+                    Err(open_error) => {
+                        return Err(recover_failed_spawn(
+                            open_error,
+                            || {
+                                // SAFETY: this direct child remains unreaped and exclusively owned.
+                                if unsafe {
+                                    libc::kill(worker.child.id() as libc::pid_t, libc::SIGKILL)
+                                } < 0
+                                {
+                                    return Err(io::Error::last_os_error());
+                                }
+                                Ok(())
+                            },
+                            || reaper.terminate_and_reap(cgroup, timeout),
+                        ));
+                    }
+                },
+            };
+            return Err(recover_failed_spawn(
+                error,
+                || identity.kill(),
+                || reaper.terminate_and_reap(cgroup, timeout),
+            ));
+        }
+    };
+    let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+    let mut phase = "setup";
+    let mut observer = None;
+    let operation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+        worker.channel.set_write_timeout(Some(timeout))?;
+        worker.transfer.set_read_timeout(Some(timeout))?;
+        worker.transfer.set_write_timeout(Some(timeout))?;
+        use std::io::Write;
+        worker.channel.write_all(b"S")?;
+        worker.channel.set_read_timeout(Some(timeout))?;
+        let mut descriptor = [0; 4];
+        worker.channel.read_exact(&mut descriptor)?;
+        let gate_fd = i32::from_be_bytes(descriptor);
+        if gate_fd < 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid nested gate descriptor",
+            ));
+        }
+        // SAFETY: the caller supplies the trusted private helper sender.
+        phase = "helper identity transfer";
+        let identity =
+            unsafe { crate::supervisor_transfer::receive_helper_pidfd_and_ack(&worker.transfer) }?;
+        if identity.outer_pid() == worker.child.id() {
+            return Err(io::Error::other("nested helper identity names the wrapper"));
+        }
+        phase = "helper readiness";
+        read_nested_ready(&mut worker.channel, timeout)?;
+        let helper_pid = identity.outer_pid();
+        // SAFETY: the caller retains exclusive same-thread tracing ownership.
+        observer = Some(unsafe { crate::exec_observation::NestedTracee::new(identity) });
+        let tracee = observer.as_mut().expect("nested observer retained");
+        // SAFETY: the dedicated watchdog owns this gate and its recovery path.
+        phase = "gate observation and release";
+        unsafe {
+            release_nested_gate_with_owner(
+                cgroup, tracee, helper_pid, gate_fd, &mut gate, owner, timeout,
+            )
+        }?;
+        phase = "exec observation";
+        tracee.wait_for_exec(timeout)?;
+        // Like the direct-worker protocol, publication follows detach;
+        // the payload may already have side effects before acknowledgement.
+        phase = "trace detach";
+        tracee.detach_after_exec()?;
+        observer = None;
+        phase = "exec publication";
+        on_exec()?;
+        phase = "wrapper completion";
+        wait_nested_worker(&worker.child, timeout)
+    }));
+    drop(gate);
+    let trace_recovery = if !matches!(&operation, Ok(Ok(_))) {
+        if let Some(tracee) = observer.as_mut() {
+            // Unattached or already-detached states reject this; cgroup cleanup still runs.
+            tracee.terminate_and_wait(timeout).err()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let cleanup_started = Instant::now();
+    let cleanup = cgroup.terminate_and_wait(timeout).and_then(|_| {
+        // SAFETY: WNOWAIT preserves this direct child until cleanup.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker.child) }?;
+        let observed = identity.wait(
+            &mut worker.child,
+            timeout.saturating_sub(cleanup_started.elapsed()),
+        )?;
+        reaper.reap_all(timeout.saturating_sub(cleanup_started.elapsed()))?;
+        Ok(observed)
+    });
+    drop(observer);
+    if cleanup.is_ok() {
+        guard.disarm();
+    }
+    let operation = match operation {
+        Ok(operation) => operation,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    let status = match (operation, cleanup) {
+        (Ok(()), Ok(status)) => status,
+        (Err(error), Ok(_)) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "nested watchdog {phase}: {error}; trace recovery: {trace_recovery:?}; retain independent recovery"
+                ),
+            ));
+        }
+        (Ok(()), Err(error)) => return Err(error),
+        (Err(error), Err(cleanup)) => {
+            return Err(io::Error::other(format!(
+                "nested watchdog failed: {error}; trace recovery: {trace_recovery:?}; cleanup failed: {cleanup}; retain independent recovery"
+            )));
+        }
+    };
+    Ok(WatchdogOutcome {
+        payload_status: status,
+        worker_status: status,
+    })
+}
+
+fn wait_nested_worker(child: &Child, timeout: Duration) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: the watchdog exclusively owns this unreaped direct child.
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: waitid initialized the zeroed siginfo.
+        if unsafe { info.assume_init().si_pid() } != 0 {
+            return Ok(());
+        }
+        let left = timeout
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "nested wrapper completion timed out",
+                )
+            })?;
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+fn ensure_nested_owner_live(owner: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    let mut poll = libc::pollfd {
+        fd: owner.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll references one live private descriptor.
+    if unsafe { libc::poll(&mut poll, 1, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if poll.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "transaction owner disconnected or sent unexpected data",
+        ));
+    }
+    Ok(())
+}
+
+struct CgroupAbortGuard<'a> {
+    cgroup: &'a Cgroup,
+    armed: bool,
+}
+
+impl<'a> CgroupAbortGuard<'a> {
+    fn new(cgroup: &'a Cgroup) -> Self {
+        Self {
+            cgroup,
+            armed: true,
+        }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CgroupAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.cgroup.terminate_and_wait(Duration::from_secs(3));
+        }
+    }
+}
+
+fn read_nested_ready(
+    status: &mut std::os::unix::net::UnixStream,
+    timeout: Duration,
+) -> io::Result<()> {
+    use std::io::Read;
+    let started = Instant::now();
+    let mut ready = [0; 6];
+    let mut offset = 0;
+    while offset < ready.len() {
+        let left = timeout
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "nested helper readiness timed out")
+            })?;
+        let mut poll = libc::pollfd {
+            fd: status.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll references one live descriptor and initialized entry.
+        let count = unsafe { libc::poll(&mut poll, 1, left.as_millis().clamp(1, 50) as i32) };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if poll.revents & libc::POLLIN != 0 {
+            match status.read(&mut ready[offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "nested helper readiness closed",
+                    ));
+                }
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        } else if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "nested helper readiness failed",
+            ));
+        }
+    }
+    if ready != *b"READY\n" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid nested helper readiness",
+        ));
+    }
+    Ok(())
 }
 
 fn recover_failed_spawn(
@@ -5327,6 +5671,30 @@ mod tests {
         mounted_fixture_watchdog(true);
     }
 
+    #[test]
+    fn nested_owner_liveness_rejects_closed_or_unsolicited_frames() {
+        use std::io::Write;
+        let (owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(super::ensure_nested_owner_live(&owner).is_ok());
+        peer.write_all(b"unexpected").unwrap();
+        assert!(super::ensure_nested_owner_live(&owner).is_err());
+        let (owner, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        assert!(super::ensure_nested_owner_live(&owner).is_err());
+    }
+
+    #[test]
+    fn nested_readiness_rejects_truncation_and_invalid_content() {
+        use std::io::Write;
+        for bytes in [&b"READY\n"[..], &b"READY"[..], &b"FAILED"[..]] {
+            let (mut owner, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.write_all(bytes).unwrap();
+            drop(peer);
+            let result = super::read_nested_ready(&mut owner, Duration::from_secs(1));
+            assert_eq!(result.is_ok(), bytes == b"READY\n");
+        }
+    }
+
     fn mounted_fixture_watchdog(btrfs: bool) {
         use crate::offline_fixture::{LaunchBoundFixture, MountedFixtureOwner};
         use crate::overlay_mount::PrivateMountNamespace;
@@ -5442,6 +5810,10 @@ mod tests {
             "owned-real-supervisor-restricted-failure-busy",
             "owned-real-supervisor-restricted-probe",
             "owned-real-supervisor-signal",
+            "owned-real-supervisor-nested",
+            "owned-real-supervisor-nested-failure",
+            "owned-real-supervisor-nested-lost-ack",
+            "owned-real-supervisor-nested-owner-death",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -5535,8 +5907,14 @@ mod tests {
             let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
             let mut command = if case.starts_with("owned-real-supervisor") {
                 let mut command = Command::new("/backwrap-fixture-supervisor");
-                let script = if case == "owned-real-supervisor-failure"
+                // This namespace mode is a disposable Btrfs guest fixture only.
+                let script = if case == "owned-real-supervisor-nested-lost-ack" {
+                    "/bin/busybox sleep 30 & echo $! > \"$1\"; wait"
+                } else if case == "owned-real-supervisor-nested-owner-death" {
+                    "printf released > \"$1\""
+                } else if case == "owned-real-supervisor-failure"
                     || case.starts_with("owned-real-supervisor-restricted-failure")
+                    || case == "owned-real-supervisor-nested-failure"
                 {
                     "printf failed > \"$1\"; exit 23"
                 } else if case == "owned-real-supervisor-signal" {
@@ -5545,7 +5923,9 @@ mod tests {
                     "printf changed > \"$1\""
                 };
                 command
-                    .arg(if case.starts_with("owned-real-supervisor-restricted") {
+                    .arg(if case.starts_with("owned-real-supervisor-nested") {
+                        "nested-watchdog"
+                    } else if case.starts_with("owned-real-supervisor-restricted") {
                         "restricted-watchdog"
                     } else {
                         "watchdog"
@@ -5580,6 +5960,9 @@ mod tests {
                 command
             };
             command.stdout(Stdio::null()).stderr(Stdio::piped());
+            if case.starts_with("owned-real-supervisor-nested") {
+                command.stderr(Stdio::inherit());
+            }
             if reject {
                 command.env("BACKWRAP_TEST_REJECT", "1");
             }
@@ -5635,7 +6018,25 @@ mod tests {
                 assert!(unsafe { launch.finalize_retained() }.is_err());
                 assert!(unsafe { launch.record_failed_exchange() }.is_err());
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
-                if matches!(case, "owned-lost-ack" | "owned-panic") {
+                if case == "owned-real-supervisor-nested-owner-death" {
+                    let (fixture, mut watchdog, event, result) = launch.into_parts();
+                    event.shutdown(std::net::Shutdown::Both).unwrap();
+                    let recovery = watchdog.wait_and_recover_evidence(Duration::from_secs(5));
+                    assert!(recovery.reaped_status.is_some());
+                    assert!(recovery.cgroup_cleanup.is_ok());
+                    assert!(!target.join("marker").exists());
+                    assert_eq!(fixture.head().unwrap().unwrap().state, State::Preparing);
+                    assert!(fixture.matches_merged_root(&merged_view).unwrap());
+                    drop((watchdog, event, result));
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    drop(owner);
+                    continue;
+                }
+                if matches!(
+                    case,
+                    "owned-lost-ack" | "owned-panic" | "owned-real-supervisor-nested-lost-ack"
+                ) {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         launch.exchange_with_test_fault(Duration::from_secs(5), |event| {
                             let deadline = Instant::now() + Duration::from_secs(2);
@@ -5724,6 +6125,7 @@ mod tests {
                         | "owned-real-supervisor-failure"
                         | "owned-real-supervisor-restricted-failure"
                         | "owned-real-supervisor-restricted-failure-busy"
+                        | "owned-real-supervisor-nested-failure"
                         | "owned-real-supervisor-signal"
                 ) {
                     assert!(exchanged.is_err());
