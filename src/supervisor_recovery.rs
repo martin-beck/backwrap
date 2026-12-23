@@ -5698,19 +5698,26 @@ mod tests {
                     std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                 assert!(events.lines().any(|line| line == "populated 0"));
                 if case == "owned-busy" {
+                    // SAFETY: this validates the guard before finalization starts.
+                    assert!(unsafe { launch.retry_retained_after_unmount_error() }.is_err());
                     // SAFETY: this deliberately tests the mount-busy failure path.
                     assert!(unsafe { launch.finalize_retained() }.is_err());
                     assert_eq!(launch.head().unwrap().unwrap().state, State::Finalizing);
                     assert_eq!(std::fs::read(target.join("marker")).unwrap(), expected);
+                    // SAFETY: the retained views still force a definite unmount error.
+                    assert!(unsafe { launch.retry_retained_after_unmount_error() }.is_err());
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Finalizing);
                     drop(merged_view);
                     drop(unrelated_view);
                     // SAFETY: the one-shot guard prevents a blind retry after failure.
                     assert!(unsafe { launch.finalize_retained() }.is_err());
-                    drop(launch);
                     // SAFETY: the live owner observed the definite busy unmount,
                     // all guest users stopped, and no remount or mutation occurred.
-                    unsafe { owner.retry_retained_after_unmount_error("task") }.unwrap();
-                    assert_eq!(owner.head().unwrap().unwrap().state, State::Retained);
+                    unsafe { launch.retry_retained_after_unmount_error() }.unwrap();
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Retained);
+                    // SAFETY: the retained state rejects a duplicate retry.
+                    assert!(unsafe { launch.retry_retained_after_unmount_error() }.is_err());
+                    drop(launch);
                     drop(owner);
                     // SAFETY: the guest protects the retained quiescent container.
                     let upper = unsafe {
