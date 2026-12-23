@@ -8519,6 +8519,25 @@ mod tests {
             let mut ack = [0];
             assert_eq!(socket.recv(&mut ack).unwrap(), 1);
             assert_eq!(ack, *b"A");
+            // SAFETY: this dedicated fixture owns the gated child, cgroup and wait state;
+            // the guardian has already retained independent cleanup authority.
+            let started = unsafe {
+                crate::supervisor::Supervised::start(
+                    group,
+                    helper_identity,
+                    helper.child,
+                    crate::supervisor_gate::Gate::new(helper.gate),
+                    Duration::from_secs(3),
+                )
+            };
+            let (_supervised, evidence) = match started {
+                Ok(result) => result,
+                Err(failure) => panic!("supervised start failed: {}", failure.error),
+            };
+            assert!(matches!(
+                evidence,
+                crate::exec_observation::StartEvidence::KernelExecTransition
+            ));
             std::io::stderr().write_all(b"O").unwrap();
             loop {
                 std::thread::park();
