@@ -18,7 +18,8 @@ mkdir -p "$root/bin" "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib/x86_64-linu
 ln -s usr/lib "$root/lib"
 ln -s usr/lib64 "$root/lib64"
 cp /usr/bin/busybox "$root/bin/busybox"
-for applet in sh mount umount mkdir poweroff; do ln -s busybox "$root/bin/$applet"; done
+for applet in sh mount umount mkdir poweroff insmod; do ln -s busybox "$root/bin/$applet"; done
+zstd -dc "${BACKWRAP_OVERLAY_MODULE:?provide the matching compressed overlay module}" > "$root/overlay.ko"
 cp /usr/sbin/mke2fs "$root/usr/sbin/mke2fs"
 cp /usr/bin/rsync "$root/usr/bin/rsync"
 cp /usr/bin/setfacl "$root/usr/bin/setfacl"

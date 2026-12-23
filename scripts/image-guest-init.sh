@@ -6,6 +6,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
+insmod /overlay.ko || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
 mount -t cgroup2 cgroup2 /sys/fs/cgroup || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
 mkdir /sys/fs/cgroup/backwrap-image-parent || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
 mkdir /scratch
