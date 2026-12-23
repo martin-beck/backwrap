@@ -2463,6 +2463,74 @@ fn validate_owner_pidfd(owner_pidfd: &std::os::fd::OwnedFd) -> io::Result<()> {
     }
 }
 
+/// Retains the live handles associated with an interrupted transaction.
+///
+/// This is an ownership container for already established authority, not a
+/// launcher, authentication mechanism, restart protocol, or cleanup permit.
+/// Dropping it closes its handles and does not stop or recover the transaction.
+#[must_use = "retain transaction authority until an independent recovery owner takes over"]
+pub struct GuardianTransaction {
+    journal: crate::transaction_record::ProtectedJournal,
+    cgroup: Cgroup,
+    owner_pidfd: std::os::fd::OwnedFd,
+    storage_parent: std::path::PathBuf,
+}
+
+impl GuardianTransaction {
+    /// Bundle independently established live transaction authority.
+    ///
+    /// # Safety
+    /// The caller must authenticate and protect the journal, storage path,
+    /// cgroup and pidfd as belonging to the same transaction. The cgroup must
+    /// satisfy its dedicated ownership and migration requirements. Another
+    /// recovery authority must outlive this guardian. This association is not
+    /// persisted or verified by this constructor.
+    pub unsafe fn new(
+        journal: crate::transaction_record::ProtectedJournal,
+        cgroup: Cgroup,
+        owner_pidfd: std::os::fd::OwnedFd,
+        storage_parent: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            journal,
+            cgroup,
+            owner_pidfd,
+            storage_parent,
+        }
+    }
+
+    /// Observe the protected journal while retaining the other handles.
+    pub fn journal_head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.journal.head()
+    }
+
+    /// Observe cgroup population; this is not proof of mount quiescence.
+    pub fn cgroup_populated(&self) -> io::Result<bool> {
+        self.cgroup.populated()
+    }
+
+    /// Monitor the owner and attempt cgroup termination, retaining all handles
+    /// even if monitoring or termination fails. This does not reap children.
+    pub fn monitor_owner(&self, timeout: Duration) -> io::Result<()> {
+        monitor_owner_pidfd(&self.cgroup, &self.owner_pidfd, timeout)
+    }
+
+    /// Inspect the interrupted layers while retaining the guardian handles.
+    ///
+    /// # Safety
+    /// The caller must independently satisfy every requirement of
+    /// [`crate::storage::inspect_interrupted_btrfs_pair`], including protected
+    /// paths and quiescence. Monitoring success alone is not sufficient.
+    pub unsafe fn inspect_interrupted(
+        &mut self,
+    ) -> io::Result<crate::storage::PairedInspection<'_>> {
+        // SAFETY: the caller accepts the same inspection obligations.
+        unsafe {
+            crate::storage::inspect_interrupted_btrfs_pair(&self.storage_parent, &mut self.journal)
+        }
+    }
+}
+
 /// A separate watchdog process and independently retained recovery cgroup.
 ///
 /// This wrapper only supervises an already implemented watchdog executable; it
@@ -8425,33 +8493,56 @@ mod tests {
             let storage = std::env::var_os("BACKWRAP_MOUNTED_STORAGE").unwrap();
             // SAFETY: the isolated test protects its paths, peers and transferred handles.
             let group = unsafe { Cgroup::from_owned_fd(group) }.unwrap();
-            let mut journal = unsafe {
+            let journal = unsafe {
                 crate::transaction_record::ProtectedJournal::adopt_lock(
                     std::path::Path::new(&root),
                     lock,
                 )
             }
             .unwrap();
+            // SAFETY: this isolated test establishes and protects the association.
+            let mut guardian =
+                unsafe { GuardianTransaction::new(journal, group, owner, storage.into()) };
             assert_eq!(
-                journal.head().unwrap().unwrap().state,
+                guardian.journal_head().unwrap().unwrap().state,
                 crate::transaction_record::State::Active
             );
             assert_eq!(socket.send(b"A").unwrap(), 1);
-            monitor_owner_pidfd(&group, &owner, Duration::from_secs(8)).unwrap();
-            assert!(!group.populated().unwrap());
+            // SAFETY: this test substitutes an unrelated descriptor to exercise
+            // the failure path, restoring the authenticated pidfd immediately.
+            let real_owner = std::mem::replace(
+                &mut guardian.owner_pidfd,
+                std::fs::File::open("/dev/null").unwrap().into(),
+            );
+            assert!(guardian.monitor_owner(Duration::from_secs(1)).is_err());
+            assert_eq!(
+                guardian.journal_head().unwrap().unwrap().state,
+                crate::transaction_record::State::Active
+            );
             assert!(
                 unsafe {
                     crate::transaction_record::ProtectedJournal::open(std::path::Path::new(&root))
                 }
                 .is_err()
             );
-            let view = unsafe {
-                crate::storage::inspect_interrupted_btrfs_pair(
-                    std::path::Path::new(&storage),
-                    &mut journal,
-                )
-            }
-            .unwrap();
+            guardian.owner_pidfd = real_owner;
+            guardian.monitor_owner(Duration::from_secs(8)).unwrap();
+            assert!(!guardian.cgroup_populated().unwrap());
+            assert!(
+                unsafe {
+                    crate::transaction_record::ProtectedJournal::open(std::path::Path::new(&root))
+                }
+                .is_err()
+            );
+            let original_parent = guardian.storage_parent.clone();
+            guardian.storage_parent.push("missing");
+            assert!(unsafe { guardian.inspect_interrupted() }.is_err());
+            assert_eq!(
+                guardian.journal_head().unwrap().unwrap().state,
+                crate::transaction_record::State::Active
+            );
+            guardian.storage_parent = original_parent;
+            let view = unsafe { guardian.inspect_interrupted() }.unwrap();
             assert_eq!(
                 view.read_baseline(std::path::Path::new("file"), 16)
                     .unwrap(),
