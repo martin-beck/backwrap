@@ -4,7 +4,47 @@
 //! Strict, versioned configuration shared by future execution backends.
 
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, io, path::Path};
+
+/// Maximum size of a configuration file accepted by the CLI.
+pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Read a bounded regular file without blocking on FIFOs on Linux.
+#[cfg(target_os = "linux")]
+pub fn read_file(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configuration must be a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration exceeds the 1 MiB size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "configuration must be UTF-8"))
+}
+
+/// Non-Linux builds do not yet provide nonblocking file-type validation.
+#[cfg(not(target_os = "linux"))]
+pub fn read_file(_: &Path) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "reading configuration files is currently supported only on Linux",
+    ))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
