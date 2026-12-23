@@ -799,6 +799,12 @@ fn nested_wrong_identity_is_rejected_and_recovered() {
     nested_tracer_fixture(NestedFixture::WrongIdentity);
 }
 
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_dead_release_peer_is_rejected_and_recovered() {
+    nested_tracer_fixture(NestedFixture::DeadReleasePeer);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NestedFixture {
     Unshare,
@@ -816,6 +822,7 @@ enum NestedFixture {
     VerifiedGateRead,
     WrongGateRead,
     WrongIdentity,
+    DeadReleasePeer,
 }
 
 fn nested_tracer_fixture(case: NestedFixture) {
@@ -1132,13 +1139,15 @@ fn nested_tracer_fixture(case: NestedFixture) {
             // SAFETY: this test owns the gated helper, descriptor and trace state.
             let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
             let mut gate = backwrap::supervisor_gate::Gate::new(gate_writer.take().unwrap());
+            let (watchdog_peer, mut launcher_peer) = std::os::unix::net::UnixStream::pair()?;
+            backwrap::supervisor_gate::send_ready(&mut launcher_peer, pid as u32, gate_fd)?;
             unsafe {
-                backwrap::supervisor_recovery::release_nested_gate(
+                backwrap::supervisor_recovery::decide_nested_gate_release(
                     group.as_ref().unwrap(),
                     &mut observer,
                     pid as u32,
-                    gate_fd,
                     &mut gate,
+                    &watchdog_peer,
                     Duration::from_secs(5),
                 )
             }?;
@@ -1162,13 +1171,28 @@ fn nested_tracer_fixture(case: NestedFixture) {
         }
         if matches!(
             case,
-            NestedFixture::WrongGateRead | NestedFixture::WrongIdentity
+            NestedFixture::WrongGateRead
+                | NestedFixture::WrongIdentity
+                | NestedFixture::DeadReleasePeer
         ) {
             // SAFETY: this test owns the gated helper, descriptor and trace state.
             let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
             let mut gate = backwrap::supervisor_gate::Gate::new(gate_writer.take().unwrap());
+            let (watchdog_peer, mut launcher_peer) = std::os::unix::net::UnixStream::pair()?;
+            backwrap::supervisor_gate::send_ready(
+                &mut launcher_peer,
+                pid as u32,
+                if case == NestedFixture::WrongGateRead {
+                    gate_fd + 1
+                } else {
+                    gate_fd
+                },
+            )?;
+            if case == NestedFixture::DeadReleasePeer {
+                drop(launcher_peer);
+            }
             let error = unsafe {
-                backwrap::supervisor_recovery::release_nested_gate(
+                backwrap::supervisor_recovery::decide_nested_gate_release(
                     group.as_ref().unwrap(),
                     &mut observer,
                     if case == NestedFixture::WrongIdentity {
@@ -1176,12 +1200,8 @@ fn nested_tracer_fixture(case: NestedFixture) {
                     } else {
                         pid as u32
                     },
-                    if case == NestedFixture::WrongGateRead {
-                        gate_fd + 1
-                    } else {
-                        gate_fd
-                    },
                     &mut gate,
+                    &watchdog_peer,
                     Duration::from_secs(5),
                 )
             }

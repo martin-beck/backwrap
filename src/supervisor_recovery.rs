@@ -178,6 +178,41 @@ pub unsafe fn release_nested_gate(
     })
 }
 
+/// Decide a nested gate release against a private live peer after verifying
+/// helper identity, placement, pipe identity and the gate-read stop.
+/// Errors retain the observer and independent transaction recovery authority.
+/// A peer death racing the write remains ambiguous and requires cleanup.
+///
+/// # Safety
+/// The caller must meet `observe_nested_gate` obligations, exclusively own
+/// the gate and peer channel, authenticate the peer, serialize owner death,
+/// and retain independent cgroup and transaction recovery on every outcome.
+/// Abort-mode panic or process death cannot be handled by this function.
+pub unsafe fn decide_nested_gate_release(
+    cgroup: &Cgroup,
+    observer: &mut crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate: &mut crate::supervisor_gate::Gate<std::fs::File>,
+    peer: &std::os::unix::net::UnixStream,
+    timeout: Duration,
+) -> io::Result<()> {
+    crate::supervisor_gate::decide_release_with_writer(
+        gate,
+        peer,
+        crate::supervisor_gate::ReleasePrerequisites {
+            identity_retained: true,
+            placement_verified: true,
+            observer_attached: true,
+        },
+        helper_pid,
+        timeout,
+        |gate_fd, writer| {
+            // SAFETY: the caller retains exclusive tracing and recovery ownership.
+            unsafe { observe_nested_gate(cgroup, observer, helper_pid, gate_fd, writer, timeout) }
+        },
+    )
+}
+
 /// A worker blocked before it can create a helper. The ancestor retains the
 /// only execution-gate writer and must explicitly resolve the worker launch.
 #[must_use = "retain the worker and clean it up before discarding recovery state"]
