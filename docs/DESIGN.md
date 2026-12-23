@@ -1100,6 +1100,13 @@ either relationship. Kernel ptrace permissions, parentage, subreaper behavior
 and PID translation must be tested, not inferred. If exclusive ownership
 cannot be established, report unsupported and retain independent recovery.
 
+A disposable x86_64 Linux 7.0.14 KVM feasibility test uses `unshare` to
+create a nested user and PID namespace, receives the gated helper pidfd, and
+has an outer tracer observe the helper exec before its parent reaps it. This
+is one privileged guest configuration, not the bubblewrap topology, a gate
+provenance check, cgroup integration, or a portable ptrace guarantee. Failure
+or unsupported tracing must not trigger a fallback to an unobserved launch.
+
 After the real helper kernel exec stop, only a versioned launch-bound event may
 be forwarded to the storage owner. That event is post-exec, can precede
 publication, and does not attest executable identity or absence of effects.

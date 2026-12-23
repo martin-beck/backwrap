@@ -123,5 +123,9 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact helper_transfers_pidfd_from_nested_pid_namespace
     result=$?
 fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact outer_tracer_observes_nested_helper_exec
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f

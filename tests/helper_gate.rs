@@ -22,6 +22,82 @@ fn pipe() -> (std::fs::File, std::fs::File) {
     }
 }
 
+fn cleanup_test_group_if_owned(reaped: bool, cleanup: impl FnOnce()) {
+    if !reaped {
+        cleanup();
+    }
+}
+
+#[test]
+fn post_reap_failure_does_not_signal_reused_group() {
+    let mut signalled = false;
+    cleanup_test_group_if_owned(true, || signalled = true);
+    assert!(!signalled);
+    cleanup_test_group_if_owned(false, || signalled = true);
+    assert!(signalled);
+}
+
+fn read_test_ready(mut reader: std::fs::File, timeout: Duration) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    let mut bytes = [0; 6];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "readiness timed out",
+            ));
+        }
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let count = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().clamp(1, 50) as i32) };
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if poll.revents & libc::POLLIN != 0 {
+            match reader.read(&mut bytes[offset..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "readiness closed",
+                    ));
+                }
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        } else if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "readiness failed",
+            ));
+        }
+    }
+    if bytes != *b"READY\n" {
+        return Err(std::io::Error::other("invalid readiness"));
+    }
+    Ok(())
+}
+
+#[test]
+fn readiness_timeout_is_bounded() {
+    let (reader, _writer) = pipe();
+    assert_eq!(
+        read_test_ready(reader, Duration::from_millis(20))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+}
+
 fn helper() -> std::ffi::OsString {
     std::env::var_os("BACKWRAP_TEST_HELPER")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into())
@@ -481,6 +557,145 @@ fn helper_transfers_pidfd_from_nested_pid_namespace() {
     drop(gate);
     assert!(wrapper.wait().unwrap().success());
     assert_eq!(std::fs::read(marker).unwrap(), b"ran");
+}
+
+#[test]
+#[ignore = "requires a disposable guest with user and PID namespaces and ptrace"]
+fn outer_tracer_observes_nested_helper_exec() {
+    fn wait_trace_stop(pid: i32) -> std::io::Result<i32> {
+        let started = std::time::Instant::now();
+        loop {
+            let mut status = 0;
+            let observed = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+            if observed == pid {
+                return Ok(status);
+            }
+            if observed < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            if started.elapsed() >= Duration::from_secs(5) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "trace stop timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (reader, status_writer) = pipe();
+    let (gate_reader, mut gate_writer) = pipe();
+    let (receiver, sender) = UnixDatagram::pair().unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let status_fd = status_writer.as_raw_fd();
+    let gate_fd = gate_reader.as_raw_fd();
+    let identity_fd = sender.as_raw_fd();
+    let mut command = Command::new("/usr/bin/unshare");
+    command
+        .args(["--user", "--map-root-user", "--pid", "--fork"])
+        .arg(helper())
+        .args([
+            "--identity-fd",
+            &identity_fd.to_string(),
+            "--gate-fd",
+            &gate_fd.to_string(),
+            "offline-seccomp",
+            &status_fd.to_string(),
+            "/bin/sh",
+            "-c",
+            "printf ran > \"$1\"",
+            "fixture",
+        ])
+        .arg(&marker);
+    // SAFETY: this disposable fixture owns the three inherited channels.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [status_fd, gate_fd, identity_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    // Keep cleanup limited to this disposable fixture process group.
+    command.process_group(0);
+    let mut wrapper = command.spawn().unwrap();
+    drop((status_writer, gate_reader, sender));
+    let mut wrapper_reaped = false;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        // SAFETY: this disposable test owns the only sending endpoint.
+        let retained =
+            unsafe { backwrap::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }?;
+        let pid = i32::try_from(retained.outer_pid())?;
+        if retained.outer_pid() == wrapper.id() {
+            return Err(
+                std::io::Error::other("pidfd names the wrapper, not the nested helper").into(),
+            );
+        }
+        read_test_ready(reader, Duration::from_secs(5))?;
+        if marker.exists() {
+            return Err(std::io::Error::other("nested helper did not remain gated").into());
+        }
+        // The helper remains gated and the wrapper is its live parent.
+        if unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, libc::PTRACE_O_TRACEEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut wait_status = wait_trace_stop(pid)?;
+        if !libc::WIFSTOPPED(wait_status) {
+            return Err(std::io::Error::other("nested helper did not stop").into());
+        }
+        gate_writer.write_all(b"G")?;
+        if unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        wait_status = wait_trace_stop(pid)?;
+        if !libc::WIFSTOPPED(wait_status) || wait_status >> 16 != libc::PTRACE_EVENT_EXEC {
+            return Err(std::io::Error::other("nested helper exec event was not observed").into());
+        }
+        if unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = wrapper.try_wait()? {
+                wrapper_reaped = true;
+                if !status.success() {
+                    return Err(std::io::Error::other("namespace wrapper failed").into());
+                }
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(5) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "wrapper wait timed out",
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if std::fs::read(&marker)? != b"ran" {
+            return Err(std::io::Error::other("nested payload marker differs").into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        cleanup_test_group_if_owned(wrapper_reaped, || {
+            // The unreaped direct child pins this test-owned process-group ID.
+            unsafe { libc::kill(-(wrapper.id() as i32), libc::SIGKILL) };
+            let _ = wrapper.wait();
+        });
+    }
+    result.unwrap();
 }
 
 #[test]
