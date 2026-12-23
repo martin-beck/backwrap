@@ -883,16 +883,16 @@ impl Record {
         self.validate()?;
         let permitted = matches!(
             (self.state, next),
-            (State::Preparing, State::Active | State::PreparingFailed)
-                | (
-                    State::Active,
-                    State::Finalizing | State::ActiveFailed | State::ExecutionUnknown
-                )
-                | (
-                    State::PreparingFailed | State::ActiveFailed,
-                    State::FailedFinalizing
-                )
-                | (State::FailedFinalizing, State::FailedRetained)
+            (
+                State::Preparing,
+                State::Active | State::PreparingFailed | State::ExecutionUnknown
+            ) | (
+                State::Active,
+                State::Finalizing | State::ActiveFailed | State::ExecutionUnknown
+            ) | (
+                State::PreparingFailed | State::ActiveFailed,
+                State::FailedFinalizing
+            ) | (State::FailedFinalizing, State::FailedRetained)
                 | (State::Finalizing, State::Retained | State::FinalizingFailed)
                 | (State::Retained, State::RollbackPending)
                 | (
@@ -2538,6 +2538,7 @@ mod tests {
         let allowed = [
             (State::Preparing, State::Active),
             (State::Preparing, State::PreparingFailed),
+            (State::Preparing, State::ExecutionUnknown),
             (State::PreparingFailed, State::FailedFinalizing),
             (State::Active, State::Finalizing),
             (State::Active, State::ActiveFailed),
@@ -2593,32 +2594,38 @@ mod tests {
     #[test]
     fn unknown_execution_round_trips_without_authorizing_recovery()
     -> Result<(), Box<dyn std::error::Error>> {
-        let parent = tempfile::tempdir()?;
-        let root = parent.path().join("journal");
-        std::fs::create_dir(&root)?;
-        std::fs::create_dir(root.join("entries"))?;
-        std::fs::create_dir(root.join("staging"))?;
-        std::fs::write(root.join("lock"), b"")?;
-        // SAFETY: this test owns the journal and its single cooperating writer.
-        let journal = unsafe { ProtectedJournal::open(&root) }?;
-        unsafe { journal.initialize(&record()) }?;
-        unsafe { journal.append(State::Active) }?;
-        unsafe { journal.append(State::ExecutionUnknown) }?;
-        drop(journal);
-        let journal = unsafe { ProtectedJournal::open(&root) }?;
-        let head = journal.head()?.unwrap();
-        assert_eq!(head.state, State::ExecutionUnknown);
-        for state in [
-            State::Active,
-            State::ActiveFailed,
-            State::Finalizing,
-            State::Retained,
-            State::RollbackPending,
-        ] {
-            assert!(unsafe { journal.append(state) }.is_err());
-            assert!(unsafe { journal.append_recovery(state) }.is_err());
+        for from in [State::Preparing, State::Active] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            // SAFETY: this test owns the journal and its single cooperating writer.
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }?;
+            if from == State::Active {
+                unsafe { journal.append(State::Active) }?;
+            }
+            unsafe { journal.append(State::ExecutionUnknown) }?;
+            drop(journal);
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            let head = journal.head()?.unwrap();
+            assert_eq!(head.state, State::ExecutionUnknown);
+            for state in [
+                State::Preparing,
+                State::PreparingFailed,
+                State::Active,
+                State::ActiveFailed,
+                State::Finalizing,
+                State::Retained,
+                State::RollbackPending,
+            ] {
+                assert!(unsafe { journal.append(state) }.is_err());
+                assert!(unsafe { journal.append_recovery(state) }.is_err());
+            }
+            assert_eq!(journal.head()?, Some(head));
         }
-        assert_eq!(journal.head()?, Some(head));
         Ok(())
     }
 
