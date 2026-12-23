@@ -188,7 +188,7 @@ impl OverlayMount<'_> {
     }
 }
 
-fn same_live_directory(left: &OwnedFd, right: &impl AsFd) -> io::Result<bool> {
+pub(crate) fn same_live_directory(left: &impl AsFd, right: &impl AsFd) -> io::Result<bool> {
     let inspect = |fd: &dyn AsFd| -> io::Result<_> {
         let stat = fs::statx(
             fd.as_fd(),

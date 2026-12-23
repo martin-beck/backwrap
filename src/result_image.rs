@@ -286,8 +286,9 @@ impl ExportOwner {
     ///
     /// # Safety
     /// Meet MountedStagedCopy::spawn_rsync obligations. The caller must
-    /// ensure the spec names the retained source, destination and cgroup and
-    /// preserve independent recovery authority; identity checks are snapshots.
+    /// protect the spec paths and ensure its cgroup names the retained cgroup,
+    /// and preserve independent recovery authority. Directory checks below are
+    /// snapshots and do not prevent replacement before or during execution.
     pub unsafe fn spawn_rsync(
         &mut self,
         spec: RsyncCopySpec<'_>,
@@ -310,6 +311,7 @@ impl ExportOwner {
             .as_ref()
             .ok_or_else(|| io::Error::other("retained loop device missing"))?;
         validate_copy_view(&self.stage, device, mount, view)?;
+        validate_copy_paths(&self.source, view, spec.source, spec.destination)?;
         // SAFETY: the caller accepts the trusted watchdog and recovery contract.
         self.copy = Some(unsafe {
             crate::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(
@@ -478,6 +480,33 @@ impl ExportOwner {
             self.inspected,
         )
     }
+}
+
+fn validate_copy_paths(
+    source: &File,
+    destination: &File,
+    source_path: &Path,
+    destination_path: &Path,
+) -> io::Result<()> {
+    for (expected, path, label) in [
+        (source, source_path, "source"),
+        (destination, destination_path, "destination"),
+    ] {
+        let opened = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::PATH
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        if !crate::overlay_mount::same_live_directory(expected, &opened)? {
+            return Err(io::Error::other(format!(
+                "copy {label} path does not match retained directory"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Retains a stage, a caller-provided mount handle, and copy recovery together.
@@ -1868,6 +1897,40 @@ fn publish_with_identity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_paths_require_same_live_directories() {
+        use super::validate_copy_paths;
+        use std::{fs, os::unix::fs::symlink};
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        let wrong = parent.path().join("wrong");
+        for path in [&source, &destination, &wrong] {
+            fs::create_dir(path).unwrap();
+        }
+        let source_handle = fs::File::open(&source).unwrap();
+        let destination_handle = fs::File::open(&destination).unwrap();
+        validate_copy_paths(&source_handle, &destination_handle, &source, &destination).unwrap();
+        assert!(
+            validate_copy_paths(&source_handle, &destination_handle, &wrong, &destination).is_err()
+        );
+        assert!(validate_copy_paths(&source_handle, &destination_handle, &source, &wrong).is_err());
+        let alias = parent.path().join("alias");
+        symlink(&source, &alias).unwrap();
+        assert!(
+            validate_copy_paths(&source_handle, &destination_handle, &alias, &destination).is_err()
+        );
+        assert!(
+            validate_copy_paths(
+                &source_handle,
+                &destination_handle,
+                &parent.path().join("missing"),
+                &destination
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn export_owner_retains_source_and_stage_on_format_failure() {
         use super::{ExportOwner, ExportPhase};
