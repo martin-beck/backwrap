@@ -185,4 +185,31 @@ mod tests {
         assert_eq!(owner.journal().head()?.unwrap().state, State::Preparing);
         Ok(())
     }
+
+    #[test]
+    fn failed_preparation_retains_journal_and_disallows_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("entries"))?;
+        std::fs::create_dir(root.path().join("staging"))?;
+        std::fs::write(root.path().join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "workspace".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let mut owner = unsafe { PreparingStorageOwner::new(journal, "workspace".into()) };
+        let parent = tempfile::tempdir()?;
+        assert!(unsafe { owner.prepare(&parent.path().join("missing"), parent.path()) }.is_err());
+        assert!(owner.attempted());
+        assert!(owner.prepared_parts().is_none());
+        assert_eq!(owner.journal().head()?.unwrap().state, State::Preparing);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert!(unsafe { owner.prepare(&parent.path().join("missing"), parent.path()) }.is_err());
+        Ok(())
+    }
 }
