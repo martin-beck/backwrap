@@ -287,6 +287,28 @@ impl ProtectedJournal {
         self.lock.discover_head(&self.directory)
     }
 
+    /// Re-sync a visible journal head after an indeterminate publication.
+    ///
+    /// This does not infer operation completion or authorize a transition.
+    /// The caller must protect the journal paths, independently identify the
+    /// expected record, exclude non-cooperating writers and preserve storage.
+    /// A mismatch, sync failure or crash leaves the outcome unresolved.
+    pub fn sync_expected_head(&self, expected: &Record) -> io::Result<()> {
+        expected.validate()?;
+        let actual = self
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if actual != *expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal head differs from expected record",
+            ));
+        }
+        std::fs::File::open(&self.directory)?.sync_all()?;
+        std::fs::File::open(&self.staging)?.sync_all()?;
+        Ok(())
+    }
+
     /// Publish the first entry into an empty protected journal.
     ///
     /// # Safety
@@ -896,6 +918,47 @@ fn publish_staged<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_expected_head_requires_matching_valid_visible_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test owns the journal paths and its single writer.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert_eq!(
+            journal.sync_expected_head(&record()).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        unsafe { journal.initialize(&record()) }?;
+        let mut active = record();
+        active.state = State::Active;
+        let error = unsafe {
+            journal.append_with(State::Active, &mut |stage| {
+                if stage == Stage::DirectorySync {
+                    Err(io::Error::other("injected sync failure"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        .unwrap_err();
+        assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+        assert_eq!(
+            journal.sync_expected_head(&record()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        journal.sync_expected_head(&active)?;
+        assert_eq!(journal.head()?, Some(active.clone()));
+        std::fs::write(root.join("entries/unexpected"), b"")?;
+        assert!(journal.sync_expected_head(&active).is_err());
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
