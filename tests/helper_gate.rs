@@ -738,6 +738,12 @@ fn nested_tracee_timeout_retains_identity_for_recovery() {
     nested_tracer_fixture(true, true, false, true);
 }
 
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_observer_death_before_release_is_recovered() {
+    nested_tracer_fixture(true, true, true, true);
+}
+
 fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_case: bool) {
     use std::os::fd::IntoRawFd;
     const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
@@ -1016,7 +1022,57 @@ fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_
         if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
         }
-        if preplace && !close_gate {
+        if preplace && close_gate && timeout_case {
+            let (mut owner, mut observer) = std::os::unix::net::UnixStream::pair()?;
+            owner.set_read_timeout(Some(Duration::from_secs(5)))?;
+            // SAFETY: this disposable single-test guest child uses only the
+            // inherited private channel and ptrace syscalls, then exits.
+            let observer_pid = unsafe { libc::fork() };
+            if observer_pid < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if observer_pid == 0 {
+                drop(owner);
+                // SAFETY: the fixture keeps the helper gated and unreaped.
+                let mut tracee = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+                let ready = tracee.attach(Duration::from_secs(5)).is_ok()
+                    && observer.write_all(b"R").is_ok();
+                if ready {
+                    let mut byte = [0];
+                    let _ = observer.read(&mut byte);
+                }
+                // SAFETY: no Rust destructors or shared parent state run here.
+                unsafe { libc::_exit(if ready { 0 } else { 1 }) }
+            }
+            drop(observer);
+            let mut ready = [0];
+            owner.read_exact(&mut ready)?;
+            if ready != *b"R" {
+                return Err(std::io::Error::other("observer failed to attach").into());
+            }
+            // SAFETY: observer is our live, unreaped direct child.
+            if unsafe { libc::kill(observer_pid, libc::SIGKILL) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut observer_status = 0;
+            // SAFETY: this test is the sole waiter for the observer child.
+            if unsafe { libc::waitpid(observer_pid, &mut observer_status, 0) } != observer_pid
+                || !libc::WIFSIGNALED(observer_status)
+            {
+                return Err(std::io::Error::other("observer death not confirmed").into());
+            }
+            drop(gate_writer.take());
+            group
+                .as_ref()
+                .unwrap()
+                .terminate_and_wait(Duration::from_secs(5))?;
+            let _ = wrapper.wait()?;
+            wrapper_reaped = true;
+            if marker.exists() || group.as_ref().unwrap().populated()? {
+                return Err(std::io::Error::other("observer death cleanup failed").into());
+            }
+            return Ok(());
+        } else if preplace && !close_gate {
             // SAFETY: the disposable fixture retains the live gated helper,
             // private channel and exclusive tracing/wait control.
             let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };

@@ -149,5 +149,9 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_tracee_timeout_retains_identity_for_recovery
     result=$?
 fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_observer_death_before_release_is_recovered
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f
