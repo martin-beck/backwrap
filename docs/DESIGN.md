@@ -89,7 +89,10 @@ does not prove source or destination path association, quiescence or recovery
 after owner death. It can compare a caller-protected read-only loop view against
 the retained source, then publish the same inspected image without replacement;
 uncertain directory sync prevents an automatic retry. The caller must establish
-copy completion, quiescence, view identity and protected paths independently.
+quiescence, view identity and protected paths independently. Inspection also
+requires a successful supervised copy observation; each new copy attempt
+invalidates the previous observation. A successful observation does not prove
+correct copy paths, complete metadata fidelity, quiescence or crash recovery.
 This is not yet a complete runtime exporter or crash-recovery mechanism.
 For controlled fixtures, a borrowed adapter checks that the export source is
 the retained fixture merged root and keeps the teardown owner borrowed

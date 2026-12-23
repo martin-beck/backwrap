@@ -252,6 +252,18 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(export.phase(), ExportPhase::CopyStarted);
     assert!(unsafe { export.unmount() }.is_err());
     assert!(!export_cgroup.populated()?);
+    let failed_view = std::fs::File::open(&source)?;
+    assert!(
+        unsafe {
+            export.inspect_open_loop(
+                &failed_view,
+                &failed_view,
+                backwrap::export_fidelity::Limits::default(),
+            )
+        }
+        .is_err()
+    );
+    drop(failed_view);
     // SAFETY: the test retains failed-copy recovery authority through cleanup.
     let failed_owner = unsafe { export.take_copy() }?;
     assert_eq!(export.phase(), ExportPhase::Mounted);
@@ -264,9 +276,44 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(unsafe { export.unmount() }.is_err());
     assert_eq!(std::fs::read(export_payload.join("file"))?, b"stage copy");
     assert!(!export_cgroup.populated()?);
+    // A later attempted copy must invalidate the previous success, even when
+    // that attempt fails validation before starting another supervisor.
+    let bad_retry = RsyncCopySpec {
+        rsync: Path::new("relative-rsync"),
+        ..export_spec()
+    };
     // SAFETY: the test retains the returned owner through independent cleanup.
     let copy_owner = unsafe { export.take_copy() }?;
     assert_eq!(export.phase(), ExportPhase::Mounted);
+    assert!(unsafe { export.spawn_rsync(bad_retry, &export_cgroup, &export_view) }.is_err());
+    drop(export_view);
+    // SAFETY: this disposable guest owns the copy cgroup, mount and loop.
+    unsafe { export.unmount() }?;
+    unsafe { export.detach_loop() }?;
+    let failed_view = std::fs::File::open(&source)?;
+    let failure = unsafe {
+        export.inspect_open_loop(
+            &failed_view,
+            &failed_view,
+            backwrap::export_fidelity::Limits::default(),
+        )
+    };
+    assert!(
+        matches!(failure, Err(backwrap::result_image::InspectionFailure::Owner(error)) if error.to_string().contains("successful supervised copy"))
+    );
+    drop(failed_view);
+    let export_device = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/loop7")?;
+    unsafe { export.attach_loop(export_device) }.map_err(|(error, _)| error)?;
+    unsafe { export.mount_ext4(Path::new("/dev/loop7"), &export_mount) }?;
+    let export_view = std::fs::File::open(&export_payload)?;
+    // SAFETY: the guest protects the paths and reruns the trusted copy.
+    unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &export_view) }?;
+    let repeated = export.wait_copy(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&repeated), CopyResult::Completed);
+    let repeated_owner = unsafe { export.take_copy() }?;
     drop(export_view);
     let held = std::fs::File::open(&export_mount)?;
     assert!(unsafe { export.unmount() }.is_err());
@@ -275,6 +322,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     // SAFETY: the guest has released all mount users.
     unsafe { export.unmount() }?;
     drop(copy_owner);
+    drop(repeated_owner);
     assert_eq!(export.phase(), ExportPhase::LoopAttached);
     // SAFETY: no mount or other user has used the retained loop device.
     unsafe { export.detach_loop() }?;
