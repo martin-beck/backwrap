@@ -12,6 +12,7 @@ identity_test=${5:?provide absolute path to the library test binary}
 disk=${6:-}
 helper_gate_test=${7:-}
 fixture_supervisor=${8:?provide absolute path to the fixture supervisor}
+restricted_payload=${9:?provide absolute path to the restricted syscall probe}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-offline-guest.XXXXXX")
 root=$work_dir/root
 mkdir -p "$root/bin" "$root/usr/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
@@ -47,6 +48,7 @@ if [ -n "$helper_gate_test" ]; then
     cp "$helper_gate_test" "$root/helper-gate-test"
 fi
 cp "$fixture_supervisor" "$root/backwrap-fixture-supervisor"
+cp "$restricted_payload" "$root/backwrap-restricted-payload"
 cp scripts/offline-guest-init.sh "$root/init"
 chmod +x "$root/init"
 cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \
