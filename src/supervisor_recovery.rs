@@ -5529,6 +5529,7 @@ mod tests {
                 .unwrap();
                 // SAFETY: this checks an absent exchange; no unmount is attempted.
                 assert!(unsafe { launch.finalize_retained() }.is_err());
+                assert!(unsafe { launch.record_failed_exchange() }.is_err());
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
                 if matches!(case, "owned-lost-ack" | "owned-panic") {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5564,16 +5565,13 @@ mod tests {
                     let events =
                         std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                     assert!(events.lines().any(|line| line == "populated 0"));
-                    let (fixture, watchdog, event, result) = launch.into_parts();
-                    assert!(fixture.matches_merged_root(&merged_view).unwrap());
-                    assert!(
-                        watchdog.unwind_recovery_evidence().is_some() == (case == "owned-panic")
-                    );
-                    drop(event);
-                    drop(result);
-                    drop(watchdog);
-                    // SAFETY: guest owns the fixture and observed the failed exchange.
-                    unsafe { owner.record_active_failed("task") }.unwrap();
+                    assert!(launch.matches_merged_root(&merged_view).unwrap());
+                    // SAFETY: the guest owns the fixture, resolved the visible
+                    // journal head, and observed the failed exchange and cleanup.
+                    unsafe { launch.record_failed_exchange() }.unwrap();
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::ActiveFailed);
+                    assert!(unsafe { launch.record_failed_exchange() }.is_err());
+                    drop(launch);
                     drop(merged_view);
                     drop(unrelated_view);
                     // SAFETY: guest owns the stopped processes and all mount users.
@@ -5690,6 +5688,8 @@ mod tests {
                     continue;
                 }
                 exchanged.unwrap();
+                // SAFETY: a successful exchange cannot be marked failed.
+                assert!(unsafe { launch.record_failed_exchange() }.is_err());
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
                 let active = launch.head().unwrap().unwrap();
                 let mut mismatch = active.clone();

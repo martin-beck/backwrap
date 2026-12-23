@@ -437,6 +437,46 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         unsafe { self.fixture.record_active_failed(&self.transaction_id) }
     }
 
+    /// Record a failed exchange without dropping its launch owner. The visible
+    /// journal head determines whether preparation or active execution failed;
+    /// either case may already have produced filesystem side effects.
+    ///
+    /// # Safety
+    /// The caller must protect the fixture, journal, cgroup and channels,
+    /// independently establish this launch failed and all users are stopped,
+    /// preserve side effects, and resolve all ambiguous journal publications.
+    /// Observations do not establish association, quiescence or authorization.
+    pub unsafe fn record_failed_exchange(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        if !self.attempted {
+            return Err(io::Error::other("fixture exchange was not attempted").into());
+        }
+        let failed = self
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.exchange.is_err())
+            || self.watchdog.unwind_recovery_evidence().is_some();
+        if !failed {
+            return Err(io::Error::other("fixture exchange failure was not observed").into());
+        }
+        let head = self
+            .fixture
+            .head()?
+            .ok_or_else(|| io::Error::other("fixture journal is empty"))?;
+        match head.state {
+            crate::transaction_record::State::Preparing => {
+                // SAFETY: the caller accepts the failed-exchange obligations.
+                unsafe { self.fixture.record_preparing_failed(&self.transaction_id) }
+            }
+            crate::transaction_record::State::Active => {
+                // SAFETY: the caller accepts the failed-exchange obligations.
+                unsafe { self.fixture.record_active_failed(&self.transaction_id) }
+            }
+            _ => Err(io::Error::other("fixture journal is not preparing or active").into()),
+        }
+    }
+
     /// Retain failed output without releasing this launch owner.
     ///
     /// # Safety

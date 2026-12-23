@@ -409,6 +409,11 @@ and finalizing a completed failed payload. It checks exchange, watchdog wait,
 cgroup cleanup and failed payload observations, but the caller must establish
 their association with the protected fixture and independently establish
 quiescence; these observations are not authentication or recovery authority.
+For a failed or unwound exchange, the launch owner can record a failed
+preparing or active phase according to the visible head without releasing its
+watchdog and fixture handles. The caller must independently resolve ambiguous
+publication, establish the launch failure and protect all side effects; a
+preparing head does not establish that the payload never executed.
 Entry sizes and counts are bounded; filesystem calls have no time bound.
 Append helpers discover the numbered head under the lock before publishing
 normal or recovery transitions; correct lock binding, operation evidence and
