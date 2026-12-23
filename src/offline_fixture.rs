@@ -151,6 +151,7 @@ pub struct LaunchBoundFixture<'a, 'mount> {
     watchdog: crate::supervisor_recovery::WatchdogProcess,
     event: std::os::unix::net::UnixStream,
     result: std::os::unix::net::UnixStream,
+    lifetime: std::os::unix::net::UnixStream,
     transaction_id: String,
     nonce: [u8; 16],
     evidence: Option<crate::supervisor_recovery::WatchdogExchangeEvidence>,
@@ -430,8 +431,8 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         }
         let owned_cgroup = cgroup.try_clone()?;
         // SAFETY: the caller accepts the watchdog and cgroup ownership obligations.
-        let (watchdog, result, event) = unsafe {
-            crate::supervisor_recovery::WatchdogProcess::spawn_with_result_and_exec_channel(
+        let (watchdog, result, event, lifetime) = unsafe {
+            crate::supervisor_recovery::WatchdogProcess::spawn_with_lifetime_channel(
                 command,
                 owned_cgroup,
             )
@@ -441,6 +442,7 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
             watchdog,
             event,
             result,
+            lifetime,
             transaction_id,
             nonce,
             evidence: None,
@@ -492,11 +494,12 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         self.watchdog.wait_and_recover_evidence(timeout)
     }
 
-    /// Return the fixture, watchdog and both channels without cleanup.
+    /// Return the fixture, watchdog and all channels without cleanup.
     ///
     /// This does not resolve a partial exchange, terminate a process, or
     /// authorize publication or unmount. The caller must retain and inspect
-    /// all returned recovery authority before deciding how to proceed.
+    /// all returned recovery authority before deciding how to proceed. Keep
+    /// the returned lifetime channel open while nested execution should run.
     pub fn into_parts(
         self,
     ) -> (
@@ -504,14 +507,31 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         crate::supervisor_recovery::WatchdogProcess,
         std::os::unix::net::UnixStream,
         std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
     ) {
-        (self.fixture, self.watchdog, self.event, self.result)
+        (
+            self.fixture,
+            self.watchdog,
+            self.event,
+            self.result,
+            self.lifetime,
+        )
     }
 
     /// Exchange once, publish Active before acknowledging, and retain observations.
     /// A callback panic still requires independent recovery; no retry is allowed.
     pub fn exchange(&mut self, timeout: std::time::Duration) -> io::Result<()> {
         self.exchange_with(timeout, || Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exchange_with_lifetime_test_fault(
+        &mut self,
+        timeout: std::time::Duration,
+        after_publish: impl FnOnce(&std::os::unix::net::UnixStream) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let lifetime = self.lifetime.try_clone()?;
+        self.exchange_with(timeout, || after_publish(&lifetime))
     }
 
     fn exchange_with(

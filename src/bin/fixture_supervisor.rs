@@ -44,7 +44,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::supervisor_recovery::{
         WorkerLaunchSpec, run_gated_worker, run_nested_watchdog_with_event,
         run_restricted_gated_worker, run_watchdog_with_exec_ack, send_exec_observed_and_wait_ack,
-        send_watchdog_outcome, take_watchdog_exec_channel, take_watchdog_result_channel,
+        send_watchdog_outcome, take_watchdog_exec_channel, take_watchdog_lifetime_channel,
+        take_watchdog_result_channel,
     };
     use std::{ffi::OsString, io, path::Path, time::Duration};
 
@@ -124,10 +125,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     spec.args(trailing);
     // SAFETY: the dedicated watchdog owns its worker, private channel and wait state.
     let outcome = if mode == "nested-watchdog" {
-        let owner = event.try_clone()?;
+        // SAFETY: the retained transaction owner supplies this private channel.
+        let lifetime = unsafe { take_watchdog_lifetime_channel() }?;
         // SAFETY: this dedicated watchdog and its trusted worker own the launch.
         unsafe {
-            run_nested_watchdog_with_event(&cgroup, &spec, timeout, &owner, || {
+            run_nested_watchdog_with_event(&cgroup, &spec, timeout, &lifetime, || {
                 send_exec_observed_and_wait_ack(&mut event, nonce, timeout)
             })
         }?
