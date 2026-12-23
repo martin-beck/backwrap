@@ -323,8 +323,17 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     };
     // The test uses a trusted wrapper which ignores rsync arguments and waits.
     // SAFETY: this guest owns the wrapper, cgroup and all recovery authority.
-    let mut timed =
-        unsafe { MountedStagedCopy::spawn_rsync(timeout_spec, &cgroup, &mut image_mount, &view) }?;
+    let retained_source = std::fs::File::open(&source)?;
+    let mut timed = unsafe {
+        FixtureImageCopy::spawn_rsync(
+            &mut launch,
+            &retained_source,
+            timeout_spec,
+            &cgroup,
+            &mut image_mount,
+            &view,
+        )
+    }?;
     let start_marker = root.join("slow-copy-started");
     let start_deadline = Instant::now() + Duration::from_secs(10);
     while !start_marker.exists() {
@@ -342,15 +351,15 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
     assert!(evidence.recovery.wait.is_err());
     assert!(evidence.recovery.cgroup_cleanup.is_ok());
-    assert_eq!(launch.head()?.unwrap().state, State::Active);
-    let retained_source = std::fs::File::open(&source)?;
-    assert!(launch.matches_merged_root(&retained_source)?);
+    assert_eq!(timed.head()?.unwrap().state, State::Active);
     assert_eq!(std::fs::read(source.join("file"))?, b"stage copy");
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
     let recovery = timed.recover(Duration::from_secs(3));
     assert!(recovery.cgroup_cleanup.is_ok());
     assert!(!timed.populated()?);
-    let (copy, mount, _) = timed.into_parts();
+    let (copy, fixture) = timed.into_parts();
+    assert!(fixture.matches_merged_root(&retained_source)?);
+    let (copy, mount, _) = copy.into_parts();
     assert!(mount.parts().1.path().is_file());
     assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
     drop(copy);
