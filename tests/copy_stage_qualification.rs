@@ -359,6 +359,9 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(unsafe { export.detach_loop() }.is_err());
     let export_payload = export_mount.join("export-owner-payload");
     std::fs::create_dir(&export_payload)?;
+    let sibling_payload = export_mount.join("sibling-payload");
+    std::fs::create_dir(&sibling_payload)?;
+    std::fs::write(sibling_payload.join("file"), b"stage copy")?;
     let export_group = tempfile::Builder::new()
         .prefix("backwrap-export-copy-")
         .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
@@ -497,7 +500,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(export.phase(), ExportPhase::Mounted);
     drop(failed_owner);
     // SAFETY: guest owns the source, image, mount, paths and recovery cgroup.
-    unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &export_view) }?;
+    unsafe {
+        export.spawn_bound_rsync(
+            export_spec(),
+            &export_cgroup,
+            std::ffi::OsStr::new("export-owner-payload"),
+        )
+    }?;
     let result = export.wait_copy(Duration::from_secs(20))?;
     assert_eq!(classify_copy_result(&result), CopyResult::Completed);
     assert_eq!(export.phase(), ExportPhase::CopyStarted);
@@ -538,7 +547,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     unsafe { export.mount_ext4(Path::new("/dev/loop7"), &export_mount) }?;
     let export_view = std::fs::File::open(&export_payload)?;
     // SAFETY: the guest protects the paths and reruns the trusted copy.
-    unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &export_view) }?;
+    unsafe {
+        export.spawn_bound_rsync(
+            export_spec(),
+            &export_cgroup,
+            std::ffi::OsStr::new("export-owner-payload"),
+        )
+    }?;
     let repeated = export.wait_copy(Duration::from_secs(20))?;
     assert_eq!(classify_copy_result(&repeated), CopyResult::Completed);
     let repeated_owner = unsafe { export.take_copy() }?;
@@ -583,13 +598,62 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     unsafe { export.attach_loop(export_device) }.map_err(|(error, _)| error)?;
     unsafe { export.mount_ext4(Path::new("/dev/loop7"), &export_mount) }?;
     let export_view = std::fs::File::open(&export_payload)?;
-    unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &export_view) }?;
+    unsafe {
+        export.spawn_bound_rsync(
+            export_spec(),
+            &export_cgroup,
+            std::ffi::OsStr::new("export-owner-payload"),
+        )
+    }?;
     let recovered = export.wait_copy(Duration::from_secs(20))?;
     assert_eq!(classify_copy_result(&recovered), CopyResult::Completed);
     let recovered_owner = unsafe { export.take_copy() }?;
+    let sibling_spec = RsyncCopySpec {
+        destination: &sibling_payload,
+        ..export_spec()
+    };
+    assert!(
+        unsafe {
+            export.spawn_bound_rsync(
+                sibling_spec,
+                &export_cgroup,
+                std::ffi::OsStr::new("export-owner-payload"),
+            )
+        }
+        .is_err()
+    );
+    let failed_device = std::fs::File::open(&source)?;
+    assert!(matches!(
+        unsafe {
+            export.inspect_bound_open_loop(&failed_device, &failed_device, backwrap::export_fidelity::Limits::default())
+        },
+        Err(backwrap::result_image::InspectionFailure::Owner(error)) if error.to_string().contains("no bound payload copy")
+    ));
+    drop(failed_device);
+    unsafe {
+        export.spawn_bound_rsync(
+            export_spec(),
+            &export_cgroup,
+            std::ffi::OsStr::new("export-owner-payload"),
+        )
+    }?;
+    assert!(
+        unsafe {
+            export.spawn_bound_rsync(
+                export_spec(),
+                &export_cgroup,
+                std::ffi::OsStr::new("sibling-payload"),
+            )
+        }
+        .is_err()
+    );
+    let final_copy = export.wait_copy(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&final_copy), CopyResult::Completed);
+    let final_owner = unsafe { export.take_copy() }?;
     drop(export_view);
     unsafe { export.unmount() }?;
     drop(recovered_owner);
+    drop(final_owner);
     unsafe { export.detach_loop() }?;
     let export_stage_path = export.stage_path().to_owned();
     let export_readonly = root.join("export-readonly");
@@ -604,6 +668,8 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         return Err(io::Error::other("export inspection mount failed"));
     }
     let candidate = std::fs::File::open(export_readonly.join("export-owner-payload"))?;
+    let image_root = std::fs::File::open(&export_readonly)?;
+    let sibling_root = std::fs::File::open(export_readonly.join("sibling-payload"))?;
     let device_number = std::os::unix::fs::MetadataExt::dev(&candidate.metadata()?);
     let device_path = root.join("export-readonly-loop");
     let device_path_c = std::ffi::CString::new(device_path.as_os_str().as_encoded_bytes())?;
@@ -625,11 +691,27 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         .is_err()
     );
     assert_eq!(export.phase(), ExportPhase::Formatted);
+    assert!(matches!(
+        unsafe {
+            export.inspect_open_loop(&read_device, &candidate, backwrap::export_fidelity::Limits::default())
+        },
+        Err(backwrap::result_image::InspectionFailure::Owner(error)) if error.to_string().contains("bound payload requires bound inspection")
+    ));
+    assert!(
+        unsafe {
+            export.inspect_bound_open_loop(
+                &read_device,
+                &sibling_root,
+                backwrap::export_fidelity::Limits::default(),
+            )
+        }
+        .is_err()
+    );
     // SAFETY: both trees and the read-only loop are protected in this guest.
     unsafe {
-        export.inspect_open_loop(
+        export.inspect_bound_open_loop(
             &read_device,
-            &candidate,
+            &image_root,
             backwrap::export_fidelity::Limits::default(),
         )
     }
@@ -647,6 +729,8 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         .map_err(|error| io::Error::other(format!("export publication failed: {error:?}")))?;
     assert_eq!(export.phase(), ExportPhase::Published);
     assert!(unsafe { export.publish("another-result.ext4") }.is_err());
+    drop(image_root);
+    drop(sibling_root);
     drop(candidate);
     drop(wrong_view);
     drop(read_device);
