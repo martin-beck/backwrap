@@ -6481,12 +6481,30 @@ mod tests {
                     assert!(launch.evidence().unwrap().recovery.cgroup_cleanup.is_ok());
                     assert!(launch.matches_merged_root(&merged_view).unwrap());
                     let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    // SAFETY: this disposable guest protects paths and has no outside users.
+                    assert!(unsafe { teardown.inspect_interrupted_layers(root.path()) }.is_err());
                     assert!(
                         teardown
                             .recover_processes(Duration::from_secs(3))
                             .cgroup_cleanup
                             .is_ok()
                     );
+                    // SAFETY: all guest payloads stopped and the paths are protected.
+                    let inspection =
+                        unsafe { teardown.inspect_interrupted_layers(root.path()) }.unwrap();
+                    assert_eq!(
+                        inspection
+                            .read_baseline(std::path::Path::new("baseline-evidence"), 8)
+                            .unwrap(),
+                        b"baseline"
+                    );
+                    assert!(
+                        !inspection
+                            .read_upper(std::path::Path::new("marker"), 32)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    drop(inspection);
                     // This is a post-ack watchdog failure, not a failed exchange.
                     // Keep the unresolved transaction mounted for independent recovery.
                     assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());

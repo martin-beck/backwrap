@@ -258,6 +258,26 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         self.launch.matches_merged_root(root)
     }
 
+    /// Inspect interrupted layers while retaining the launch and recovery handles.
+    /// This does not interpret overlay metadata or alter the journal.
+    ///
+    /// # Safety
+    /// The caller must meet inspect_interrupted_btrfs_pair obligations,
+    /// independently establish all process and mount users have stopped, and
+    /// protect the journal, storage, paths and cgroup against changes. The
+    /// recovery observation is not proof of those conditions or authorization
+    /// to unmount, finalize, retry, delete, or roll back.
+    pub unsafe fn inspect_interrupted_layers<'b>(
+        &'b mut self,
+        parent: &Path,
+    ) -> io::Result<crate::storage::PairedInspection<'b>> {
+        self.require_recovery()?;
+        // SAFETY: the caller accepts the same protected, quiescent scope.
+        unsafe {
+            crate::storage::inspect_interrupted_btrfs_pair(parent, self.launch.fixture.journal)
+        }
+    }
+
     /// Unmount after a complete process cleanup observation and independent
     /// confirmation that all mount users stopped. This does not discard storage
     /// or change the journal, and a failure retains the owner for inspection.
