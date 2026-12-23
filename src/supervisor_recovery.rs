@@ -131,6 +131,29 @@ pub unsafe fn observe_nested_gate(
     gate_writer: &std::fs::File,
     timeout: Duration,
 ) -> io::Result<()> {
+    // SAFETY: this wrapper retains the same caller obligations.
+    unsafe {
+        observe_nested_gate_with_check(
+            cgroup,
+            observer,
+            helper_pid,
+            gate_fd,
+            gate_writer,
+            timeout,
+            &mut || Ok(()),
+        )
+    }
+}
+
+unsafe fn observe_nested_gate_with_check(
+    cgroup: &Cgroup,
+    observer: &mut crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate_fd: i32,
+    gate_writer: &std::fs::File,
+    timeout: Duration,
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     crate::supervisor_transfer::verify_pidfd_target(&observer.identity(), helper_pid)?;
     // SAFETY: the caller keeps the gated helper unreaped and membership stable.
     unsafe { cgroup.verify_gated_process(helper_pid) }?;
@@ -138,7 +161,7 @@ pub unsafe fn observe_nested_gate(
     // SAFETY: the caller protects the helper and its descriptor table.
     unsafe { verify_helper_gate(helper_pid, gate_fd, &expected) }?;
     // SAFETY: the caller supplies the trusted helper and tracing guarantees.
-    unsafe { observer.attach_at_gate(gate_fd, timeout) }
+    unsafe { observer.attach_at_gate_with_check(gate_fd, timeout, check) }
 }
 
 /// Verify nested gate prerequisites and make the sole-writer release decision.
@@ -197,8 +220,18 @@ pub unsafe fn release_nested_gate_with_owner(
     let prepared = match gate.writer() {
         Some(writer) => {
             // SAFETY: the caller retains exclusive tracing and gate ownership.
-            unsafe { observe_nested_gate(cgroup, observer, helper_pid, gate_fd, writer, timeout) }
-                .and_then(|_| ensure_nested_owner_live(owner))
+            unsafe {
+                observe_nested_gate_with_check(
+                    cgroup,
+                    observer,
+                    helper_pid,
+                    gate_fd,
+                    writer,
+                    timeout,
+                    &mut || ensure_nested_owner_live(owner),
+                )
+            }
+            .and_then(|_| ensure_nested_owner_live(owner))
         }
         None => Err(io::Error::other("nested gate has no pending writer")),
     };
@@ -1243,6 +1276,17 @@ fn write_launch_frame(
     started: Instant,
     timeout: Duration,
 ) -> io::Result<()> {
+    write_launch_frame_with_check(channel, prefix, nonce, started, timeout, &mut || Ok(()))
+}
+
+fn write_launch_frame_with_check(
+    channel: &mut std::os::unix::net::UnixStream,
+    prefix: &[u8; 4],
+    nonce: [u8; 16],
+    started: Instant,
+    timeout: Duration,
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     use std::io::Write;
     if nonce == [0; 16] {
         return Err(io::Error::new(
@@ -1255,6 +1299,7 @@ fn write_launch_frame(
     frame[4..].copy_from_slice(&nonce);
     let mut offset = 0;
     while offset < frame.len() {
+        check()?;
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -1262,7 +1307,7 @@ fn write_launch_frame(
                 "launch exchange timed out",
             ));
         }
-        channel.set_write_timeout(Some(remaining))?;
+        channel.set_write_timeout(Some(remaining.min(Duration::from_millis(50))))?;
         match channel.write(&frame[offset..]) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1272,6 +1317,14 @@ fn write_launch_frame(
             }
             Ok(count) => offset += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1285,6 +1338,17 @@ fn read_launch_frame(
     started: Instant,
     timeout: Duration,
 ) -> io::Result<()> {
+    read_launch_frame_with_check(channel, prefix, nonce, started, timeout, &mut || Ok(()))
+}
+
+fn read_launch_frame_with_check(
+    channel: &mut std::os::unix::net::UnixStream,
+    prefix: &[u8; 4],
+    nonce: [u8; 16],
+    started: Instant,
+    timeout: Duration,
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     if nonce == [0; 16] {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1294,6 +1358,7 @@ fn read_launch_frame(
     let mut frame = [0; 20];
     let mut offset = 0;
     while offset < frame.len() {
+        check()?;
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -1301,7 +1366,7 @@ fn read_launch_frame(
                 "launch exchange timed out",
             ));
         }
-        channel.set_read_timeout(Some(remaining))?;
+        channel.set_read_timeout(Some(remaining.min(Duration::from_millis(50))))?;
         match channel.read(&mut frame[offset..]) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1311,6 +1376,14 @@ fn read_launch_frame(
             }
             Ok(count) => offset += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1373,8 +1446,19 @@ fn expect_launch_eof(
     timeout: Duration,
     extra_message: &'static str,
 ) -> io::Result<()> {
+    expect_launch_eof_with_check(channel, started, timeout, extra_message, &mut || Ok(()))
+}
+
+fn expect_launch_eof_with_check(
+    channel: &mut std::os::unix::net::UnixStream,
+    started: Instant,
+    timeout: Duration,
+    extra_message: &'static str,
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     let mut extra = [0];
     loop {
+        check()?;
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -1382,11 +1466,19 @@ fn expect_launch_eof(
                 "launch exchange timed out",
             ));
         }
-        channel.set_read_timeout(Some(remaining))?;
+        channel.set_read_timeout(Some(remaining.min(Duration::from_millis(50))))?;
         match channel.read(&mut extra) {
             Ok(0) => return Ok(()),
             Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, extra_message)),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1400,15 +1492,39 @@ pub fn send_exec_observed_and_wait_ack(
     nonce: [u8; 16],
     timeout: Duration,
 ) -> io::Result<()> {
+    send_exec_observed_and_wait_ack_with_check(channel, nonce, timeout, &mut || Ok(()))
+}
+
+/// Send the exec event while observing a separate owner-lifetime source.
+/// A disconnect remains ambiguous and requires independent recovery.
+pub fn send_exec_observed_and_wait_ack_with_owner(
+    channel: &mut std::os::unix::net::UnixStream,
+    nonce: [u8; 16],
+    timeout: Duration,
+    owner: &std::os::unix::net::UnixStream,
+) -> io::Result<()> {
+    send_exec_observed_and_wait_ack_with_check(channel, nonce, timeout, &mut || {
+        ensure_nested_owner_live(owner)
+    })
+}
+
+fn send_exec_observed_and_wait_ack_with_check(
+    channel: &mut std::os::unix::net::UnixStream,
+    nonce: [u8; 16],
+    timeout: Duration,
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     let started = Instant::now();
-    write_launch_frame(channel, b"BWO1", nonce, started, timeout)?;
-    read_launch_frame(channel, b"BWA1", nonce, started, timeout)?;
+    check()?;
+    write_launch_frame_with_check(channel, b"BWO1", nonce, started, timeout, check)?;
+    read_launch_frame_with_check(channel, b"BWA1", nonce, started, timeout, check)?;
     channel.shutdown(std::net::Shutdown::Write)?;
-    expect_launch_eof(
+    expect_launch_eof_with_check(
         channel,
         started,
         timeout,
         "duplicate or trailing acknowledgement",
+        check,
     )
 }
 
@@ -1674,7 +1790,9 @@ pub unsafe fn run_nested_watchdog_with_event(
             return Err(io::Error::other("nested helper identity names the wrapper"));
         }
         phase = "helper readiness";
-        read_nested_ready(&mut worker.channel, timeout)?;
+        read_nested_ready_with_check(&mut worker.channel, timeout, &mut || {
+            ensure_nested_owner_live(lifetime)
+        })?;
         let helper_pid = identity.outer_pid();
         // SAFETY: the caller retains exclusive same-thread tracing ownership.
         observer = Some(unsafe { crate::exec_observation::NestedTracee::new(identity) });
@@ -1687,7 +1805,7 @@ pub unsafe fn run_nested_watchdog_with_event(
             )
         }?;
         phase = "exec observation";
-        tracee.wait_for_exec(timeout)?;
+        tracee.wait_for_exec_with_check(timeout, &mut || ensure_nested_owner_live(lifetime))?;
         // Like the direct-worker protocol, publication follows detach;
         // the payload may already have side effects before acknowledgement.
         phase = "trace detach";
@@ -1844,15 +1962,25 @@ impl Drop for CgroupAbortGuard<'_> {
     }
 }
 
+#[cfg(test)]
 fn read_nested_ready(
     status: &mut std::os::unix::net::UnixStream,
     timeout: Duration,
+) -> io::Result<()> {
+    read_nested_ready_with_check(status, timeout, &mut || Ok(()))
+}
+
+fn read_nested_ready_with_check(
+    status: &mut std::os::unix::net::UnixStream,
+    timeout: Duration,
+    check: &mut impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     use std::io::Read;
     let started = Instant::now();
     let mut ready = [0; 6];
     let mut offset = 0;
     while offset < ready.len() {
+        check()?;
         let left = timeout
             .checked_sub(started.elapsed())
             .filter(|left| !left.is_zero())
@@ -6598,6 +6726,69 @@ mod tests {
 
     #[test]
     #[ignore = "requires a disposable cgroup, bubblewrap and BACKWRAP_TEST_HELPER"]
+    fn nested_watchdog_stops_payload_when_owner_dies_during_exec_ack() {
+        use std::io::{Read, Write};
+        const MODE: &str = "BACKWRAP_NESTED_ACK_OWNER";
+        if std::env::var_os(MODE).is_some() {
+            let group = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+            let cgroup = unsafe { Cgroup::open(std::path::Path::new(&group)) }.unwrap();
+            let mut command = Command::new("/backwrap-fixture-supervisor");
+            command.args([
+                "nested-watchdog",
+                group.to_str().unwrap(),
+                "/backwrap-exec-helper",
+                "/bin/busybox",
+                "12000",
+                "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+                "sleep",
+                "30",
+            ]);
+            // SAFETY: this disposable owner holds all private channels and wait state.
+            let (_watchdog, _result, mut event, _lifetime) =
+                unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+            let mut frame = [0; 20];
+            event.read_exact(&mut frame).unwrap();
+            assert_eq!(&frame[..4], b"BWO1");
+            std::io::stderr().write_all(b"A").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-owner-ack-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this observer independently retains the disposable group.
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor_recovery::tests::nested_watchdog_stops_payload_when_owner_dies_during_exec_ack", "--ignored", "--nocapture"])
+            .env(MODE, "1")
+            .env("BACKWRAP_TEST_CGROUP", group.path())
+            .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut ready = [0];
+        owner
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(ready, *b"A");
+        assert!(cgroup.populated().unwrap());
+        owner.kill().unwrap();
+        assert!(!owner.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cgroup.populated().unwrap() {
+            if Instant::now() >= deadline {
+                let _ = cgroup.terminate_and_wait(Duration::from_secs(3));
+                panic!("watchdog failed to clean up after owner death during ACK");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup, bubblewrap and BACKWRAP_TEST_HELPER"]
     fn nested_guardian_death_records_unknown_after_real_payload_exec() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
@@ -6882,6 +7073,81 @@ mod tests {
             let result = super::read_nested_ready(&mut owner, Duration::from_secs(1));
             assert_eq!(result.is_ok(), bytes == b"READY\n");
         }
+    }
+
+    #[test]
+    fn nested_readiness_stops_promptly_when_owner_disconnects() {
+        let (mut status, _worker) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (owner, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            peer.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let started = Instant::now();
+        let error =
+            super::read_nested_ready_with_check(&mut status, Duration::from_secs(5), &mut || {
+                super::ensure_nested_owner_live(&owner)
+            })
+            .unwrap_err();
+        closer.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn nested_exec_ack_wait_stops_when_owner_disconnects() {
+        use std::io::Read;
+        let (mut event, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (owner, owner_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut frame = [0; 20];
+            peer.read_exact(&mut frame).unwrap();
+            owner_peer.shutdown(std::net::Shutdown::Both).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        let started = Instant::now();
+        let error = super::send_exec_observed_and_wait_ack_with_owner(
+            &mut event,
+            [1; 16],
+            Duration::from_secs(5),
+            &owner,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn nested_exec_write_stops_when_owner_disconnects() {
+        use std::io::Write;
+        let (mut event, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        event.set_nonblocking(true).unwrap();
+        let buffer = [0; 4096];
+        loop {
+            match event.write(&buffer) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("cannot fill test socket: {error}"),
+            }
+        }
+        event.set_nonblocking(false).unwrap();
+        let (owner, owner_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            owner_peer.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let started = Instant::now();
+        let error = super::send_exec_observed_and_wait_ack_with_owner(
+            &mut event,
+            [2; 16],
+            Duration::from_secs(5),
+            &owner,
+        )
+        .unwrap_err();
+        worker.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     fn mounted_fixture_watchdog(btrfs: bool) {

@@ -43,9 +43,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::process_lifecycle::Cgroup;
     use backwrap::supervisor_recovery::{
         WorkerLaunchSpec, run_gated_worker, run_nested_watchdog_with_event,
-        run_restricted_gated_worker, run_watchdog_with_exec_ack, send_exec_observed_and_wait_ack,
-        send_watchdog_outcome, take_watchdog_exec_channel, take_watchdog_lifetime_channel,
-        take_watchdog_result_channel,
+        run_restricted_gated_worker, run_watchdog_with_exec_ack,
+        send_exec_observed_and_wait_ack_with_owner, send_watchdog_outcome,
+        take_watchdog_exec_channel, take_watchdog_lifetime_channel, take_watchdog_result_channel,
     };
     use std::{ffi::OsString, io, path::Path, time::Duration};
 
@@ -130,7 +130,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // SAFETY: this dedicated watchdog and its trusted worker own the launch.
         unsafe {
             run_nested_watchdog_with_event(&cgroup, &spec, timeout, &lifetime, || {
-                send_exec_observed_and_wait_ack(&mut event, nonce, timeout)
+                send_exec_observed_and_wait_ack_with_owner(&mut event, nonce, timeout, &lifetime)
             })
         }?
     } else {
