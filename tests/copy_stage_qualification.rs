@@ -162,7 +162,10 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(!cgroup.populated()?);
     assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
     let copy_wrapper = root.join("slow-copy");
-    std::fs::write(&copy_wrapper, b"#!/bin/sh\nexec /bin/busybox sleep 30\n")?;
+    std::fs::write(
+        &copy_wrapper,
+        b"#!/bin/sh\nprintf started > /scratch/copy-stage/slow-copy-started\nexec /bin/busybox sleep 30\n",
+    )?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&copy_wrapper, std::fs::Permissions::from_mode(0o700))?;
     let timeout_spec = RsyncCopySpec {
@@ -173,6 +176,19 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     // SAFETY: this guest owns the wrapper, cgroup and all recovery authority.
     let mut timed =
         unsafe { MountedStagedCopy::spawn_rsync(timeout_spec, &cgroup, &mut image_mount, &view) }?;
+    let start_marker = root.join("slow-copy-started");
+    let start_deadline = Instant::now() + Duration::from_secs(10);
+    while !start_marker.exists() {
+        if Instant::now() >= start_deadline {
+            let recovery = timed.recover(Duration::from_secs(3));
+            return Err(io::Error::other(format!(
+                "slow copy did not start; cleanup: {:?}",
+                recovery.cgroup_cleanup
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(&start_marker)?, b"started");
     let evidence = timed.wait(Duration::from_millis(100))?;
     assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
     assert!(evidence.recovery.wait.is_err());
