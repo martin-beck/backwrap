@@ -5764,6 +5764,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup, bubblewrap and BACKWRAP_TEST_HELPER"]
+    fn nested_watchdog_stops_payload_after_owner_process_death() {
+        use std::io::{Read, Write};
+        const MODE: &str = "BACKWRAP_NESTED_LIFETIME_OWNER";
+        if std::env::var_os(MODE).is_some() {
+            let group = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+            let marker = std::env::var_os("BACKWRAP_TEST_MARKER").unwrap();
+            // SAFETY: this disposable guest protects the cgroup and launch paths.
+            let cgroup = unsafe { Cgroup::open(std::path::Path::new(&group)) }.unwrap();
+            let mut command = Command::new("/backwrap-fixture-supervisor");
+            command.args([
+                "nested-watchdog",
+                group.to_str().unwrap(),
+                "/backwrap-exec-helper",
+                "/bin/busybox",
+                "12000",
+                "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+                "sh",
+                "-c",
+                "echo started > \"$1\"; exec /bin/busybox sleep 30",
+                "fixture",
+                marker.to_str().unwrap(),
+            ]);
+            // SAFETY: this process exclusively owns the watchdog and private channels.
+            let (mut watchdog, mut result, mut event, lifetime) =
+                unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+            let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+                &mut event,
+                &mut result,
+                [29; 16],
+                Duration::from_secs(12),
+                || {
+                    std::io::stderr().write_all(b"A")?;
+                    Ok(())
+                },
+            );
+            drop(lifetime);
+            panic!(
+                "owner unexpectedly completed before being killed: exchange={:?}",
+                evidence.exchange
+            );
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-owner-lifetime-")
+            .tempdir_in(parent)
+            .unwrap();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker_path = marker_dir.path().join("started");
+        // SAFETY: the observer retains independent recovery for this guest cgroup.
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor_recovery::tests::nested_watchdog_stops_payload_after_owner_process_death", "--ignored", "--nocapture"])
+            .env(MODE, "1")
+            .env("BACKWRAP_TEST_CGROUP", group.path())
+            .env("BACKWRAP_TEST_MARKER", &marker_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let mut acknowledgment = [0];
+        owner
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut acknowledgment)
+            .unwrap();
+        assert_eq!(acknowledgment, *b"A");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker_path.exists() {
+            assert!(Instant::now() < deadline, "nested payload did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cgroup.populated().unwrap());
+        owner.kill().unwrap();
+        assert!(!owner.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cgroup.populated().unwrap() {
+            if Instant::now() >= deadline {
+                let _ = cgroup.terminate_and_wait(Duration::from_secs(3));
+                panic!("watchdog failed to clean up after owner death");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn nested_readiness_rejects_truncation_and_invalid_content() {
         use std::io::Write;
         for bytes in [&b"READY\n"[..], &b"READY"[..], &b"FAILED"[..]] {
