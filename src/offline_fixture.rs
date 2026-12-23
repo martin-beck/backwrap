@@ -651,6 +651,15 @@ impl<'a> MountedFixtureOwner<'a> {
         &mut self,
         transaction_id: &str,
     ) -> Result<(), crate::transaction_record::PublishError> {
+        // SAFETY: the caller accepts the same fixture ownership obligations.
+        unsafe { self.finalize_retained_with(transaction_id, &mut |_| Ok(())) }
+    }
+
+    unsafe fn finalize_retained_with(
+        &mut self,
+        transaction_id: &str,
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), crate::transaction_record::PublishError> {
         use crate::transaction_record::{Backend, State};
         let head = self
             .journal
@@ -672,7 +681,7 @@ impl<'a> MountedFixtureOwner<'a> {
         // SAFETY: the caller independently verified all mount users stopped.
         unsafe { self.unmount() }?;
         // SAFETY: the unmount completed and the caller protects the layer.
-        unsafe { self.journal.append(State::Retained) }?;
+        unsafe { self.journal.append_with(State::Retained, inject) }?;
         Ok(())
     }
 
@@ -1463,6 +1472,66 @@ mod tests {
         assert!(unsafe { owner3.retry_retained_after_unmount_error("task") }.is_err());
         drop(owner3);
         layer3.discard()?;
+
+        // A failed retained-record publication must not hide an already
+        // completed unmount or allow the unmount retry to guess at durability.
+        for (index, failure) in [
+            crate::transaction_record::Stage::Write,
+            crate::transaction_record::Stage::DirectorySync,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let journal_path = root.join(format!("post-unmount-journal-{index}"));
+            std::fs::create_dir(&journal_path)?;
+            std::fs::create_dir(journal_path.join("entries"))?;
+            std::fs::create_dir(journal_path.join("staging"))?;
+            std::fs::write(journal_path.join("lock"), b"")?;
+            // SAFETY: this test owns the journal and namespace.
+            let mut journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            unsafe { journal.initialize(&initial) }?;
+            let target = root.join(format!("post-unmount-target-{index}"));
+            std::fs::create_dir(&target)?;
+            let mut layer = OverlayStorage.prepare(root)?;
+            let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
+            let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+            unsafe { owner.record_exec_observed("task") }?;
+            std::fs::write(target.join("evidence"), b"preserve")?;
+            // SAFETY: the fixture is quiescent and this fault is test-only.
+            let error = unsafe {
+                owner.finalize_retained_with("task", &mut |stage| {
+                    if stage == failure {
+                        Err(io::Error::other("injected retained publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            .expect_err("retained publication must fail");
+            assert!(match failure {
+                crate::transaction_record::Stage::Write => matches!(
+                    error,
+                    crate::transaction_record::PublishError::BeforePublication(_)
+                ),
+                _ => matches!(
+                    error,
+                    crate::transaction_record::PublishError::PublishedButNotDurable(_)
+                ),
+            });
+            assert_eq!(
+                owner.head()?.unwrap().state,
+                if index == 0 {
+                    State::Finalizing
+                } else {
+                    State::Retained
+                }
+            );
+            assert!(!owner.mount.observed_unmount_failure());
+            assert!(unsafe { owner.retry_retained_after_unmount_error("task") }.is_err());
+            drop(owner);
+            assert_eq!(std::fs::read(layer.upper().join("evidence"))?, b"preserve");
+            layer.discard()?;
+        }
 
         // A finalizing record alone is not evidence that this live mount owner
         // observed the unmount failure required for a retry.
