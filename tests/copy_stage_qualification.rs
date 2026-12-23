@@ -11,6 +11,7 @@ use backwrap::result_image::{
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -80,6 +81,42 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         matches!(unsafe { StagedLoop::attach(&mut competing_stage, spare_again) }, Err(error) if error.raw_os_error() == Some(libc::EBUSY))
     );
     assert!(competing_stage.path().is_file());
+    let internal_mount = root.join("internal-mount");
+    std::fs::create_dir(&internal_mount)?;
+    std::fs::write(internal_mount.join("occupied"), b"keep")?;
+    // SAFETY: this guest owns the loop and all mount paths.
+    assert!(
+        matches!(unsafe { attached.mount_ext4(Path::new("/dev/loop7"), &internal_mount) }, Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+    );
+    std::fs::remove_file(internal_mount.join("occupied"))?;
+    // SAFETY: this guest owns the loop and all mount paths.
+    assert!(unsafe { attached.mount_ext4(Path::new("/dev/loop6"), &internal_mount) }.is_err());
+    // SAFETY: this guest owns the loop and mount target and excludes other users.
+    let mut image_mount = unsafe { attached.mount_ext4(Path::new("/dev/loop7"), &internal_mount) }?;
+    assert!(internal_mount.join("lost+found").is_dir());
+    let nested = internal_mount.join("nested");
+    std::fs::create_dir(&nested)?;
+    let nested_status = Command::new("/bin/mount")
+        .args(["-t", "tmpfs", "tmpfs"])
+        .arg(&nested)
+        .status()?;
+    if !nested_status.success() {
+        return Err(io::Error::other("nested fixture mount failed"));
+    }
+    // SAFETY: only this guest controls the deliberately busy mount.
+    assert!(unsafe { image_mount.unmount() }.is_err());
+    let (device, image) = image_mount.parts();
+    assert!(device.metadata()?.file_type().is_block_device());
+    assert!(image.path().is_file());
+    let status = Command::new("/bin/umount").arg(&nested).status()?;
+    if !status.success() {
+        return Err(io::Error::other("nested fixture unmount failed"));
+    }
+    // SAFETY: this guest has stopped all mount users.
+    unsafe { image_mount.unmount() }?;
+    // SAFETY: repeated unmount is a no-op.
+    unsafe { image_mount.unmount() }?;
+    drop(image_mount);
     // SAFETY: this guest has not mounted the loop device or given it to a user.
     unsafe { attached.detach() }?;
     // SAFETY: repeated detach is idempotent and no user was started.
