@@ -6172,16 +6172,41 @@ mod tests {
                 } else {
                     [29; 16]
                 };
-                let mut launch = unsafe {
-                    LaunchBoundFixture::spawn(
-                        &mut owner,
-                        command,
-                        &cgroup,
-                        "task".into(),
-                        expected_nonce,
-                    )
-                }
-                .unwrap();
+                let mut launch = if case.starts_with("owned-real-supervisor-nested") {
+                    let args: Vec<std::ffi::OsString> =
+                        command.get_args().skip(6).map(Into::into).collect();
+                    let helper = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+                    let spec = crate::offline_fixture::FixtureWatchdogSpec {
+                        supervisor: std::path::Path::new("/backwrap-fixture-supervisor"),
+                        cgroup_path: directory.path(),
+                        helper: std::path::Path::new(&helper),
+                        executable: std::path::Path::new("/bin/busybox"),
+                        arguments: &args,
+                        timeout: Duration::from_secs(3),
+                        nonce: expected_nonce,
+                    };
+                    // SAFETY: this disposable guest owns the fixture, watchdog and cgroup.
+                    unsafe {
+                        LaunchBoundFixture::spawn_nested_fixture_watchdog(
+                            &mut owner,
+                            spec,
+                            &cgroup,
+                            "task".into(),
+                        )
+                    }
+                    .unwrap()
+                } else {
+                    unsafe {
+                        LaunchBoundFixture::spawn(
+                            &mut owner,
+                            command,
+                            &cgroup,
+                            "task".into(),
+                            expected_nonce,
+                        )
+                    }
+                    .unwrap()
+                };
                 // SAFETY: this checks an absent exchange; no unmount is attempted.
                 assert!(unsafe { launch.finalize_retained() }.is_err());
                 assert!(unsafe { launch.record_failed_exchange() }.is_err());
