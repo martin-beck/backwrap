@@ -173,5 +173,9 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_reparented_descendant_is_recovered
     result=$?
 fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_unexpected_signal_stop_is_recovered
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f

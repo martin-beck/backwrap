@@ -774,6 +774,12 @@ fn nested_reparented_descendant_is_recovered() {
     nested_tracer_fixture(NestedFixture::SurvivingDescendant);
 }
 
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_unexpected_signal_stop_is_recovered() {
+    nested_tracer_fixture(NestedFixture::UnexpectedSignal);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NestedFixture {
     Unshare,
@@ -787,6 +793,7 @@ enum NestedFixture {
     LostEvent,
     ParentExit,
     SurvivingDescendant,
+    UnexpectedSignal,
 }
 
 fn nested_tracer_fixture(case: NestedFixture) {
@@ -813,6 +820,7 @@ fn nested_tracer_fixture(case: NestedFixture) {
     let lost_event_case = case == NestedFixture::LostEvent;
     let parent_exit_case = case == NestedFixture::ParentExit;
     let surviving_descendant_case = case == NestedFixture::SurvivingDescendant;
+    let unexpected_signal_case = case == NestedFixture::UnexpectedSignal;
     use std::os::fd::IntoRawFd;
     const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
     if std::env::var_os(LAUNCHER).is_some() {
@@ -1097,6 +1105,41 @@ fn nested_tracer_fixture(case: NestedFixture) {
         read_test_ready(reader, Duration::from_secs(5))?;
         if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
+        }
+        if unexpected_signal_case {
+            // SAFETY: this test exclusively owns the gated helper, tracer and cgroup.
+            let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+            observer.attach(Duration::from_secs(5))?;
+            // SAFETY: the retained pidfd identifies the live, gated helper.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    observer.identity().as_raw_fd(),
+                    libc::SIGUSR1,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            } < 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let error = observer.wait_for_exec(Duration::from_secs(5)).unwrap_err();
+            if !error.to_string().contains("unexpected nested trace status")
+                || observer.detach_after_exec().is_ok()
+            {
+                return Err(std::io::Error::other("unexpected stop was treated as exec").into());
+            }
+            observer.terminate_and_wait(Duration::from_secs(5))?;
+            group
+                .as_ref()
+                .unwrap()
+                .terminate_and_wait(Duration::from_secs(5))?;
+            let _ = wrapper.wait()?;
+            wrapper_reaped = true;
+            if marker.exists() || group.as_ref().unwrap().populated()? {
+                return Err(std::io::Error::other("unexpected stop cleanup failed").into());
+            }
+            return Ok(());
         }
         if surviving_descendant_case {
             gate_writer.as_mut().unwrap().write_all(b"G")?;
