@@ -62,6 +62,7 @@ pub struct ExportOwner {
     copy_completed: bool,
     bound_payload: Option<std::ffi::OsString>,
     inspected: Option<InspectedImage>,
+    uncertain_result: Option<String>,
 }
 
 /// Retained handles returned without cleanup or publication authorization.
@@ -212,6 +213,7 @@ impl ExportOwner {
             copy_completed: false,
             bound_payload: None,
             inspected: None,
+            uncertain_result: None,
         })
     }
 
@@ -607,11 +609,49 @@ impl ExportOwner {
                 Ok(())
             }
             Err(error @ PublishError::PublishedButNotDurable(_)) => {
+                self.uncertain_result = Some(result_name.to_owned());
                 self.phase = ExportPhase::PublicationUncertain;
                 Err(error)
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Resolve a live-owner directory-sync failure without repeating the rename.
+    /// Failure preserves the uncertain state and all retained handles.
+    ///
+    /// # Safety
+    /// The caller must continue to protect the publication directory, its
+    /// ancestors, both names and the image from mutation or writable aliases.
+    /// The retained inspection and stage must still belong to this transaction.
+    /// This does not recover after process death or authorize rollback.
+    pub unsafe fn recover_publication(&mut self) -> io::Result<()> {
+        if self.phase != ExportPhase::PublicationUncertain {
+            return Err(io::Error::other("publication is not awaiting recovery"));
+        }
+        let result_name = self
+            .uncertain_result
+            .as_deref()
+            .ok_or_else(|| io::Error::other("uncertain result name is unavailable"))?;
+        let directory = self
+            .stage
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("stage directory missing"))?;
+        let staged_name = self
+            .stage
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("invalid stage name"))?;
+        let inspected = self
+            .inspected
+            .as_ref()
+            .ok_or_else(|| io::Error::other("inspection handle missing"))?;
+        recover_published_directory(directory, staged_name, result_name, &inspected.image.file)?;
+        self.uncertain_result = None;
+        self.phase = ExportPhase::Published;
+        Ok(())
     }
 
     /// Return retained handles without cleanup or authorization.
@@ -1979,6 +2019,62 @@ fn component(name: &str) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "image name contains NUL"))
 }
 
+fn recover_published_directory(
+    directory: &Path,
+    staged_name: &str,
+    result_name: &str,
+    inspected: &File,
+) -> io::Result<()> {
+    if !directory.is_absolute() || staged_name == result_name {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid publication paths",
+        ));
+    }
+    let staged_name = component(staged_name)?;
+    let result_name = component(result_name)?;
+    let dir = rustix::fs::openat2(
+        rustix::fs::CWD,
+        directory,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    )?;
+    let staged = std::ffi::OsStr::from_bytes(staged_name.as_bytes());
+    match rustix::fs::statat(&dir, staged, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => {}
+        Ok(_) => {
+            return Err(io::Error::other(
+                "stage name reappeared; retain uncertain publication",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let result = std::ffi::OsStr::from_bytes(result_name.as_bytes());
+    let opened = File::from(rustix::fs::openat(
+        &dir,
+        result,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    let actual = opened.metadata()?;
+    let expected = inspected.metadata()?;
+    if !actual.is_file()
+        || !expected.is_file()
+        || actual.nlink() != 1
+        || expected.nlink() != 1
+        || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino())
+    {
+        return Err(io::Error::other(
+            "published result identity changed; retain uncertain publication",
+        ));
+    }
+    File::from(dir).sync_all()
+}
+
 fn publish_with(
     directory: &Path,
     staged_name: &str,
@@ -2379,6 +2475,33 @@ mod tests {
         assert!(unsafe { owner.publish("another.ext4") }.is_err());
         assert!(!destination.join("another.ext4").exists());
         assert!(owner.inspected.is_some());
+        fs::write(destination.join(&name), b"unexpected stage").unwrap();
+        assert!(unsafe { owner.recover_publication() }.is_err());
+        assert_eq!(owner.phase(), ExportPhase::PublicationUncertain);
+        fs::remove_file(destination.join(&name)).unwrap();
+        fs::rename(
+            destination.join("result.ext4"),
+            destination.join("original"),
+        )
+        .unwrap();
+        assert!(unsafe { owner.recover_publication() }.is_err());
+        fs::write(destination.join("result.ext4"), b"replacement").unwrap();
+        assert!(unsafe { owner.recover_publication() }.is_err());
+        assert_eq!(owner.phase(), ExportPhase::PublicationUncertain);
+        fs::remove_file(destination.join("result.ext4")).unwrap();
+        fs::rename(
+            destination.join("original"),
+            destination.join("result.ext4"),
+        )
+        .unwrap();
+        fs::hard_link(destination.join("result.ext4"), destination.join("alias")).unwrap();
+        assert!(unsafe { owner.recover_publication() }.is_err());
+        fs::remove_file(destination.join("alias")).unwrap();
+        unsafe { owner.recover_publication() }.unwrap();
+        assert_eq!(owner.phase(), ExportPhase::Published);
+        assert!(unsafe { owner.recover_publication() }.is_err());
+        assert!(unsafe { owner.publish("another.ext4") }.is_err());
+        assert!(destination.join("result.ext4").is_file());
     }
 
     #[test]
