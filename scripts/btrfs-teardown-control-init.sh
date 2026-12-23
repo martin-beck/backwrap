@@ -8,7 +8,9 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
 insmod /overlay.ko
-for module in libblake2b raid6_pq xor btrfs; do insmod "/$module.ko"; done
+for module in libblake2b libcrc32c raid6_pq xor btrfs; do
+    if [ -f "/$module.ko" ]; then insmod "/$module.ko"; fi
+done
 mkdir /scratch /btrfs
 mount -t ext4 /dev/vda /scratch
 mkdir /scratch/base /scratch/mnt

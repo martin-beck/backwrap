@@ -12,9 +12,12 @@ work_dir=$(mktemp -d /srv/data/projects/backwrap-teardown-control.XXXXXX)
 mkdir "$work_dir/root"
 cp -a "$root_template/." "$work_dir/root/"
 if [ -n "$modules" ]; then
-    for module in fs/overlayfs/overlay lib/crypto/libblake2b lib/raid6/raid6_pq crypto/xor fs/btrfs/btrfs; do
+    rm -f "$work_dir/root/libblake2b.ko" "$work_dir/root/libcrc32c.ko"
+    for module in fs/overlayfs/overlay lib/crypto/libblake2b lib/libcrc32c lib/raid6/raid6_pq crypto/xor fs/btrfs/btrfs; do
         name=${module##*/}
-        zstd -dc "$modules/$module.ko.zst" > "$work_dir/root/$name.ko"
+        if [ -f "$modules/$module.ko.zst" ]; then
+            zstd -dc "$modules/$module.ko.zst" > "$work_dir/root/$name.ko"
+        fi
     done
 fi
 cp scripts/btrfs-teardown-control-init.sh "$work_dir/root/init"
