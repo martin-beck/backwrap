@@ -431,6 +431,10 @@ finalization only after complete process-recovery observations and separately
 validated successful launch evidence. Definite unmount and pre-publication
 failures retain the owner for the corresponding checked retry. Ambiguous
 publication, lost owners and crash recovery remain outside this path.
+The failed-payload path similarly retains the teardown owner through failure
+recording, failed-output retention and definite live-owner retries. It does
+not convert a failed outcome to success, prove quiescence, or resolve an
+ambiguous publication or lost owner.
 For a failed or unwound exchange, the launch owner can record a failed
 preparing or active phase according to the visible head without releasing its
 watchdog and fixture handles. The caller must independently resolve ambiguous

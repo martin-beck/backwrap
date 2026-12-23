@@ -276,6 +276,72 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         Ok(())
     }
 
+    /// Record a completed failed payload while retaining process and mount state.
+    ///
+    /// # Safety
+    /// The caller must meet `LaunchBoundFixture::record_active_failed`
+    /// obligations and independently maintain quiescence and protected paths.
+    pub unsafe fn record_active_failed_after_recovery(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        if self.unmounted {
+            return Err(io::Error::other("fixture was already unmounted").into());
+        }
+        // SAFETY: the caller accepts the same fixture and quiescence obligations.
+        unsafe { self.launch.record_active_failed() }
+    }
+
+    /// Finalize a failed payload without releasing the teardown owner.
+    ///
+    /// # Safety
+    /// The caller must meet `LaunchBoundFixture::finalize_failed_retained`
+    /// obligations and independently maintain quiescence and protected paths.
+    pub unsafe fn finalize_failed_retained_after_recovery(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        if self.unmounted {
+            return Err(
+                io::Error::other("fixture was already unmounted without finalization").into(),
+            );
+        }
+        // SAFETY: the caller accepts the failed-finalization obligations.
+        unsafe { self.launch.finalize_failed_retained() }?;
+        self.unmounted = true;
+        Ok(())
+    }
+
+    /// Retry after this live owner observed a definite failed-output unmount error.
+    ///
+    /// # Safety
+    /// The caller must meet `LaunchBoundFixture::retry_failed_retained_after_unmount_error`
+    /// obligations and independently maintain quiescence and protected paths.
+    pub unsafe fn retry_failed_retained_after_unmount_error(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        // SAFETY: the caller accepts the same live-owner obligations.
+        unsafe { self.launch.retry_failed_retained_after_unmount_error() }?;
+        self.unmounted = true;
+        Ok(())
+    }
+
+    /// Retry a definitely unpublished failed-retention record without unmounting again.
+    ///
+    /// # Safety
+    /// The caller must meet `LaunchBoundFixture::retry_failed_retained_after_unpublished_record`
+    /// obligations and independently maintain quiescence and protected paths.
+    pub unsafe fn retry_failed_retained_after_unpublished_record(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        // SAFETY: the caller accepts the same live-owner obligations.
+        unsafe { self.launch.retry_failed_retained_after_unpublished_record() }?;
+        self.unmounted = true;
+        Ok(())
+    }
+
     fn require_recovery(&self) -> io::Result<()> {
         let recovery = self
             .recovery
