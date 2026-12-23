@@ -40,6 +40,12 @@ pub enum ExportPhase {
     Mounted,
     /// A supervised copy has started and its recovery owner is retained.
     CopyStarted,
+    /// The detached image was inspected against the retained source.
+    Inspected,
+    /// The inspected image was published and its directory synced.
+    Published,
+    /// The result is visible but directory durability was not confirmed.
+    PublicationUncertain,
 }
 
 /// Retains the source, stage and any loop device through initial export phases.
@@ -53,7 +59,19 @@ pub struct ExportOwner {
     loop_device: Option<File>,
     mount_target: Option<PathBuf>,
     copy: Option<crate::supervisor_recovery::TrustedCopyOwner>,
+    inspected: Option<InspectedImage>,
 }
+
+/// Retained handles returned without cleanup or publication authorization.
+pub type ExportOwnerParts = (
+    File,
+    StagedImage,
+    ExportPhase,
+    Option<File>,
+    Option<PathBuf>,
+    Option<crate::supervisor_recovery::TrustedCopyOwner>,
+    Option<InspectedImage>,
+);
 
 impl ExportOwner {
     /// Create a stage without changing the source or starting a formatter.
@@ -78,6 +96,7 @@ impl ExportOwner {
             loop_device: None,
             mount_target: None,
             copy: None,
+            inspected: None,
         })
     }
 
@@ -277,17 +296,114 @@ impl ExportOwner {
         Ok(copy)
     }
 
-    /// Return the source, stage and any loop device without cleanup or authorization.
-    pub fn into_parts(
-        self,
-    ) -> (
-        File,
-        StagedImage,
-        ExportPhase,
-        Option<File>,
-        Option<PathBuf>,
-        Option<crate::supervisor_recovery::TrustedCopyOwner>,
-    ) {
+    /// Sync and inspect the detached image against the retained source.
+    /// Failures preserve the owner and stage; no publication is implied.
+    ///
+    /// # Safety
+    /// Meet `reopen_stage` and `inspect_open_loop_image_view` requirements;
+    /// independently establish a completed faithful copy and quiescence, and
+    /// protect all paths and aliases. The owner does not validate copy outcome.
+    pub unsafe fn inspect_open_loop(
+        &mut self,
+        device: &File,
+        candidate: &File,
+        limits: crate::export_fidelity::Limits,
+    ) -> Result<(), InspectionFailure> {
+        if self.phase != ExportPhase::Formatted || self.copy.is_some() {
+            return Err(InspectionFailure::Owner(io::Error::other(
+                "detached formatted image required for inspection",
+            )));
+        }
+        self.stage
+            .sync_for_reopen()
+            .map_err(InspectionFailure::Owner)?;
+        let directory =
+            self.stage.path.parent().ok_or_else(|| {
+                InspectionFailure::Owner(io::Error::other("stage directory missing"))
+            })?;
+        let name = self
+            .stage
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| InspectionFailure::Owner(io::Error::other("invalid stage name")))?;
+        // SAFETY: the caller protects the stage and its directory.
+        let image = unsafe { reopen_stage(directory, name) }.map_err(InspectionFailure::Owner)?;
+        let expected = self
+            .stage
+            .file
+            .metadata()
+            .map_err(InspectionFailure::Owner)?;
+        let actual = image.file.metadata().map_err(InspectionFailure::Owner)?;
+        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+            return Err(InspectionFailure::Io {
+                image,
+                error: io::Error::other("reopened stage identity changed"),
+            });
+        }
+        // SAFETY: the caller accepts the protected view and tree obligations.
+        let inspected = unsafe {
+            inspect_open_loop_image_view(image, device, &self.source, candidate, limits)
+        }?;
+        self.inspected = Some(inspected);
+        self.phase = ExportPhase::Inspected;
+        Ok(())
+    }
+
+    /// Publish the inspected image without replacing an existing result.
+    ///
+    /// # Safety
+    /// Meet `InspectedImage::publish` obligations and keep the source and image
+    /// stable. An uncertain publication must be inspected, never blindly retried.
+    pub unsafe fn publish(&mut self, result_name: &str) -> Result<(), PublishError> {
+        // SAFETY: the caller accepts the same publication obligations.
+        unsafe { self.publish_with(result_name, &mut |_| Ok(())) }
+    }
+
+    unsafe fn publish_with(
+        &mut self,
+        result_name: &str,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        if self.phase != ExportPhase::Inspected {
+            return Err(io::Error::other("an inspected unpublished image is required").into());
+        }
+        let directory = self
+            .stage
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("stage directory missing"))?;
+        let name = self
+            .stage
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("invalid stage name"))?;
+        let inspected = self
+            .inspected
+            .as_ref()
+            .ok_or_else(|| io::Error::other("inspection handle missing"))?;
+        match publish_with_identity(
+            directory,
+            name,
+            result_name,
+            Some(&inspected.image.file),
+            inject,
+        ) {
+            Ok(()) => {
+                self.phase = ExportPhase::Published;
+                Ok(())
+            }
+            Err(error @ PublishError::PublishedButNotDurable(_)) => {
+                self.phase = ExportPhase::PublicationUncertain;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Return retained handles without cleanup or authorization.
+    pub fn into_parts(self) -> ExportOwnerParts {
         (
             self.source,
             self.stage,
@@ -295,6 +411,7 @@ impl ExportOwner {
             self.loop_device,
             self.mount_target,
             self.copy,
+            self.inspected,
         )
     }
 }
@@ -1229,6 +1346,8 @@ pub struct InspectedImage {
 /// A failed inspection retains both the image and actionable failure detail.
 #[derive(Debug)]
 pub enum InspectionFailure {
+    /// Preparation failed while the original owner retains the stage.
+    Owner(io::Error),
     /// The comparison could not be completed.
     Io {
         image: ReopenedImage,
@@ -1722,13 +1841,14 @@ mod tests {
         );
         owner.recover_formatter(Duration::from_secs(1)).unwrap();
         assert_eq!(owner.phase(), ExportPhase::FormatFailed);
-        let (source_handle, stage, phase, device, mount, copy) = owner.into_parts();
+        let (source_handle, stage, phase, device, mount, copy, inspected) = owner.into_parts();
         assert!(source_handle.metadata().unwrap().is_dir());
         assert_eq!(phase, ExportPhase::FormatFailed);
         assert_eq!(stage.path(), path);
         assert!(device.is_none());
         assert!(mount.is_none());
         assert!(copy.is_none());
+        assert!(inspected.is_none());
         assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
     }
 
@@ -1778,11 +1898,12 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(regular.metadata().unwrap().is_dir());
         assert_eq!(owner.phase(), ExportPhase::Formatted);
-        let (_, stage, _, device, mount, copy) = owner.into_parts();
+        let (_, stage, _, device, mount, copy, inspected) = owner.into_parts();
         assert!(stage.path().is_file());
         assert!(device.is_none());
         assert!(mount.is_none());
         assert!(copy.is_none());
+        assert!(inspected.is_none());
     }
 
     #[test]
@@ -1802,11 +1923,82 @@ mod tests {
         owner.phase = ExportPhase::LoopAttached;
         assert!(unsafe { owner.detach_loop() }.is_err());
         assert_eq!(owner.phase(), ExportPhase::LoopAttached);
-        let (_, stage, _, device, mount, copy) = owner.into_parts();
+        let (_, stage, _, device, mount, copy, inspected) = owner.into_parts();
         assert!(device.unwrap().metadata().unwrap().is_dir());
         assert!(stage.path().is_file());
         assert!(mount.is_none());
         assert!(copy.is_none());
+        assert!(inspected.is_none());
+    }
+
+    #[test]
+    fn export_owner_rejects_inspection_and_publication_out_of_order() {
+        use super::{ExportOwner, ExportPhase, InspectionFailure};
+        use std::fs;
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        // SAFETY: this test owns both disjoint temporary paths.
+        let mut owner =
+            unsafe { ExportOwner::create(fs::File::open(&source).unwrap(), &destination) }.unwrap();
+        let directory = fs::File::open(&source).unwrap();
+        assert!(matches!(
+            unsafe {
+                owner.inspect_open_loop(
+                    &directory,
+                    &directory,
+                    crate::export_fidelity::Limits::default(),
+                )
+            },
+            Err(InspectionFailure::Owner(_))
+        ));
+        assert!(unsafe { owner.publish("result.ext4") }.is_err());
+        assert_eq!(owner.phase(), ExportPhase::Staged);
+        assert!(owner.stage_path().exists());
+    }
+
+    #[test]
+    fn export_owner_fences_uncertain_publication() {
+        use super::{ExportOwner, ExportPhase, InspectedImage, PublishError, Stage, reopen_stage};
+        use std::{fs, io};
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        // SAFETY: this test owns both disjoint temporary paths.
+        let mut owner =
+            unsafe { ExportOwner::create(fs::File::open(&source).unwrap(), &destination) }.unwrap();
+        let name = owner
+            .stage_path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // Inject a previously inspected handle to isolate the publication transition.
+        owner.inspected = Some(InspectedImage {
+            image: unsafe { reopen_stage(&destination, &name) }.unwrap(),
+        });
+        owner.phase = ExportPhase::Inspected;
+        let error = unsafe {
+            owner.publish_with("result.ext4", &mut |stage| {
+                if stage == Stage::DirectorySync {
+                    Err(io::Error::other("injected sync failure"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        .unwrap_err();
+        assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+        assert_eq!(owner.phase(), ExportPhase::PublicationUncertain);
+        assert!(destination.join("result.ext4").is_file());
+        assert!(unsafe { owner.publish("another.ext4") }.is_err());
+        assert!(!destination.join("another.ext4").exists());
+        assert!(owner.inspected.is_some());
     }
 
     #[test]
