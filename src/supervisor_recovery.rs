@@ -6101,7 +6101,20 @@ mod tests {
             .unwrap()
             .read_exact(&mut acknowledgment)
             .unwrap();
-        assert_eq!(acknowledgment, *b"A");
+        if acknowledgment != *b"A" {
+            let mut diagnostic = Vec::from(acknowledgment);
+            owner
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_to_end(&mut diagnostic)
+                .unwrap();
+            let status = owner.wait().unwrap();
+            panic!(
+                "nested owner failed before acknowledgement ({status}): {}",
+                String::from_utf8_lossy(&diagnostic)
+            );
+        }
         let deadline = Instant::now() + Duration::from_secs(3);
         while !marker_path.exists() {
             assert!(Instant::now() < deadline, "nested payload did not start");
