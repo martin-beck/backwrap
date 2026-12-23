@@ -1023,6 +1023,10 @@ The launch-bound fixture can retain its watchdog observations while retrying a
 definite unmount failure. The caller must independently verify quiescence and
 exclude intervening changes; the retry does not resolve an ambiguous journal
 publication, lost owner, or crash.
+The mounted and launch-bound owners also expose checked journal-head resync
+without releasing their borrows. This checks only the caller-identified visible
+record and directory syncs; it does not establish operation completion or
+authorize another lifecycle operation.
 
 The current worker now reports a fixed versioned exec-observed frame and the
 watchdog monitor can forward a launch-nonce-bound frame over a dedicated
