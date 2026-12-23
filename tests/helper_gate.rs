@@ -711,40 +711,52 @@ fn helper_transfers_pidfd_from_nested_pid_namespace() {
 #[test]
 #[ignore = "requires a disposable guest with user and PID namespaces and ptrace"]
 fn outer_tracer_observes_nested_helper_exec() {
-    nested_tracer_fixture(false, false, false, false);
+    nested_tracer_fixture(false, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_bwrap_helper_in_cgroup() {
-    nested_tracer_fixture(true, false, false, false);
+    nested_tracer_fixture(true, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_preplaced_bwrap_helper() {
-    nested_tracer_fixture(true, true, false, false);
+    nested_tracer_fixture(true, true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn preplaced_bwrap_helper_gate_closure_denies_exec() {
-    nested_tracer_fixture(true, true, true, false);
+    nested_tracer_fixture(true, true, true, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_tracee_timeout_retains_identity_for_recovery() {
-    nested_tracer_fixture(true, true, false, true);
+    nested_tracer_fixture(true, true, false, true, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_death_before_release_is_recovered() {
-    nested_tracer_fixture(true, true, true, true);
+    nested_tracer_fixture(true, true, true, true, false);
 }
 
-fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_case: bool) {
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_observer_death_after_release_is_recovered() {
+    nested_tracer_fixture(true, true, true, false, true);
+}
+
+fn nested_tracer_fixture(
+    bwrap: bool,
+    preplace: bool,
+    close_gate: bool,
+    timeout_case: bool,
+    post_release_case: bool,
+) {
     use std::os::fd::IntoRawFd;
     const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
     if std::env::var_os(LAUNCHER).is_some() {
@@ -1022,7 +1034,8 @@ fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_
         if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
         }
-        if preplace && close_gate && timeout_case {
+        if preplace && close_gate && (timeout_case || post_release_case) {
+            let post_release = post_release_case;
             let (mut owner, mut observer) = std::os::unix::net::UnixStream::pair()?;
             owner.set_read_timeout(Some(Duration::from_secs(5)))?;
             // SAFETY: this disposable single-test guest child uses only the
@@ -1039,7 +1052,17 @@ fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_
                     && observer.write_all(b"R").is_ok();
                 if ready {
                     let mut byte = [0];
-                    let _ = observer.read(&mut byte);
+                    if post_release {
+                        let observed = observer.read_exact(&mut byte).is_ok()
+                            && byte == *b"G"
+                            && tracee.wait_for_exec(Duration::from_secs(5)).is_ok();
+                        if observed {
+                            let _ = observer.write_all(b"E");
+                            let _ = observer.read(&mut byte);
+                        }
+                    } else {
+                        let _ = observer.read(&mut byte);
+                    }
                 }
                 // SAFETY: no Rust destructors or shared parent state run here.
                 unsafe { libc::_exit(if ready { 0 } else { 1 }) }
@@ -1049,6 +1072,14 @@ fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_
             owner.read_exact(&mut ready)?;
             if ready != *b"R" {
                 return Err(std::io::Error::other("observer failed to attach").into());
+            }
+            if post_release {
+                gate_writer.as_mut().unwrap().write_all(b"G")?;
+                owner.write_all(b"G")?;
+                owner.read_exact(&mut ready)?;
+                if ready != *b"E" {
+                    return Err(std::io::Error::other("observer did not observe exec").into());
+                }
             }
             // SAFETY: observer is our live, unreaped direct child.
             if unsafe { libc::kill(observer_pid, libc::SIGKILL) } != 0 {
@@ -1068,7 +1099,7 @@ fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_
                 .terminate_and_wait(Duration::from_secs(5))?;
             let _ = wrapper.wait()?;
             wrapper_reaped = true;
-            if marker.exists() || group.as_ref().unwrap().populated()? {
+            if (!post_release && marker.exists()) || group.as_ref().unwrap().populated()? {
                 return Err(std::io::Error::other("observer death cleanup failed").into());
             }
             return Ok(());
