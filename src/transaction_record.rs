@@ -601,6 +601,8 @@ pub enum State {
     Failed,
     PreparingFailed,
     ActiveFailed,
+    /// Execution outcome is unresolved; this state authorizes no cleanup.
+    ExecutionUnknown,
     /// A failed execution is being unmounted; completion is not yet known.
     FailedFinalizing,
     /// Failed execution output was retained after an independently checked unmount.
@@ -635,7 +637,10 @@ impl Record {
         let permitted = matches!(
             (self.state, next),
             (State::Preparing, State::Active | State::PreparingFailed)
-                | (State::Active, State::Finalizing | State::ActiveFailed)
+                | (
+                    State::Active,
+                    State::Finalizing | State::ActiveFailed | State::ExecutionUnknown
+                )
                 | (
                     State::PreparingFailed | State::ActiveFailed,
                     State::FailedFinalizing
@@ -1915,6 +1920,7 @@ mod tests {
             State::RolledBack,
             State::PreparingFailed,
             State::ActiveFailed,
+            State::ExecutionUnknown,
             State::FailedFinalizing,
             State::FailedRetained,
             State::FinalizingFailed,
@@ -1926,6 +1932,7 @@ mod tests {
             (State::PreparingFailed, State::FailedFinalizing),
             (State::Active, State::Finalizing),
             (State::Active, State::ActiveFailed),
+            (State::Active, State::ExecutionUnknown),
             (State::ActiveFailed, State::FailedFinalizing),
             (State::FailedFinalizing, State::FailedRetained),
             (State::Finalizing, State::Retained),
@@ -1971,6 +1978,39 @@ mod tests {
             // SAFETY: this tests rejection before any real operation.
             assert!(unsafe { value.recover(State::RolledBack) }.is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unknown_execution_round_trips_without_authorizing_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test owns the journal and its single cooperating writer.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }?;
+        unsafe { journal.append(State::Active) }?;
+        unsafe { journal.append(State::ExecutionUnknown) }?;
+        drop(journal);
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let head = journal.head()?.unwrap();
+        assert_eq!(head.state, State::ExecutionUnknown);
+        for state in [
+            State::Active,
+            State::ActiveFailed,
+            State::Finalizing,
+            State::Retained,
+            State::RollbackPending,
+        ] {
+            assert!(unsafe { journal.append(state) }.is_err());
+            assert!(unsafe { journal.append_recovery(state) }.is_err());
+        }
+        assert_eq!(journal.head()?, Some(head));
+        Ok(())
     }
 
     #[test]
