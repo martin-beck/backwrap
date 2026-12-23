@@ -7249,6 +7249,8 @@ mod tests {
                     assert!(recovery.reaped_status.is_some());
                     assert!(recovery.termination_error.is_none());
                     assert!(recovery.cgroup_cleanup.is_ok());
+                    // SAFETY: an unclassified exchange failure cannot authorize unmount.
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
                     // SAFETY: the guest owns the fixture and has stopped its users.
                     unsafe { teardown.record_failed_exchange_after_recovery() }.unwrap();
                     assert_eq!(
@@ -7399,6 +7401,8 @@ mod tests {
                     assert!(recovery.reaped_status.is_some());
                     assert!(recovery.termination_error.is_none());
                     assert!(recovery.cgroup_cleanup.is_ok());
+                    // SAFETY: an unclassified exchange failure cannot authorize unmount.
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
                     // SAFETY: the guest owns all processes and resolved this failed exchange.
                     unsafe { teardown.record_failed_exchange_after_recovery() }.unwrap();
                     assert_eq!(

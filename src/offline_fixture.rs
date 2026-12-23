@@ -300,6 +300,11 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
                 "process recovery is incomplete; retain fixture ownership",
             ));
         }
+        if self.launch.require_failed_exchange().is_ok() {
+            return Err(io::Error::other(
+                "fixture exchange failed; retain fixture ownership and storage",
+            ));
+        }
         if matches!(
             self.launch.head()?.map(|record| record.state),
             Some(crate::transaction_record::State::ExecutionUnknown)
