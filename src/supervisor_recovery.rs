@@ -2568,6 +2568,61 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup, CAP_SETPCAP and restricted payload probe"]
+    fn fixture_supervisor_restricted_mode_filters_final_payload() {
+        use super::{Cgroup, WatchdogProcess};
+        use std::{
+            process::{Command, Stdio},
+            time::Duration,
+        };
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-restricted-probe-")
+            .tempdir_in(parent)
+            .unwrap();
+        let marker = tempfile::tempdir().unwrap();
+        let marker_path = marker.path().join("probe-passed");
+        // SAFETY: this disposable guest owns the cgroup and all child waits.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::var_os("BACKWRAP_FIXTURE_SUPERVISOR").unwrap());
+        command
+            .arg("restricted-watchdog")
+            .arg(directory.path())
+            .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap())
+            .args([
+                "/backwrap-restricted-payload",
+                "3000",
+                "01010101010101010101010101010101",
+                "--probe",
+            ])
+            .arg(&marker_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: this guest owns both channels, the child and protected cgroup.
+        let (mut owner, mut result, mut event) =
+            unsafe { WatchdogProcess::spawn_with_result_and_exec_channel(command, cgroup) }
+                .unwrap();
+        let evidence = owner.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [1; 16],
+            Duration::from_secs(8),
+            || Ok(()),
+        );
+        assert!(evidence.exchange.is_ok());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(evidence.recovery.reaped_status.is_some());
+        assert!(evidence.watchdog_result.unwrap().unwrap().success());
+        assert_eq!(
+            std::fs::read(marker_path).unwrap(),
+            b"RESTRICTED_PAYLOAD_PASSED"
+        );
+        let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+        assert!(events.lines().any(|line| line == "populated 0"));
+    }
+
+    #[test]
     fn failed_spawn_always_attempts_cleanup_and_retains_failure_evidence() {
         use std::{cell::Cell, io};
 
