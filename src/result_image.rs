@@ -90,6 +90,15 @@ pub struct FixtureExportOwner<'a, 'b, 'c> {
     export: ExportOwner,
 }
 
+/// A durable export and its retained fixture after releasing the merged-root handle.
+/// This association is not a quiescence proof or a production recovery authority.
+#[must_use = "retain fixture and independent recovery authority until safe"]
+pub struct PublishedFixtureExport<'a, 'b, 'c> {
+    fixture: &'a mut crate::offline_fixture::FixtureTeardown<'b, 'c>,
+    stage: StagedImage,
+    inspected: InspectedImage,
+}
+
 impl<'a, 'b, 'c> FixtureExportOwner<'a, 'b, 'c> {
     /// Create an exporter after observing that the source is the fixture root.
     ///
@@ -121,6 +130,32 @@ impl<'a, 'b, 'c> FixtureExportOwner<'a, 'b, 'c> {
         self.fixture.head()
     }
 
+    /// Release the merged-root handle only after durable image publication.
+    /// An error returns the entire owner without releasing any handle.
+    pub fn into_published(self) -> Result<PublishedFixtureExport<'a, 'b, 'c>, Box<Self>> {
+        if self.export.phase != ExportPhase::Published
+            || self.export.loop_device.is_some()
+            || self.export.mount_target.is_some()
+            || self.export.copy.is_some()
+            || self.export.inspected.is_none()
+        {
+            return Err(Box::new(self));
+        }
+        let Self { fixture, export } = self;
+        let ExportOwner {
+            source,
+            stage,
+            inspected,
+            ..
+        } = export;
+        drop(source);
+        Ok(PublishedFixtureExport {
+            fixture,
+            stage,
+            inspected: inspected.expect("published image has inspection evidence"),
+        })
+    }
+
     /// Return the fixture and exporter without cleanup or authorization.
     pub fn into_parts(
         self,
@@ -129,6 +164,24 @@ impl<'a, 'b, 'c> FixtureExportOwner<'a, 'b, 'c> {
         ExportOwner,
     ) {
         (self.fixture, self.export)
+    }
+}
+
+impl<'a, 'b, 'c> PublishedFixtureExport<'a, 'b, 'c> {
+    /// Observe the protected fixture journal without authorizing cleanup.
+    pub fn head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.fixture.head()
+    }
+
+    /// Return the retained fixture and publication evidence without cleanup.
+    pub fn into_parts(
+        self,
+    ) -> (
+        &'a mut crate::offline_fixture::FixtureTeardown<'b, 'c>,
+        StagedImage,
+        InspectedImage,
+    ) {
+        (self.fixture, self.stage, self.inspected)
     }
 }
 
