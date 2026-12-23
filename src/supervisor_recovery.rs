@@ -8745,6 +8745,121 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn ancestor_subreaper_cleans_payload_after_owner_death() {
+        use std::io::{BufRead, BufReader, Write};
+        const MODE: &str = "BACKWRAP_POSTEXEC_REAPER_MODE";
+        const TEST: &str =
+            "supervisor_recovery::tests::ancestor_subreaper_cleans_payload_after_owner_death";
+        if std::env::var(MODE).as_deref() == Ok("owner") {
+            let group = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+            let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+            // SAFETY: this disposable guest protects the cgroup and gated child.
+            let cgroup = unsafe { Cgroup::open(std::path::Path::new(&group)) }.unwrap();
+            let helper = unsafe {
+                crate::supervisor::spawn_helper(
+                    std::path::Path::new(&helper_path),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/sleep"),
+                    &["30".into()],
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap_or_else(|_| panic!("helper readiness failed"));
+            let child_pid = helper.child.id();
+            // SAFETY: this dedicated owner retains child wait and tracing state.
+            let identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
+            // SAFETY: the gated helper, gate and cgroup are private to this owner.
+            let result = unsafe {
+                crate::supervisor::Supervised::start(
+                    cgroup,
+                    identity,
+                    helper.child,
+                    crate::supervisor_gate::Gate::new(helper.gate),
+                    Duration::from_secs(3),
+                )
+            };
+            let _retained = match result {
+                Ok((owner, crate::exec_observation::StartEvidence::KernelExecTransition)) => owner,
+                _ => panic!("payload exec was not observed"),
+            };
+            writeln!(std::io::stderr(), "{child_pid}").unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        if std::env::var(MODE).as_deref() != Ok("reaper") {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(MODE, "reaper")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "subreaper subprocess failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-postexec-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this dedicated subprocess owns all children and their wait state.
+        let reaper = unsafe { Subreaper::enable() }.unwrap();
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(MODE, "owner")
+            .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(owner.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let payload_pid: libc::pid_t = line.trim().parse().unwrap();
+        assert!(cgroup.populated().unwrap());
+        // SAFETY: this process exclusively owns the owner child and its wait state.
+        let owner_identity =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let pidfd = owner_identity.as_fd().try_clone_to_owned().unwrap();
+        owner_identity.kill().unwrap();
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    owner.id(),
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(payload_pid, &mut status, libc::WNOHANG) },
+            0
+        );
+        // SAFETY: this dedicated ancestor owns child waits and protects the cgroup.
+        unsafe { reaper.monitor_owner_and_reap(&cgroup, &pidfd, Duration::from_secs(3)) }.unwrap();
+        assert_eq!(owner.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        assert!(!cgroup.populated().unwrap());
+        assert_eq!(
+            unsafe { libc::waitpid(payload_pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
     #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
     fn reaps_adopted_descendant_after_worker_death() {
         const CHILD: &str = "BACKWRAP_SUBREAPER_TEST_CHILD";
