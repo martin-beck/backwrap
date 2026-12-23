@@ -584,6 +584,87 @@ impl Default for LoopInfo64 {
     }
 }
 
+// Linux uapi linux/loop.h loop_config; all reserved fields must be zero.
+#[repr(C)]
+#[derive(Default)]
+struct LoopConfig {
+    fd: u32,
+    block_size: u32,
+    info: LoopInfo64,
+    reserved: [u64; 8],
+}
+
+/// A loop device configured against a borrowed staged image. Dropping this
+/// handle requests kernel autoclear but does not unmount or prove detachment.
+#[must_use = "explicitly detach after all mounts and users have stopped"]
+pub struct StagedLoop<'a> {
+    device: File,
+    stage: &'a mut StagedImage,
+    active: bool,
+}
+
+impl<'a> StagedLoop<'a> {
+    /// Atomically bind an unused loop device to the stage using autoclear.
+    /// This does not mount, validate filesystem contents, or prove quiescence.
+    ///
+    /// # Safety
+    /// The caller must exclusively protect the loop device, stage, their
+    /// paths and aliases; ensure the device is not shared or reconfigured;
+    /// and retain independent recovery authority until every user has stopped.
+    pub unsafe fn attach(stage: &'a mut StagedImage, device: File) -> io::Result<Self> {
+        use std::os::unix::fs::FileTypeExt;
+        if !device.metadata()?.file_type().is_block_device() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "loop device must be a block device",
+            ));
+        }
+        if stage.formatter.is_some() {
+            return Err(io::Error::other("formatter recovery is unresolved"));
+        }
+        let config = LoopConfig {
+            fd: stage.file.as_raw_fd() as u32,
+            info: LoopInfo64 {
+                flags: 4,
+                ..LoopInfo64::default()
+            },
+            ..LoopConfig::default()
+        };
+        // SAFETY: LOOP_CONFIGURE reads one initialized Linux loop_config.
+        if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c0a, &config) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            device,
+            stage,
+            active: true,
+        })
+    }
+
+    /// Borrow the active device and its backing stage without releasing either.
+    pub fn parts(&mut self) -> (&File, &mut StagedImage) {
+        (&self.device, self.stage)
+    }
+
+    /// Request detachment after every mount and user has stopped. An error
+    /// retains this handle for inspection or retry. A successful ioctl alone
+    /// is not proof that deferred kernel autoclear has completed.
+    ///
+    /// # Safety
+    /// The caller must protect device identity and independently establish
+    /// that no mount, open user, or competing reconfiguration remains.
+    pub unsafe fn detach(&mut self) -> io::Result<()> {
+        if self.active {
+            // SAFETY: caller protects the configured device and excludes users.
+            if unsafe { libc::ioctl(self.device.as_raw_fd(), 0x4c01) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.active = false;
+        }
+        Ok(())
+    }
+}
+
 /// A reopened image associated with a matching, caller-supplied tree view.
 /// This association is not kernel-verified and is not publication authority.
 pub struct InspectedImage {
@@ -1049,6 +1130,22 @@ fn publish_with_identity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staged_loop_rejects_regular_file_and_matches_linux_uapi_layout() {
+        use super::{LoopConfig, LoopInfo64, StagedLoop, create_stage};
+        assert_eq!(std::mem::size_of::<LoopInfo64>(), 232);
+        assert_eq!(std::mem::size_of::<LoopConfig>(), 304);
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: this test exclusively owns the temporary directory.
+        let mut stage = unsafe { create_stage(directory.path()) }.unwrap();
+        let file = std::fs::File::open(directory.path()).unwrap();
+        // SAFETY: the test owns both descriptors and does not start other users.
+        assert!(
+            matches!(unsafe { StagedLoop::attach(&mut stage, file) }, Err(error) if error.kind() == std::io::ErrorKind::InvalidInput)
+        );
+        assert!(stage.path().is_file());
+    }
+
     #[test]
     fn rsync_spec_builds_bounded_numeric_identity_copy() {
         use super::RsyncCopySpec;

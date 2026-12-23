@@ -6,8 +6,8 @@
 
 use backwrap::process_lifecycle::Cgroup;
 use backwrap::result_image::{
-    CopyResult, MountedImageCopy, PublishError, RsyncCopySpec, classify_copy_result, create_stage,
-    inspect_open_loop_image_view,
+    CopyResult, MountedImageCopy, PublishError, RsyncCopySpec, StagedLoop, classify_copy_result,
+    create_stage, inspect_open_loop_image_view,
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
@@ -55,6 +55,42 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             Duration::from_secs(30),
         )
     }?;
+    let spare_loop = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/loop7")?;
+    // SAFETY: this disposable guest owns the stage and unused loop device.
+    let mut attached = unsafe { StagedLoop::attach(&mut stage, spare_loop) }?;
+    let (device, image) = attached.parts();
+    let mut info = [0_u8; 232];
+    use std::os::fd::AsRawFd;
+    // SAFETY: LOOP_GET_STATUS64 writes exactly the initialized output buffer.
+    if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c05, info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    assert!(image.path().is_file());
+    let spare_again = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/loop7")?;
+    // SAFETY: this guest owns both stages and the loop device.
+    let mut competing_stage = unsafe { create_stage(root) }?;
+    // SAFETY: the already configured device is exclusively controlled by this guest.
+    assert!(
+        matches!(unsafe { StagedLoop::attach(&mut competing_stage, spare_again) }, Err(error) if error.raw_os_error() == Some(libc::EBUSY))
+    );
+    assert!(competing_stage.path().is_file());
+    // SAFETY: this guest has not mounted the loop device or given it to a user.
+    unsafe { attached.detach() }?;
+    // SAFETY: repeated detach is idempotent and no user was started.
+    unsafe { attached.detach() }?;
+    let (device, _) = attached.parts();
+    // SAFETY: LOOP_GET_STATUS64 writes exactly the initialized output buffer.
+    if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c05, info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::other("detached loop remains configured"));
+    }
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ENXIO));
+    drop(attached);
     let status = Command::new("/bin/mount")
         .args(["-t", "ext4", "-o", "loop,nodev"])
         .arg(stage.path())
