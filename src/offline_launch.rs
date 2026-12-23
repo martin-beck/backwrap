@@ -550,8 +550,13 @@ mod tests {
                 .unwrap();
         guardian.kill().unwrap();
         guardian.wait().unwrap();
-        // Prove the monitor completed before starting the watchdog.
-        monitor.stop().unwrap();
+        // EOF must come from guardian death while the monitor remains retained.
+        let mut probe = reader.try_clone().unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert_eq!(std::io::Read::read(&mut probe, &mut [0]).unwrap(), 0);
+        drop(probe);
         let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
         let mut command = Command::new("/backwrap-offline-supervisor");
         command
@@ -584,6 +589,7 @@ mod tests {
         assert!(!workspace.path().join("marker").exists());
         assert!(evidence.recovery.wait.is_ok());
         assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        monitor.stop().unwrap();
     }
 
     #[test]
@@ -984,6 +990,140 @@ mod tests {
             b"RESTRICTED_PAYLOAD_PASSED"
         );
         assert_eq!(std::fs::read(source.join("file"))?, b"before");
+        unsafe { mounted.unmount() }?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and offline supervisor in the guest"]
+    fn guarded_mounted_launch_retains_workspace_after_guardian_death()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::overlay_mount::PrivateMountNamespace;
+        use crate::storage::PreparingStorageOwner;
+        use crate::transaction_record::{ProtectedJournal, Record};
+        use std::os::fd::FromRawFd;
+        use std::time::Instant;
+
+        let parent = tempfile::Builder::new()
+            .prefix("guarded-mounted-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").ok_or("missing Btrfs parent")?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("entries"))?;
+        std::fs::create_dir(root.path().join("staging"))?;
+        std::fs::write(root.path().join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "guarded-mounted".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let group_path = PathBuf::from(
+            std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").ok_or("missing cgroup parent")?,
+        )
+        .join("guarded-mounted");
+        std::fs::create_dir(&group_path)?;
+        let mut storage = unsafe { PreparingStorageOwner::new(journal, "guarded-mounted".into()) };
+        unsafe { storage.prepare(&source, parent.path()) }?;
+        let namespace = PrivateMountNamespace::enter()?;
+        let group = unsafe { Cgroup::open(&group_path) }?;
+        unsafe {
+            storage
+                .journal()
+                .publish_cgroup_identity("guarded-mounted", &group)
+        }?;
+        let target = parent.path().join("merged");
+        std::fs::create_dir(&target)?;
+        let mut mounted =
+            unsafe { MountedWorkspace::mount(&mut storage, &namespace, parent.path(), &target) }?;
+        let make_guardian =
+            |child: &std::process::Child| -> io::Result<crate::execution_authorization::Guardian> {
+                let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
+                if raw < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                unsafe {
+                    crate::execution_authorization::Guardian::from_authenticated_pidfd(
+                        std::os::fd::OwnedFd::from_raw_fd(raw),
+                    )
+                }
+            };
+        let make_spec = || OfflineLaunchSpec {
+            supervisor: "/backwrap-offline-supervisor".into(),
+            cgroup_path: group_path.clone(),
+            helper: "/backwrap-exec-helper".into(),
+            executable: "/bin/busybox".into(),
+            arguments: vec![
+                "sh".into(),
+                "-c".into(),
+                "touch /work/started; sleep 30".into(),
+            ],
+            timeout: Duration::from_secs(12),
+            nonce: [34; 16],
+            socket_policy: SocketPolicy::SeccompOffline,
+        };
+        let mut dead = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        let identity = make_guardian(&dead)?;
+        dead.kill()?;
+        dead.wait()?;
+        assert!(
+            unsafe {
+                OfflinePayloadLaunch::spawn_guarded(
+                    &mut mounted,
+                    make_spec(),
+                    &group,
+                    "guarded-mounted",
+                    identity,
+                )
+            }
+            .is_err()
+        );
+        assert!(!mounted.path().join("started").exists());
+        assert_eq!(mounted.journal().head()?.unwrap().state, State::Preparing);
+        let marker = target.join("started");
+        let mut guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        let identity = make_guardian(&guardian)?;
+        let mut launch = unsafe {
+            OfflinePayloadLaunch::spawn_guarded(
+                &mut mounted,
+                make_spec(),
+                &group,
+                "guarded-mounted",
+                identity,
+            )
+        }?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() {
+            if Instant::now() >= deadline {
+                let _ = guardian.kill();
+                let _ = guardian.wait();
+                let _ = launch.recover(Duration::from_secs(3));
+                return Err("payload did not start".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        guardian.kill()?;
+        guardian.wait()?;
+        assert!(launch.exchange(Duration::from_secs(15)).is_err());
+        let evidence = launch.evidence().ok_or("missing recovery evidence")?;
+        assert!(evidence.recovery.wait.is_ok());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        drop(launch);
+        assert!(mounted.path().join("started").exists());
+        assert!(!source.join("started").exists());
+        // Independent transaction recovery is not proven by this fixture.
         unsafe { mounted.unmount() }?;
         Ok(())
     }
