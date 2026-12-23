@@ -88,5 +88,5 @@ else
     timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
-    grep -q "BACKWRAP_GUEST_RESULT=0" "$work_dir/console.log"
+    python3 "$(dirname "$0")/check_guest_log.py" --result-marker BACKWRAP_GUEST_RESULT "$work_dir/console.log"
 fi
