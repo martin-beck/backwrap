@@ -104,9 +104,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // SAFETY: the launcher establishes the owner, cgroup and storage association.
     let mut guardian = unsafe { GuardianTransaction::new(journal, group, owner, storage) };
-    if let Err(error) = guardian.wait_for_owner_exit(timeout) {
-        eprintln!("owner monitoring failed: {error}; retaining recovery authority");
-        guardian.hold_recovery_authority();
+    loop {
+        match guardian.wait_for_owner_exit(timeout) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(error) => {
+                eprintln!("owner monitoring failed: {error}; retaining recovery authority");
+                guardian.hold_recovery_authority();
+            }
+        }
     }
     // SAFETY: owner exit prevents further owner publication; the launcher retains external recovery.
     let outcome = unsafe { guardian.recover_and_record_unknown(timeout) };
