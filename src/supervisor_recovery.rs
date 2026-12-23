@@ -2484,7 +2484,8 @@ impl GuardianTransaction {
     /// cgroup and pidfd as belonging to the same transaction. The cgroup must
     /// satisfy its dedicated ownership and migration requirements. Another
     /// recovery authority must outlive this guardian. This association is not
-    /// persisted or verified by this constructor.
+    /// persisted or verified by this constructor; call `verify_cgroup_identity`
+    /// and resolve any ambiguous publication before relying on its observation.
     pub unsafe fn new(
         journal: crate::transaction_record::ProtectedJournal,
         cgroup: Cgroup,
@@ -2504,6 +2505,13 @@ impl GuardianTransaction {
         self.journal.head()
     }
 
+    /// Compare the retained cgroup with the protected journal association.
+    /// This observation neither authenticates it nor resolves an ambiguous
+    /// publication; it grants no cleanup, execution or inspection authority.
+    pub fn verify_cgroup_identity(&self) -> io::Result<()> {
+        self.journal.verify_cgroup_identity(&self.cgroup)
+    }
+
     /// Observe cgroup population; this is not proof of mount quiescence.
     pub fn cgroup_populated(&self) -> io::Result<bool> {
         self.cgroup.populated()
@@ -2512,6 +2520,7 @@ impl GuardianTransaction {
     /// Monitor the owner and attempt cgroup termination, retaining all handles
     /// even if monitoring or termination fails. This does not reap children.
     pub fn monitor_owner(&self, timeout: Duration) -> io::Result<()> {
+        self.verify_cgroup_identity()?;
         monitor_owner_pidfd(&self.cgroup, &self.owner_pidfd, timeout)
     }
 
@@ -2524,6 +2533,7 @@ impl GuardianTransaction {
     pub unsafe fn inspect_interrupted(
         &mut self,
     ) -> io::Result<crate::storage::PairedInspection<'_>> {
+        self.verify_cgroup_identity()?;
         // SAFETY: the caller accepts the same inspection obligations.
         unsafe {
             crate::storage::inspect_interrupted_btrfs_pair(&self.storage_parent, &mut self.journal)
@@ -8507,6 +8517,23 @@ mod tests {
                 guardian.journal_head().unwrap().unwrap().state,
                 crate::transaction_record::State::Active
             );
+            guardian.verify_cgroup_identity().unwrap();
+            let group_parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let wrong_group = tempfile::Builder::new()
+                .prefix("backwrap-wrong-group-")
+                .tempdir_in(group_parent)
+                .unwrap();
+            // SAFETY: this test exclusively owns the disposable wrong group.
+            let wrong = unsafe { Cgroup::open(wrong_group.path()) }.unwrap();
+            let correct = std::mem::replace(&mut guardian.cgroup, wrong);
+            assert!(guardian.monitor_owner(Duration::from_secs(1)).is_err());
+            assert!(unsafe { guardian.inspect_interrupted() }.is_err());
+            assert_eq!(
+                guardian.journal_head().unwrap().unwrap().state,
+                crate::transaction_record::State::Active
+            );
+            guardian.cgroup = correct;
+            guardian.verify_cgroup_identity().unwrap();
             assert_eq!(socket.send(b"A").unwrap(), 1);
             // SAFETY: this test substitutes an unrelated descriptor to exercise
             // the failure path, restoring the authenticated pidfd immediately.
@@ -8603,6 +8630,7 @@ mod tests {
             let group_path = std::env::var_os("BACKWRAP_MOUNTED_GROUP").unwrap();
             // SAFETY: this fixture protects the group and exclusively owns its gated child.
             let group = unsafe { Cgroup::open(std::path::Path::new(&group_path)) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("owner-mounted", &group) }.unwrap();
             let helper = unsafe {
                 crate::supervisor::spawn_helper(
                     std::path::Path::new(&std::env::var_os("BACKWRAP_TEST_HELPER").unwrap()),
