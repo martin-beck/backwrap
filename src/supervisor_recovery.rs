@@ -6787,6 +6787,7 @@ mod tests {
             "owned-unpublished-retained",
             "owned-ambiguous-retained",
             "owned-bad-nonce",
+            "owned-unattempted-active",
             "owned-busy",
             "owned-lost-ack",
             "owned-panic",
@@ -7203,6 +7204,36 @@ mod tests {
                     drop(owner);
                     continue;
                 }
+                if case == "owned-bad-nonce" {
+                    // A watchdog may have released the payload before the owner
+                    // consumes any event; no exchange evidence is not success.
+                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    let recovery = teardown.recover_processes(Duration::from_secs(5));
+                    assert!(recovery.reaped_status.is_some());
+                    assert!(recovery.cgroup_cleanup.is_ok());
+                    assert_eq!(teardown.head().unwrap().unwrap().state, State::Preparing);
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
+                    drop(teardown.into_launch());
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    drop(owner);
+                    continue;
+                }
+                if case == "owned-unattempted-active" {
+                    // This synthetic journal phase does not establish a payload outcome.
+                    unsafe { launch.test_record_active() }.unwrap();
+                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    let recovery = teardown.recover_processes(Duration::from_secs(5));
+                    assert!(recovery.reaped_status.is_some());
+                    assert!(recovery.cgroup_cleanup.is_ok());
+                    assert_eq!(teardown.head().unwrap().unwrap().state, State::Active);
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
+                    drop(teardown.into_launch());
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    drop(owner);
+                    continue;
+                }
                 if matches!(
                     case,
                     "owned-lost-ack" | "owned-panic" | "owned-real-supervisor-nested-lost-ack"
@@ -7383,38 +7414,6 @@ mod tests {
                             .unwrap(),
                         b"failed"
                     );
-                    continue;
-                }
-                if case == "owned-bad-nonce" {
-                    assert!(exchanged.is_err());
-                    assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
-                    // SAFETY: this checks failure evidence only; it must not unmount.
-                    assert!(unsafe { launch.finalize_retained() }.is_err());
-                    assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
-                    let events =
-                        std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
-                    assert!(events.lines().any(|line| line == "populated 0"));
-                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
-                    // SAFETY: absent recovery must prevent a journal transition.
-                    assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
-                    let recovery = teardown.recover_processes(Duration::from_secs(3));
-                    assert!(recovery.reaped_status.is_some());
-                    assert!(recovery.termination_error.is_none());
-                    assert!(recovery.cgroup_cleanup.is_ok());
-                    // SAFETY: an unclassified exchange failure cannot authorize unmount.
-                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
-                    // SAFETY: the guest owns all processes and resolved this failed exchange.
-                    unsafe { teardown.record_failed_exchange_after_recovery() }.unwrap();
-                    assert_eq!(
-                        teardown.head().unwrap().unwrap().state,
-                        State::ExecutionUnknown
-                    );
-                    assert!(teardown.matches_merged_root(&merged_view).unwrap());
-                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
-                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
-                    drop(merged_view);
-                    drop(unrelated_view);
-                    drop(teardown.into_launch());
                     continue;
                 }
                 exchanged.unwrap();

@@ -300,11 +300,11 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
                 "process recovery is incomplete; retain fixture ownership",
             ));
         }
-        if self.launch.require_failed_exchange().is_ok() {
-            return Err(io::Error::other(
-                "fixture exchange failed; retain fixture ownership and storage",
-            ));
-        }
+        require_classified_fixture_outcome(
+            self.launch.attempted,
+            self.launch.evidence.as_ref(),
+            self.launch.watchdog.unwind_recovery_evidence().is_some(),
+        )?;
         if matches!(
             self.launch.head()?.map(|record| record.state),
             Some(crate::transaction_record::State::ExecutionUnknown)
@@ -500,6 +500,18 @@ fn complete_process_recovery(
 }
 
 impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
+    #[cfg(test)]
+    pub(crate) unsafe fn test_record_active(
+        &mut self,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        // SAFETY: this is limited to disposable, exclusively owned guest tests.
+        unsafe {
+            self.fixture
+                .journal
+                .append(crate::transaction_record::State::Active)
+        }
+    }
+
     /// Start the internal fixture watchdog with the retained cgroup identity.
     /// The caller still selects and protects the executable, payload and mount.
     ///
@@ -1538,6 +1550,25 @@ fn validate_unknown_fixture_observations(
     Ok(())
 }
 
+fn require_classified_fixture_outcome(
+    attempted: bool,
+    evidence: Option<&crate::supervisor_recovery::WatchdogExchangeEvidence>,
+    unwound: bool,
+) -> io::Result<()> {
+    if attempted && !unwound {
+        if let Some(evidence) = evidence {
+            if validate_successful_fixture_observations(evidence).is_ok()
+                || validate_failed_fixture_observations(evidence).is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(io::Error::other(
+        "fixture outcome is unclassified; retain fixture ownership and storage",
+    ))
+}
+
 fn validate_successful_fixture_observations(
     evidence: &crate::supervisor_recovery::WatchdogExchangeEvidence,
 ) -> io::Result<()> {
@@ -2228,6 +2259,11 @@ mod tests {
             })),
         };
         assert!(super::validate_successful_fixture_observations(&evidence).is_ok());
+        assert!(super::require_classified_fixture_outcome(false, None, false).is_err());
+        assert!(super::require_classified_fixture_outcome(true, None, false).is_err());
+        assert!(super::require_classified_fixture_outcome(false, Some(&evidence), false).is_err());
+        assert!(super::require_classified_fixture_outcome(true, Some(&evidence), true).is_err());
+        assert!(super::require_classified_fixture_outcome(true, Some(&evidence), false).is_ok());
         evidence.recovery.reaped_status = None;
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
         evidence.recovery.reaped_status = Some(status(1));
@@ -2240,6 +2276,7 @@ mod tests {
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
         evidence.exchange = Ok(());
         evidence.watchdog_result = None;
+        assert!(super::require_classified_fixture_outcome(true, Some(&evidence), false).is_err());
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
         evidence.watchdog_result = Some(Ok(WatchdogOutcome {
             payload_status: status(1),
@@ -2247,6 +2284,7 @@ mod tests {
         }));
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
         assert!(super::validate_failed_fixture_observations(&evidence).is_ok());
+        assert!(super::require_classified_fixture_outcome(true, Some(&evidence), false).is_ok());
         evidence.recovery.reaped_status = None;
         assert!(super::validate_failed_fixture_observations(&evidence).is_err());
         evidence.recovery.reaped_status = Some(status(1));
