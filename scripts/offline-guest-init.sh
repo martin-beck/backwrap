@@ -169,6 +169,12 @@ if [ "$result" -eq 0 ]; then
     [ "$(grep -c '^test result: ok. 1 passed; 0 failed;' /tmp/gated-transaction-owner-test.log)" -eq 2 ] || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact storage_snapshot::tests::descriptor_baseline_follows_handles_after_parent_rename --nocapture > /tmp/descriptor-baseline-test.log 2>&1 || result=$?
+    cat /tmp/descriptor-baseline-test.log
+    grep -q "^test storage_snapshot::tests::descriptor_baseline_follows_handles_after_parent_rename ... ok$" /tmp/descriptor-baseline-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/descriptor-baseline-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::gated_owner_prepares_and_retains_workspace --nocapture > /tmp/gated-workspace-test.log 2>&1 || result=$?
     cat /tmp/gated-workspace-test.log
     grep -q '^test transaction_owner::tests::gated_owner_prepares_and_retains_workspace ... ok$' /tmp/gated-workspace-test.log || result=1

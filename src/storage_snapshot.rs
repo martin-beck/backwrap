@@ -621,7 +621,36 @@ pub unsafe fn create_baseline(source: &Path, destination: &Path) -> io::Result<(
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     )?;
-    let parent_fs = fs::fstatfs(&parent)?;
+    // SAFETY: the caller accepts the same source and destination obligations.
+    unsafe { create_baseline_at(&source, &parent, name) }
+}
+
+/// Create a read-only Btrfs baseline using retained source and parent handles.
+///
+/// # Safety
+/// The caller must authenticate and protect both directories and their mounts,
+/// quiesce the source, prevent aliases and retain partial state on failure.
+/// A retained descriptor alone does not establish ownership or quiescence.
+pub unsafe fn create_baseline_at(
+    source: &impl AsFd,
+    parent: &impl AsFd,
+    name: &std::ffi::OsStr,
+) -> io::Result<()> {
+    ensure_supported_architecture()?;
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 4039
+        || bytes.contains(&0)
+        || bytes.contains(&b'/')
+        || bytes == b"."
+        || bytes == b".."
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Btrfs snapshot name",
+        ));
+    }
+    let parent_fs = fs::fstatfs(parent)?;
     if parent_fs.f_type as u64 != libc::BTRFS_SUPER_MAGIC as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -642,7 +671,7 @@ pub unsafe fn create_baseline(source: &Path, destination: &Path) -> io::Result<(
         ));
     }
     // Never overwrite or reuse an existing destination.
-    match fs::statat(&parent, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+    match fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -651,13 +680,6 @@ pub unsafe fn create_baseline(source: &Path, destination: &Path) -> io::Result<(
         }
         Err(rustix::io::Errno::NOENT) => {}
         Err(error) => return Err(error.into()),
-    }
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 4039 || bytes.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid Btrfs snapshot name",
-        ));
     }
     #[repr(C)]
     struct SnapshotArgs {
@@ -668,7 +690,7 @@ pub unsafe fn create_baseline(source: &Path, destination: &Path) -> io::Result<(
         name: [u8; 4040],
     }
     let mut args = SnapshotArgs {
-        fd: i64::from(source.as_raw_fd()),
+        fd: i64::from(source.as_fd().as_raw_fd()),
         transid: 0,
         flags: 2,
         unused: [0; 4],
@@ -676,7 +698,14 @@ pub unsafe fn create_baseline(source: &Path, destination: &Path) -> io::Result<(
     };
     args.name[..bytes.len()].copy_from_slice(bytes);
     // SAFETY: the initialized structure is the Linux btrfs_ioctl_vol_args_v2 ABI.
-    if unsafe { libc::ioctl(parent.as_raw_fd(), 0x5000_9417_u64 as libc::c_ulong, &args) } < 0 {
+    if unsafe {
+        libc::ioctl(
+            parent.as_fd().as_raw_fd(),
+            0x5000_9417_u64 as libc::c_ulong,
+            &args,
+        )
+    } < 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -891,6 +920,72 @@ mod tests {
         // SAFETY: validation rejects the paths before any command runs.
         let result = unsafe { create_baseline(Path::new("source"), Path::new("dest")) };
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn descriptor_baseline_rejects_non_component_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let handle = std::fs::File::open(directory.path()).unwrap();
+        for name in [
+            b"".as_slice(),
+            b".",
+            b"..",
+            b"child/name",
+            b"/absolute",
+            b"nul\0byte",
+        ] {
+            // SAFETY: name validation rejects each input before filesystem mutation.
+            let error =
+                unsafe { create_baseline_at(&handle, &handle, std::ffi::OsStr::from_bytes(name)) }
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable mounted Btrfs filesystem"]
+    fn descriptor_baseline_follows_handles_after_parent_rename() -> io::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("baseline-fd-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        let original = root.path().join("parent");
+        std::fs::create_dir(&original)?;
+        let source = root.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"baseline")?;
+        let source_handle = std::fs::File::open(&source)?;
+        let parent_handle = std::fs::File::open(&original)?;
+        let retained = root.path().join("retained");
+        std::fs::rename(&original, &retained)?;
+        std::fs::create_dir(&original)?;
+        // SAFETY: this test exclusively owns the disposable source and destination.
+        unsafe {
+            create_baseline_at(
+                &source_handle,
+                &parent_handle,
+                std::ffi::OsStr::new("snapshot"),
+            )
+        }?;
+        assert_eq!(std::fs::read(retained.join("snapshot/file"))?, b"baseline");
+        assert!(!original.join("snapshot").exists());
+        // SAFETY: the same retained destination must not be overwritten.
+        let error = unsafe {
+            create_baseline_at(
+                &source_handle,
+                &parent_handle,
+                std::ffi::OsStr::new("snapshot"),
+            )
+        }
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        Ok(())
     }
 
     #[test]
