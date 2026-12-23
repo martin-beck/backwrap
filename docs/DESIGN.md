@@ -1257,7 +1257,8 @@ The nested peer-aware decision can use the existing bounded release protocol
 to reject a disconnected peer and verify the stopped helper before writing.
 Peer death can still race the write; callers must retain independent cgroup and
 transaction recovery and authenticate the channel. This is not a complete
-watchdog process or durable recovery implementation.
+watchdog process or durable recovery implementation. Its timeout applies per
+operation rather than as one end-to-end deadline.
 
 Timeout, unexpected stop, tracer death, lost wait ownership and failed detach
 are ambiguous: retain the exact pidfd and independent cgroup recovery; do not

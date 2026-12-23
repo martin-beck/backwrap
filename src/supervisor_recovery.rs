@@ -182,6 +182,8 @@ pub unsafe fn release_nested_gate(
 /// helper identity, placement, pipe identity and the gate-read stop.
 /// Errors retain the observer and independent transaction recovery authority.
 /// A peer death racing the write remains ambiguous and requires cleanup.
+/// The timeout applies separately to the peer request and trace observations;
+/// it is not an end-to-end deadline.
 ///
 /// # Safety
 /// The caller must meet `observe_nested_gate` obligations, exclusively own
