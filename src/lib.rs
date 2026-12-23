@@ -13,6 +13,8 @@ pub mod durable_rollback;
 #[cfg(target_os = "linux")]
 pub mod exec_observation;
 #[cfg(target_os = "linux")]
+pub mod execution_authorization;
+#[cfg(target_os = "linux")]
 pub mod export_fidelity;
 pub mod isolation_plan;
 #[cfg(target_os = "linux")]
