@@ -70,6 +70,91 @@ pub(crate) unsafe fn prepare_baseline_with(
     after_create: &mut impl FnMut() -> io::Result<()>,
     publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
 ) -> Result<PreparedBaseline, crate::transaction_record::PublishError> {
+    if !source.is_absolute() || !destination.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot paths must be absolute",
+        )
+        .into());
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs parent"))?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs simple name"))?;
+    let source = fs::openat2(
+        fs::CWD,
+        source,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NOATIME,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(io::Error::from)?;
+    let parent = fs::openat2(
+        fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(io::Error::from)?;
+    // SAFETY: the caller accepts the same protected and quiescent scope.
+    let identity = unsafe {
+        prepare_baseline_at_with(
+            &source,
+            &parent,
+            name,
+            journal,
+            transaction_id,
+            after_create,
+            publish,
+        )
+    }?;
+    Ok(PreparedBaseline {
+        path: destination.to_owned(),
+        identity,
+    })
+}
+
+/// Create and journal a baseline using the same retained source and parent.
+///
+/// # Safety
+/// Authenticate and protect both directories and the journal, quiesce the
+/// source, prevent aliases and mount changes, and preserve partial state on
+/// error, including ambiguous journal publication. No path or ownership is
+/// authenticated by this operation.
+pub unsafe fn prepare_baseline_at(
+    source: &impl AsFd,
+    parent: &impl AsFd,
+    name: &str,
+    journal: &mut ProtectedJournal,
+    transaction_id: &str,
+) -> Result<SubvolumeIdentity, crate::transaction_record::PublishError> {
+    // SAFETY: the caller accepts the same protected and quiescent scope.
+    unsafe {
+        prepare_baseline_at_with(
+            source,
+            parent,
+            name,
+            journal,
+            transaction_id,
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+        )
+    }
+}
+
+unsafe fn prepare_baseline_at_with(
+    source: &impl AsFd,
+    parent: &impl AsFd,
+    name: &str,
+    journal: &mut ProtectedJournal,
+    transaction_id: &str,
+    after_create: &mut impl FnMut() -> io::Result<()>,
+    publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+) -> Result<SubvolumeIdentity, crate::transaction_record::PublishError> {
     let head = journal
         .head()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
@@ -83,13 +168,6 @@ pub(crate) unsafe fn prepare_baseline_with(
         )
         .into());
     }
-    let parent = destination
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs parent"))?;
-    let name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs simple name"))?;
     crate::transaction_record::BtrfsIdentityRecord {
         version: 1,
         transaction_id: transaction_id.into(),
@@ -111,18 +189,10 @@ pub(crate) unsafe fn prepare_baseline_with(
         }
     }
     // SAFETY: the caller accepts source quiescence and protected-path obligations.
-    unsafe { create_baseline(source, destination) }?;
+    unsafe { create_baseline_at(source, parent, std::ffi::OsStr::new(name)) }?;
     after_create()?;
-    let root = fs::openat2(
-        fs::CWD,
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )
-    .map_err(io::Error::from)?;
     let directory = fs::openat2(
-        &root,
+        parent,
         name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
@@ -141,10 +211,7 @@ pub(crate) unsafe fn prepare_baseline_with(
     };
     // SAFETY: the caller protects the actual baseline and journal.
     journal.publish_baseline_identity_with(&record, publish)?;
-    Ok(PreparedBaseline {
-        path: destination.to_owned(),
-        identity,
-    })
+    Ok(identity)
 }
 
 /// A checked, live Btrfs directory held while its journal lock remains held.
@@ -985,6 +1052,88 @@ mod tests {
         }
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable mounted Btrfs filesystem"]
+    fn descriptor_baseline_publication_retains_parent_and_ambiguous_evidence() -> io::Result<()> {
+        use crate::transaction_record::{PublishError, Stage};
+        let root = tempfile::Builder::new()
+            .prefix("baseline-journal-fd-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        let source = root.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        let source_handle = std::fs::File::open(&source)?;
+        let parent = root.path().join("parent");
+        let retained = root.path().join("retained");
+        std::fs::create_dir(&parent)?;
+        let parent_handle = std::fs::File::open(&parent)?;
+        let journal_root = root.path().join("journal");
+        std::fs::create_dir(&journal_root)?;
+        std::fs::create_dir(journal_root.join("entries"))?;
+        std::fs::create_dir(journal_root.join("staging"))?;
+        std::fs::write(journal_root.join("lock"), b"")?;
+        let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
+        unsafe {
+            journal.initialize(&crate::transaction_record::Record {
+                version: 1,
+                transaction_id: "fd-test".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .map_err(io::Error::other)?;
+        // SAFETY: this test exclusively owns the guest directories and journal.
+        let error = unsafe {
+            prepare_baseline_at_with(
+                &source_handle,
+                &parent_handle,
+                "baseline",
+                &mut journal,
+                "fd-test",
+                &mut || {
+                    std::fs::rename(&parent, &retained)?;
+                    std::fs::create_dir(&parent)
+                },
+                &mut |stage| {
+                    if stage == Stage::DirectorySync {
+                        Err(io::Error::other("injected sync failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+        assert!(!parent.join("baseline").exists());
+        let observed = subvolume_identity(&retained.join("baseline"))?;
+        let recorded = journal.baseline_identity()?;
+        assert_eq!(recorded.name, "baseline");
+        assert_eq!(
+            (recorded.filesystem_id, recorded.tree_id, recorded.uuid),
+            (observed.filesystem_id, observed.tree_id, observed.uuid)
+        );
+        // SAFETY: a published association must never be replaced on retry.
+        assert!(
+            unsafe {
+                prepare_baseline_at(
+                    &source_handle,
+                    &parent_handle,
+                    "baseline",
+                    &mut journal,
+                    "fd-test",
+                )
+            }
+            .is_err()
+        );
         Ok(())
     }
 
