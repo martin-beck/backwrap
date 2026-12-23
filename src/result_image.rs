@@ -74,6 +74,7 @@ pub type ExportOwnerParts = (
     Option<PathBuf>,
     Option<crate::supervisor_recovery::TrustedCopyOwner>,
     Option<InspectedImage>,
+    Option<String>,
 );
 
 /// Keeps a fixture teardown owner borrowed while its protected source is exported.
@@ -626,6 +627,14 @@ impl ExportOwner {
     /// The retained inspection and stage must still belong to this transaction.
     /// This does not recover after process death or authorize rollback.
     pub unsafe fn recover_publication(&mut self) -> io::Result<()> {
+        // SAFETY: the caller accepts the same protected publication obligations.
+        unsafe { self.recover_publication_with(&mut |_| Ok(())) }
+    }
+
+    unsafe fn recover_publication_with(
+        &mut self,
+        inject: &mut impl FnMut(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.phase != ExportPhase::PublicationUncertain {
             return Err(io::Error::other("publication is not awaiting recovery"));
         }
@@ -648,7 +657,13 @@ impl ExportOwner {
             .inspected
             .as_ref()
             .ok_or_else(|| io::Error::other("inspection handle missing"))?;
-        recover_published_directory(directory, staged_name, result_name, &inspected.image.file)?;
+        recover_published_directory(
+            directory,
+            staged_name,
+            result_name,
+            &inspected.image.file,
+            inject,
+        )?;
         self.uncertain_result = None;
         self.phase = ExportPhase::Published;
         Ok(())
@@ -664,6 +679,7 @@ impl ExportOwner {
             self.mount_target,
             self.copy,
             self.inspected,
+            self.uncertain_result,
         )
     }
 }
@@ -2024,6 +2040,7 @@ fn recover_published_directory(
     staged_name: &str,
     result_name: &str,
     inspected: &File,
+    inject: &mut impl FnMut(&File) -> io::Result<()>,
 ) -> io::Result<()> {
     if !directory.is_absolute() || staged_name == result_name {
         return Err(io::Error::new(
@@ -2072,7 +2089,9 @@ fn recover_published_directory(
             "published result identity changed; retain uncertain publication",
         ));
     }
-    File::from(dir).sync_all()
+    let dir = File::from(dir);
+    inject(&dir)?;
+    dir.sync_all()
 }
 
 fn publish_with(
@@ -2287,7 +2306,9 @@ mod tests {
         );
         owner.recover_formatter(Duration::from_secs(1)).unwrap();
         assert_eq!(owner.phase(), ExportPhase::FormatFailed);
-        let (source_handle, stage, phase, device, mount, copy, inspected) = owner.into_parts();
+        let (source_handle, stage, phase, device, mount, copy, inspected, uncertain) =
+            owner.into_parts();
+        assert!(uncertain.is_none());
         assert!(source_handle.metadata().unwrap().is_dir());
         assert_eq!(phase, ExportPhase::FormatFailed);
         assert_eq!(stage.path(), path);
@@ -2344,7 +2365,8 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(regular.metadata().unwrap().is_dir());
         assert_eq!(owner.phase(), ExportPhase::Formatted);
-        let (_, stage, _, device, mount, copy, inspected) = owner.into_parts();
+        let (_, stage, _, device, mount, copy, inspected, uncertain) = owner.into_parts();
+        assert!(uncertain.is_none());
         assert!(stage.path().is_file());
         assert!(device.is_none());
         assert!(mount.is_none());
@@ -2369,7 +2391,8 @@ mod tests {
         owner.phase = ExportPhase::LoopAttached;
         assert!(unsafe { owner.detach_loop() }.is_err());
         assert_eq!(owner.phase(), ExportPhase::LoopAttached);
-        let (_, stage, _, device, mount, copy, inspected) = owner.into_parts();
+        let (_, stage, _, device, mount, copy, inspected, uncertain) = owner.into_parts();
+        assert!(uncertain.is_none());
         assert!(device.unwrap().metadata().unwrap().is_dir());
         assert!(stage.path().is_file());
         assert!(mount.is_none());
@@ -2497,6 +2520,16 @@ mod tests {
         fs::hard_link(destination.join("result.ext4"), destination.join("alias")).unwrap();
         assert!(unsafe { owner.recover_publication() }.is_err());
         fs::remove_file(destination.join("alias")).unwrap();
+        assert!(
+            unsafe {
+                owner.recover_publication_with(&mut |_| {
+                    Err(io::Error::other("injected recovery sync failure"))
+                })
+            }
+            .is_err()
+        );
+        assert_eq!(owner.phase(), ExportPhase::PublicationUncertain);
+        assert_eq!(owner.uncertain_result.as_deref(), Some("result.ext4"));
         unsafe { owner.recover_publication() }.unwrap();
         assert_eq!(owner.phase(), ExportPhase::Published);
         assert!(unsafe { owner.recover_publication() }.is_err());
