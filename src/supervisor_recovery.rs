@@ -2501,15 +2501,23 @@ mod tests {
             time::Duration,
         };
 
-        if std::env::var_os("BACKWRAP_RESTRICTED_ENTRY_DENY").is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
+        let denied = std::env::var("BACKWRAP_RESTRICTED_ENTRY_DENY").ok();
+        if denied.is_none() {
+            for kind in ["capset", "seccomp"] {
+                let status = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "supervisor_recovery::tests::fixture_supervisor_restricted_mode_reduces_capabilities", "--ignored", "--nocapture"])
-                .env("BACKWRAP_RESTRICTED_ENTRY_DENY", "1")
+                .env("BACKWRAP_RESTRICTED_ENTRY_DENY", kind)
                 .status().unwrap();
-            assert!(status.success());
+                assert!(status.success());
+            }
         } else {
+            let syscall = match denied.as_deref() {
+                Some("capset") => libc::SYS_capset,
+                Some("seccomp") => libc::SYS_seccomp,
+                _ => panic!("unknown denial fixture"),
+            };
             let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
-                [(libc::SYS_capset, vec![])].into_iter().collect(),
+                [(syscall, vec![])].into_iter().collect(),
                 seccompiler::SeccompAction::Allow,
                 seccompiler::SeccompAction::Errno(libc::EPERM as u32),
                 std::env::consts::ARCH.try_into().unwrap(),
@@ -2546,7 +2554,7 @@ mod tests {
             Duration::from_secs(8),
             || Ok(()),
         );
-        if std::env::var_os("BACKWRAP_RESTRICTED_ENTRY_DENY").is_some() {
+        if denied.is_some() {
             assert!(evidence.exchange.is_err());
             assert!(
                 evidence.watchdog_result.is_none()
@@ -2554,7 +2562,7 @@ mod tests {
             );
             assert!(
                 !marker_path.exists(),
-                "payload executed despite failed capability reduction"
+                "payload executed despite denied security setup"
             );
         } else {
             assert!(evidence.exchange.is_ok());
