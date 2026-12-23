@@ -8509,6 +8509,23 @@ mod tests {
                 .mount_overlay(&storage.join("baseline"), &mut layer, &target)
                 .unwrap();
             std::fs::write(target.join("file"), b"changed").unwrap();
+            let group_path = std::env::var_os("BACKWRAP_MOUNTED_GROUP").unwrap();
+            // SAFETY: this fixture protects the group and exclusively owns its gated child.
+            let group = unsafe { Cgroup::open(std::path::Path::new(&group_path)) }.unwrap();
+            let helper = unsafe {
+                crate::supervisor::spawn_helper(
+                    std::path::Path::new(&std::env::var_os("BACKWRAP_TEST_HELPER").unwrap()),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/sleep"),
+                    &["30".into()],
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap_or_else(|_| panic!("helper readiness failed"));
+            let helper_identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
+            unsafe { group.attach_gated_child(&helper_identity, &helper.child) }.unwrap();
+            assert!(group.populated().unwrap());
             unsafe { journal.append(crate::transaction_record::State::Active) }.unwrap();
             let lock = journal.duplicate_lock_for_guardian().unwrap();
             crate::supervisor_transfer::send_descriptor(&socket, lock.as_fd()).unwrap();
@@ -8551,6 +8568,7 @@ mod tests {
             .env("BACKWRAP_MOUNTED_GUARDIAN_SOCKET", fd.to_string())
             .env("BACKWRAP_MOUNTED_JOURNAL", journal_root.path())
             .env("BACKWRAP_MOUNTED_STORAGE", storage.path())
+            .env("BACKWRAP_MOUNTED_GROUP", directory.path())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         unsafe {
@@ -8565,19 +8583,6 @@ mod tests {
         drop(sender);
         let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
         let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
-        let mut helper = unsafe {
-            crate::supervisor::spawn_helper(
-                std::path::Path::new(&std::env::var_os("BACKWRAP_TEST_HELPER").unwrap()),
-                "offline-seccomp",
-                std::path::Path::new("/bin/sleep"),
-                &["30".into()],
-                Duration::from_secs(3),
-            )
-        }
-        .unwrap_or_else(|_| panic!("helper readiness failed"));
-        let helper_identity =
-            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
-        unsafe { group.attach_gated_child(&helper_identity, &helper.child) }.unwrap();
         let (group_fd, owner_fd, socket_fd) = (
             group.as_fd().as_raw_fd(),
             identity.as_fd().as_raw_fd(),
@@ -8617,7 +8622,6 @@ mod tests {
         identity.kill().unwrap();
         owner.wait().unwrap();
         assert!(guardian.wait().unwrap().success());
-        helper.child.wait().unwrap();
         assert!(!group.populated().unwrap());
         let reopened =
             unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
