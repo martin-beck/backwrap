@@ -421,9 +421,11 @@ is lost. It requires independently established process and mount quiescence,
 protected paths and resolved ambiguous publications. Missing or mismatched
 identities fail inspection; the operation preserves the journal and does not
 authorize recovery, mounting, deletion or infer what the lost owner completed.
-An active transaction whose execution result cannot be established may be
-recorded as `execution-unknown` by a trusted caller after resolving publication
-ambiguities. This terminal inventory state is not a failed payload result and
+When gate release or the execution result cannot be established, a trusted
+caller may record `execution-unknown` from either `preparing` or `active`,
+after resolving publication ambiguities. A payload can execute before its
+exec observation is published, so `preparing` alone does not establish that
+no effects occurred. This terminal inventory state is not a failed payload result and
 has no transition to cleanup or retry; its recorded layers remain inspectable
 under the same independently established quiescence and protection obligations.
 The record itself cannot determine whether processes or mount users stopped.
@@ -1322,7 +1324,7 @@ cgroup cleanup observations while the owner retains both handles on failure.
 This composition does not authenticate their association, preserve authority
 if the outer owner dies, reap unrelated descendants, or establish mount
 quiescence. It is not yet a production guardian launch or restart protocol.
-For an independently established unresolved active execution, the outer owner
+For an independently established unresolved execution, the outer owner
 can attempt recovery and append ExecutionUnknown while retaining both results
 and all handles. The publication is single-attempt, including pre-publication
 failures, and an ambiguous sync requires independent reconciliation. This record
@@ -1333,6 +1335,10 @@ after a payload marker appears, the outer owner kills the watchdog, attempts
 cgroup cleanup and records ExecutionUnknown. This controlled test does not
 establish authenticated authority, mount quiescence, durable restart recovery,
 or a supported production launch path.
+Another controlled guest test leaves the journal preparing and the exec event
+unacknowledged, observes an actual payload marker, kills the watchdog, and
+records ExecutionUnknown. It demonstrates the release-to-publication gap,
+not an authenticated handoff or a complete recovery protocol.
 
 Before any integration claim, disposable stable-kernel KVM tests must exercise
 distinct outer and inner PID namespaces and prove the observed exec belongs to
