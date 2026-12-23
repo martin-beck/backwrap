@@ -21,7 +21,47 @@ pub struct Cgroup {
     directory: OwnedFd,
 }
 
+/// A point-in-time identity for a retained cgroup within one kernel boot.
+/// These values can be reused after deletion and do not establish ownership.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CgroupObservation {
+    pub boot_id: String,
+    pub device: u64,
+    pub inode: u64,
+}
+
 impl Cgroup {
+    /// Observe the boot and kernel directory identity. The caller must retain
+    /// and protect this live cgroup; a persisted observation is not authority.
+    pub fn observe_identity(&self) -> io::Result<CgroupObservation> {
+        let mut boot_id = String::new();
+        std::fs::File::open("/proc/sys/kernel/random/boot_id")?
+            .take(64)
+            .read_to_string(&mut boot_id)?;
+        let boot_id = boot_id.trim();
+        if boot_id.len() != 36
+            || !boot_id.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid kernel boot ID",
+            ));
+        }
+        let stat = fs::fstat(&self.directory)?;
+        Ok(CgroupObservation {
+            boot_id: boot_id.to_ascii_lowercase(),
+            device: stat.st_dev,
+            inode: stat.st_ino,
+        })
+    }
+
     /// Borrow the retained directory for transfer to a trusted recovery owner.
     /// The caller must protect the descriptor and coordinate exclusive authority.
     pub fn as_fd(&self) -> BorrowedFd<'_> {

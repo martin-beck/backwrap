@@ -11,7 +11,11 @@ sandbox, or guarantee that any operation can be rolled back.
 Build and test with `cargo build --locked` and `cargo test --locked`.
 
 `backwrap config template` prints a versioned TOML configuration;
-`backwrap config check PATH` validates one. The `auto` Unix-socket strategy
+`backwrap config check PATH` validates one. Invalid configurations report the
+line and Unicode-character column when available without printing source values.
+Configuration files must be regular files on Linux and at most 1 MiB in size;
+non-Linux configuration-file reading is not yet supported.
+The `auto` Unix-socket strategy
 will require Landlock pathname isolation when supported and otherwise a more
 restrictive syscall-filter fallback. `landlock` and `seccomp` request one
 mechanism explicitly. These are configuration choices for future work, not
@@ -39,6 +43,10 @@ network messages or charges cannot be undone by this plan.
 for a record marked quiescent, without deleting anything. Records and request
 directories must be trusted. A recorded state is not proof of quiescence, and
 no backend currently consumes the request or performs a rollback.
+Record input must be a regular file on Linux and at most 16 KiB; non-Linux
+record-file reading is not yet supported. Nonblocking acquisition avoids
+waiting for FIFO writers, but cannot guarantee device or remote filesystem
+operations never stall.
 
 ## Experimental adversarial tests
 

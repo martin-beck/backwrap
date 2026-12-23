@@ -61,6 +61,170 @@ fn invalid_configuration_does_not_echo_input() {
 }
 
 #[test]
+fn configuration_commands_report_redacted_locations() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("backwrap.toml");
+    let inputs = [
+        ("version = 1\nunknown_sensitive = 'value_sensitive'\n", 2),
+        (
+            "version = 1\n[lifecycle]\nauto_rollback = 'value_sensitive'\n",
+            3,
+        ),
+        (
+            "version = 1\n[isolation]\nunix_sockets = 'value_sensitive'\n",
+            3,
+        ),
+        ("version = 1\n[lifecycle]\nauto_rollback = [\n", 3),
+        ("version = 1\nversion = 1\n# value_sensitive\n", 2),
+        (
+            "version = 1\r\n[isolation]\r\nunknown_sensitive = 'value_sensitive'\r\n",
+            3,
+        ),
+    ];
+    for (input, line) in inputs {
+        fs::write(&file, input).unwrap();
+        for args in [
+            vec!["config", "check"],
+            vec!["lifecycle-plan", "--config"],
+            vec!["socket-plan", "--config"],
+        ] {
+            let result = command().args(args).arg(&file).output().unwrap();
+            assert!(!result.status.success());
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains(&format!("line {line}, column ")), "{error}");
+            assert!(!error.contains("unknown_sensitive"));
+            assert!(!error.contains("value_sensitive"));
+            assert!(error.len() < 250);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configuration_files_are_bounded_and_regular_for_every_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("backwrap.toml");
+    let commands = [
+        vec!["config", "check"],
+        vec!["lifecycle-plan", "--config"],
+        vec!["socket-plan", "--config"],
+    ];
+    let limit = backwrap::config::MAX_CONFIG_BYTES;
+    let mut valid = b"version = 1\n#".to_vec();
+    valid.resize(limit, b'x');
+    fs::write(&file, &valid).unwrap();
+    for args in &commands {
+        let output = command().args(args).arg(&file).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    valid.push(b'x');
+    fs::write(&file, &valid).unwrap();
+    for args in &commands {
+        let output = command().args(args).arg(&file).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("1 MiB size limit"));
+    }
+    fs::write(&file, b"version = 1\n\xffsecret-value").unwrap();
+    for args in &commands {
+        let output = command().args(args).arg(&file).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(error.contains("configuration must be UTF-8"));
+        assert!(!error.contains("secret-value"));
+    }
+    for args in &commands {
+        let output = command().args(args).arg(directory.path()).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
+    }
+    let missing = directory.path().join("missing.toml");
+    for args in &commands {
+        let output = command().args(args).arg(&missing).output().unwrap();
+        assert!(!output.status.success());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configuration_fifo_is_rejected_without_waiting_for_a_writer() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("config-fifo");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a valid NUL-terminated path in our temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    for args in [
+        vec!["config", "check"],
+        vec!["lifecycle-plan", "--config"],
+        vec!["socket-plan", "--config"],
+    ] {
+        let mut child = command()
+            .args(args)
+            .arg(&fifo)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(!status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("configuration command blocked on FIFO");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rollback_request_rejects_fifo_record_without_waiting() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("record-fifo");
+    let request = directory.path().join("request.json");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a valid NUL-terminated path in our temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut child = command()
+        .arg("rollback-request")
+        .arg(&fifo)
+        .arg("--request-file")
+        .arg(&request)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("rollback request blocked on FIFO");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!request.exists());
+}
+
+#[test]
 fn lifecycle_preview_defaults_to_retain_and_does_not_create_export() {
     let directory = tempfile::tempdir().unwrap();
     let destination = directory.path().join("result");

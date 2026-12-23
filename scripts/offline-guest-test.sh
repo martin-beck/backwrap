@@ -13,6 +13,7 @@ disk=${6:-}
 helper_gate_test=${7:-}
 fixture_supervisor=${8:?provide absolute path to the fixture supervisor}
 restricted_payload=${9:?provide absolute path to the restricted syscall probe}
+guardian=${10:?provide absolute path to the transaction guardian}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-offline-guest.XXXXXX")
 root=$work_dir/root
 mkdir -p "$root/bin" "$root/usr/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
@@ -49,6 +50,7 @@ if [ -n "$helper_gate_test" ]; then
 fi
 cp "$fixture_supervisor" "$root/backwrap-fixture-supervisor"
 cp "$restricted_payload" "$root/backwrap-restricted-payload"
+cp "$guardian" "$root/backwrap-transaction-guardian"
 cp scripts/offline-guest-init.sh "$root/init"
 chmod +x "$root/init"
 cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \
@@ -66,7 +68,7 @@ fi
 if [ -n "${BACKWRAP_BTRFS_CONTROL:-}" ]; then
     case "$BACKWRAP_BTRFS_CONTROL" in mount-only|subvolume) ;; *) echo "invalid Btrfs control" >&2; exit 1 ;; esac
     [ -n "$disk" ] || { echo "Btrfs control requires a disposable image" >&2; exit 1; }
-    timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \
+    timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init backwrap_control=$BACKWRAP_BTRFS_CONTROL" > "$work_dir/control.log" 2>&1
     grep -q "BACKWRAP_CONTROL=$BACKWRAP_BTRFS_CONTROL RESULT=0" "$work_dir/control.log"
@@ -74,14 +76,14 @@ if [ -n "${BACKWRAP_BTRFS_CONTROL:-}" ]; then
 elif [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
     [ -n "$disk" ] || { echo "two-boot test requires a disposable Btrfs image" >&2; exit 1; }
     for phase in prepare verify; do
-        timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \
+        timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
             -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
             -append "console=ttyS0 panic=-1 rdinit=/init backwrap_phase=$phase" > "$work_dir/$phase.log" 2>&1
         grep -q "BACKWRAP_REBOOT_PHASE=$phase RESULT=0" "$work_dir/$phase.log"
     done
     echo "Two-boot guest passed: $work_dir"
 else
-    timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 512 -smp 2 \
+    timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
     grep -q "BACKWRAP_GUEST_RESULT=0" "$work_dir/console.log"

@@ -421,9 +421,11 @@ is lost. It requires independently established process and mount quiescence,
 protected paths and resolved ambiguous publications. Missing or mismatched
 identities fail inspection; the operation preserves the journal and does not
 authorize recovery, mounting, deletion or infer what the lost owner completed.
-An active transaction whose execution result cannot be established may be
-recorded as `execution-unknown` by a trusted caller after resolving publication
-ambiguities. This terminal inventory state is not a failed payload result and
+When gate release or the execution result cannot be established, a trusted
+caller may record `execution-unknown` from either `preparing` or `active`,
+after resolving publication ambiguities. A payload can execute before its
+exec observation is published, so `preparing` alone does not establish that
+no effects occurred. This terminal inventory state is not a failed payload result and
 has no transition to cleanup or retry; its recorded layers remain inspectable
 under the same independently established quiescence and protection obligations.
 The record itself cannot determine whether processes or mount users stopped.
@@ -1158,6 +1160,10 @@ integration; a successful event write is not evidence of receipt. The owner
 must publish durably before acknowledging when durability is required. An
 acknowledgement is not proof of executable identity, payload success, or
 cleanup; a lost acknowledgement or failed publication is ambiguous.
+An interrupted fixture exchange is recorded as ExecutionUnknown from either
+Preparing or Active; it cannot be finalized as a failed payload merely from
+the journal phase or a channel error. A separately observed failed payload may
+still use the failed-retention path after its independent prerequisites hold.
 All bytes already buffered are validated before forwarding the event, but a
 later duplicate or malformed terminal frame can still arrive after delivery.
 The caller must treat any subsequent protocol failure as ambiguous and retain
@@ -1304,6 +1310,83 @@ retain the journal, mount and independent cgroup recovery authority; errors
 are not evidence of no effects. Recovery must terminate and observe the cgroup,
 wait or reap only owned children, and leave ambiguous storage intact. An empty
 cgroup does not prove mount or namespace quiescence.
+
+A protected preparing journal may additionally record a boot-scoped observation
+of a retained cgroup directory (boot ID, device and inode). A no-clobber staged
+publication preserves ambiguous sync outcomes, and a retained cgroup can be
+compared with the record or used to resolve a matching uncertain publication.
+This detects mismatches and records from another boot; it is not authentication
+or recovery authority. Cgroup inode reuse, replaced paths or untrusted procfs
+can invalidate the comparison. The caller must protect the journal, hierarchy,
+and live descriptor, establish exclusive transaction ownership and keep an
+independent guardian. No cleanup or payload release is authorized by the
+association alone, and no production runtime currently composes this check.
+
+An outer recovery owner can retain an adopted journal lock alongside the
+watchdog process and its cgroup handle. Waiting returns separate watchdog and
+cgroup cleanup observations while the owner retains both handles on failure.
+This composition does not authenticate their association, preserve authority
+if the outer owner dies, reap unrelated descendants, or establish mount
+quiescence. It is not yet a production guardian launch or restart protocol.
+A one-shot sender retains its preparing journal and cgroup handles while it
+checks the transaction association, transfers the lock and waits for an exact
+acknowledgement. Failed or ambiguous transfers cannot be retried on that
+sender. A disposable guest exercises this transfer between distinct owner and
+guardian processes before releasing a gated payload. The caller must protect
+the channel and paths and retain independent recovery authority; the reply
+neither authenticates the guardian nor proves it survives the transfer.
+A dedicated internal transaction guardian can adopt a preparing journal and
+retain its lock, cgroup and owner pidfd in a separate process. After owner
+exit it attempts cgroup cleanup and records ExecutionUnknown, preserving the
+two outcomes separately and continuing to hold its lock. An adoption or ACK
+failure retains any received lock. This trusted primitive is not a complete
+runtime: the caller must authenticate and protect all endpoints, arrange
+independent guardian-death recovery, exclude concurrent writers, and establish
+mount quiescence. It does not implement a restart protocol or cleanup permit.
+An outer owner can retain a separate journal lock and cgroup handle while
+observing the guardian as its direct child. Once guardian death is observed,
+it can attempt cgroup cleanup and record ExecutionUnknown as separate results;
+timeouts do neither. This remains a caller-protected primitive: it requires
+exclusive wait and journal ownership, independent recovery if the outer owner
+dies, and separate proof of quiescence before inspecting or removing storage.
+During nested launches, the watchdog also checks its private owner-lifetime
+channel while waiting for helper readiness, ptrace stops and exec-event
+acknowledgement. Owner loss in those waits interrupts the attempt and retains
+the existing cleanup obligations; it is not proof of process or storage
+quiescence. Setup stream and incoming descriptor waits also observe owner
+loss. Descriptor validation, acknowledgement and individual kernel operations
+remain bounded by their existing timeouts, not by an immediate owner-death
+guarantee.
+For an independently established unresolved execution, the outer owner
+can attempt recovery and append ExecutionUnknown while retaining both results
+and all handles. The publication is single-attempt, including pre-publication
+failures, and an ambiguous sync requires independent reconciliation. This record
+does not attest guardian death, process or mount quiescence, or permit cleanup.
+A disposable KVM test now composes the actual nested watchdog, gated helper,
+payload exec observation, protected cgroup association and retained journal:
+after a payload marker appears, the outer owner kills the watchdog, attempts
+cgroup cleanup and records ExecutionUnknown. This controlled test does not
+establish authenticated authority, mount quiescence, durable restart recovery,
+or a supported production launch path.
+
+An experimental outer owner monitor may retain the guardian recovery handle
+and an exclusively owned direct owner child. It observes guardian death before
+signalling and reaping that owner. Recovery is a separate explicit call after
+the caller resolves interrupted journal writes. Timeouts
+and errors retain the handles; each wait has its own best-effort deadline.
+This requires caller-authenticated identities, exclusive journal writers and
+waiters, protected paths, and independent recovery if the monitor dies. It
+does not fence owner descendants that possess journal authority, resolve prior
+ambiguous writes, prove mount quiescence, or implement a production launcher.
+The monitor can explicitly re-sync an independently identified expected head
+after fencing. A controlled guest pauses a live journal writer before file sync
+and at both post-publication directory syncs, then fences it and checks mismatch
+rejection and expected-head re-sync. This does not identify the expected record
+for a real caller, resolve unrelated sidecars, or qualify a mounted workload.
+Another controlled guest test leaves the journal preparing and the exec event
+unacknowledged, observes an actual payload marker, kills the watchdog, and
+records ExecutionUnknown. It demonstrates the release-to-publication gap,
+not an authenticated handoff or a complete recovery protocol.
 
 Before any integration claim, disposable stable-kernel KVM tests must exercise
 distinct outer and inner PID namespaces and prove the observed exec belongs to

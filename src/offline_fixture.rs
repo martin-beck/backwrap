@@ -127,12 +127,8 @@ enum FixtureStorage<'a> {
     Btrfs(Option<(&'a mut crate::transaction_record::ProtectedJournal, &'a str)>),
 }
 
-/// A checked baseline in a disposable guest. Identity is not ownership proof.
-#[derive(Debug)]
-pub struct GuestBaseline {
-    pub path: std::path::PathBuf,
-    pub identity: crate::storage_snapshot::SubvolumeIdentity,
-}
+/// Compatibility name for a checked baseline observation.
+pub type GuestBaseline = crate::storage_snapshot::PreparedBaseline;
 
 /// A controlled fixture that keeps its journal and mount borrowed together.
 /// This does not verify process quiescence, ownership or durable recovery.
@@ -300,6 +296,11 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
                 "process recovery is incomplete; retain fixture ownership",
             ));
         }
+        require_classified_fixture_outcome(
+            self.launch.attempted,
+            self.launch.evidence.as_ref(),
+            self.launch.watchdog.unwind_recovery_evidence().is_some(),
+        )?;
         if matches!(
             self.launch.head()?.map(|record| record.state),
             Some(crate::transaction_record::State::ExecutionUnknown)
@@ -400,7 +401,7 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         unsafe { self.launch.record_execution_unknown() }
     }
 
-    /// Record an interrupted exchange while retaining all teardown handles.
+    /// Record an interrupted exchange as an unknown outcome, retaining all handles.
     ///
     /// # Safety
     /// The caller must meet `LaunchBoundFixture::record_failed_exchange`
@@ -416,8 +417,8 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         unsafe { self.launch.record_failed_exchange() }
     }
 
-    /// Finalize a failed payload or interrupted exchange without releasing
-    /// the teardown owner.
+    /// Finalize an independently observed failed payload without releasing the
+    /// teardown owner. An interrupted exchange is not a failed payload result.
     ///
     /// # Safety
     /// The caller must meet `LaunchBoundFixture::finalize_failed_retained`
@@ -495,6 +496,18 @@ fn complete_process_recovery(
 }
 
 impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
+    #[cfg(test)]
+    pub(crate) unsafe fn test_record_active(
+        &mut self,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        // SAFETY: this is limited to disposable, exclusively owned guest tests.
+        unsafe {
+            self.fixture
+                .journal
+                .append(crate::transaction_record::State::Active)
+        }
+    }
+
     /// Start the internal fixture watchdog with the retained cgroup identity.
     /// The caller still selects and protects the executable, payload and mount.
     ///
@@ -876,13 +889,13 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         unsafe { self.fixture.record_execution_unknown(&self.transaction_id) }
     }
 
-    /// Record a failed exchange without dropping its launch owner. The visible
-    /// journal head determines whether preparation or active execution failed;
-    /// either case may already have produced filesystem side effects.
+    /// Record an interrupted exchange as an unknown execution outcome without
+    /// dropping its launch owner. The journal phase cannot establish whether
+    /// release occurred or whether the payload failed.
     ///
     /// # Safety
     /// The caller must protect the fixture, journal, cgroup and channels,
-    /// independently establish this launch failed and all users are stopped,
+    /// independently establish the outcome is unresolved and all users are stopped,
     /// preserve side effects, and resolve all ambiguous journal publications.
     /// Observations do not establish association, quiescence or authorization.
     pub unsafe fn record_failed_exchange(
@@ -893,26 +906,23 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
             .fixture
             .head()?
             .ok_or_else(|| io::Error::other("fixture journal is empty"))?;
-        match head.state {
-            crate::transaction_record::State::Preparing => {
-                // SAFETY: the caller accepts the failed-exchange obligations.
-                unsafe { self.fixture.record_preparing_failed(&self.transaction_id) }
-            }
-            crate::transaction_record::State::Active => {
-                // SAFETY: the caller accepts the failed-exchange obligations.
-                unsafe { self.fixture.record_active_failed(&self.transaction_id) }
-            }
-            _ => Err(io::Error::other("fixture journal is not preparing or active").into()),
+        if !matches!(
+            head.state,
+            crate::transaction_record::State::Preparing | crate::transaction_record::State::Active
+        ) {
+            return Err(io::Error::other("fixture journal is not preparing or active").into());
         }
+        // SAFETY: the caller accepts the unknown-outcome obligations.
+        unsafe { self.fixture.record_execution_unknown(&self.transaction_id) }
     }
 
-    /// Retain failed output after a failed payload or interrupted exchange,
-    /// without releasing this launch owner.
+    /// Retain failed output after an observed failed payload, without releasing
+    /// this launch owner. An interrupted exchange cannot establish failure.
     ///
     /// # Safety
     /// The caller must independently verify a failed outcome and meet the
-    /// obligations of `record_active_failed` or `record_failed_exchange`, as
-    /// applicable, and `MountedFixtureOwner::finalize_failed_retained`.
+    /// obligations of `record_active_failed` and
+    /// `MountedFixtureOwner::finalize_failed_retained`.
     /// Observations do not establish quiescence, durable ownership or recovery.
     pub unsafe fn finalize_failed_retained(
         &mut self,
@@ -969,9 +979,6 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
     }
 
     fn require_failed_outcome(&self) -> io::Result<()> {
-        if self.require_failed_exchange().is_ok() {
-            return Ok(());
-        }
         let evidence = self
             .evidence
             .as_ref()
@@ -1200,7 +1207,7 @@ impl<'a> MountedFixtureOwner<'a> {
         Ok(())
     }
 
-    /// Record an unknown active execution outcome while preserving the mount.
+    /// Record an unknown execution outcome while preserving the mount.
     ///
     /// # Safety
     /// The caller must own and protect the fixture and journal, establish
@@ -1217,11 +1224,11 @@ impl<'a> MountedFixtureOwner<'a> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         if head.transaction_id != transaction_id
             || head.backend != Backend::BtrfsOverlay
-            || head.state != State::Active
+            || !matches!(head.state, State::Preparing | State::Active)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "fixture outcome does not match active journal",
+                "fixture outcome does not match preparing or active journal",
             )
             .into());
         }
@@ -1539,6 +1546,25 @@ fn validate_unknown_fixture_observations(
     Ok(())
 }
 
+fn require_classified_fixture_outcome(
+    attempted: bool,
+    evidence: Option<&crate::supervisor_recovery::WatchdogExchangeEvidence>,
+    unwound: bool,
+) -> io::Result<()> {
+    if attempted && !unwound {
+        if let Some(evidence) = evidence {
+            if validate_successful_fixture_observations(evidence).is_ok()
+                || validate_failed_fixture_observations(evidence).is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(io::Error::other(
+        "fixture outcome is unclassified; retain fixture ownership and storage",
+    ))
+}
+
 fn validate_successful_fixture_observations(
     evidence: &crate::supervisor_recovery::WatchdogExchangeEvidence,
 ) -> io::Result<()> {
@@ -1735,86 +1761,10 @@ pub unsafe fn prepare_guest_baseline(
     journal: &mut crate::transaction_record::ProtectedJournal,
     transaction_id: &str,
 ) -> Result<GuestBaseline, crate::transaction_record::PublishError> {
-    use crate::transaction_record::{Backend, State};
-    let head = journal
-        .head()?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
-    if head.transaction_id != transaction_id
-        || head.backend != Backend::BtrfsOverlay
-        || head.state != State::Preparing
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "journal does not identify a preparing Btrfs overlay",
-        )
-        .into());
+    // SAFETY: the fixture caller accepts the same preparation obligations.
+    unsafe {
+        crate::storage_snapshot::prepare_baseline(source, destination, journal, transaction_id)
     }
-    let parent = destination
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs parent"))?;
-    let name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs simple name"))?;
-    crate::transaction_record::BtrfsIdentityRecord {
-        version: 1,
-        transaction_id: transaction_id.into(),
-        name: name.into(),
-        filesystem_id: [1; 16],
-        tree_id: 1,
-        uuid: [1; 16],
-    }
-    .validate()?;
-    match journal.baseline_identity() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "baseline identity already exists",
-            )
-            .into());
-        }
-    }
-    // SAFETY: the harness accepts source quiescence and protected-path obligations.
-    unsafe { crate::storage_snapshot::create_baseline(source, destination) }?;
-    let root = rustix::fs::openat2(
-        rustix::fs::CWD,
-        parent,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-        rustix::fs::ResolveFlags::NO_SYMLINKS,
-    )
-    .map_err(io::Error::from)?;
-    let directory = rustix::fs::openat2(
-        &root,
-        name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-        rustix::fs::ResolveFlags::BENEATH
-            | rustix::fs::ResolveFlags::NO_SYMLINKS
-            | rustix::fs::ResolveFlags::NO_XDEV,
-    )
-    .map_err(io::Error::from)?;
-    let identity = crate::storage_snapshot::subvolume_identity_fd(&directory)?;
-    crate::storage_snapshot::ensure_read_only(&directory)?;
-    let record = crate::transaction_record::BtrfsIdentityRecord {
-        version: 1,
-        transaction_id: transaction_id.into(),
-        name: name.into(),
-        filesystem_id: identity.filesystem_id,
-        tree_id: identity.tree_id,
-        uuid: identity.uuid,
-    };
-    // SAFETY: the harness protects the actual baseline and journal.
-    unsafe { journal.publish_baseline_identity(&record) }?;
-    Ok(GuestBaseline {
-        path: destination.to_owned(),
-        identity,
-    })
 }
 
 unsafe fn run_fixture(
@@ -2229,6 +2179,11 @@ mod tests {
             })),
         };
         assert!(super::validate_successful_fixture_observations(&evidence).is_ok());
+        assert!(super::require_classified_fixture_outcome(false, None, false).is_err());
+        assert!(super::require_classified_fixture_outcome(true, None, false).is_err());
+        assert!(super::require_classified_fixture_outcome(false, Some(&evidence), false).is_err());
+        assert!(super::require_classified_fixture_outcome(true, Some(&evidence), true).is_err());
+        assert!(super::require_classified_fixture_outcome(true, Some(&evidence), false).is_ok());
         evidence.recovery.reaped_status = None;
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
         evidence.recovery.reaped_status = Some(status(1));
@@ -2241,6 +2196,7 @@ mod tests {
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
         evidence.exchange = Ok(());
         evidence.watchdog_result = None;
+        assert!(super::require_classified_fixture_outcome(true, Some(&evidence), false).is_err());
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
         evidence.watchdog_result = Some(Ok(WatchdogOutcome {
             payload_status: status(1),
@@ -2248,6 +2204,7 @@ mod tests {
         }));
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
         assert!(super::validate_failed_fixture_observations(&evidence).is_ok());
+        assert!(super::require_classified_fixture_outcome(true, Some(&evidence), false).is_ok());
         evidence.recovery.reaped_status = None;
         assert!(super::validate_failed_fixture_observations(&evidence).is_err());
         evidence.recovery.reaped_status = Some(status(1));

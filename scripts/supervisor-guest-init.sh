@@ -16,13 +16,23 @@ export BACKWRAP_FIXTURE_SUPERVISOR=/backwrap-fixture-supervisor
 /test-binary --ignored --test-threads=1 process_lifecycle::tests::
 result=$?
 if [ "$result" -eq 0 ]; then
+    /test-binary --ignored --exact transaction_record::tests::cgroup_association_matches_only_the_retained_live_group --nocapture > /tmp/cgroup-association.log 2>&1
+    result=$?
+    cat /tmp/cgroup-association.log
+    if [ "$result" -eq 0 ]; then
+        grep -q "^test transaction_record::tests::cgroup_association_matches_only_the_retained_live_group \.\.\. ok$" /tmp/cgroup-association.log || result=1
+    fi
+fi
+if [ "$result" -eq 0 ]; then
     /test-binary --ignored --test-threads=1 supervisor::tests::
     result=$?
 fi
 if [ "$result" -eq 0 ]; then
-    # This fixture requires a Btrfs disk and runs in offline-guest-init.sh.
+    # These fixtures require a Btrfs disk and run in offline-guest-init.sh.
     /test-binary --ignored --test-threads=1 supervisor_recovery::tests:: \
         --skip supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary \
+        --skip supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death \
+        --skip supervisor_recovery::tests::guardian_retains_owner_created_mounted_transaction \
         > /tmp/supervisor-recovery-test.log 2>&1
     result=$?
     cat /tmp/supervisor-recovery-test.log

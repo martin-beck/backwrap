@@ -96,6 +96,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     fi
 fi
 if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::journal_handoff_retains_authority_on_failure --nocapture > /tmp/journal-handoff-test.log 2>&1 || result=$?
+    cat /tmp/journal-handoff-test.log
+    grep -q "^test supervisor_recovery::tests::journal_handoff_retains_authority_on_failure ... ok$" /tmp/journal-handoff-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/journal-handoff-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::owner_monitor_invalid_descriptor_does_not_kill_cgroup --nocapture > /tmp/invalid-owner-pidfd-test.log 2>&1 || result=$?
     cat /tmp/invalid-owner-pidfd-test.log
     grep -q "^test supervisor_recovery::tests::owner_monitor_invalid_descriptor_does_not_kill_cgroup ... ok$" /tmp/invalid-owner-pidfd-test.log || result=1
@@ -108,10 +114,86 @@ if [ "$result" -eq 0 ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-cgroup-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::ancestor_subreaper_reaps_gated_helper_after_owner_death --nocapture > /tmp/ancestor-reaper-test.log 2>&1 || result=$?
+    cat /tmp/ancestor-reaper-test.log
+    grep -q "^test supervisor_recovery::tests::ancestor_subreaper_reaps_gated_helper_after_owner_death ... ok$" /tmp/ancestor-reaper-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/ancestor-reaper-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::ancestor_subreaper_cleans_payload_after_owner_death --nocapture > /tmp/ancestor-postexec-test.log 2>&1 || result=$?
+    cat /tmp/ancestor-postexec-test.log
+    grep -q "^test supervisor_recovery::tests::ancestor_subreaper_cleans_payload_after_owner_death ... ok$" /tmp/ancestor-postexec-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/ancestor-postexec-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death --nocapture > /tmp/guardian-combined-test.log 2>&1 || result=$?
+    cat /tmp/guardian-combined-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death ... ok$" /tmp/guardian-combined-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-combined-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::nested_guardian_retains_mounted_storage_after_payload_exec --nocapture > /tmp/nested-mounted-storage-test.log 2>&1 || result=$?
+    cat /tmp/nested-mounted-storage-test.log
+    grep -q "^test supervisor_recovery::tests::nested_guardian_retains_mounted_storage_after_payload_exec ... ok$" /tmp/nested-mounted-storage-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/nested-mounted-storage-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::guardian_retains_owner_created_mounted_transaction --nocapture > /tmp/guardian-mounted-test.log 2>&1 || result=$?
+    cat /tmp/guardian-mounted-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_retains_owner_created_mounted_transaction ... ok$" /tmp/guardian-mounted-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-mounted-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_death_recovery_terminates_group_and_retains_unknown --nocapture > /tmp/guardian-death-recovery-test.log 2>&1 || result=$?
+    cat /tmp/guardian-death-recovery-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_death_recovery_terminates_group_and_retains_unknown ... ok$" /tmp/guardian-death-recovery-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-death-recovery-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_death_fences_owner_before_unknown --nocapture > /tmp/guardian-owner-death-test.log 2>&1 || result=$?
+    cat /tmp/guardian-owner-death-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_owner_death_fences_owner_before_unknown ... ok$" /tmp/guardian-owner-death-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-owner-death-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_reconciles_live_interrupted_writer --nocapture > /tmp/guardian-live-writer-test.log 2>&1 || result=$?
+    cat /tmp/guardian-live-writer-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_owner_reconciles_live_interrupted_writer ... ok$" /tmp/guardian-live-writer-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-live-writer-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::transaction_guardian_process_retains_unknown_after_owner_death --nocapture > /tmp/transaction-guardian-test.log 2>&1 || result=$?
+    cat /tmp/transaction-guardian-test.log
+    grep -q "^test supervisor_recovery::tests::transaction_guardian_process_retains_unknown_after_owner_death ... ok$" /tmp/transaction-guardian-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/transaction-guardian-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact storage::tests::preparing_owner_retains_partial_storage_at_each_failure_stage --nocapture > /tmp/preparing-storage-faults.log 2>&1 || result=$?
+    cat /tmp/preparing-storage-faults.log
+    grep -q "^test storage::tests::preparing_owner_retains_partial_storage_at_each_failure_stage ... ok$" /tmp/preparing-storage-faults.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/preparing-storage-faults.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_fences_active_mounted_transaction --nocapture > /tmp/guardian-fenced-mounted-test.log 2>&1 || result=$?
+    cat /tmp/guardian-fenced-mounted-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_owner_fences_active_mounted_transaction ... ok$" /tmp/guardian-fenced-mounted-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-fenced-mounted-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction --nocapture > /tmp/guardian-nested-owner-test.log 2>&1 || result=$?
+    cat /tmp/guardian-nested-owner-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction ... ok$" /tmp/guardian-nested-owner-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-nested-owner-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::nested_watchdog_stops_payload_after_owner_process_death --nocapture > /tmp/nested-owner-death-test.log 2>&1 || result=$?
     cat /tmp/nested-owner-death-test.log
     grep -q "^test supervisor_recovery::tests::nested_watchdog_stops_payload_after_owner_process_death ... ok$" /tmp/nested-owner-death-test.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/nested-owner-death-test.log || result=1
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::nested_watchdog_stops_payload_when_owner_dies_during_exec_ack --nocapture > /tmp/nested-owner-ack-test.log 2>&1 || result=$?
+    cat /tmp/nested-owner-ack-test.log
+    grep -q "^test supervisor_recovery::tests::nested_watchdog_stops_payload_when_owner_dies_during_exec_ack ... ok$" /tmp/nested-owner-ack-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/nested-owner-ack-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
     /identity-test --ignored --exact offline_fixture::tests::mounted_fixture_owner_retains_handles_after_busy_unmount --nocapture > /tmp/owner-test.log 2>&1 || result=$?
