@@ -58,6 +58,42 @@ claiming a complete general-purpose rollback system.
 
 ## Lifecycle requests and future export
 
+### Trusted-source image exporter contract
+
+The first usable image exporter is a trusted-caller component, not a sandbox
+or a recovery authority. Its input is a protected, stable, quiescent merged
+directory and a distinct protected destination. The initial result format is an
+ext4 image containing the complete supported merged tree; an OverlayFS upper
+directory alone is not a result. The caller must prevent new writers, mount
+changes, aliases and replacement of paths or descriptors throughout export.
+Automatic export after an arbitrary process requires the runtime to establish
+those conditions and retain independent recovery authority first.
+
+The initial supported tree consists of regular files and directories whose
+content, ownership, permissions, nanosecond modification times, hard links,
+sparse extents and visible extended attributes can be compared completely.
+Symlinks and special objects are rejected as incomplete by the descriptor-based
+comparator; ACL semantics and invisible attributes are not generally proven.
+Unsupported or unobservable properties, comparison limits, missing privileges,
+and mismatches must fail export rather than be represented as a successful
+complete result. Limits and required host tools must be explicit inputs.
+
+One retained owner must carry the source, stage, formatter, loop device, mount,
+copy supervisor and recovery handles across create, format, attach, copy,
+quiesce, unmount, sync, read-only reopen, comparison and no-replace publication.
+Each failure must preserve the stage and relevant authority for diagnosis; an
+indeterminate publication is not a definite failure or permission to retry.
+The read-only view must correspond to the same staged image subsequently
+published, and writable aliases must remain excluded. Dropping an owner must
+not be presented as successful cleanup. No automatic rollback or transaction
+discard may follow a failed or incomplete export.
+
+Qualification must exercise the actual owner on a disposable filesystem,
+including a successful reopened image and failure paths for formatter and copy
+timeouts, unsupported or mismatched data, nested mounts, sparse files, name
+collisions, sync errors, busy unmount and interruption. Evidence must distinguish
+the tested environment and observed behavior from crash or power-loss safety.
+
 The versioned configuration defaults to retention and can request automatic
 rollback, select all supported transaction-owned state classes or filesystem
 state, and specify a result-export destination and selection. Export is requested
