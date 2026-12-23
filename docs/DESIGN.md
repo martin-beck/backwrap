@@ -1327,6 +1327,12 @@ can attempt recovery and append ExecutionUnknown while retaining both results
 and all handles. The publication is single-attempt, including pre-publication
 failures, and an ambiguous sync requires independent reconciliation. This record
 does not attest guardian death, process or mount quiescence, or permit cleanup.
+A disposable KVM test now composes the actual nested watchdog, gated helper,
+payload exec observation, protected cgroup association and retained journal:
+after a payload marker appears, the outer owner kills the watchdog, attempts
+cgroup cleanup and records ExecutionUnknown. This controlled test does not
+establish authenticated authority, mount quiescence, durable restart recovery,
+or a supported production launch path.
 
 Before any integration claim, disposable stable-kernel KVM tests must exercise
 distinct outer and inner PID namespaces and prove the observed exec belongs to
