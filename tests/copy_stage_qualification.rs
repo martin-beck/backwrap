@@ -21,20 +21,49 @@ use std::time::{Duration, Instant};
 fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     let root = Path::new("/scratch/copy-stage");
     std::fs::create_dir(root)?;
-    let lower = root.join("lower");
+    let btrfs_image = root.join("btrfs.img");
+    let btrfs_mount = root.join("btrfs");
+    let lower = btrfs_mount.join("lower");
     let source = root.join("source");
     let target = root.join("target");
     let payload = target.join("payload");
-    std::fs::create_dir(&lower)?;
+    let namespace = backwrap::overlay_mount::PrivateMountNamespace::enter()?;
+    let btrfs_file = std::fs::File::create(&btrfs_image)?;
+    btrfs_file.set_len(160 * 1024 * 1024)?;
+    drop(btrfs_file);
+    if !Command::new("/usr/sbin/mkfs.btrfs")
+        .args(["-q", "-f"])
+        .arg(&btrfs_image)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("fixture Btrfs formatting failed"));
+    }
+    std::fs::create_dir(&btrfs_mount)?;
+    if !Command::new("/bin/mount")
+        .args(["-t", "btrfs", "-o", "loop"])
+        .arg(&btrfs_image)
+        .arg(&btrfs_mount)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("fixture Btrfs mount failed"));
+    }
+    let btrfs_source = btrfs_mount.join("baseline-source");
+    if !Command::new("/usr/bin/btrfs")
+        .args(["subvolume", "create"])
+        .arg(&btrfs_source)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("fixture Btrfs source creation failed"));
+    }
     std::fs::create_dir(&source)?;
     std::fs::create_dir(&target)?;
-    std::fs::write(lower.join("file"), b"baseline")?;
-    std::fs::write(lower.join("deleted"), b"remove")?;
-    use backwrap::storage::StorageBackend;
+    std::fs::write(btrfs_source.join("file"), b"baseline")?;
+    std::fs::write(btrfs_source.join("deleted"), b"remove")?;
     use backwrap::transaction_record::{Backend, ProtectedJournal, Record, State};
-    let namespace = backwrap::overlay_mount::PrivateMountNamespace::enter()?;
-    let mut layer = backwrap::storage::OverlayStorage.prepare(root)?;
-    let journal_root = root.join("journal");
+    let journal_root = btrfs_mount.join("journal");
     std::fs::create_dir(&journal_root)?;
     std::fs::create_dir(journal_root.join("entries"))?;
     std::fs::create_dir(journal_root.join("staging"))?;
@@ -49,10 +78,30 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     };
     // SAFETY: this synthetic fixture is the only journal writer.
     unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
-    let overlay = namespace.mount_overlay(&lower, &mut layer, &source)?;
-    // SAFETY: the disposable test controls both handles and the namespace.
-    let mut owner =
-        unsafe { backwrap::offline_fixture::MountedFixtureOwner::new(&mut journal, overlay) };
+    // SAFETY: this guest owns the quiescent source and protected paths.
+    unsafe {
+        backwrap::offline_fixture::prepare_guest_baseline(
+            &btrfs_source,
+            &lower,
+            &mut journal,
+            "image-fixture",
+        )
+    }
+    .map_err(io::Error::other)?;
+    // SAFETY: the guest exclusively owns the Btrfs parent and transaction name.
+    let mut layer =
+        unsafe { backwrap::storage::BtrfsOverlayStorage.prepare_named(&btrfs_mount, "overlay") }?;
+    // SAFETY: this guest owns both identity-bound journal and layer.
+    unsafe { layer.bind_btrfs_journal(&journal, "image-fixture") }.map_err(io::Error::other)?;
+    // SAFETY: this guest protects the baseline and journal from replacement.
+    let baseline =
+        unsafe { backwrap::storage_snapshot::reopen_guest_baseline(&btrfs_mount, &mut journal) }?;
+    // SAFETY: this guest owns the namespace and identity-bound components.
+    let mut owner = unsafe {
+        backwrap::offline_fixture::MountedFixtureOwner::mount_checked_btrfs(
+            &namespace, baseline, &mut layer, &source,
+        )
+    }?;
     // SAFETY: this is a synthetic fixture transition, not an exec observation.
     unsafe { owner.record_exec_observed("image-fixture") }.map_err(io::Error::other)?;
     let merged_root = std::fs::File::open(&source)?;
@@ -723,8 +772,17 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     unsafe { owner.finalize_retained("image-fixture") }.map_err(io::Error::other)?;
     assert_eq!(owner.head()?.unwrap().state, State::Retained);
     drop(owner);
-    layer.discard()?;
+    assert!(layer.discard().is_err());
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
     assert!(lower.join("deleted").is_file());
+    drop(layer);
+    drop(journal);
+    if !Command::new("/bin/umount")
+        .arg(&btrfs_mount)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("fixture Btrfs unmount failed"));
+    }
     Ok(())
 }

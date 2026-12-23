@@ -22,12 +22,19 @@ for applet in sh mount umount mkdir poweroff insmod; do ln -s busybox "$root/bin
 zstd -dc "${BACKWRAP_OVERLAY_MODULE:?provide the matching compressed overlay module}" > "$root/overlay.ko"
 cp /usr/sbin/mke2fs "$root/usr/sbin/mke2fs"
 cp /usr/bin/rsync "$root/usr/bin/rsync"
+cp /usr/bin/btrfs "$root/usr/bin/btrfs"
+cp /usr/sbin/mkfs.btrfs "$root/usr/sbin/mkfs.btrfs"
 cp /usr/bin/setfacl "$root/usr/bin/setfacl"
 cp /usr/bin/getfacl "$root/usr/bin/getfacl"
-for executable in /usr/sbin/mke2fs /usr/bin/rsync /usr/bin/setfacl /usr/bin/getfacl "$test_binary"; do
+for executable in /usr/sbin/mke2fs /usr/sbin/mkfs.btrfs /usr/bin/rsync /usr/bin/btrfs /usr/bin/setfacl /usr/bin/getfacl "$test_binary"; do
     for lib in $(ldd "$executable" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'); do
         [ -e "$root/usr/lib/x86_64-linux-gnu/${lib##*/}" ] || cp "$lib" "$root/usr/lib/x86_64-linux-gnu/"
     done
+done
+module_dir=${BACKWRAP_BTRFS_MODULE_DIR:?provide the matching kernel module tree}
+for module in lib/crypto/libblake2b lib/raid6/raid6_pq crypto/xor fs/btrfs/btrfs; do
+    name=${module##*/}
+    zstd -dc "$module_dir/$module.ko.zst" > "$root/$name.ko"
 done
 cp /lib64/ld-linux-x86-64.so.2 "$root/usr/lib64/"
 cp "$test_binary" "$root/image-test"

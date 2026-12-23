@@ -7,6 +7,9 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
 insmod /overlay.ko || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
+for module in libblake2b raid6_pq xor btrfs; do
+    insmod "/$module.ko" || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
+done
 mount -t cgroup2 cgroup2 /sys/fs/cgroup || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
 mkdir /sys/fs/cgroup/backwrap-image-parent || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
 mkdir /scratch
