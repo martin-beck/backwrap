@@ -6602,6 +6602,138 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires disposable Btrfs, cgroup, bubblewrap and BACKWRAP_TEST_HELPER"]
+    fn nested_guardian_retains_mounted_storage_after_payload_exec() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::os::unix::net::UnixDatagram;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-mounted-nested-")
+            .tempdir_in(parent)
+            .unwrap();
+        let storage_parent = std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap();
+        let storage = tempfile::Builder::new()
+            .prefix("backwrap-mounted-nested-")
+            .tempdir_in(storage_parent)
+            .unwrap();
+        std::process::Command::new("btrfs")
+            .args(["subvolume", "create"])
+            .arg(storage.path().join("source-subvol"))
+            .status()
+            .unwrap()
+            .success()
+            .then_some(())
+            .unwrap();
+        std::fs::write(storage.path().join("source-subvol/file"), b"baseline").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        // SAFETY: this disposable guest protects the journal, storage and cgroups.
+        let mut journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let initial = Record {
+            version: 1,
+            transaction_id: "nested-mounted".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.unwrap();
+        unsafe {
+            crate::offline_fixture::prepare_guest_baseline(
+                &storage.path().join("source-subvol"),
+                &storage.path().join("baseline"),
+                &mut journal,
+                "nested-mounted",
+            )
+        }
+        .unwrap();
+        let mut layer =
+            unsafe { crate::storage::BtrfsOverlayStorage.prepare_named(storage.path(), "overlay") }
+                .unwrap();
+        unsafe { layer.bind_btrfs_journal(&journal, "nested-mounted") }.unwrap();
+        let target = storage.path().join("merged");
+        std::fs::create_dir(&target).unwrap();
+        let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
+        let mount = namespace
+            .mount_overlay(&storage.path().join("baseline"), &mut layer, &target)
+            .unwrap();
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        unsafe { journal.publish_cgroup_identity(&initial.transaction_id, &cgroup) }.unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        crate::supervisor_transfer::send_descriptor(&sender, lock.as_fd()).unwrap();
+        let retained = match unsafe {
+            receive_preparing_journal_and_ack(&receiver, root.path(), &cgroup, "nested-mounted")
+        } {
+            Ok(journal) => journal,
+            Err(_) => panic!("preparing handoff failed"),
+        };
+        let mut ack = [0];
+        assert_eq!(sender.recv(&mut ack).unwrap(), 1);
+        assert_eq!(ack, *b"A");
+        assert_eq!(retained.head().unwrap().unwrap().state, State::Preparing);
+        let marker = target.join("file");
+        let mut command = Command::new("/backwrap-fixture-supervisor");
+        command.args([
+            "nested-watchdog",
+            group.path().to_str().unwrap(),
+            "/backwrap-exec-helper",
+            "/bin/busybox",
+            "12000",
+            "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+            "sh",
+            "-c",
+            "echo changed > \"$1\"; exec /bin/busybox sleep 30",
+            "fixture",
+            marker.to_str().unwrap(),
+        ]);
+        let (watchdog, _result, mut event, _lifetime) =
+            unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+        let mut outer = unsafe { OuterGuardianRecovery::new(watchdog, retained) };
+        super::receive_exec_observed_and_ack(&mut event, [29; 16], Duration::from_secs(12), || {
+            unsafe { outer.journal.append(State::Active) }
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(())
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while std::fs::read(&marker).unwrap() == b"baseline" {
+            assert!(
+                Instant::now() < deadline,
+                "nested payload did not modify mounted storage"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        outer.watchdog.child.kill().unwrap();
+        let evidence = unsafe { outer.recover_and_record_unknown(Duration::from_secs(5)) };
+        assert!(
+            evidence
+                .recovery
+                .wait
+                .as_ref()
+                .is_ok_and(|status| !status.success())
+        );
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert_eq!(evidence.publication.unwrap().state, State::ExecutionUnknown);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"changed\n");
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(mount);
+        let view = unsafe {
+            crate::storage::inspect_interrupted_btrfs_pair(storage.path(), &mut outer.journal)
+        }
+        .unwrap();
+        assert_eq!(
+            view.read_baseline(std::path::Path::new("file"), 16)
+                .unwrap(),
+            b"baseline"
+        );
+        assert_eq!(
+            view.read_upper(std::path::Path::new("file"), 16).unwrap(),
+            b"changed\n"
+        );
+    }
+
+    #[test]
     #[ignore = "requires a disposable cgroup, bubblewrap and BACKWRAP_TEST_HELPER"]
     fn nested_guardian_death_before_exec_publication_preserves_unknown() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
