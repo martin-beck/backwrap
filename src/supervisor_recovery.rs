@@ -1720,7 +1720,6 @@ pub unsafe fn run_nested_watchdog_with_event(
     lifetime: &std::os::unix::net::UnixStream,
     mut on_exec: impl FnMut() -> io::Result<()>,
 ) -> io::Result<WatchdogOutcome> {
-    use std::io::Read;
     // SAFETY: the caller provides a dedicated reaper and protected cgroup.
     let reaper = unsafe { Subreaper::enable() }?;
     ensure_nested_owner_live(lifetime)?;
@@ -1767,14 +1766,9 @@ pub unsafe fn run_nested_watchdog_with_event(
     let mut phase = "setup";
     let mut observer = None;
     let operation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
-        worker.channel.set_write_timeout(Some(timeout))?;
-        worker.transfer.set_read_timeout(Some(timeout))?;
-        worker.transfer.set_write_timeout(Some(timeout))?;
-        use std::io::Write;
-        worker.channel.write_all(b"S")?;
-        worker.channel.set_read_timeout(Some(timeout))?;
+        nested_setup_write(&mut worker.channel, lifetime, timeout, b"S")?;
         let mut descriptor = [0; 4];
-        worker.channel.read_exact(&mut descriptor)?;
+        nested_setup_read(&mut worker.channel, lifetime, timeout, &mut descriptor)?;
         let gate_fd = i32::from_be_bytes(descriptor);
         if gate_fd < 3 {
             return Err(io::Error::new(
@@ -1784,6 +1778,9 @@ pub unsafe fn run_nested_watchdog_with_event(
         }
         // SAFETY: the caller supplies the trusted private helper sender.
         phase = "helper identity transfer";
+        wait_nested_transfer(&worker.transfer, lifetime, timeout)?;
+        worker.transfer.set_read_timeout(Some(timeout))?;
+        worker.transfer.set_write_timeout(Some(timeout))?;
         let identity =
             unsafe { crate::supervisor_transfer::receive_helper_pidfd_and_ack(&worker.transfer) }?;
         if identity.outer_pid() == worker.child.id() {
@@ -1867,6 +1864,160 @@ pub unsafe fn run_nested_watchdog_with_event(
         payload_status: status,
         worker_status: status,
     })
+}
+
+fn wait_nested_ready_fd(
+    fd: std::os::fd::BorrowedFd<'_>,
+    events: i16,
+    owner: &std::os::unix::net::UnixStream,
+    started: Instant,
+    timeout: Duration,
+) -> io::Result<()> {
+    loop {
+        ensure_nested_owner_live(owner)?;
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "nested setup timed out",
+            ));
+        }
+        let mut descriptors = [
+            libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: owner.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: both descriptors and poll entries remain live for this call.
+        let result = unsafe {
+            libc::poll(
+                descriptors.as_mut_ptr(),
+                2,
+                left.as_millis().clamp(1, 50) as i32,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if descriptors[1].revents != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "transaction owner disconnected or sent unexpected data",
+            ));
+        }
+        if descriptors[0].revents & events != 0 {
+            return Ok(());
+        }
+        if descriptors[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "nested setup channel closed",
+            ));
+        }
+    }
+}
+
+fn nested_setup_write(
+    channel: &mut std::os::unix::net::UnixStream,
+    owner: &std::os::unix::net::UnixStream,
+    timeout: Duration,
+    bytes: &[u8],
+) -> io::Result<()> {
+    use std::io::Write;
+    let started = Instant::now();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        wait_nested_ready_fd(channel.as_fd(), libc::POLLOUT, owner, started, timeout)?;
+        channel.set_write_timeout(Some(
+            timeout
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_millis(50))
+                .max(Duration::from_nanos(1)),
+        ))?;
+        match channel.write(&bytes[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "nested setup write closed",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn nested_setup_read(
+    channel: &mut std::os::unix::net::UnixStream,
+    owner: &std::os::unix::net::UnixStream,
+    timeout: Duration,
+    bytes: &mut [u8],
+) -> io::Result<()> {
+    let started = Instant::now();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        wait_nested_ready_fd(channel.as_fd(), libc::POLLIN, owner, started, timeout)?;
+        channel.set_read_timeout(Some(
+            timeout
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_millis(50))
+                .max(Duration::from_nanos(1)),
+        ))?;
+        match channel.read(&mut bytes[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "nested setup frame closed",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn wait_nested_transfer(
+    transfer: &std::os::unix::net::UnixDatagram,
+    owner: &std::os::unix::net::UnixStream,
+    timeout: Duration,
+) -> io::Result<()> {
+    wait_nested_ready_fd(
+        transfer.as_fd(),
+        libc::POLLIN,
+        owner,
+        Instant::now(),
+        timeout,
+    )
 }
 
 fn wait_nested_worker(
@@ -7276,6 +7427,61 @@ mod tests {
         closer.join().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn nested_setup_rejects_owner_loss_during_partial_frame_and_transfer() {
+        use std::io::Write;
+        let (mut channel, mut worker) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (owner, owner_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        worker.write_all(&[1, 2]).unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            owner_peer.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let mut frame = [0; 4];
+        let start = Instant::now();
+        let error =
+            super::nested_setup_read(&mut channel, &owner, Duration::from_secs(5), &mut frame)
+                .unwrap_err();
+        closer.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(&frame[..2], &[1, 2]);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let (transfer, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let (owner, owner_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            owner_peer.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let start = Instant::now();
+        let error =
+            super::wait_nested_transfer(&transfer, &owner, Duration::from_secs(5)).unwrap_err();
+        closer.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn nested_setup_preserves_partial_frames_and_times_out() {
+        use std::io::Write;
+        let (mut channel, mut worker) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (owner, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            worker.write_all(&[1, 2]).unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            worker.write_all(&[3, 4]).unwrap();
+        });
+        let mut frame = [0; 4];
+        super::nested_setup_read(&mut channel, &owner, Duration::from_secs(2), &mut frame).unwrap();
+        writer.join().unwrap();
+        assert_eq!(frame, [1, 2, 3, 4]);
+
+        let (transfer, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let error =
+            super::wait_nested_transfer(&transfer, &owner, Duration::from_millis(80)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
