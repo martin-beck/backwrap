@@ -129,6 +129,7 @@ impl PrivateMountNamespace {
             target: target.to_owned(),
             active: true,
             root: Some(mounted),
+            unmount_failed: false,
             layer,
             _not_send_or_sync: std::marker::PhantomData,
         })
@@ -141,6 +142,7 @@ pub struct OverlayMount<'a> {
     target: std::path::PathBuf,
     active: bool,
     root: Option<OwnedFd>,
+    unmount_failed: bool,
     layer: &'a mut OverlayTransaction,
     _not_send_or_sync: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -166,11 +168,23 @@ impl OverlayMount<'_> {
     pub fn unmount(&mut self) -> io::Result<()> {
         if self.active {
             self.root.take();
-            mount::unmount(&self.target, UnmountFlags::empty())?;
+            if let Err(error) = mount::unmount(&self.target, UnmountFlags::empty()) {
+                self.unmount_failed = true;
+                return Err(error.into());
+            }
             self.active = false;
+            self.unmount_failed = false;
             self.layer.set_mounted(false);
         }
         Ok(())
+    }
+
+    pub(crate) fn observed_unmount_failure(&self) -> bool {
+        self.active && self.unmount_failed
+    }
+
+    pub(crate) fn clear_unmount_failure(&mut self) {
+        self.unmount_failed = false;
     }
 }
 

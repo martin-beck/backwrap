@@ -551,6 +551,7 @@ impl<'a> MountedFixtureOwner<'a> {
             )
             .into());
         }
+        self.mount.clear_unmount_failure();
         // SAFETY: the caller independently verified quiescence and ownership.
         unsafe { self.journal.append(State::FailedFinalizing) }?;
         // SAFETY: the caller independently verified all mount users stopped.
@@ -568,7 +569,8 @@ impl<'a> MountedFixtureOwner<'a> {
     /// establish that this live owner previously published FailedFinalizing
     /// and received a definite unmount error, and exclude all intervening
     /// remounts or writes. Never call after an ambiguous publication, lost
-    /// handle, or process crash.
+    /// handle, or process crash. The owner-local check is necessary but does
+    /// not verify quiescence, mount identity, or resolve ambiguous publication.
     pub unsafe fn retry_failed_retained_after_unmount_error(
         &mut self,
         transaction_id: &str,
@@ -587,6 +589,11 @@ impl<'a> MountedFixtureOwner<'a> {
                 "fixture retry does not match failed-finalizing journal",
             )
             .into());
+        }
+        if !self.mount.observed_unmount_failure() {
+            return Err(
+                io::Error::other("fixture owner has not observed an unmount failure").into(),
+            );
         }
         // SAFETY: the caller independently verified quiescence and the prior error.
         unsafe { self.unmount() }?;
@@ -624,6 +631,7 @@ impl<'a> MountedFixtureOwner<'a> {
             )
             .into());
         }
+        self.mount.clear_unmount_failure();
         // SAFETY: the caller independently verified quiescence and ownership.
         unsafe { self.journal.append(State::Finalizing) }?;
         // SAFETY: the caller independently verified all mount users stopped.
@@ -641,6 +649,7 @@ impl<'a> MountedFixtureOwner<'a> {
     /// that this live owner previously published Finalizing and received a
     /// definite unmount error, and exclude all intervening remounts or writes.
     /// Never call after an ambiguous publication, lost handle, or process crash.
+    /// The owner-local check does not verify quiescence or mount identity.
     pub unsafe fn retry_retained_after_unmount_error(
         &mut self,
         transaction_id: &str,
@@ -659,6 +668,11 @@ impl<'a> MountedFixtureOwner<'a> {
                 "fixture retry does not match finalizing journal",
             )
             .into());
+        }
+        if !self.mount.observed_unmount_failure() {
+            return Err(
+                io::Error::other("fixture owner has not observed an unmount failure").into(),
+            );
         }
         // SAFETY: the caller independently verified quiescence and the prior error.
         unsafe { self.unmount() }?;
@@ -1414,6 +1428,70 @@ mod tests {
         assert!(unsafe { owner3.retry_retained_after_unmount_error("task") }.is_err());
         drop(owner3);
         layer3.discard()?;
+
+        // A finalizing record alone is not evidence that this live mount owner
+        // observed the unmount failure required for a retry.
+        for failed in [false, true] {
+            let journal_path = root.join(if failed {
+                "unobserved-failed"
+            } else {
+                "unobserved-success"
+            });
+            std::fs::create_dir(&journal_path)?;
+            std::fs::create_dir(journal_path.join("entries"))?;
+            std::fs::create_dir(journal_path.join("staging"))?;
+            std::fs::write(journal_path.join("lock"), b"")?;
+            // SAFETY: this test owns the journal and mount namespace.
+            let mut journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            unsafe { journal.initialize(&initial) }?;
+            unsafe { journal.append(State::Active) }?;
+            if failed {
+                unsafe { journal.append(State::ActiveFailed) }?;
+                unsafe { journal.append(State::FailedFinalizing) }?;
+            } else {
+                unsafe { journal.append(State::Finalizing) }?;
+            }
+            let target = root.join(if failed {
+                "unobserved-failed-target"
+            } else {
+                "unobserved-success-target"
+            });
+            std::fs::create_dir(&target)?;
+            let mut layer = OverlayStorage.prepare(root)?;
+            let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
+            let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+            let nested = target.join("nested");
+            rustix::mount::mount_bind(&nested, &nested)?;
+            // SAFETY: this test deliberately induces a prior unrelated failure.
+            assert!(unsafe { owner.unmount() }.is_err());
+            assert!(owner.mount.observed_unmount_failure());
+            // The finalization boundary invalidates earlier failure evidence.
+            owner.mount.clear_unmount_failure();
+            rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
+            let error = if failed {
+                unsafe { owner.retry_failed_retained_after_unmount_error("task") }
+            } else {
+                unsafe { owner.retry_retained_after_unmount_error("task") }
+            }
+            .expect_err("unobserved unmount must not be retried");
+            assert!(
+                error
+                    .to_string()
+                    .contains("has not observed an unmount failure")
+            );
+            assert!(target.join("nested").is_dir());
+            assert_eq!(
+                owner.head()?.unwrap().state,
+                if failed {
+                    State::FailedFinalizing
+                } else {
+                    State::Finalizing
+                }
+            );
+            unsafe { owner.unmount() }?;
+            drop(owner);
+            layer.discard()?;
+        }
         Ok(())
     }
 
