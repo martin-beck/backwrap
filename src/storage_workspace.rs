@@ -1,0 +1,188 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Retained storage composition for a trusted transaction owner.
+//!
+//! This is not a sandbox, an execution authorization, or crash recovery.
+
+use std::io;
+use std::path::Path;
+
+use crate::overlay_mount::{OverlayMount, PrivateMountNamespace};
+use crate::storage::PreparingStorageOwner;
+use crate::transaction_record::ProtectedJournal;
+
+/// A checked mount borrowing the preparing owner and its journal exclusively.
+///
+/// Dropping this value does not unmount, stop users, or resolve failures.
+/// A live mounted workspace prevents borrowing or discarding its storage:
+///
+/// ```compile_fail
+/// # fn example<'a>(owner: &'a mut backwrap::storage::PreparingStorageOwner, ns: &'a backwrap::overlay_mount::PrivateMountNamespace, parent: &std::path::Path, target: &std::path::Path) {
+/// let mounted = unsafe { backwrap::storage_workspace::MountedWorkspace::mount(owner, ns, parent, target) }.unwrap();
+/// let _ = owner.prepared_parts();
+/// drop(mounted);
+/// # }
+/// ```
+#[must_use = "retain the mount until its users have stopped and unmount succeeds"]
+pub struct MountedWorkspace<'a> {
+    journal: &'a mut ProtectedJournal,
+    mount: OverlayMount<'a>,
+    target: std::path::PathBuf,
+}
+
+impl<'a> MountedWorkspace<'a> {
+    /// Mount the prepared, journal-associated baseline and overlay.
+    ///
+    /// # Safety
+    /// The caller must protect the journal, storage and mount paths, resolve
+    /// ambiguous publications, keep the namespace and filesystem stable, and
+    /// independently establish all ownership and lifecycle requirements of
+    /// the underlying mount and baseline APIs. Do not execute untrusted code
+    /// on the basis of these identity checks. Before unmount, independently
+    /// stop all users. Dropping this owner does not provide crash recovery.
+    pub unsafe fn mount(
+        owner: &'a mut PreparingStorageOwner,
+        namespace: &'a PrivateMountNamespace,
+        parent: &Path,
+        target: &Path,
+    ) -> io::Result<Self> {
+        let (journal, layer) = owner
+            .prepared_parts()
+            .ok_or_else(|| io::Error::other("transaction storage preparation is incomplete"))?;
+        // SAFETY: the caller accepts the baseline and mount obligations.
+        let baseline = unsafe { crate::storage_snapshot::reopen_guest_baseline(parent, journal) }?;
+        let (directory, journal) = baseline.into_parts();
+        layer.check_btrfs_journal(journal)?;
+        let mount = namespace.mount_overlay_fd(&directory, layer, target)?;
+        Ok(Self {
+            journal,
+            mount,
+            target: target.to_owned(),
+        })
+    }
+
+    /// Inspect the retained journal without releasing the mount.
+    pub fn journal(&self) -> &ProtectedJournal {
+        self.journal
+    }
+
+    /// The caller-protected workspace path in the owner's mount namespace.
+    pub fn path(&self) -> &Path {
+        &self.target
+    }
+
+    /// Borrow the journal for a separately authorized lifecycle transition.
+    ///
+    /// # Safety
+    /// The caller must enforce every obligation of the journal operation;
+    /// retaining this mount does not establish process or mount quiescence,
+    /// or authorize finalization, rollback, cleanup, or result publication.
+    /// The caller must not perform those actions while the workspace is mounted.
+    pub unsafe fn journal_mut(&mut self) -> &mut ProtectedJournal {
+        self.journal
+    }
+
+    /// Unmount after independently establishing that all users have stopped.
+    /// An error keeps this owner available for inspection and retry.
+    ///
+    /// # Safety
+    /// The caller must protect the namespace and paths and stop all mount users.
+    pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        self.mount.unmount()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transaction_record::{Backend, Record, State};
+    use std::process::Command;
+
+    #[test]
+    #[ignore = "requires a disposable Btrfs filesystem and mount namespace"]
+    fn prepared_workspace_runs_and_retains_changes() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::Builder::new()
+            .prefix("workspace-owner-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"before")?;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("entries"))?;
+        std::fs::create_dir(root.path().join("staging"))?;
+        std::fs::write(root.path().join("lock"), b"")?;
+        // SAFETY: this disposable guest owns and protects the journal.
+        let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "workspace".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let mut owner = unsafe { PreparingStorageOwner::new(journal, "workspace".into()) };
+        let namespace = PrivateMountNamespace::enter()?;
+        let target = parent.path().join("merged");
+        std::fs::create_dir(&target)?;
+        assert!(
+            unsafe { MountedWorkspace::mount(&mut owner, &namespace, parent.path(), &target) }
+                .is_err()
+        );
+        unsafe { owner.prepare(&source, parent.path()) }?;
+        let wrong_parent = tempfile::tempdir()?;
+        assert!(
+            unsafe {
+                MountedWorkspace::mount(&mut owner, &namespace, wrong_parent.path(), &target)
+            }
+            .is_err()
+        );
+        std::fs::write(target.join("occupied"), b"preserve")?;
+        assert!(
+            unsafe { MountedWorkspace::mount(&mut owner, &namespace, parent.path(), &target) }
+                .is_err()
+        );
+        std::fs::remove_file(target.join("occupied"))?;
+        let mut mounted =
+            unsafe { MountedWorkspace::mount(&mut owner, &namespace, parent.path(), &target) }?;
+        assert_eq!(mounted.journal().head()?.unwrap().state, State::Preparing);
+        assert_eq!(std::fs::read(mounted.path().join("file"))?, b"before");
+        assert!(
+            Command::new("/bin/busybox")
+                .args(["sh", "-c", "printf changed > file"])
+                .current_dir(mounted.path())
+                .status()?
+                .success()
+        );
+        assert_eq!(std::fs::read(mounted.path().join("file"))?, b"changed");
+        assert_eq!(std::fs::read(source.join("file"))?, b"before");
+        let nested = mounted.path().join("nested");
+        std::fs::create_dir(&nested)?;
+        rustix::mount::mount(
+            "tmpfs",
+            &nested,
+            "tmpfs",
+            rustix::mount::MountFlags::empty(),
+            None::<&std::ffi::CStr>,
+        )?;
+        assert!(unsafe { mounted.unmount() }.is_err());
+        assert_eq!(mounted.journal().head()?.unwrap().state, State::Preparing);
+        assert_eq!(std::fs::read(mounted.path().join("file"))?, b"changed");
+        rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
+        unsafe { mounted.unmount() }?;
+        drop(mounted);
+        assert_eq!(
+            std::fs::read(parent.path().join("overlay/upper/file"))?,
+            b"changed"
+        );
+        assert_eq!(owner.journal().head()?.unwrap().state, State::Preparing);
+        Ok(())
+    }
+}

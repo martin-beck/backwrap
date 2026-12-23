@@ -38,6 +38,8 @@ pub mod storage;
 #[cfg(target_os = "linux")]
 pub mod storage_snapshot;
 #[cfg(target_os = "linux")]
+pub mod storage_workspace;
+#[cfg(target_os = "linux")]
 pub mod supervisor;
 #[cfg(target_os = "linux")]
 pub mod supervisor_gate;
