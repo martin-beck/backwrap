@@ -187,6 +187,43 @@ fn configuration_fifo_is_rejected_without_waiting_for_a_writer() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn rollback_request_rejects_fifo_record_without_waiting() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("record-fifo");
+    let request = directory.path().join("request.json");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a valid NUL-terminated path in our temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut child = command()
+        .arg("rollback-request")
+        .arg(&fifo)
+        .arg("--request-file")
+        .arg(&request)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("rollback request blocked on FIFO");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!request.exists());
+}
+
 #[test]
 fn lifecycle_preview_defaults_to_retain_and_does_not_create_export() {
     let directory = tempfile::tempdir().unwrap();

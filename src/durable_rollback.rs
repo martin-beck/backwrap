@@ -79,7 +79,7 @@ impl Record {
 /// Load a bounded strict record. This function performs no mutation.
 pub fn read(path: &Path) -> io::Result<Record> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = crate::config::open_regular_file(path)?;
     let mut bytes = Vec::new();
     file.take(16_385).read_to_end(&mut bytes)?;
     if bytes.len() > 16_384 {
@@ -184,6 +184,30 @@ fn write_request_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn record_reader_enforces_limit_and_strict_regular_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let mut valid = serde_json::to_vec(&requested()).unwrap();
+        valid.resize(16_384, b' ');
+        std::fs::write(&path, &valid).unwrap();
+        assert_eq!(read(&path).unwrap(), requested());
+        valid.push(b' ');
+        std::fs::write(&path, &valid).unwrap();
+        assert!(read(&path).unwrap_err().to_string().contains("size limit"));
+        std::fs::write(&path, b"invalid secret-record").unwrap();
+        let error = read(&path).unwrap_err().to_string();
+        assert!(error.contains("invalid transaction record"));
+        assert!(!error.contains("secret-record"));
+        assert!(
+            read(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("regular file")
+        );
+    }
 
     fn requested() -> Record {
         Record {
