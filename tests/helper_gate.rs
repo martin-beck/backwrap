@@ -1131,17 +1131,20 @@ fn nested_tracer_fixture(case: NestedFixture) {
         if case == NestedFixture::VerifiedGateRead {
             // SAFETY: this test owns the gated helper, descriptor and trace state.
             let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+            let mut gate = backwrap::supervisor_gate::Gate::new(gate_writer.take().unwrap());
             unsafe {
-                backwrap::supervisor_recovery::observe_nested_gate(
+                backwrap::supervisor_recovery::release_nested_gate(
                     group.as_ref().unwrap(),
                     &mut observer,
                     pid as u32,
                     gate_fd,
-                    gate_writer.as_ref().unwrap(),
+                    &mut gate,
                     Duration::from_secs(5),
                 )
             }?;
-            gate_writer.as_mut().unwrap().write_all(b"G")?;
+            if gate.decision() != backwrap::supervisor_gate::GateDecision::Released {
+                return Err(std::io::Error::other("nested gate was not released").into());
+            }
             observer.wait_for_exec(Duration::from_secs(5))?;
             observer.detach_after_exec()?;
             if !wrapper.wait()?.success() {
@@ -1163,8 +1166,9 @@ fn nested_tracer_fixture(case: NestedFixture) {
         ) {
             // SAFETY: this test owns the gated helper, descriptor and trace state.
             let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+            let mut gate = backwrap::supervisor_gate::Gate::new(gate_writer.take().unwrap());
             let error = unsafe {
-                backwrap::supervisor_recovery::observe_nested_gate(
+                backwrap::supervisor_recovery::release_nested_gate(
                     group.as_ref().unwrap(),
                     &mut observer,
                     if case == NestedFixture::WrongIdentity {
@@ -1177,17 +1181,17 @@ fn nested_tracer_fixture(case: NestedFixture) {
                     } else {
                         gate_fd
                     },
-                    gate_writer.as_ref().unwrap(),
+                    &mut gate,
                     Duration::from_secs(5),
                 )
             }
             .expect_err("wrong gate descriptor must be rejected");
-            if observer.detach_after_exec().is_ok()
+            if gate.decision() != backwrap::supervisor_gate::GateDecision::Revoked
+                || observer.detach_after_exec().is_ok()
                 || observer.wait_for_exec(Duration::from_millis(10)).is_ok()
             {
                 return Err(std::io::Error::other("wrong gate was accepted").into());
             }
-            drop(gate_writer.take());
             // Pipe verification can fail before ptrace attaches; cgroup owns cleanup.
             drop(error);
             group
