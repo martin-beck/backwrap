@@ -1129,6 +1129,11 @@ The mounted and launch-bound owners also expose checked journal-head resync
 without releasing their borrows. This checks only the caller-identified visible
 record and directory syncs; it does not establish operation completion or
 authorize another lifecycle operation.
+An optional controlled-fixture watchdog specification builds the trusted
+watchdog arguments and compares its cgroup path with the retained recovery
+handle before spawn. The caller must protect every path and the hierarchy
+through use; this point-in-time comparison does not authenticate the watchdog,
+bind its payload to the mounted root, or prevent later replacement or migration.
 
 The current worker now reports a fixed versioned exec-observed frame and the
 watchdog monitor can forward a launch-nonce-bound frame over a dedicated
@@ -1259,6 +1264,12 @@ An additional sole-writer gate operation composes these observations with a
 release or revocation decision. It retains caller-owned observer and recovery
 handles, but is not a watchdog process, peer-liveness protocol, transaction
 owner, or crash-safe launch. A failed gate write remains ambiguous.
+The nested peer-aware decision can use the existing bounded release protocol
+to reject a disconnected peer and verify the stopped helper before writing.
+Peer death can still race the write; callers must retain independent cgroup and
+transaction recovery and authenticate the channel. This is not a complete
+watchdog process or durable recovery implementation. Its timeout applies per
+operation rather than as one end-to-end deadline.
 
 Timeout, unexpected stop, tracer death, lost wait ownership and failed detach
 are ambiguous: retain the exact pidfd and independent cgroup recovery; do not
