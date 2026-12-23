@@ -22,6 +22,8 @@ pub mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod offline_fixture;
 #[cfg(target_os = "linux")]
+pub mod offline_launch;
+#[cfg(target_os = "linux")]
 pub mod offline_syscalls;
 #[cfg(target_os = "linux")]
 pub mod overlay_mount;

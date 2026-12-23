@@ -94,6 +94,42 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         mkdir /sys/fs/cgroup/backwrap-test-parent || result=$?
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::restricted_workspace_payload_executes_without_host_workspace_changes --nocapture > /tmp/offline-payload-test.log 2>&1 || result=$?
+        cat /tmp/offline-payload-test.log
+        grep -q "^test offline_launch::tests::restricted_workspace_payload_executes_without_host_workspace_changes ... ok$" /tmp/offline-payload-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-payload-test.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_stops_payload_after_owner_death --nocapture > /tmp/offline-owner-death.log 2>&1 || result=$?
+        cat /tmp/offline-owner-death.log
+        grep -q "^test offline_launch::tests::offline_watchdog_stops_payload_after_owner_death ... ok$" /tmp/offline-owner-death.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-owner-death.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_reports_nonzero_and_encoded_signal_exit_status --nocapture > /tmp/offline-exit-status.log 2>&1 || result=$?
+        cat /tmp/offline-exit-status.log
+        grep -q "^test offline_launch::tests::offline_watchdog_reports_nonzero_and_encoded_signal_exit_status ... ok$" /tmp/offline-exit-status.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-exit-status.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_rejects_lost_exec_ack_and_recovers --nocapture > /tmp/offline-lost-ack.log 2>&1 || result=$?
+        cat /tmp/offline-lost-ack.log
+        grep -q "^test offline_launch::tests::offline_watchdog_rejects_lost_exec_ack_and_recovers ... ok$" /tmp/offline-lost-ack.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-lost-ack.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_helper_setup_failure_never_executes --nocapture > /tmp/offline-setup-failure.log 2>&1 || result=$?
+        cat /tmp/offline-setup-failure.log
+        grep -q "^test offline_launch::tests::offline_watchdog_helper_setup_failure_never_executes ... ok$" /tmp/offline-setup-failure.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-setup-failure.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_seccomp_install_failure_never_executes --nocapture > /tmp/offline-seccomp-failure.log 2>&1 || result=$?
+        cat /tmp/offline-seccomp-failure.log
+        grep -q "^test offline_launch::tests::offline_watchdog_seccomp_install_failure_never_executes ... ok$" /tmp/offline-seccomp-failure.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-seccomp-failure.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --exact supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary --ignored --nocapture > /tmp/btrfs-watchdog-test.log 2>&1 || result=$?
         cat /tmp/btrfs-watchdog-test.log
         grep -q "^test supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary ... ok$" /tmp/btrfs-watchdog-test.log || result=1
