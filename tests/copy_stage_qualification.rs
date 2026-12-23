@@ -6,8 +6,8 @@
 
 use backwrap::process_lifecycle::Cgroup;
 use backwrap::result_image::{
-    CopyResult, MountedImageCopy, MountedStagedCopy, PublishError, RsyncCopySpec, StagedLoop,
-    classify_copy_result, create_stage, inspect_open_loop_image_view,
+    CopyResult, FixtureImageCopy, MountedImageCopy, MountedStagedCopy, PublishError, RsyncCopySpec,
+    StagedLoop, classify_copy_result, create_stage, inspect_open_loop_image_view,
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
@@ -261,15 +261,45 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         return Err(io::Error::other("fixture bind unmount failed"));
     }
     let view = std::fs::File::open(&internal_payload)?;
-    // SAFETY: this guest controls the associated view, cgroup and all recovery.
-    let mut copy =
-        unsafe { MountedStagedCopy::spawn_rsync(spec(), &cgroup, &mut image_mount, &view) }?;
+    let wrong_source = std::fs::File::open(&lower)?;
+    // SAFETY: the guest protects the source, destination and recovery handles.
+    assert!(
+        unsafe {
+            FixtureImageCopy::spawn_rsync(
+                &mut launch,
+                &wrong_source,
+                spec(),
+                &cgroup,
+                &mut image_mount,
+                &view,
+            )
+        }
+        .is_err()
+    );
+    assert!(!cgroup.populated()?);
+    assert_eq!(launch.head()?.unwrap().state, State::Active);
+    drop(wrong_source);
+    let source_root = std::fs::File::open(&source)?;
+    // SAFETY: the guest protects the source, destination and recovery handles.
+    let mut copy = unsafe {
+        FixtureImageCopy::spawn_rsync(
+            &mut launch,
+            &source_root,
+            spec(),
+            &cgroup,
+            &mut image_mount,
+            &view,
+        )
+    }?;
     let evidence = copy.wait(Duration::from_secs(20))?;
     assert_eq!(classify_copy_result(&evidence), CopyResult::Completed);
     assert!(!copy.populated()?);
+    assert_eq!(copy.head()?.unwrap().state, State::Active);
     assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
+    let (copy, _) = copy.into_parts();
     let (copy, _, _) = copy.into_parts();
     drop(copy);
+    drop(source_root);
     let failed_spec = RsyncCopySpec {
         supervisor: Path::new("/backwrap-missing-copy-supervisor"),
         ..spec()
