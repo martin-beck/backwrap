@@ -562,16 +562,106 @@ fn helper_transfers_pidfd_from_nested_pid_namespace() {
 #[test]
 #[ignore = "requires a disposable guest with user and PID namespaces and ptrace"]
 fn outer_tracer_observes_nested_helper_exec() {
-    nested_tracer_fixture(false);
+    nested_tracer_fixture(false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_bwrap_helper_in_cgroup() {
-    nested_tracer_fixture(true);
+    nested_tracer_fixture(true, false, false);
 }
 
-fn nested_tracer_fixture(bwrap: bool) {
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn outer_tracer_observes_preplaced_bwrap_helper() {
+    nested_tracer_fixture(true, true, false);
+}
+
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn preplaced_bwrap_helper_gate_closure_denies_exec() {
+    nested_tracer_fixture(true, true, true);
+}
+
+fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool) {
+    use std::os::fd::IntoRawFd;
+    const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
+    if std::env::var_os(LAUNCHER).is_some() {
+        // SAFETY: this dedicated guest worker receives launcher-owned fds only.
+        let (gate, mut channel, _transfer) =
+            unsafe { backwrap::supervisor_recovery::receive_worker_setup(Duration::from_secs(5)) }
+                .unwrap();
+        let mut bytes = [0; 1];
+        channel.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, *b"L");
+        let gate_fd = gate.into_raw_fd();
+        // SAFETY: the dedicated launcher owns the inherited gate descriptor.
+        assert_eq!(unsafe { libc::fcntl(gate_fd, libc::F_SETFD, 0) }, 0);
+        let values = ["BACKWRAP_NESTED_STATUS_FD", "BACKWRAP_NESTED_IDENTITY_FD"];
+        let descriptors: Vec<String> = values
+            .iter()
+            .map(|name| std::env::var(name).unwrap())
+            .collect();
+        let temp = std::env::var_os("BACKWRAP_NESTED_TEMP").unwrap();
+        let helper = std::env::var_os("BACKWRAP_NESTED_HELPER").unwrap();
+        let marker = std::env::var_os("BACKWRAP_NESTED_MARKER").unwrap();
+        for value in &descriptors {
+            let fd: i32 = value.parse().unwrap();
+            // SAFETY: these two distinct private descriptors are inherited by the fixture.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        }
+        use std::os::unix::process::CommandExt;
+        let error = Command::new("/usr/bin/bwrap")
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-net",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--die-with-parent",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind",
+                "/lib",
+                "/lib",
+                "--ro-bind",
+                "/lib64",
+                "/lib64",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--bind",
+            ])
+            .arg(&temp)
+            .arg(&temp)
+            .arg("--ro-bind")
+            .arg(&helper)
+            .arg("/backwrap-helper")
+            .args([
+                "--",
+                "/backwrap-helper",
+                "--identity-fd",
+                &descriptors[1],
+                "--gate-fd",
+            ])
+            .arg(gate_fd.to_string())
+            .args([
+                "offline-seccomp",
+                &descriptors[0],
+                "/bin/sh",
+                "-c",
+                "printf ran > \"$1\"",
+                "fixture",
+            ])
+            .arg(&marker)
+            .exec();
+        panic!("bubblewrap exec failed: {error}");
+    }
     fn wait_trace_stop(pid: i32) -> std::io::Result<i32> {
         let started = std::time::Instant::now();
         loop {
@@ -598,7 +688,8 @@ fn nested_tracer_fixture(bwrap: bool) {
     let temp = tempfile::tempdir().unwrap();
     let marker = temp.path().join("ran");
     let (reader, status_writer) = pipe();
-    let (gate_reader, mut gate_writer) = pipe();
+    let (gate_reader, gate_writer) = pipe();
+    let mut gate_writer = Some(gate_writer);
     let (receiver, sender) = UnixDatagram::pair().unwrap();
     receiver
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -621,12 +712,28 @@ fn nested_tracer_fixture(bwrap: bool) {
         // SAFETY: this disposable guest owns the dedicated empty cgroup.
         unsafe { backwrap::process_lifecycle::Cgroup::open(directory.path()) }.unwrap()
     });
-    let mut command = if bwrap {
+    let mut command = if preplace {
+        Command::new(std::env::current_exe().unwrap())
+    } else if bwrap {
         Command::new("/usr/bin/bwrap")
     } else {
         Command::new("/usr/bin/unshare")
     };
-    if bwrap {
+    if preplace {
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "outer_tracer_observes_preplaced_bwrap_helper",
+            ])
+            .env(LAUNCHER, "1")
+            .env("BACKWRAP_NESTED_STATUS_FD", status_fd.to_string())
+            .env("BACKWRAP_NESTED_IDENTITY_FD", identity_fd.to_string())
+            .env("BACKWRAP_NESTED_TEMP", temp.path())
+            .env("BACKWRAP_NESTED_HELPER", helper())
+            .env("BACKWRAP_NESTED_MARKER", &marker)
+            .env("BACKWRAP_WORKER_GATE_FD", gate_fd.to_string());
+    } else if bwrap {
         command
             .args([
                 "--unshare-user",
@@ -665,24 +772,38 @@ fn nested_tracer_fixture(bwrap: bool) {
             .args(["--user", "--map-root-user", "--pid", "--fork"])
             .arg(helper());
     }
-    command
-        .args([
-            "--identity-fd",
-            &identity_fd.to_string(),
-            "--gate-fd",
-            &gate_fd.to_string(),
-            "offline-seccomp",
-            &status_fd.to_string(),
-            "/bin/sh",
-            "-c",
-            "printf ran > \"$1\"",
-            "fixture",
-        ])
-        .arg(&marker);
+    if !preplace {
+        command
+            .args([
+                "--identity-fd",
+                &identity_fd.to_string(),
+                "--gate-fd",
+                &gate_fd.to_string(),
+                "offline-seccomp",
+                &status_fd.to_string(),
+                "/bin/sh",
+                "-c",
+                "printf ran > \"$1\"",
+                "fixture",
+            ])
+            .arg(&marker);
+    }
+    let (mut setup_parent, setup_child) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (_unused_parent, unused_child) = UnixDatagram::pair().unwrap();
+    setup_parent
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let setup_fd = setup_child.as_raw_fd();
+    let unused_fd = unused_child.as_raw_fd();
+    if preplace {
+        command
+            .env("BACKWRAP_WORKER_CONTROL_FD", setup_fd.to_string())
+            .env("BACKWRAP_WORKER_TRANSFER_FD", unused_fd.to_string());
+    }
     // SAFETY: this disposable fixture owns the three inherited channels.
     unsafe {
         command.pre_exec(move || {
-            for fd in [status_fd, gate_fd, identity_fd] {
+            for fd in [status_fd, gate_fd, identity_fd, setup_fd, unused_fd] {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -693,9 +814,26 @@ fn nested_tracer_fixture(bwrap: bool) {
     // Keep cleanup limited to this disposable fixture process group.
     command.process_group(0);
     let mut wrapper = command.spawn().unwrap();
-    drop((status_writer, gate_reader, sender));
+    drop((
+        status_writer,
+        gate_reader,
+        sender,
+        setup_child,
+        unused_child,
+    ));
     let mut wrapper_reaped = false;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        if preplace {
+            let directory = cgroup.as_ref().unwrap();
+            std::fs::write(
+                directory.path().join("cgroup.procs"),
+                wrapper.id().to_string(),
+            )?;
+            // SAFETY: this dedicated child has not been released and cannot fork.
+            unsafe { group.as_ref().unwrap().verify_gated_process(wrapper.id()) }?;
+            setup_parent.write_all(b"S")?;
+            setup_parent.write_all(b"L")?;
+        }
         // SAFETY: this disposable test owns the only sending endpoint.
         let retained =
             unsafe { backwrap::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }?;
@@ -707,8 +845,10 @@ fn nested_tracer_fixture(bwrap: bool) {
         }
         if let Some(directory) = &cgroup {
             let procs = directory.path().join("cgroup.procs");
-            std::fs::write(&procs, wrapper.id().to_string())?;
-            std::fs::write(&procs, retained.outer_pid().to_string())?;
+            if !preplace {
+                std::fs::write(&procs, wrapper.id().to_string())?;
+                std::fs::write(&procs, retained.outer_pid().to_string())?;
+            }
             // SAFETY: the gated processes remain live and cannot migrate in this fixture.
             unsafe {
                 group
@@ -732,22 +872,41 @@ fn nested_tracer_fixture(bwrap: bool) {
         if !libc::WIFSTOPPED(wait_status) {
             return Err(std::io::Error::other("nested helper did not stop").into());
         }
-        gate_writer.write_all(b"G")?;
+        if close_gate {
+            drop(gate_writer.take());
+        } else {
+            gate_writer.as_mut().unwrap().write_all(b"G")?;
+        }
         if unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, 0) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         wait_status = wait_trace_stop(pid)?;
-        if !libc::WIFSTOPPED(wait_status) || wait_status >> 16 != libc::PTRACE_EVENT_EXEC {
+        if close_gate {
+            if libc::WIFSTOPPED(wait_status) && libc::WSTOPSIG(wait_status) == libc::SIGPIPE {
+                if unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, libc::SIGPIPE) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                wait_status = wait_trace_stop(pid)?;
+            }
+            if !(libc::WIFSIGNALED(wait_status) && libc::WTERMSIG(wait_status) == libc::SIGPIPE
+                || libc::WIFEXITED(wait_status) && libc::WEXITSTATUS(wait_status) != 0)
+            {
+                return Err(std::io::Error::other(format!(
+                    "closed gate returned unexpected trace status {wait_status:#x}"
+                ))
+                .into());
+            }
+        } else if !libc::WIFSTOPPED(wait_status) || wait_status >> 16 != libc::PTRACE_EVENT_EXEC {
             return Err(std::io::Error::other("nested helper exec event was not observed").into());
         }
-        if unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) } != 0 {
+        if !close_gate && unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         let started = std::time::Instant::now();
         loop {
             if let Some(status) = wrapper.try_wait()? {
                 wrapper_reaped = true;
-                if !status.success() {
+                if status.success() == close_gate {
                     return Err(std::io::Error::other("namespace wrapper failed").into());
                 }
                 break;
@@ -761,7 +920,11 @@ fn nested_tracer_fixture(bwrap: bool) {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        if std::fs::read(&marker)? != b"ran" {
+        if close_gate {
+            if marker.exists() {
+                return Err(std::io::Error::other("closed gate allowed payload effects").into());
+            }
+        } else if std::fs::read(&marker)? != b"ran" {
             return Err(std::io::Error::other("nested payload marker differs").into());
         }
         if let Some(owned) = &group {

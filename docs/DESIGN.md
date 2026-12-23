@@ -1113,6 +1113,14 @@ placement happens after trusted bubblewrap setup, not atomically before its
 forks, and does not prove complete descendant coverage, gate provenance,
 crash recovery, migration prevention or a production isolation boundary.
 
+A further disposable KVM fixture places a trusted gated launcher into the
+cgroup before it execs bubblewrap, verifies the nested helper belongs to that
+cgroup, and observes its gated exec from outside the PID namespace. A closed
+gate denies the payload in this fixture. This is not the production watchdog
+protocol: the trusted launcher and channel provenance are assumed, descendant
+membership and migration protection are not proved, and tracing ownership,
+crash recovery and cleanup under failure remain unresolved.
+
 After the real helper kernel exec stop, only a versioned launch-bound event may
 be forwarded to the storage owner. That event is post-exec, can precede
 publication, and does not attest executable identity or absence of effects.

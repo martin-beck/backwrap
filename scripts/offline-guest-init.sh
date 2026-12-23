@@ -137,5 +137,13 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
         result=$?
     fi
 fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact outer_tracer_observes_preplaced_bwrap_helper
+    result=$?
+fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact preplaced_bwrap_helper_gate_closure_denies_exec
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f
