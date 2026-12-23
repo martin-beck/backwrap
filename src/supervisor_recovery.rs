@@ -10295,7 +10295,7 @@ mod tests {
         unsafe { journal.publish_cgroup_identity("lost-ack", &group) }.unwrap();
         let (sender, receiver) = UnixDatagram::pair().unwrap();
         sender
-            .set_read_timeout(Some(Duration::from_millis(200)))
+            .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -10303,6 +10303,7 @@ mod tests {
         let path = root.path().to_owned();
         let guardian_group = group.try_clone().unwrap();
         let (adopted_tx, adopted_rx) = std::sync::mpsc::channel();
+        let (close_ack_tx, close_ack_rx) = std::sync::mpsc::channel();
         let (continue_tx, continue_rx) = std::sync::mpsc::channel();
         let guardian = std::thread::spawn(move || {
             let lock = crate::supervisor_transfer::receive_descriptor(&receiver).unwrap();
@@ -10311,18 +10312,35 @@ mod tests {
             assert_eq!(adopted.head().unwrap().unwrap().state, State::Preparing);
             adopted.verify_cgroup_identity(&guardian_group).unwrap();
             adopted_tx.send(()).unwrap();
+            close_ack_rx.recv().unwrap();
+            drop(receiver);
             continue_rx.recv().unwrap();
             assert!(unsafe { ProtectedJournal::open(&path) }.is_err());
             adopted
         });
-        // SAFETY: this test controls the journal and both private channel ends.
-        let mut handoff = unsafe { PreparingJournalHandoff::new(&journal, &group, "lost-ack") };
-        let error = unsafe { handoff.send_once(&sender) }.unwrap_err();
-        assert!(matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        ));
-        adopted_rx.recv().unwrap();
+        // This end observes no acknowledgement, including if a signal interrupts the wait.
+        let (mut handoff, error) = std::thread::scope(|scope| {
+            let send = scope.spawn(|| {
+                // SAFETY: this test controls the journal and both private channel ends.
+                let mut handoff =
+                    unsafe { PreparingJournalHandoff::new(&journal, &group, "lost-ack") };
+                let error = unsafe { handoff.send_once(&sender) }.unwrap_err();
+                (handoff, error)
+            });
+            adopted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            close_ack_tx.send(()).unwrap();
+            send.join().unwrap()
+        });
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut
+            ),
+            "unexpected lost-ack error: {error:?}"
+        );
         assert!(unsafe { handoff.send_once(&sender) }.is_err());
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         drop(handoff);
