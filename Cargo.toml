@@ -19,6 +19,10 @@ name = "backwrap-fixture-supervisor"
 path = "src/bin/fixture_supervisor.rs"
 
 [[bin]]
+name = "backwrap-offline-supervisor"
+path = "src/bin/offline_supervisor.rs"
+
+[[bin]]
 name = "backwrap-transaction-guardian"
 path = "src/bin/transaction_guardian.rs"
 

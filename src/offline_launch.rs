@@ -1,0 +1,545 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Restricted offline payload launch primitives for a retained workspace.
+//!
+//! These APIs require independently protected storage, cgroup, trusted binaries,
+//! paths, channels, and recovery authority. They do not establish crash recovery,
+//! mount quiescence, or a complete rollback sandbox.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use crate::isolation_plan::SocketPolicy;
+use crate::process_lifecycle::Cgroup;
+use crate::storage_workspace::MountedWorkspace;
+use crate::supervisor_recovery::{WatchdogExchangeEvidence, WatchdogProcess};
+use crate::transaction_record::{Backend, State};
+
+/// A fixed offline seccomp launch profile. Other socket policies are rejected.
+pub struct OfflineLaunchSpec {
+    pub supervisor: PathBuf,
+    pub cgroup_path: PathBuf,
+    pub helper: PathBuf,
+    pub executable: PathBuf,
+    pub arguments: Vec<OsString>,
+    pub timeout: Duration,
+    pub nonce: [u8; 16],
+    pub socket_policy: SocketPolicy,
+}
+
+impl OfflineLaunchSpec {
+    fn command(&self, workspace: &Path) -> io::Result<Command> {
+        use std::fmt::Write as _;
+        if self.socket_policy != SocketPolicy::SeccompOffline {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "offline launch supports only the selected offline seccomp policy",
+            ));
+        }
+        if [
+            &self.supervisor,
+            &self.cgroup_path,
+            &self.helper,
+            &self.executable,
+        ]
+        .iter()
+        .any(|path| !path.is_absolute())
+            || !workspace.is_absolute()
+            || self.nonce == [0; 16]
+            || self.timeout.as_millis() == 0
+            || self.timeout.as_millis() > u64::MAX as u128
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "offline launch requires absolute paths, nonzero nonce and positive millisecond timeout",
+            ));
+        }
+        let mut nonce = String::with_capacity(32);
+        for byte in self.nonce {
+            write!(&mut nonce, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        let mut command = Command::new(&self.supervisor);
+        command.args([
+            OsStr::new("watchdog"),
+            self.cgroup_path.as_os_str(),
+            self.helper.as_os_str(),
+            workspace.as_os_str(),
+            self.executable.as_os_str(),
+        ]);
+        command
+            .arg(self.timeout.as_millis().to_string())
+            .arg(nonce)
+            .args(&self.arguments);
+        command.stdin(std::process::Stdio::null());
+        Ok(command)
+    }
+}
+
+/// Owns the launch and its observations while retaining the workspace borrow.
+#[must_use = "retain independent recovery authority until all users are stopped"]
+pub struct OfflinePayloadLaunch<'a, 'mount> {
+    workspace: &'a mut MountedWorkspace<'mount>,
+    watchdog: WatchdogProcess,
+    result: std::os::unix::net::UnixStream,
+    event: std::os::unix::net::UnixStream,
+    lifetime: std::os::unix::net::UnixStream,
+    nonce: [u8; 16],
+    evidence: Option<WatchdogExchangeEvidence>,
+    attempted: bool,
+}
+
+impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
+    /// Start a watchdog for an already-prepared workspace and retained cgroup.
+    ///
+    /// # Safety
+    /// The caller must protect every path and identity from substitution, retain
+    /// independent journal/cgroup recovery before launch, exclusively own wait
+    /// state, and satisfy `WatchdogProcess::spawn_with_lifetime_channel`. The
+    /// trusted supervisor, helper, system roots and their dependencies must not
+    /// be replaced. No success here proves crash recovery or mount quiescence.
+    pub unsafe fn spawn(
+        workspace: &'a mut MountedWorkspace<'mount>,
+        spec: OfflineLaunchSpec,
+        cgroup: &Cgroup,
+        transaction_id: &str,
+    ) -> io::Result<Self> {
+        let command = spec.command(workspace.path())?;
+        let head = workspace
+            .journal()
+            .head()?
+            .ok_or_else(|| io::Error::other("transaction journal is empty"))?;
+        if transaction_id.is_empty()
+            || head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Preparing
+        {
+            return Err(io::Error::other(
+                "workspace is not the requested preparing transaction",
+            ));
+        }
+        if !cgroup.matches_path(&spec.cgroup_path)? {
+            return Err(io::Error::other(
+                "cgroup path does not match retained cgroup",
+            ));
+        }
+        workspace.journal().verify_cgroup_identity(cgroup)?;
+        let owned_cgroup = cgroup.try_clone()?;
+        // SAFETY: the caller accepts exclusive watchdog and recovery obligations.
+        let (watchdog, result, event, lifetime) =
+            unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, owned_cgroup) }?;
+        Ok(Self {
+            workspace,
+            watchdog,
+            result,
+            event,
+            lifetime,
+            nonce: spec.nonce,
+            evidence: None,
+            attempted: false,
+        })
+    }
+
+    /// Exchange once and record Active only after the nested exec is observed.
+    ///
+    /// `Ok` means the observations are complete, not that the payload succeeded;
+    /// inspect the terminal outcome in [`Self::evidence`]. A nonzero payload exit
+    /// is retained as an observed failure. On any error, keep this value and
+    /// independent recovery authority alive.
+    pub fn exchange(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "launch exchange already attempted; retain recovery authority",
+            ));
+        }
+        self.attempted = true;
+        let workspace = &mut self.workspace;
+        let evidence = self.watchdog.exchange_exec_and_wait_result_evidence(
+            &mut self.event,
+            &mut self.result,
+            self.nonce,
+            timeout,
+            || {
+                // SAFETY: spawn requires exclusive journal and independent recovery ownership.
+                unsafe { workspace.journal_mut().append(State::Active) }
+                    .map_err(io::Error::other)?;
+                Ok(())
+            },
+        );
+        let recovery = &evidence.recovery;
+        let complete = evidence.exchange.is_ok()
+            && matches!((&recovery.wait, &recovery.reaped_status),
+                (Ok(wait), Some(reaped)) if wait.success() && wait == reaped)
+            && recovery.termination_error.is_none()
+            && recovery.cgroup_cleanup.is_ok()
+            && matches!(&evidence.watchdog_result, Some(Ok(_)));
+        self.evidence = Some(evidence);
+        if complete {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "launch observations are incomplete; retain recovery authority",
+            ))
+        }
+    }
+
+    /// The complete observations must be inspected before any cleanup decision.
+    pub fn evidence(&self) -> Option<&WatchdogExchangeEvidence> {
+        self.evidence.as_ref()
+    }
+
+    /// Return the observed payload outcome after a completed exchange.
+    pub fn outcome(&self) -> io::Result<&crate::supervisor_recovery::WatchdogOutcome> {
+        match self
+            .evidence
+            .as_ref()
+            .and_then(|evidence| evidence.watchdog_result.as_ref())
+        {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(error)) => Err(io::Error::other(error.to_string())),
+            None => Err(io::Error::other("no complete payload outcome is available")),
+        }
+    }
+
+    /// Retry process recovery without retrying an ambiguous launch exchange.
+    pub fn recover(
+        &mut self,
+        timeout: Duration,
+    ) -> crate::supervisor_recovery::WatchdogRecoveryEvidence {
+        self.watchdog.wait_and_recover_evidence(timeout)
+    }
+
+    /// Keep the owner lifetime stream available for explicit recovery handling.
+    pub fn lifetime(&self) -> &std::os::unix::net::UnixStream {
+        &self.lifetime
+    }
+}
+
+/// Internal entry point for the trusted offline watchdog and worker.
+pub fn supervisor_main() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::supervisor_recovery::{
+        WorkerLaunchSpec, run_nested_watchdog_with_event,
+        send_exec_observed_and_wait_ack_with_owner, send_watchdog_outcome,
+        take_watchdog_exec_channel, take_watchdog_lifetime_channel, take_watchdog_result_channel,
+    };
+
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next().ok_or("missing mode")?;
+    let group = args.next().ok_or("missing cgroup path")?;
+    let helper = args.next().ok_or("missing helper path")?;
+    let workspace = args.next().ok_or("missing workspace path")?;
+    let executable = args.next().ok_or("missing executable")?;
+    let timeout = args.next().ok_or("missing timeout")?;
+    let nonce_arg = args.next().ok_or("missing nonce")?;
+    let nonce = parse_nonce(&nonce_arg)?;
+    let timeout = timeout
+        .to_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .ok_or("timeout must be positive milliseconds")?;
+    let timeout = Duration::from_millis(timeout);
+    let trailing: Vec<OsString> = args.collect();
+    if [&group, &helper, &workspace, &executable]
+        .iter()
+        .any(|path| !Path::new(path).is_absolute())
+    {
+        return Err("cgroup, helper, workspace and executable paths must be absolute".into());
+    }
+    if mode == "worker" {
+        return nested_worker(&helper, &workspace, &executable, &trailing, timeout);
+    }
+    if mode != "watchdog" {
+        return Err("mode must be watchdog or worker".into());
+    }
+    // SAFETY: the trusted owner uniquely supplies these private channels.
+    let mut result = unsafe { take_watchdog_result_channel() }?;
+    let mut event = unsafe { take_watchdog_exec_channel() }?;
+    let lifetime = unsafe { take_watchdog_lifetime_channel() }?;
+    // SAFETY: the owner protects this cgroup and independent recovery authority.
+    let cgroup = unsafe { Cgroup::open(Path::new(&group)) }?;
+    let mut spec = WorkerLaunchSpec::new(std::env::current_exe()?)?;
+    spec.args([
+        OsString::from("worker"),
+        group,
+        helper,
+        workspace,
+        executable,
+        OsString::from(timeout.as_millis().to_string()),
+        nonce_arg,
+    ]);
+    spec.args(trailing);
+    // SAFETY: this dedicated watchdog and its trusted worker own the launch.
+    let outcome = unsafe {
+        run_nested_watchdog_with_event(&cgroup, &spec, timeout, &lifetime, || {
+            send_exec_observed_and_wait_ack_with_owner(&mut event, nonce, timeout, &lifetime)
+        })
+    }?;
+    send_watchdog_outcome(&mut result, &outcome)?;
+    Ok(())
+}
+
+fn parse_nonce(value: &OsStr) -> Result<[u8; 16], &str> {
+    let text = value.to_str().ok_or("nonce must be lowercase hex")?;
+    if text.len() != 32
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b"a"[0]..=b"f"[0]).contains(&b))
+    {
+        return Err("nonce must be 32 lowercase hexadecimal characters");
+    }
+    let mut nonce = [0; 16];
+    for (index, byte) in nonce.iter_mut().enumerate() {
+        *byte =
+            u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).map_err(|_| "invalid nonce")?;
+    }
+    if nonce == [0; 16] {
+        return Err("nonce must be nonzero");
+    }
+    Ok(nonce)
+}
+
+fn nested_worker(
+    helper: &OsStr,
+    workspace: &OsStr,
+    executable: &OsStr,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    // SAFETY: this trusted worker receives uniquely owned watchdog channels.
+    let (gate, mut control, transfer) =
+        unsafe { crate::supervisor_recovery::receive_worker_setup(timeout) }?;
+    transfer.set_read_timeout(Some(timeout))?;
+    transfer.set_write_timeout(Some(timeout))?;
+    let mut pipe = [0; 2];
+    // SAFETY: pipe contains space for two descriptors.
+    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: pipe2 returned distinct owned descriptors.
+    let (mut reader, writer) = unsafe {
+        (
+            std::fs::File::from_raw_fd(pipe[0]),
+            std::fs::File::from_raw_fd(pipe[1]),
+        )
+    };
+    control.write_all(&gate.as_raw_fd().to_be_bytes())?;
+    let gate_fd = gate.as_raw_fd();
+    let identity_fd = transfer.as_raw_fd();
+    let status_fd = writer.as_raw_fd();
+    let mut command = Command::new("/usr/bin/bwrap");
+    command
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-net",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--die-with-parent",
+            "--clearenv",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind",
+            "/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--bind",
+        ])
+        .arg(workspace)
+        .arg("/work")
+        .args(["--chdir", "/work", "--ro-bind"])
+        .arg(helper)
+        .arg("/backwrap-helper")
+        .args([
+            "--",
+            "/backwrap-helper",
+            "--drop-capabilities",
+            "--identity-fd",
+            &identity_fd.to_string(),
+            "--gate-fd",
+            &gate_fd.to_string(),
+            "offline-restricted",
+            &status_fd.to_string(),
+        ])
+        .arg(executable)
+        .args(args);
+    // SAFETY: this dedicated worker changes flags only on owned descriptors.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [gate_fd, identity_fd, status_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut wrapper = command.spawn()?;
+    drop((gate, transfer, writer));
+    let mut ready = [0; 6];
+    reader.read_exact(&mut ready)?;
+    control.write_all(&ready)?;
+    drop(control);
+    let status = wrapper.wait()?;
+    std::process::exit(
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> OfflineLaunchSpec {
+        OfflineLaunchSpec {
+            supervisor: "/supervisor".into(),
+            cgroup_path: "/group".into(),
+            helper: "/helper".into(),
+            executable: "/bin/true".into(),
+            arguments: vec![],
+            timeout: Duration::from_secs(5),
+            nonce: [1; 16],
+            socket_policy: SocketPolicy::SeccompOffline,
+        }
+    }
+
+    #[test]
+    fn launch_profile_rejects_policy_substitution_and_invalid_identity() {
+        let mut spec = spec();
+        assert!(spec.command(Path::new("/workspace")).is_ok());
+        spec.socket_policy = SocketPolicy::Landlock;
+        assert_eq!(
+            spec.command(Path::new("/workspace")).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        spec.socket_policy = SocketPolicy::SeccompOffline;
+        spec.nonce = [0; 16];
+        assert!(spec.command(Path::new("/workspace")).is_err());
+        spec.nonce = [1; 16];
+        assert!(spec.command(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn nonce_requires_nonzero_lowercase_hex() {
+        assert_eq!(
+            parse_nonce(OsStr::new("01010101010101010101010101010101")).unwrap(),
+            [1; 16]
+        );
+        for invalid in [
+            "",
+            "00000000000000000000000000000000",
+            "ABCDEF01010101010101010101010101",
+            "gg010101010101010101010101010101",
+        ] {
+            assert!(parse_nonce(OsStr::new(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and offline supervisor in the guest"]
+    fn restricted_workspace_payload_executes_without_host_workspace_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::overlay_mount::PrivateMountNamespace;
+        use crate::storage::PreparingStorageOwner;
+        use crate::transaction_record::{ProtectedJournal, Record};
+
+        let parent = tempfile::Builder::new()
+            .prefix("offline-payload-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").ok_or("missing Btrfs parent")?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"before")?;
+        std::fs::copy(
+            "/backwrap-restricted-payload",
+            source.join("restricted-payload"),
+        )?;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("entries"))?;
+        std::fs::create_dir(root.path().join("staging"))?;
+        std::fs::write(root.path().join("lock"), b"")?;
+        // SAFETY: this disposable guest owns and protects the journal and cgroup.
+        let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "offline-payload".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let group_path = PathBuf::from(
+            std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").ok_or("missing cgroup parent")?,
+        )
+        .join("offline-payload");
+        std::fs::create_dir(&group_path)?;
+        let mut storage = unsafe { PreparingStorageOwner::new(journal, "offline-payload".into()) };
+        unsafe { storage.prepare(&source, parent.path()) }?;
+        let namespace = PrivateMountNamespace::enter()?;
+        // Open and associate the cgroup in the same mount namespace as the launcher.
+        let group = unsafe { Cgroup::open(&group_path) }?;
+        unsafe {
+            storage
+                .journal()
+                .publish_cgroup_identity("offline-payload", &group)
+        }?;
+        let target = parent.path().join("merged");
+        std::fs::create_dir(&target)?;
+        let mut mounted =
+            unsafe { MountedWorkspace::mount(&mut storage, &namespace, parent.path(), &target) }?;
+        let mut launch = unsafe {
+            OfflinePayloadLaunch::spawn(
+                &mut mounted,
+                OfflineLaunchSpec {
+                    supervisor: "/backwrap-offline-supervisor".into(),
+                    cgroup_path: group_path.clone(),
+                    helper: "/backwrap-exec-helper".into(),
+                    executable: "/work/restricted-payload".into(),
+                    arguments: vec!["--probe".into(), "/work/file".into()],
+                    timeout: Duration::from_secs(12),
+                    nonce: [4; 16],
+                    socket_policy: SocketPolicy::SeccompOffline,
+                },
+                &group,
+                "offline-payload",
+            )
+        }?;
+        launch.exchange(Duration::from_secs(15))?;
+        let evidence = launch.evidence().ok_or("missing observations")?;
+        assert!(matches!(&evidence.watchdog_result, Some(Ok(outcome)) if outcome.success()));
+        assert!(launch.exchange(Duration::from_secs(1)).is_err());
+        drop(launch);
+        assert_eq!(mounted.journal().head()?.unwrap().state, State::Active);
+        assert_eq!(
+            std::fs::read(mounted.path().join("file"))?,
+            b"RESTRICTED_PAYLOAD_PASSED"
+        );
+        assert_eq!(std::fs::read(source.join("file"))?, b"before");
+        unsafe { mounted.unmount() }?;
+        Ok(())
+    }
+}
