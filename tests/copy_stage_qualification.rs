@@ -110,7 +110,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     let btrfs_image = root.join("btrfs.img");
     let btrfs_mount = root.join("btrfs");
     let lower = btrfs_mount.join("lower");
-    let source = root.join("source");
+    let source = Path::new("/btrfs/image-source").to_owned();
     let target = root.join("target");
     let payload = target.join("payload");
     let namespace = backwrap::overlay_mount::PrivateMountNamespace::enter()?;
@@ -248,14 +248,27 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(owner.head()?.unwrap().state, State::Preparing);
     // SAFETY: the guest protects the channels, cgroup, journal and mount.
     let mut launch = unsafe {
-        backwrap::offline_fixture::LaunchBoundFixture::spawn_fixture_watchdog(
+        backwrap::offline_fixture::LaunchBoundFixture::spawn_nested_fixture_watchdog(
             &mut owner,
             spec(),
             &payload_cgroup,
             "image-fixture".into(),
         )
     }?;
-    launch.exchange(Duration::from_secs(5))?;
+    if let Err(error) = launch.exchange(Duration::from_secs(5)) {
+        let evidence = launch
+            .evidence()
+            .expect("exchange retains its observations");
+        return Err(io::Error::other(format!(
+            "nested fixture exchange: {error}; exchange: {:?}; wait: {:?}; termination: {:?}; reaped: {:?}; cleanup: {:?}; result: {:?}",
+            evidence.exchange,
+            evidence.recovery.wait,
+            evidence.recovery.termination_error,
+            evidence.recovery.reaped_status,
+            evidence.recovery.cgroup_cleanup,
+            evidence.watchdog_result
+        )));
+    }
     assert_eq!(launch.head()?.unwrap().state, State::Active);
     let events = std::fs::read_to_string(payload_group.path().join("cgroup.events"))?;
     assert!(events.lines().any(|line| line == "populated 0"));
@@ -1329,6 +1342,24 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(launch.head()?.unwrap().state, State::Retained);
     drop(launch);
     drop(owner);
+    let status = Command::new("/bin/mount")
+        .args(["-t", "ext4", "-o", "loop,ro,noload,nodev"])
+        .arg(root.join("export-result.ext4"))
+        .arg(&target)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("retained export mount failed"));
+    }
+    let content = std::fs::read(target.join("export-owner-payload/file"));
+    let unmount = Command::new("/bin/umount").arg(&target).status();
+    match (content, unmount) {
+        (Ok(bytes), Ok(status)) if bytes == b"stage copy" && status.success() => {}
+        (content, unmount) => {
+            return Err(io::Error::other(format!(
+                "retained export content: {content:?}; unmount: {unmount:?}"
+            )));
+        }
+    }
     assert!(layer.discard().is_err());
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
     assert!(lower.join("deleted").is_file());

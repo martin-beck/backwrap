@@ -19,6 +19,9 @@ mkdir -p "$root/bin" "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib/x86_64-linu
 ln -s usr/lib "$root/lib"
 ln -s usr/lib64 "$root/lib64"
 cp /usr/bin/busybox "$root/bin/busybox"
+cp /usr/bin/busybox "$root/usr/bin/busybox"
+ln -s busybox "$root/usr/bin/sh"
+cp /usr/bin/bwrap "$root/usr/bin/bwrap"
 for applet in sh mount umount mkdir poweroff insmod; do ln -s busybox "$root/bin/$applet"; done
 zstd -dc "${BACKWRAP_OVERLAY_MODULE:?provide the matching compressed overlay module}" > "$root/overlay.ko"
 cp /usr/sbin/mke2fs "$root/usr/sbin/mke2fs"
@@ -27,7 +30,7 @@ cp /usr/bin/btrfs "$root/usr/bin/btrfs"
 cp /usr/sbin/mkfs.btrfs "$root/usr/sbin/mkfs.btrfs"
 cp /usr/bin/setfacl "$root/usr/bin/setfacl"
 cp /usr/bin/getfacl "$root/usr/bin/getfacl"
-for executable in /usr/sbin/mke2fs /usr/sbin/mkfs.btrfs /usr/bin/rsync /usr/bin/btrfs /usr/bin/setfacl /usr/bin/getfacl "$test_binary"; do
+for executable in /usr/sbin/mke2fs /usr/sbin/mkfs.btrfs /usr/bin/rsync /usr/bin/btrfs /usr/bin/bwrap /usr/bin/setfacl /usr/bin/getfacl "$test_binary"; do
     for lib in $(ldd "$executable" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'); do
         [ -e "$root/usr/lib/x86_64-linux-gnu/${lib##*/}" ] || cp "$lib" "$root/usr/lib/x86_64-linux-gnu/"
     done

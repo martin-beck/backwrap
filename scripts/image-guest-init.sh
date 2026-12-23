@@ -13,6 +13,7 @@ done
 mount -t cgroup2 cgroup2 /sys/fs/cgroup || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
 mkdir /sys/fs/cgroup/backwrap-image-parent || { echo "BACKWRAP_IMAGE_GUEST_RESULT=1"; poweroff -f; }
 mkdir /scratch
+mkdir /btrfs
 result=0
 mount -t ext4 /dev/vda /scratch || result=$?
 if [ "$result" -eq 0 ]; then
