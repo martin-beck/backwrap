@@ -5324,6 +5324,7 @@ mod tests {
             "owned-real-supervisor",
             "owned-real-supervisor-failure",
             "owned-real-supervisor-restricted",
+            "owned-real-supervisor-restricted-failure",
             "owned-real-supervisor-signal",
         ] {
             if case.starts_with("owned-") && !btrfs {
@@ -5418,7 +5419,10 @@ mod tests {
             let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
             let mut command = if case.starts_with("owned-real-supervisor") {
                 let mut command = Command::new("/backwrap-fixture-supervisor");
-                let script = if case == "owned-real-supervisor-failure" {
+                let script = if matches!(
+                    case,
+                    "owned-real-supervisor-failure" | "owned-real-supervisor-restricted-failure"
+                ) {
                     "printf failed > \"$1\"; exit 23"
                 } else if case == "owned-real-supervisor-signal" {
                     "printf failed > \"$1\"; kill -TERM $$"
@@ -5426,7 +5430,7 @@ mod tests {
                     "printf changed > \"$1\""
                 };
                 command
-                    .arg(if case == "owned-real-supervisor-restricted" {
+                    .arg(if case.starts_with("owned-real-supervisor-restricted") {
                         "restricted-watchdog"
                     } else {
                         "watchdog"
@@ -5575,6 +5579,7 @@ mod tests {
                     case,
                     "owned-payload-failure"
                         | "owned-real-supervisor-failure"
+                        | "owned-real-supervisor-restricted-failure"
                         | "owned-real-supervisor-signal"
                 ) {
                     assert!(exchanged.is_err());
