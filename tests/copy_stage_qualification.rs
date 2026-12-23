@@ -6,8 +6,9 @@
 
 use backwrap::process_lifecycle::Cgroup;
 use backwrap::result_image::{
-    CopyResult, FixtureImageCopy, MountedImageCopy, MountedStagedCopy, PublishError, RsyncCopySpec,
-    StagedLoop, classify_copy_result, create_stage, inspect_open_loop_image_view,
+    CopyResult, ExportOwner, ExportPhase, FixtureImageCopy, MountedImageCopy, MountedStagedCopy,
+    PublishError, RsyncCopySpec, StagedLoop, classify_copy_result, create_stage,
+    inspect_open_loop_image_view,
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
@@ -165,15 +166,21 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     if unsafe { libc::utimensat(libc::AT_FDCWD, source_file_c.as_ptr(), fixed.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: the guest protects the disjoint source and destination paths.
+    let mut export = unsafe { ExportOwner::create(std::fs::File::open(&source)?, root) }?;
+    assert_eq!(export.phase(), ExportPhase::Staged);
     // SAFETY: this disposable guest owns the stage, paths and child wait state.
-    let mut stage = unsafe { create_stage(root) }?;
     unsafe {
-        stage.format_ext4(
+        export.format_ext4(
             Path::new("/usr/sbin/mke2fs"),
             64 * 1024 * 1024,
             Duration::from_secs(30),
         )
     }?;
+    assert_eq!(export.phase(), ExportPhase::Formatted);
+    let (source_handle, mut stage, _) = export.into_parts();
+    assert!(launch.matches_merged_root(&source_handle)?);
+    drop(source_handle);
     let spare_loop = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

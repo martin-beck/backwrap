@@ -24,6 +24,92 @@ pub struct StagedImage {
     formatter: Option<FormatterChild>,
 }
 
+/// Initial phases of a retained trusted-source image export.
+/// These phases do not attest filesystem fidelity or authorize publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPhase {
+    /// An empty, uniquely named stage exists.
+    Staged,
+    /// Formatting succeeded; copying and verification have not been performed.
+    Formatted,
+    /// Formatting failed or was interrupted; preserve the stage for diagnosis.
+    FormatFailed,
+}
+
+/// Retains the source descriptor and staged image through initial formatting.
+/// Dropping this value does not terminate an unresolved formatter or delete data.
+#[must_use = "retain independent formatter recovery authority"]
+pub struct ExportOwner {
+    source: File,
+    stage: StagedImage,
+    phase: ExportPhase,
+}
+
+impl ExportOwner {
+    /// Create a stage without changing the source or starting a formatter.
+    ///
+    /// # Safety
+    /// The caller must protect the source, stage directory and their paths,
+    /// exclude writable aliases and mount changes, ensure they are disjoint,
+    /// and independently establish source quiescence. These are not verified.
+    pub unsafe fn create(source: File, directory: &Path) -> io::Result<Self> {
+        if !source.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "export source must be a directory",
+            ));
+        }
+        // SAFETY: the caller protects the disjoint stage directory.
+        let stage = unsafe { create_stage(directory) }?;
+        Ok(Self {
+            source,
+            stage,
+            phase: ExportPhase::Staged,
+        })
+    }
+
+    /// Last completed phase; failure does not imply formatter quiescence.
+    pub fn phase(&self) -> ExportPhase {
+        self.phase
+    }
+
+    /// Path to preserve for diagnosis; no content verification is implied.
+    pub fn stage_path(&self) -> &Path {
+        self.stage.path()
+    }
+
+    /// Attempt formatting once while retaining both source and stage.
+    ///
+    /// # Safety
+    /// Meet all obligations of `StagedImage::format_ext4` and `Self::create`
+    /// until formatting and any necessary recovery have completed.
+    pub unsafe fn format_ext4(
+        &mut self,
+        mke2fs: &Path,
+        image_bytes: u64,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if self.phase != ExportPhase::Staged {
+            return Err(io::Error::other("export formatting was already attempted"));
+        }
+        self.phase = ExportPhase::FormatFailed;
+        // SAFETY: the caller retains the documented formatter obligations.
+        unsafe { self.stage.format_ext4(mke2fs, image_bytes, timeout) }?;
+        self.phase = ExportPhase::Formatted;
+        Ok(())
+    }
+
+    /// Retry formatter recovery without advancing the export phase.
+    pub fn recover_formatter(&mut self, timeout: Duration) -> io::Result<()> {
+        self.stage.recover_formatter(timeout)
+    }
+
+    /// Return the retained source and stage without cleanup or authorization.
+    pub fn into_parts(self) -> (File, StagedImage, ExportPhase) {
+        (self.source, self.stage, self.phase)
+    }
+}
+
 /// Retains a stage, a caller-provided mount handle, and copy recovery together.
 /// This wrapper does not authenticate their association or enforce quiescence.
 /// Dropping or splitting it does not stop users or unmount the filesystem.
@@ -1380,6 +1466,73 @@ fn publish_with_identity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn export_owner_retains_source_and_stage_on_format_failure() {
+        use super::{ExportOwner, ExportPhase};
+        use std::{fs, path::Path, time::Duration};
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(source.join("file"), b"source").unwrap();
+        let source_file = fs::File::open(source.join("file")).unwrap();
+        assert!(unsafe { ExportOwner::create(source_file, &destination) }.is_err());
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        let source_dir = fs::File::open(&source).unwrap();
+        // SAFETY: this test exclusively owns the disjoint temporary paths.
+        let mut owner = unsafe { ExportOwner::create(source_dir, &destination) }.unwrap();
+        assert_eq!(owner.phase(), ExportPhase::Staged);
+        let path = owner.stage_path().to_owned();
+        // SAFETY: no other thread waits for or changes the test formatter.
+        assert!(
+            unsafe {
+                owner.format_ext4(
+                    Path::new("/missing/mke2fs"),
+                    16 << 20,
+                    Duration::from_secs(1),
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(owner.phase(), ExportPhase::FormatFailed);
+        assert!(path.is_file());
+        assert!(
+            unsafe { owner.format_ext4(Path::new("/bin/true"), 16 << 20, Duration::from_secs(1)) }
+                .is_err()
+        );
+        owner.recover_formatter(Duration::from_secs(1)).unwrap();
+        assert_eq!(owner.phase(), ExportPhase::FormatFailed);
+        let (source_handle, stage, phase) = owner.into_parts();
+        assert!(source_handle.metadata().unwrap().is_dir());
+        assert_eq!(phase, ExportPhase::FormatFailed);
+        assert_eq!(stage.path(), path);
+        assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
+    }
+
+    #[test]
+    fn export_owner_records_successful_format_without_claiming_fidelity() {
+        use super::{ExportOwner, ExportPhase};
+        use std::{fs, path::Path, time::Duration};
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        // SAFETY: this test owns both paths and exclusive child wait authority.
+        let mut owner =
+            unsafe { ExportOwner::create(fs::File::open(source).unwrap(), &destination) }.unwrap();
+        // A trusted stub tests phase handling, not ext4 validity.
+        unsafe { owner.format_ext4(Path::new("/bin/true"), 16 << 20, Duration::from_secs(1)) }
+            .unwrap();
+        assert_eq!(owner.phase(), ExportPhase::Formatted);
+        assert_eq!(fs::metadata(owner.stage_path()).unwrap().len(), 16 << 20);
+        assert!(
+            unsafe { owner.format_ext4(Path::new("/bin/true"), 16 << 20, Duration::from_secs(1)) }
+                .is_err()
+        );
+    }
+
     #[test]
     fn staged_loop_rejects_regular_file_and_matches_linux_uapi_layout() {
         use super::{LoopConfig, LoopInfo64, StagedLoop, create_stage};
