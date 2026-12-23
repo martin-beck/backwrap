@@ -8146,6 +8146,149 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn guardian_adopts_journal_and_cgroup_after_owner_death() {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
+        const MODE: &str = "BACKWRAP_COMBINED_GUARDIAN_MODE";
+        const TEST: &str =
+            "supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death";
+        if std::env::var_os(MODE).is_some() {
+            let parse = |name| std::env::var(name).unwrap().parse::<i32>().unwrap();
+            let group_fd = parse("BACKWRAP_COMBINED_GROUP_FD");
+            let owner_fd = parse("BACKWRAP_COMBINED_OWNER_FD");
+            let lock_fd = parse("BACKWRAP_COMBINED_LOCK_FD");
+            assert!(group_fd != owner_fd && group_fd != lock_fd && owner_fd != lock_fd);
+            // SAFETY: this dedicated guardian inherits three distinct owned descriptors.
+            let (group, owner, lock) = unsafe {
+                (
+                    std::os::fd::OwnedFd::from_raw_fd(group_fd),
+                    std::os::fd::OwnedFd::from_raw_fd(owner_fd),
+                    std::os::fd::OwnedFd::from_raw_fd(lock_fd),
+                )
+            };
+            let root = std::env::var_os("BACKWRAP_COMBINED_JOURNAL").unwrap();
+            // SAFETY: this isolated test protects both paths and transferred handles.
+            let group = unsafe { Cgroup::from_owned_fd(group) }.unwrap();
+            let journal = unsafe {
+                crate::transaction_record::ProtectedJournal::adopt_lock(
+                    std::path::Path::new(&root),
+                    lock,
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                journal.head().unwrap().unwrap().state,
+                crate::transaction_record::State::Active
+            );
+            std::io::stderr().write_all(b"G").unwrap();
+            monitor_owner_pidfd(&group, &owner, Duration::from_secs(8)).unwrap();
+            assert_eq!(
+                journal.head().unwrap().unwrap().state,
+                crate::transaction_record::State::Active
+            );
+            assert!(
+                unsafe {
+                    crate::transaction_record::ProtectedJournal::open(std::path::Path::new(&root))
+                }
+                .is_err()
+            );
+            assert!(!group.populated().unwrap());
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-combined-")
+            .tempdir_in(parent)
+            .unwrap();
+        let journal_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(journal_root.path().join("entries")).unwrap();
+        std::fs::create_dir(journal_root.path().join("staging")).unwrap();
+        std::fs::write(journal_root.path().join("lock"), b"").unwrap();
+        // SAFETY: the isolated test owns the journal and cgroup throughout.
+        let journal =
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .unwrap();
+        let record = crate::transaction_record::Record {
+            version: 1,
+            transaction_id: "combined-guardian".into(),
+            backend: crate::transaction_record::Backend::BtrfsOverlay,
+            state: crate::transaction_record::State::Preparing,
+        };
+        unsafe { journal.initialize(&record) }.unwrap();
+        unsafe { journal.append(crate::transaction_record::State::Active) }.unwrap();
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut owner = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let mut helper = unsafe {
+            crate::supervisor::spawn_helper(
+                std::path::Path::new(&std::env::var_os("BACKWRAP_TEST_HELPER").unwrap()),
+                "offline-seccomp",
+                std::path::Path::new("/bin/sleep"),
+                &["30".into()],
+                Duration::from_secs(3),
+            )
+        }
+        .unwrap_or_else(|_| panic!("helper readiness failed"));
+        let helper_identity =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
+        unsafe { group.attach_gated_child(&helper_identity, &helper.child) }.unwrap();
+        assert!(group.populated().unwrap());
+        let (group_fd, owner_fd, lock_fd) = (
+            group.as_fd().as_raw_fd(),
+            identity.as_fd().as_raw_fd(),
+            lock.as_raw_fd(),
+        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(MODE, "guardian")
+            .env("BACKWRAP_COMBINED_GROUP_FD", group_fd.to_string())
+            .env("BACKWRAP_COMBINED_OWNER_FD", owner_fd.to_string())
+            .env("BACKWRAP_COMBINED_LOCK_FD", lock_fd.to_string())
+            .env("BACKWRAP_COMBINED_JOURNAL", journal_root.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: only the dedicated child copies become inheritable.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in [group_fd, owner_fd, lock_fd] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut guardian = command.spawn().unwrap();
+        let mut marker = [0];
+        guardian
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut marker)
+            .unwrap();
+        assert_eq!(marker, *b"G");
+        drop(lock);
+        drop(journal);
+        identity.kill().unwrap();
+        owner.wait().unwrap();
+        assert!(guardian.wait().unwrap().success());
+        helper.child.wait().unwrap();
+        assert!(!group.populated().unwrap());
+        // SAFETY: guardian has exited and the private paths remain protected.
+        let reopened =
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .unwrap();
+        assert_eq!(
+            reopened.head().unwrap().unwrap().state,
+            crate::transaction_record::State::Active
+        );
+    }
+
+    #[test]
     #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
     fn reaps_adopted_descendant_after_worker_death() {
         const CHILD: &str = "BACKWRAP_SUBREAPER_TEST_CHILD";
