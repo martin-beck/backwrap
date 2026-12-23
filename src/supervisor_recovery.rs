@@ -113,6 +113,34 @@ unsafe fn verify_helper_gate(
     Ok(())
 }
 
+/// Verify nested helper placement and its gate pipe, then observe the helper
+/// stopped at the expected gate read. This does not release the gate or
+/// authenticate the launcher, and does not establish process quiescence.
+/// On every failure the caller retains the observer and recovery authority.
+///
+/// # Safety
+/// The caller must meet `NestedTracee::new` and `attach_at_gate` obligations,
+/// exclusively own the pipe writer and cgroup, protect procfs observations,
+/// prevent helper reaping, descriptor mutation and cgroup migration, and
+/// independently retain cgroup cleanup and transaction recovery handles.
+pub unsafe fn observe_nested_gate(
+    cgroup: &Cgroup,
+    observer: &mut crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate_fd: i32,
+    gate_writer: &std::fs::File,
+    timeout: Duration,
+) -> io::Result<()> {
+    crate::supervisor_transfer::verify_pidfd_target(&observer.identity(), helper_pid)?;
+    // SAFETY: the caller keeps the gated helper unreaped and membership stable.
+    unsafe { cgroup.verify_gated_process(helper_pid) }?;
+    let expected = gate_writer.metadata()?;
+    // SAFETY: the caller protects the helper and its descriptor table.
+    unsafe { verify_helper_gate(helper_pid, gate_fd, &expected) }?;
+    // SAFETY: the caller supplies the trusted helper and tracing guarantees.
+    unsafe { observer.attach_at_gate(gate_fd, timeout) }
+}
+
 /// A worker blocked before it can create a helper. The ancestor retains the
 /// only execution-gate writer and must explicitly resolve the worker launch.
 #[must_use = "retain the worker and clean it up before discarding recovery state"]

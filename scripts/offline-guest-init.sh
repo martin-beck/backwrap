@@ -185,5 +185,9 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_wrong_gate_read_is_rejected_and_recovered
     result=$?
 fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_wrong_identity_is_rejected_and_recovered
+    result=$?
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f

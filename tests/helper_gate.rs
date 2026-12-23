@@ -793,6 +793,12 @@ fn nested_wrong_gate_read_is_rejected_and_recovered() {
     nested_tracer_fixture(NestedFixture::WrongGateRead);
 }
 
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_wrong_identity_is_rejected_and_recovered() {
+    nested_tracer_fixture(NestedFixture::WrongIdentity);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NestedFixture {
     Unshare,
@@ -809,6 +815,7 @@ enum NestedFixture {
     UnexpectedSignal,
     VerifiedGateRead,
     WrongGateRead,
+    WrongIdentity,
 }
 
 fn nested_tracer_fixture(case: NestedFixture) {
@@ -1124,7 +1131,16 @@ fn nested_tracer_fixture(case: NestedFixture) {
         if case == NestedFixture::VerifiedGateRead {
             // SAFETY: this test owns the gated helper, descriptor and trace state.
             let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
-            unsafe { observer.attach_at_gate(gate_fd, Duration::from_secs(5)) }?;
+            unsafe {
+                backwrap::supervisor_recovery::observe_nested_gate(
+                    group.as_ref().unwrap(),
+                    &mut observer,
+                    pid as u32,
+                    gate_fd,
+                    gate_writer.as_ref().unwrap(),
+                    Duration::from_secs(5),
+                )
+            }?;
             gate_writer.as_mut().unwrap().write_all(b"G")?;
             observer.wait_for_exec(Duration::from_secs(5))?;
             observer.detach_after_exec()?;
@@ -1141,21 +1157,39 @@ fn nested_tracer_fixture(case: NestedFixture) {
                 .terminate_and_wait(Duration::from_secs(5))?;
             return Ok(());
         }
-        if case == NestedFixture::WrongGateRead {
+        if matches!(
+            case,
+            NestedFixture::WrongGateRead | NestedFixture::WrongIdentity
+        ) {
             // SAFETY: this test owns the gated helper, descriptor and trace state.
             let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
-            let error = unsafe { observer.attach_at_gate(gate_fd + 1, Duration::from_secs(5)) }
-                .expect_err("wrong gate descriptor must be rejected");
-            if !error
-                .to_string()
-                .contains("next syscall is not the expected gate read")
-                || observer.detach_after_exec().is_ok()
+            let error = unsafe {
+                backwrap::supervisor_recovery::observe_nested_gate(
+                    group.as_ref().unwrap(),
+                    &mut observer,
+                    if case == NestedFixture::WrongIdentity {
+                        wrapper.id()
+                    } else {
+                        pid as u32
+                    },
+                    if case == NestedFixture::WrongGateRead {
+                        gate_fd + 1
+                    } else {
+                        gate_fd
+                    },
+                    gate_writer.as_ref().unwrap(),
+                    Duration::from_secs(5),
+                )
+            }
+            .expect_err("wrong gate descriptor must be rejected");
+            if observer.detach_after_exec().is_ok()
                 || observer.wait_for_exec(Duration::from_millis(10)).is_ok()
             {
                 return Err(std::io::Error::other("wrong gate was accepted").into());
             }
             drop(gate_writer.take());
-            observer.terminate_and_wait(Duration::from_secs(5))?;
+            // Pipe verification can fail before ptrace attaches; cgroup owns cleanup.
+            drop(error);
             group
                 .as_ref()
                 .unwrap()

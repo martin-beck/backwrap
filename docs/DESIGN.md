@@ -1240,6 +1240,11 @@ syscall and check its architecture, syscall number, descriptor and length.
 A rejected stop is recovery-only and cannot be resumed as a verified launch.
 This check does not authenticate the pipe, establish exclusive gate ownership,
 or compose the watchdog release protocol; those remain separate obligations.
+The nested gate preparation composes a pidfd target check, protected cgroup
+membership, pipe identity and the gate-read stop while retaining the caller
+owned observer on failure. These are point-in-time observations under explicit
+unsafe caller obligations; they do not themselves authorize gate release or
+establish crash-safe transaction recovery.
 
 Timeout, unexpected stop, tracer death, lost wait ownership and failed detach
 are ambiguous: retain the exact pidfd and independent cgroup recovery; do not
