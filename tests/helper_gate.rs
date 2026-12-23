@@ -534,6 +534,123 @@ fn tracee_owner_recovers_after_exec_timeout() {
     drop(child);
 }
 
+fn tracee_owner_fixture() -> (
+    Child,
+    std::fs::File,
+    backwrap::exec_observation::NestedTracee,
+    tempfile::TempDir,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let (child, mut status, gate, receiver) = spawn_with_identity(&temp.path().join("ran"));
+    // SAFETY: this test owns the only sender and the gated child.
+    let retained =
+        unsafe { backwrap::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }.unwrap();
+    assert_eq!(retained.outer_pid(), child.id());
+    let mut ready = String::new();
+    status.read_line(&mut ready).unwrap();
+    assert_eq!(ready, "READY\n");
+    // SAFETY: this thread exclusively controls the child, gate, tracing and waits.
+    let observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+    (child, gate, observer, temp)
+}
+
+#[test]
+fn tracee_owner_closed_gate_never_observes_exec() {
+    let (child, gate, mut observer, temp) = tracee_owner_fixture();
+    observer.attach(Duration::from_secs(5)).unwrap();
+    drop(gate);
+    assert!(observer.wait_for_exec(Duration::from_secs(5)).is_err());
+    assert!(observer.detach_after_exec().is_err());
+    assert!(observer.identity().as_raw_fd() >= 0);
+    assert!(!temp.path().join("ran").exists());
+    drop(child);
+}
+
+#[test]
+fn tracee_owner_unexpected_signal_stop_remains_recoverable() {
+    let (child, _gate, mut observer, temp) = tracee_owner_fixture();
+    observer.attach(Duration::from_secs(5)).unwrap();
+    // SAFETY: this test owns the still-gated live child.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGUSR1) },
+        0
+    );
+    let error = observer.wait_for_exec(Duration::from_secs(5)).unwrap_err();
+    assert!(error.to_string().contains("unexpected nested trace status"));
+    assert!(observer.detach_after_exec().is_err());
+    observer.terminate_and_wait(Duration::from_secs(5)).unwrap();
+    assert!(!temp.path().join("ran").exists());
+    drop(child);
+}
+
+#[test]
+fn tracee_owner_attach_failure_retains_identity() {
+    let (mut child, _gate, mut observer, temp) = tracee_owner_fixture();
+    let pid = child.id() as libc::pid_t;
+    // Deliberately attach first to exercise rejection of an already-traced PID.
+    // SAFETY: this test owns the live child and is its only tracer.
+    assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, 0) }, 0);
+    assert!(observer.attach(Duration::from_secs(5)).is_err());
+    assert!(observer.identity().as_raw_fd() >= 0);
+    assert!(observer.terminate_and_wait(Duration::from_secs(5)).is_err());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!temp.path().join("ran").exists());
+}
+
+#[test]
+fn tracee_owner_failed_detach_retains_identity() {
+    let (mut child, mut gate, mut observer, _temp) = tracee_owner_fixture();
+    observer.attach(Duration::from_secs(5)).unwrap();
+    gate.write_all(b"G").unwrap();
+    assert_eq!(
+        observer.wait_for_exec(Duration::from_secs(5)).unwrap(),
+        StartEvidence::KernelExecTransition
+    );
+    // Deliberately break exclusive trace ownership to force a detach error.
+    // SAFETY: this test is the tracer and the child is in its exec stop.
+    assert_eq!(
+        unsafe { libc::ptrace(libc::PTRACE_DETACH, child.id() as libc::pid_t, 0, 0) },
+        0
+    );
+    assert!(observer.detach_after_exec().is_err());
+    assert!(observer.identity().as_raw_fd() >= 0);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn tracee_owner_lost_wait_authority_is_not_reported_as_success() {
+    let (child, _gate, mut observer, temp) = tracee_owner_fixture();
+    observer.attach(Duration::from_secs(5)).unwrap();
+    let pid = child.id() as libc::pid_t;
+    // Deliberately consume the terminal status outside the owner to violate
+    // its exclusive wait contract and verify conservative error reporting.
+    // SAFETY: this test controls the traced child and all waits.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let mut status = 0;
+    let start = std::time::Instant::now();
+    loop {
+        // SAFETY: this test is the only waiter for the traced child.
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+        if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            break;
+        }
+        assert!(result >= 0 && start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        observer
+            .terminate_and_wait(Duration::from_secs(5))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    assert!(observer.identity().as_raw_fd() >= 0);
+    assert!(!temp.path().join("ran").exists());
+    drop(child);
+}
+
 #[test]
 #[ignore = "requires user and PID namespaces in a disposable guest"]
 fn helper_transfers_pidfd_from_nested_pid_namespace() {
