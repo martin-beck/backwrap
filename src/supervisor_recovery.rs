@@ -2493,6 +2493,81 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup, CAP_SETPCAP and fixture supervisor"]
+    fn fixture_supervisor_restricted_mode_reduces_capabilities() {
+        use super::{Cgroup, WatchdogProcess};
+        use std::{
+            process::{Command, Stdio},
+            time::Duration,
+        };
+
+        if std::env::var_os("BACKWRAP_RESTRICTED_ENTRY_DENY").is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "supervisor_recovery::tests::fixture_supervisor_restricted_mode_reduces_capabilities", "--ignored", "--nocapture"])
+                .env("BACKWRAP_RESTRICTED_ENTRY_DENY", "1")
+                .status().unwrap();
+            assert!(status.success());
+        } else {
+            let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+                [(libc::SYS_capset, vec![])].into_iter().collect(),
+                seccompiler::SeccompAction::Allow,
+                seccompiler::SeccompAction::Errno(libc::EPERM as u32),
+                std::env::consts::ARCH.try_into().unwrap(),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+            seccompiler::apply_filter(&program).unwrap();
+        }
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-restricted-entry-")
+            .tempdir_in(parent)
+            .unwrap();
+        let marker = tempfile::tempdir().unwrap();
+        let marker_path = marker.path().join("executed");
+        // SAFETY: this disposable guest owns the cgroup and all child waits.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::var_os("BACKWRAP_FIXTURE_SUPERVISOR").unwrap());
+        command.arg("restricted-watchdog").arg(directory.path())
+            .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap())
+            .args(["/bin/busybox", "3000", "01010101010101010101010101010101", "sh", "-c", "printf ran > \"$1\"; while read -r name value; do if [ \"$name\" = CapEff: ]; then [ \"$value\" = 0000000000000000 ]; exit $?; fi; done < /proc/self/status; exit 1", "fixture"])
+            .arg(&marker_path)
+            .stdout(Stdio::null()).stderr(Stdio::piped());
+        // SAFETY: this guest owns both channels, the child and protected cgroup.
+        let (mut owner, mut result, mut event) =
+            unsafe { WatchdogProcess::spawn_with_result_and_exec_channel(command, cgroup) }
+                .unwrap();
+        let evidence = owner.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [1; 16],
+            Duration::from_secs(8),
+            || Ok(()),
+        );
+        if std::env::var_os("BACKWRAP_RESTRICTED_ENTRY_DENY").is_some() {
+            assert!(evidence.exchange.is_err());
+            assert!(
+                evidence.watchdog_result.is_none()
+                    || evidence.watchdog_result.as_ref().unwrap().is_err()
+            );
+            assert!(
+                !marker_path.exists(),
+                "payload executed despite failed capability reduction"
+            );
+        } else {
+            assert!(evidence.exchange.is_ok());
+            assert!(evidence.watchdog_result.unwrap().unwrap().success());
+            assert_eq!(std::fs::read(marker_path).unwrap(), b"ran");
+        }
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(evidence.recovery.reaped_status.is_some());
+        let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+        assert!(events.lines().any(|line| line == "populated 0"));
+    }
+
+    #[test]
     fn failed_spawn_always_attempts_cleanup_and_retains_failure_evidence() {
         use std::{cell::Cell, io};
 

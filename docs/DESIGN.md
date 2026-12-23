@@ -16,6 +16,14 @@ mount-to-image verification; its result does not authorize storage cleanup.
 The owner must keep image and mount state alive and independently establish
 quiescence. It is not yet wired into the result image owner or the run command.
 
+The internal `backwrap-fixture-supervisor` also has an explicit
+`restricted-watchdog` mode that uses the existing gated worker with mandatory
+capability reduction and the experimental offline-restricted syscall filter.
+It fails if that setup fails and does not fall back to the less restrictive
+fixture mode. This is only a controlled-fixture building block: it does not
+establish filesystem, namespace, process or network containment, and must not
+be treated as a production sandbox or rollback guarantee.
+
 ## Objective
 
 Run arbitrary processes in a transaction-owned environment, using existing
