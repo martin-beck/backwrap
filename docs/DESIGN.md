@@ -401,6 +401,9 @@ head and does not repeat unmount. The caller must keep the layer, journal and
 namespace protected and independently maintain quiescence. A visible but
 unsynced entry, lost owner, crash, or ambiguous filesystem outcome does not
 authorize this retry; this is not general recovery or proof of durability.
+The corresponding failed-output path records `failed-retained`, never an
+ordinary successful result. Its live-owner retry has the same pre-publication,
+quiescence and protected-state prerequisites and excludes ambiguous outcomes.
 Entry sizes and counts are bounded; filesystem calls have no time bound.
 Append helpers discover the numbered head under the lock before publishing
 normal or recovery transitions; correct lock binding, operation evidence and
