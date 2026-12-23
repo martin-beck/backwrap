@@ -2501,15 +2501,23 @@ mod tests {
             time::Duration,
         };
 
-        if std::env::var_os("BACKWRAP_RESTRICTED_ENTRY_DENY").is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
+        let denied = std::env::var("BACKWRAP_RESTRICTED_ENTRY_DENY").ok();
+        if denied.is_none() {
+            for kind in ["capset", "seccomp"] {
+                let status = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "supervisor_recovery::tests::fixture_supervisor_restricted_mode_reduces_capabilities", "--ignored", "--nocapture"])
-                .env("BACKWRAP_RESTRICTED_ENTRY_DENY", "1")
+                .env("BACKWRAP_RESTRICTED_ENTRY_DENY", kind)
                 .status().unwrap();
-            assert!(status.success());
+                assert!(status.success());
+            }
         } else {
+            let syscall = match denied.as_deref() {
+                Some("capset") => libc::SYS_capset,
+                Some("seccomp") => libc::SYS_seccomp,
+                _ => panic!("unknown denial fixture"),
+            };
             let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
-                [(libc::SYS_capset, vec![])].into_iter().collect(),
+                [(syscall, vec![])].into_iter().collect(),
                 seccompiler::SeccompAction::Allow,
                 seccompiler::SeccompAction::Errno(libc::EPERM as u32),
                 std::env::consts::ARCH.try_into().unwrap(),
@@ -2546,7 +2554,7 @@ mod tests {
             Duration::from_secs(8),
             || Ok(()),
         );
-        if std::env::var_os("BACKWRAP_RESTRICTED_ENTRY_DENY").is_some() {
+        if denied.is_some() {
             assert!(evidence.exchange.is_err());
             assert!(
                 evidence.watchdog_result.is_none()
@@ -2554,7 +2562,7 @@ mod tests {
             );
             assert!(
                 !marker_path.exists(),
-                "payload executed despite failed capability reduction"
+                "payload executed despite denied security setup"
             );
         } else {
             assert!(evidence.exchange.is_ok());
@@ -5325,6 +5333,7 @@ mod tests {
             "owned-real-supervisor-failure",
             "owned-real-supervisor-restricted",
             "owned-real-supervisor-restricted-failure",
+            "owned-real-supervisor-restricted-probe",
             "owned-real-supervisor-signal",
         ] {
             if case.starts_with("owned-") && !btrfs {
@@ -5436,8 +5445,16 @@ mod tests {
                         "watchdog"
                     })
                     .arg(directory.path())
-                    .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap())
-                    .args([
+                    .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap());
+                if case == "owned-real-supervisor-restricted-probe" {
+                    command.args([
+                        "/backwrap-restricted-payload",
+                        "3000",
+                        "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+                        "--probe",
+                    ]);
+                } else {
+                    command.args([
                         "/bin/busybox",
                         "3000",
                         "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
@@ -5445,8 +5462,9 @@ mod tests {
                         "-c",
                         script,
                         "fixture",
-                    ])
-                    .arg(target.join("marker"));
+                    ]);
+                }
+                command.arg(target.join("marker"));
                 command
             } else {
                 let mut command = Command::new(std::env::current_exe().unwrap());
@@ -5641,7 +5659,12 @@ mod tests {
                 }
                 exchanged.unwrap();
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
-                assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"changed");
+                let expected = if case == "owned-real-supervisor-restricted-probe" {
+                    &b"RESTRICTED_PAYLOAD_PASSED"[..]
+                } else {
+                    &b"changed"[..]
+                };
+                assert_eq!(std::fs::read(target.join("marker")).unwrap(), expected);
                 let events =
                     std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                 assert!(events.lines().any(|line| line == "populated 0"));
@@ -5676,7 +5699,7 @@ mod tests {
                     upper
                         .read_file(std::path::Path::new("marker"), 128)
                         .unwrap(),
-                    b"changed"
+                    expected
                 );
                 continue;
             }
