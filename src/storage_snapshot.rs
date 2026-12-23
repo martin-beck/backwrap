@@ -28,6 +28,103 @@ pub struct SubvolumeIdentity {
     pub uuid: [u8; 16],
 }
 
+/// A checked baseline observation, not proof of ownership or durability.
+#[derive(Debug)]
+pub struct PreparedBaseline {
+    pub path: std::path::PathBuf,
+    pub identity: SubvolumeIdentity,
+}
+
+/// Create and journal a baseline for a protected preparing transaction.
+///
+/// # Safety
+/// The caller must exclusively protect the journal, source, destination and
+/// ancestors; stop all source writers and mount changes; select the intended
+/// filesystem; and prevent bind aliases between source and destination. Resolve
+/// prior ambiguous publications and preserve all partial results on failure.
+/// Journal publication does not prove snapshot durability or ownership.
+pub unsafe fn prepare_baseline(
+    source: &Path,
+    destination: &Path,
+    journal: &mut ProtectedJournal,
+    transaction_id: &str,
+) -> Result<PreparedBaseline, crate::transaction_record::PublishError> {
+    let head = journal
+        .head()?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+    if head.transaction_id != transaction_id
+        || head.backend != Backend::BtrfsOverlay
+        || head.state != State::Preparing
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "journal does not identify a preparing Btrfs overlay",
+        )
+        .into());
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs parent"))?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs simple name"))?;
+    crate::transaction_record::BtrfsIdentityRecord {
+        version: 1,
+        transaction_id: transaction_id.into(),
+        name: name.into(),
+        filesystem_id: [1; 16],
+        tree_id: 1,
+        uuid: [1; 16],
+    }
+    .validate()?;
+    match journal.baseline_identity() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "baseline identity already exists",
+            )
+            .into());
+        }
+    }
+    // SAFETY: the caller accepts source quiescence and protected-path obligations.
+    unsafe { create_baseline(source, destination) }?;
+    let root = fs::openat2(
+        fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(io::Error::from)?;
+    let directory = fs::openat2(
+        &root,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map_err(io::Error::from)?;
+    let identity = subvolume_identity_fd(&directory)?;
+    ensure_read_only(&directory)?;
+    let record = crate::transaction_record::BtrfsIdentityRecord {
+        version: 1,
+        transaction_id: transaction_id.into(),
+        name: name.into(),
+        filesystem_id: identity.filesystem_id,
+        tree_id: identity.tree_id,
+        uuid: identity.uuid,
+    };
+    // SAFETY: the caller protects the actual baseline and journal.
+    unsafe { journal.publish_baseline_identity(&record) }?;
+    Ok(PreparedBaseline {
+        path: destination.to_owned(),
+        identity,
+    })
+}
+
 /// A checked, live Btrfs directory held while its journal lock remains held.
 /// No raw descriptor or destructive operations are exposed.
 pub struct RetainedSubvolume<'a> {

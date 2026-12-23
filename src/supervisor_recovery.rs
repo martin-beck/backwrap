@@ -10162,7 +10162,7 @@ mod tests {
             std::fs::create_dir(root.join("staging")).unwrap();
             std::fs::write(root.join("lock"), b"").unwrap();
             // SAFETY: this disposable guest protects all test paths and journal access.
-            let mut journal = unsafe { ProtectedJournal::open(&root) }.unwrap();
+            let journal = unsafe { ProtectedJournal::open(&root) }.unwrap();
             unsafe {
                 journal.initialize(&Record {
                     version: 1,
@@ -10172,24 +10172,16 @@ mod tests {
                 })
             }
             .unwrap();
-            unsafe {
-                crate::offline_fixture::prepare_guest_baseline(
-                    &storage.join("source"),
-                    &storage.join("baseline"),
-                    &mut journal,
-                    "nested-service",
-                )
-            }
-            .unwrap();
-            let mut layer =
-                unsafe { crate::storage::BtrfsOverlayStorage.prepare_named(&storage, "overlay") }
-                    .unwrap();
-            unsafe { layer.bind_btrfs_journal(&journal, "nested-service") }.unwrap();
+            let mut storage_owner = unsafe {
+                crate::storage::PreparingStorageOwner::new(journal, "nested-service".into())
+            };
+            unsafe { storage_owner.prepare(&storage.join("source"), &storage) }.unwrap();
+            let (journal, layer) = storage_owner.prepared_parts().unwrap();
             let target = storage.join("merged");
             std::fs::create_dir(&target).unwrap();
             let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let _mount = namespace
-                .mount_overlay(&storage.join("baseline"), &mut layer, &target)
+                .mount_overlay(&storage.join("baseline"), layer, &target)
                 .unwrap();
             std::fs::write(target.join("file"), b"changed").unwrap();
             // SAFETY: this guest reserves and protects the dedicated workload cgroup.
@@ -10213,7 +10205,7 @@ mod tests {
             .unwrap();
             let guardian_pid = guardian.child_mut().id();
             let mut handoff =
-                unsafe { PreparingJournalHandoff::new(&journal, &group, "nested-service") };
+                unsafe { PreparingJournalHandoff::new(journal, &group, "nested-service") };
             unsafe { guardian.handoff(&mut handoff) }.unwrap();
             let watchdog_group = unsafe { Cgroup::open(&group_path) }.unwrap();
             let mut command = Command::new("/backwrap-fixture-supervisor");

@@ -127,12 +127,8 @@ enum FixtureStorage<'a> {
     Btrfs(Option<(&'a mut crate::transaction_record::ProtectedJournal, &'a str)>),
 }
 
-/// A checked baseline in a disposable guest. Identity is not ownership proof.
-#[derive(Debug)]
-pub struct GuestBaseline {
-    pub path: std::path::PathBuf,
-    pub identity: crate::storage_snapshot::SubvolumeIdentity,
-}
+/// Compatibility name for a checked baseline observation.
+pub type GuestBaseline = crate::storage_snapshot::PreparedBaseline;
 
 /// A controlled fixture that keeps its journal and mount borrowed together.
 /// This does not verify process quiescence, ownership or durable recovery.
@@ -1765,86 +1761,10 @@ pub unsafe fn prepare_guest_baseline(
     journal: &mut crate::transaction_record::ProtectedJournal,
     transaction_id: &str,
 ) -> Result<GuestBaseline, crate::transaction_record::PublishError> {
-    use crate::transaction_record::{Backend, State};
-    let head = journal
-        .head()?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
-    if head.transaction_id != transaction_id
-        || head.backend != Backend::BtrfsOverlay
-        || head.state != State::Preparing
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "journal does not identify a preparing Btrfs overlay",
-        )
-        .into());
+    // SAFETY: the fixture caller accepts the same preparation obligations.
+    unsafe {
+        crate::storage_snapshot::prepare_baseline(source, destination, journal, transaction_id)
     }
-    let parent = destination
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs parent"))?;
-    let name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "baseline needs simple name"))?;
-    crate::transaction_record::BtrfsIdentityRecord {
-        version: 1,
-        transaction_id: transaction_id.into(),
-        name: name.into(),
-        filesystem_id: [1; 16],
-        tree_id: 1,
-        uuid: [1; 16],
-    }
-    .validate()?;
-    match journal.baseline_identity() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "baseline identity already exists",
-            )
-            .into());
-        }
-    }
-    // SAFETY: the harness accepts source quiescence and protected-path obligations.
-    unsafe { crate::storage_snapshot::create_baseline(source, destination) }?;
-    let root = rustix::fs::openat2(
-        rustix::fs::CWD,
-        parent,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-        rustix::fs::ResolveFlags::NO_SYMLINKS,
-    )
-    .map_err(io::Error::from)?;
-    let directory = rustix::fs::openat2(
-        &root,
-        name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-        rustix::fs::ResolveFlags::BENEATH
-            | rustix::fs::ResolveFlags::NO_SYMLINKS
-            | rustix::fs::ResolveFlags::NO_XDEV,
-    )
-    .map_err(io::Error::from)?;
-    let identity = crate::storage_snapshot::subvolume_identity_fd(&directory)?;
-    crate::storage_snapshot::ensure_read_only(&directory)?;
-    let record = crate::transaction_record::BtrfsIdentityRecord {
-        version: 1,
-        transaction_id: transaction_id.into(),
-        name: name.into(),
-        filesystem_id: identity.filesystem_id,
-        tree_id: identity.tree_id,
-        uuid: identity.uuid,
-    };
-    // SAFETY: the harness protects the actual baseline and journal.
-    unsafe { journal.publish_baseline_identity(&record) }?;
-    Ok(GuestBaseline {
-        path: destination.to_owned(),
-        identity,
-    })
 }
 
 unsafe fn run_fixture(

@@ -73,6 +73,96 @@ pub struct OverlayTransaction {
     btrfs_container: bool,
 }
 
+/// A preparing journal retained together with any successfully created layer.
+/// Dropping this value never deletes storage or authorizes a launch.
+#[must_use = "retain transaction state and independently resolve failures"]
+pub struct PreparingStorageOwner {
+    journal: ProtectedJournal,
+    transaction_id: String,
+    layer: Option<OverlayTransaction>,
+    attempted: bool,
+    ready: bool,
+}
+
+impl PreparingStorageOwner {
+    /// Retain the protected journal before creating any storage.
+    ///
+    /// # Safety
+    /// The caller must protect and authenticate the journal, exclude other
+    /// writers, and retain independent recovery authority for partial state.
+    pub unsafe fn new(journal: ProtectedJournal, transaction_id: String) -> Self {
+        Self {
+            journal,
+            transaction_id,
+            layer: None,
+            attempted: false,
+            ready: false,
+        }
+    }
+
+    /// Create and bind a baseline and layer once, retaining the journal and
+    /// any completed layer even when a later operation fails.
+    ///
+    /// # Safety
+    /// The caller must meet the protected path, filesystem, quiescence and
+    /// ambiguity obligations of the underlying snapshot and layer APIs.
+    /// Failure can leave additional partial state that must be preserved.
+    pub unsafe fn prepare(&mut self, source: &Path, parent: &Path) -> Result<(), PublishError> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "preparation already attempted; retain and inspect partial state",
+            )
+            .into());
+        }
+        self.attempted = true;
+        // SAFETY: the caller accepts the same protected and quiescent scope.
+        unsafe {
+            crate::storage_snapshot::prepare_baseline(
+                source,
+                &parent.join("baseline"),
+                &mut self.journal,
+                &self.transaction_id,
+            )
+        }?;
+        // SAFETY: the caller protects the target parent and preserves partial results.
+        let layer = unsafe { BtrfsOverlayStorage.prepare_named(parent, "overlay") }?;
+        self.layer = Some(layer);
+        // SAFETY: the caller protects the journal and retained layer association.
+        unsafe {
+            self.layer
+                .as_ref()
+                .expect("layer retained")
+                .bind_btrfs_journal(&self.journal, &self.transaction_id)
+        }?;
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Retained journal for a separately coordinated guardian handoff.
+    pub fn journal(&self) -> &ProtectedJournal {
+        &self.journal
+    }
+
+    /// Whether a layer handle has been retained, not whether preparation completed.
+    pub fn has_layer(&self) -> bool {
+        self.layer.is_some()
+    }
+
+    /// Whether any preparation attempt has started, including failed attempts.
+    pub fn attempted(&self) -> bool {
+        self.attempted
+    }
+
+    /// Borrow the completed preparing state for a separately supervised launch.
+    /// This does not authenticate the guardian or authorize payload execution.
+    pub fn prepared_parts(&mut self) -> Option<(&mut ProtectedJournal, &mut OverlayTransaction)> {
+        if !self.ready {
+            return None;
+        }
+        Some((&mut self.journal, self.layer.as_mut()?))
+    }
+}
+
 /// A read-only view of the upper directory held with its original transaction
 /// and journal lock. This does not interpret OverlayFS whiteouts or prove that
 /// writers and mounts have stopped.
@@ -960,6 +1050,39 @@ mod tests {
         Ok(())
     }
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn preparing_owner_retains_journal_after_failed_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively protects its synthetic journal.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "task".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let mut owner = unsafe { PreparingStorageOwner::new(journal, "wrong".into()) };
+        assert!(!owner.attempted());
+        assert!(owner.prepared_parts().is_none());
+        assert!(unsafe { owner.prepare(&parent.path().join("missing"), parent.path()) }.is_err());
+        assert!(owner.attempted());
+        assert!(!owner.has_layer());
+        assert!(owner.prepared_parts().is_none());
+        assert!(unsafe { owner.prepare(&parent.path().join("missing"), parent.path()) }.is_err());
+        assert_eq!(owner.journal().head()?.unwrap().state, State::Preparing);
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        assert!(!parent.path().join("baseline").exists());
+        Ok(())
+    }
 
     #[test]
     fn ordinary_overlay_cannot_bind_btrfs_journal() -> Result<(), Box<dyn std::error::Error>> {
