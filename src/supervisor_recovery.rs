@@ -5622,40 +5622,58 @@ mod tests {
                     let events =
                         std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                     assert!(events.lines().any(|line| line == "populated 0"));
+                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    // SAFETY: absent recovery must prevent failure-state mutation.
+                    assert!(unsafe { teardown.record_active_failed_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
+                    let recovery = teardown.recover_processes(Duration::from_secs(3));
+                    assert!(recovery.reaped_status.is_some());
+                    assert!(recovery.termination_error.is_none());
+                    assert!(recovery.cgroup_cleanup.is_ok());
                     // SAFETY: the guest protects the owner and observed failed execution.
-                    unsafe { launch.record_active_failed() }.unwrap();
+                    unsafe { teardown.record_active_failed_after_recovery() }.unwrap();
                     if case == "owned-real-supervisor-restricted-failure-busy" {
                         // SAFETY: retained views deliberately force a busy unmount.
-                        assert!(unsafe { launch.finalize_failed_retained() }.is_err());
+                        assert!(
+                            unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err()
+                        );
                         // SAFETY: the retained views still prevent unmount; the
                         // live owner preserves the same failed-finalizing state.
                         assert!(
-                            unsafe { launch.retry_failed_retained_after_unmount_error() }.is_err()
+                            unsafe { teardown.retry_failed_retained_after_unmount_error() }
+                                .is_err()
                         );
                         assert_eq!(
-                            launch.head().unwrap().unwrap().state,
+                            teardown.head().unwrap().unwrap().state,
                             State::FailedFinalizing
                         );
                         assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"failed");
                         assert_eq!(
-                            launch.head().unwrap().unwrap().state,
+                            teardown.head().unwrap().unwrap().state,
                             State::FailedFinalizing
                         );
                         assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"failed");
                         // SAFETY: failed finalization cannot be blindly repeated.
-                        assert!(unsafe { launch.finalize_failed_retained() }.is_err());
+                        assert!(
+                            unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err()
+                        );
                     }
                     drop(merged_view);
                     drop(unrelated_view);
                     if case == "owned-real-supervisor-restricted-failure-busy" {
                         // SAFETY: this live owner observed the definite unmount error;
                         // the guest stopped users and prevented intervening changes.
-                        unsafe { launch.retry_failed_retained_after_unmount_error() }.unwrap();
+                        unsafe { teardown.retry_failed_retained_after_unmount_error() }.unwrap();
                     } else {
                         // SAFETY: the guest established quiescence and owns the mount.
-                        unsafe { launch.finalize_failed_retained() }.unwrap();
+                        unsafe { teardown.finalize_failed_retained_after_recovery() }.unwrap();
                     }
-                    assert_eq!(launch.head().unwrap().unwrap().state, State::FailedRetained);
+                    assert_eq!(
+                        teardown.head().unwrap().unwrap().state,
+                        State::FailedRetained
+                    );
+                    assert!(teardown.recovery().is_some());
+                    let launch = teardown.into_launch();
                     assert!(launch.evidence().is_some());
                     drop(launch);
                     drop(owner);
