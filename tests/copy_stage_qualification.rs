@@ -21,12 +21,24 @@ use std::time::{Duration, Instant};
 fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     let root = Path::new("/scratch/copy-stage");
     std::fs::create_dir(root)?;
+    let lower = root.join("lower");
     let source = root.join("source");
     let target = root.join("target");
     let payload = target.join("payload");
+    std::fs::create_dir(&lower)?;
     std::fs::create_dir(&source)?;
     std::fs::create_dir(&target)?;
+    std::fs::write(lower.join("file"), b"baseline")?;
+    std::fs::write(lower.join("deleted"), b"remove")?;
+    use backwrap::storage::StorageBackend;
+    let namespace = backwrap::overlay_mount::PrivateMountNamespace::enter()?;
+    let mut layer = backwrap::storage::OverlayStorage.prepare(root)?;
+    let mut overlay = namespace.mount_overlay(&lower, &mut layer, &source)?;
     std::fs::write(source.join("file"), b"stage copy")?;
+    std::fs::remove_file(source.join("deleted"))?;
+    assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
+    assert!(lower.join("deleted").is_file());
+    assert!(!source.join("deleted").exists());
     let fixed = [
         libc::timespec {
             tv_sec: 1_600_000_000,
@@ -118,6 +130,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         }
         .is_err()
     );
+    drop(unrelated_view);
     assert!(!cgroup.populated()?);
     let alias = root.join("alias");
     std::fs::create_dir(&alias)?;
@@ -286,6 +299,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
             std::fs::read(readonly_target.join("owned-copy-payload/file"))?,
             b"stage copy"
         );
+        assert!(!readonly_target.join("owned-copy-payload/deleted").exists());
         Ok(())
     })();
     let readonly_unmount = Command::new("/bin/umount").arg(&readonly_target).status();
@@ -673,10 +687,18 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     }
     let content = std::fs::read(payload.join("file"));
     let unmount = Command::new("/bin/umount").arg(&target).status();
-    match (content, unmount) {
+    let result = match (content, unmount) {
         (Ok(bytes), Ok(status)) if bytes == b"stage copy" && status.success() => Ok(()),
         (content, unmount) => Err(io::Error::other(format!(
             "published image content: {content:?}; unmount: {unmount:?}"
         ))),
-    }
+    };
+    result?;
+    drop(unrelated);
+    overlay.unmount()?;
+    drop(overlay);
+    layer.discard()?;
+    assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
+    assert!(lower.join("deleted").is_file());
+    Ok(())
 }
