@@ -28,6 +28,178 @@ pub struct ExecEvent {
     armed: ArmedExec,
 }
 
+/// Same-thread trace ownership for a gated helper that is not a direct child.
+/// The retained pidfd is not parenthood or authority over the process tree.
+/// Drop neither detaches nor signals; independent recovery must remain held.
+///
+/// ```compile_fail
+/// fn cannot_move_nested(owner: backwrap::exec_observation::NestedTracee) {
+///     std::thread::spawn(move || drop(owner));
+/// }
+/// ```
+#[must_use = "retain independent recovery authority while tracing"]
+pub struct NestedTracee {
+    identity: crate::supervisor_transfer::RetainedHelper,
+    state: NestedState,
+    _same_tracer_thread: std::marker::PhantomData<Rc<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedState {
+    Unattached,
+    Attached,
+    Stopped,
+    ExecStopped,
+    Finished,
+}
+
+impl NestedTracee {
+    /// Retain the identity without attaching or authorizing gate release.
+    ///
+    /// # Safety
+    /// The caller must ensure the helper is the authenticated, single-threaded
+    /// process identified by the private channel and that its numeric PID is
+    /// interpreted in the callers PID namespace. It must remain alive and
+    /// unreaped through attachment, with its gate and original parent retained.
+    /// Until a terminal status is consumed or detachment succeeds, the caller
+    /// must maintain exclusive same-thread tracing and wait ownership, prevent
+    /// competing reaping, PID substitution and cgroup migration, and retain
+    /// independent cleanup authority. The pidfd alone does not prevent numeric
+    /// PID reuse. Autoreaping and competing SIGCHLD handlers violate this contract.
+    pub unsafe fn new(identity: crate::supervisor_transfer::RetainedHelper) -> Self {
+        Self {
+            identity,
+            state: NestedState::Unattached,
+            _same_tracer_thread: std::marker::PhantomData,
+        }
+    }
+
+    fn active_pid(&self) -> io::Result<libc::pid_t> {
+        if self.state == NestedState::Finished {
+            return Err(io::Error::other("nested tracee ownership has ended"));
+        }
+        libc::pid_t::try_from(self.identity.outer_pid())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "tracee PID is out of range"))
+    }
+
+    /// Borrow the retained pidfd for independent, identity-safe recovery.
+    pub fn identity(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.identity.as_fd()
+    }
+
+    /// Seize and interrupt the gated tracee. Errors retain this owner, possibly
+    /// with a tracee still attached or stopped; they do not prove termination.
+    pub fn attach(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.state != NestedState::Unattached {
+            return Err(io::Error::other(
+                "nested tracee is already attached or resolved",
+            ));
+        }
+        let pid = self.active_pid()?;
+        ptrace(libc::PTRACE_SEIZE, pid, libc::PTRACE_O_TRACEEXEC as usize)?;
+        self.state = NestedState::Attached;
+        ptrace(libc::PTRACE_INTERRUPT, pid, 0)?;
+        let status = wait_event(pid, timeout)?;
+        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+            self.state = NestedState::Finished;
+            return Err(io::Error::other("nested tracee exited during attachment"));
+        }
+        if !is_event(status, libc::PTRACE_EVENT_STOP) {
+            if libc::WIFSTOPPED(status) {
+                self.state = NestedState::Stopped;
+            }
+            return Err(io::Error::other(
+                "unexpected nested trace stop during attachment",
+            ));
+        }
+        self.state = NestedState::Stopped;
+        Ok(())
+    }
+
+    /// Continue a stopped tracee and observe an exec event. The caller must
+    /// separately control the gate. Errors retain unresolved tracing state.
+    pub fn wait_for_exec(&mut self, timeout: Duration) -> io::Result<StartEvidence> {
+        if self.state != NestedState::Stopped {
+            return Err(io::Error::other("nested tracee is not stopped for exec"));
+        }
+        let pid = self.active_pid()?;
+        ptrace(libc::PTRACE_CONT, pid, 0)?;
+        self.state = NestedState::Attached;
+        let status = wait_event(pid, timeout)?;
+        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+            self.state = NestedState::Finished;
+            return Err(io::Error::other("nested tracee exited before exec"));
+        }
+        if !is_event(status, libc::PTRACE_EVENT_EXEC) {
+            if libc::WIFSTOPPED(status) {
+                self.state = NestedState::Stopped;
+            }
+            return Err(io::Error::other(
+                "unexpected nested trace status before exec",
+            ));
+        }
+        self.state = NestedState::ExecStopped;
+        Ok(StartEvidence::KernelExecTransition)
+    }
+
+    /// Detach only from an observed exec stop. Failure retains this owner.
+    pub fn detach_after_exec(&mut self) -> io::Result<()> {
+        if self.state != NestedState::ExecStopped {
+            return Err(io::Error::other("nested tracee has no observed exec stop"));
+        }
+        ptrace(libc::PTRACE_DETACH, self.active_pid()?, 0)?;
+        self.state = NestedState::Finished;
+        Ok(())
+    }
+
+    /// Terminate the identity-safe tracee and consume its terminal trace status.
+    /// This does not reap its real parent or establish descendant quiescence.
+    /// Failure preserves this owner and requires independent recovery.
+    pub fn terminate_and_wait(&mut self, timeout: Duration) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if !matches!(
+            self.state,
+            NestedState::Attached | NestedState::Stopped | NestedState::ExecStopped
+        ) {
+            return Err(io::Error::other("nested tracee is not attached"));
+        }
+        let pid = self.active_pid()?;
+        // SAFETY: the retained pidfd identifies the original helper and carries no pointer arguments.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.identity.as_fd().as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        } < 0
+        {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        let started = Instant::now();
+        loop {
+            let status = wait_event(pid, timeout.saturating_sub(started.elapsed()))?;
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.state = NestedState::Finished;
+                return Ok(());
+            }
+            if libc::WIFSTOPPED(status) {
+                ptrace(libc::PTRACE_CONT, pid, libc::SIGKILL as usize)?;
+            }
+            if started.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "nested tracee termination timed out",
+                ));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartEvidence {
     /// Kernel observed an exec; payload initialization is not established.

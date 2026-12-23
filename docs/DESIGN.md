@@ -1129,6 +1129,27 @@ protocol: the trusted launcher and channel provenance are assumed, descendant
 membership and migration protection are not proved, and tracing ownership,
 crash recovery and cleanup under failure remain unresolved.
 
+The next experimental observer must not manufacture a direct-child handle
+for that nested helper. A same-thread owner can retain the transferred pidfd,
+the observed outer PID and explicit tracing state, returning the owner on
+every partial attach, wait or detach error. The caller must separately ensure
+that the gated helper stays alive and unreaped until tracing ownership is
+established, that no other tracer, waiter or reaper can interfere throughout
+ownership, and that procfs and PID namespace observations match. A retained pidfd does not pin the
+numeric PID after reaping. Once a terminal ptrace status is consumed or a
+detach succeeds, no further numeric-PID operation may use this owner.
+
+Timeout, unexpected stop, tracer death, lost wait ownership and failed detach
+are ambiguous: retain the exact pidfd and independent cgroup recovery; do not
+release storage or assert that the tracee or descendants are gone. Drop must
+not silently signal or reap. A production integration additionally needs a
+trusted launch-bound channel, gate identity and blocked-read proof, preplaced
+protected cgroup, explicit parent/reaper coordination and durable failure
+recovery. Tests must cover successful nested exec, closed gate, malformed or
+wrong identity, attach failures, timeout, unexpected stop and retained
+recovery, including a real disposable guest. This design remains an unsafe
+caller contract until those assumptions are demonstrably enforced.
+
 After the real helper kernel exec stop, only a versioned launch-bound event may
 be forwarded to the storage owner. That event is post-exec, can precede
 publication, and does not attest executable identity or absence of effects.
