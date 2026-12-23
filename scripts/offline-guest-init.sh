@@ -156,6 +156,12 @@ if [ "$result" -eq 0 ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/transaction-guardian-test.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact storage::tests::preparing_owner_retains_partial_storage_at_each_failure_stage --nocapture > /tmp/preparing-storage-faults.log 2>&1 || result=$?
+    cat /tmp/preparing-storage-faults.log
+    grep -q "^test storage::tests::preparing_owner_retains_partial_storage_at_each_failure_stage ... ok$" /tmp/preparing-storage-faults.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/preparing-storage-faults.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction --nocapture > /tmp/guardian-nested-owner-test.log 2>&1 || result=$?
     cat /tmp/guardian-nested-owner-test.log
     grep -q "^test supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction ... ok$" /tmp/guardian-nested-owner-test.log || result=1
