@@ -59,6 +59,7 @@ pub struct ExportOwner {
     loop_device: Option<File>,
     mount_target: Option<PathBuf>,
     copy: Option<crate::supervisor_recovery::TrustedCopyOwner>,
+    copy_completed: bool,
     inspected: Option<InspectedImage>,
 }
 
@@ -154,6 +155,7 @@ impl ExportOwner {
             loop_device: None,
             mount_target: None,
             copy: None,
+            copy_completed: false,
             inspected: None,
         })
     }
@@ -297,6 +299,7 @@ impl ExportOwner {
                 "mounted image without an active copy required",
             ));
         }
+        self.copy_completed = false;
         let command = spec.command()?;
         let mount = self
             .mount_target
@@ -322,10 +325,13 @@ impl ExportOwner {
         &mut self,
         timeout: Duration,
     ) -> io::Result<crate::supervisor_recovery::WatchdogResultEvidence> {
-        self.copy
+        let evidence = self
+            .copy
             .as_mut()
             .ok_or_else(|| io::Error::other("no retained copy"))?
-            .wait(timeout)
+            .wait(timeout)?;
+        self.copy_completed = matches!(classify_copy_result(&evidence), CopyResult::Completed);
+        Ok(evidence)
     }
 
     /// Retry process recovery without releasing the copy or storage.
@@ -359,17 +365,17 @@ impl ExportOwner {
     ///
     /// # Safety
     /// Meet `reopen_stage` and `inspect_open_loop_image_view` requirements;
-    /// independently establish a completed faithful copy and quiescence, and
-    /// protect all paths and aliases. The owner does not validate copy outcome.
+    /// independently establish a faithful copy and quiescence, and protect
+    /// all paths and aliases. Copy success is not proof of those conditions.
     pub unsafe fn inspect_open_loop(
         &mut self,
         device: &File,
         candidate: &File,
         limits: crate::export_fidelity::Limits,
     ) -> Result<(), InspectionFailure> {
-        if self.phase != ExportPhase::Formatted || self.copy.is_some() {
+        if self.phase != ExportPhase::Formatted || self.copy.is_some() || !self.copy_completed {
             return Err(InspectionFailure::Owner(io::Error::other(
-                "detached formatted image required for inspection",
+                "detached image and successful supervised copy required for inspection",
             )));
         }
         self.stage
@@ -2015,6 +2021,36 @@ mod tests {
         assert!(unsafe { owner.publish("result.ext4") }.is_err());
         assert_eq!(owner.phase(), ExportPhase::Staged);
         assert!(owner.stage_path().exists());
+    }
+
+    #[test]
+    fn export_owner_refuses_inspection_without_completed_copy() {
+        use super::{ExportOwner, ExportPhase, InspectionFailure};
+        use std::{fs, path::Path, time::Duration};
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        // SAFETY: this test owns both disjoint paths and formatter wait state.
+        let mut owner =
+            unsafe { ExportOwner::create(fs::File::open(&source).unwrap(), &destination) }.unwrap();
+        unsafe { owner.format_ext4(Path::new("/bin/true"), 16 << 20, Duration::from_secs(1)) }
+            .unwrap();
+        let directory = fs::File::open(&source).unwrap();
+        let result = unsafe {
+            owner.inspect_open_loop(
+                &directory,
+                &directory,
+                crate::export_fidelity::Limits::default(),
+            )
+        };
+        assert!(
+            matches!(result, Err(InspectionFailure::Owner(error)) if error.to_string().contains("successful supervised copy"))
+        );
+        assert_eq!(owner.phase(), ExportPhase::Formatted);
+        assert!(owner.stage_path().exists());
+        assert!(unsafe { owner.publish("result.ext4") }.is_err());
     }
 
     #[test]
