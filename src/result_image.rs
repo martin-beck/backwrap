@@ -60,6 +60,7 @@ pub struct ExportOwner {
     mount_target: Option<PathBuf>,
     copy: Option<crate::supervisor_recovery::TrustedCopyOwner>,
     copy_completed: bool,
+    bound_payload: Option<std::ffi::OsString>,
     inspected: Option<InspectedImage>,
 }
 
@@ -209,6 +210,7 @@ impl ExportOwner {
             mount_target: None,
             copy: None,
             copy_completed: false,
+            bound_payload: None,
             inspected: None,
         })
     }
@@ -355,6 +357,7 @@ impl ExportOwner {
             ));
         }
         self.copy_completed = false;
+        self.bound_payload = None;
         let command = spec.pinned_command(self.source.as_raw_fd(), view.as_raw_fd())?;
         let mount = self
             .mount_target
@@ -392,6 +395,39 @@ impl ExportOwner {
             )
         }?);
         self.phase = ExportPhase::CopyStarted;
+        Ok(())
+    }
+
+    /// Start a copy to one named directory beneath the retained image mount.
+    /// This binds later inspection to that name, not to an arbitrary sibling.
+    ///
+    /// # Safety
+    /// Meet `spawn_rsync` obligations and protect the root and payload from
+    /// renames, replacement, mount changes and writable aliases until inspection.
+    /// The caller must arrange an independently verified read-only root on
+    /// remount. This is not a quiescence or complete-fidelity guarantee.
+    pub unsafe fn spawn_bound_rsync(
+        &mut self,
+        spec: RsyncCopySpec<'_>,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        payload: &std::ffi::OsStr,
+    ) -> io::Result<()> {
+        if self.phase != ExportPhase::Mounted || self.copy.is_some() {
+            return Err(io::Error::other(
+                "mounted image without an active copy required",
+            ));
+        }
+        self.copy_completed = false;
+        self.bound_payload = None;
+        let mount = self
+            .mount_target
+            .as_ref()
+            .ok_or_else(|| io::Error::other("retained mount missing"))?;
+        let root = File::open(mount)?;
+        let view = open_named_payload(&root, payload)?;
+        // SAFETY: the caller accepts the same protected-copy obligations.
+        unsafe { self.spawn_rsync(spec, cgroup, &view) }?;
+        self.bound_payload = Some(payload.to_os_string());
         Ok(())
     }
 
@@ -448,6 +484,21 @@ impl ExportOwner {
         candidate: &File,
         limits: crate::export_fidelity::Limits,
     ) -> Result<(), InspectionFailure> {
+        if self.bound_payload.is_some() {
+            return Err(InspectionFailure::Owner(io::Error::other(
+                "bound payload requires bound inspection",
+            )));
+        }
+        // SAFETY: the caller accepts the same protected-view obligations.
+        unsafe { self.inspect_open_loop_inner(device, candidate, limits) }
+    }
+
+    unsafe fn inspect_open_loop_inner(
+        &mut self,
+        device: &File,
+        candidate: &File,
+        limits: crate::export_fidelity::Limits,
+    ) -> Result<(), InspectionFailure> {
         if self.phase != ExportPhase::Formatted || self.copy.is_some() || !self.copy_completed {
             return Err(InspectionFailure::Owner(io::Error::other(
                 "detached image and successful supervised copy required for inspection",
@@ -487,6 +538,28 @@ impl ExportOwner {
         self.inspected = Some(inspected);
         self.phase = ExportPhase::Inspected;
         Ok(())
+    }
+
+    /// Inspect the same named payload beneath a separately verified read-only root.
+    ///
+    /// # Safety
+    /// Meet `inspect_open_loop` obligations. The caller must authenticate that
+    /// `image_root` is the filesystem root of this image, not a bind subtree,
+    /// and keep it and all aliases protected throughout the operation.
+    pub unsafe fn inspect_bound_open_loop(
+        &mut self,
+        device: &File,
+        image_root: &File,
+        limits: crate::export_fidelity::Limits,
+    ) -> Result<(), InspectionFailure> {
+        let payload = self
+            .bound_payload
+            .as_ref()
+            .ok_or_else(|| InspectionFailure::Owner(io::Error::other("no bound payload copy")))?;
+        let candidate =
+            open_named_payload(image_root, payload).map_err(InspectionFailure::Owner)?;
+        // SAFETY: the caller accepts the protected root, device and tree contract.
+        unsafe { self.inspect_open_loop_inner(device, &candidate, limits) }
     }
 
     /// Publish the inspected image without replacing an existing result.
@@ -553,6 +626,20 @@ impl ExportOwner {
             self.inspected,
         )
     }
+}
+
+fn open_named_payload(root: &File, payload: &std::ffi::OsStr) -> io::Result<File> {
+    let path = Path::new(payload);
+    if !matches!(
+        path.components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(_)]
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "payload must be one directory name",
+        ));
+    }
+    crate::export_fidelity::open_directory_beneath(root, path)
 }
 
 fn validate_copy_paths(
@@ -2003,6 +2090,36 @@ fn publish_with_identity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_payload_stays_beneath_retained_root() {
+        use super::open_named_payload;
+        use std::{ffi::OsStr, fs, os::unix::fs::symlink};
+        let parent = tempfile::tempdir().unwrap();
+        fs::create_dir(parent.path().join("payload")).unwrap();
+        fs::create_dir(parent.path().join("sibling")).unwrap();
+        fs::write(parent.path().join("payload/file"), b"same").unwrap();
+        fs::write(parent.path().join("sibling/file"), b"same").unwrap();
+        symlink("payload", parent.path().join("alias")).unwrap();
+        let root = fs::File::open(parent.path()).unwrap();
+        let payload = open_named_payload(&root, OsStr::new("payload")).unwrap();
+        let sibling = fs::File::open(parent.path().join("sibling")).unwrap();
+        assert!(!crate::overlay_mount::same_live_directory(&payload, &sibling).unwrap());
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../payload",
+            "payload/../sibling",
+            "/payload",
+            "alias",
+        ] {
+            assert!(
+                open_named_payload(&root, OsStr::new(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
     #[test]
     fn copy_paths_require_same_live_directories() {
         use super::validate_copy_paths;
