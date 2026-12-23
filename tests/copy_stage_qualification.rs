@@ -12,10 +12,95 @@ use backwrap::result_image::{
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[test]
+#[ignore = "requires a disposable guest with cgroup v2 and rsync"]
+fn supervised_copy_retains_both_directories_after_replacement() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = Path::new("/scratch/copy-directory-replacement");
+    std::fs::create_dir(root)?;
+    let source = root.join("source");
+    let destination = root.join("destination");
+    let held_source = root.join("held-source");
+    let held_destination = root.join("held-destination");
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(&destination)?;
+    std::fs::write(source.join("original"), b"original source")?;
+    let source_handle = std::fs::File::open(&source)?;
+    let destination_handle = std::fs::File::open(&destination)?;
+    let group = tempfile::Builder::new()
+        .prefix("backwrap-directory-copy-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    // SAFETY: this disposable guest owns the dedicated cgroup and its children.
+    let cgroup = unsafe { Cgroup::open(group.path()) }?;
+    let ready = root.join("ready");
+    let proceed = root.join("proceed");
+    let delayed = root.join("delayed-copy");
+    std::fs::write(
+        &delayed,
+        format!(
+            "#!/bin/sh\n: > {}\nwhile [ ! -e {} ]; do /bin/busybox sleep 0.01; done\nexec /usr/bin/rsync \"$@\"\n",
+            ready.display(),
+            proceed.display()
+        ),
+    )?;
+    std::fs::set_permissions(&delayed, std::fs::Permissions::from_mode(0o700))?;
+    let mut command = Command::new("/backwrap-copy-supervisor");
+    command
+        .args([
+            "--copy-directory-fds".to_owned(),
+            source_handle.as_raw_fd().to_string(),
+            destination_handle.as_raw_fd().to_string(),
+            "watchdog".to_owned(),
+        ])
+        .arg(group.path())
+        .arg("/backwrap-exec-helper")
+        .arg(&delayed)
+        .args(["12000", "-a", "--"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the guest protects the fresh command, cgroup, handles, and tool.
+    let mut owner = unsafe {
+        TrustedCopyOwner::spawn_with_copy_directories(
+            command,
+            &cgroup,
+            [&source_handle, &destination_handle],
+        )
+    }?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("copy barrier did not become ready"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::rename(&source, &held_source)?;
+    std::fs::rename(&destination, &held_destination)?;
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(&destination)?;
+    std::fs::write(source.join("replacement"), b"replacement source")?;
+    std::fs::write(&proceed, b"continue")?;
+    let result = owner.wait(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&result), CopyResult::Completed);
+    assert_eq!(
+        std::fs::read(held_destination.join("original"))?,
+        b"original source"
+    );
+    assert!(!held_destination.join("replacement").exists());
+    assert!(!destination.join("original").exists());
+    assert!(!destination.join("replacement").exists());
+    assert!(!cgroup.populated()?);
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires a disposable ext4 guest with cgroup v2, loop and rsync"]
@@ -108,31 +193,66 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
     // SAFETY: this disposable guest owns the cgroup and all of its children.
     let payload_cgroup = unsafe { Cgroup::open(payload_group.path()) }?;
-    let mut command = Command::new("/backwrap-fixture-supervisor");
-    command
-        .arg("watchdog")
-        .arg(payload_group.path())
-        .args([
-            "/backwrap-exec-helper",
-            "/bin/busybox",
-            "3000",
-            "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
-            "sh",
-            "-c",
-            "printf %s \"stage copy\" > \"$1/file\"; rm \"$1/deleted\"",
-            "fixture",
-        ])
-        .arg(&source)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    let arguments = [
+        "sh".into(),
+        "-c".into(),
+        "printf %s \"stage copy\" > \"$1/file\"; rm \"$1/deleted\"".into(),
+        "fixture".into(),
+        source.as_os_str().to_owned(),
+    ];
+    let spec = || backwrap::offline_fixture::FixtureWatchdogSpec {
+        supervisor: Path::new("/backwrap-fixture-supervisor"),
+        cgroup_path: payload_group.path(),
+        helper: Path::new("/backwrap-exec-helper"),
+        executable: Path::new("/bin/busybox"),
+        arguments: &arguments,
+        timeout: Duration::from_secs(3),
+        nonce: [29; 16],
+    };
+    let wrong_group = tempfile::Builder::new()
+        .prefix("backwrap-wrong-payload-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    // SAFETY: this guest owns both protected, empty cgroups and the fixture.
+    assert!(
+        unsafe {
+            backwrap::offline_fixture::LaunchBoundFixture::spawn_fixture_watchdog(
+                &mut owner,
+                backwrap::offline_fixture::FixtureWatchdogSpec {
+                    cgroup_path: wrong_group.path(),
+                    ..spec()
+                },
+                &payload_cgroup,
+                "image-fixture".into(),
+            )
+        }
+        .is_err()
+    );
+    assert!(!payload_cgroup.populated()?);
+    assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+    // Nested mode must retain the same cgroup identity check before launch.
+    assert!(
+        unsafe {
+            backwrap::offline_fixture::LaunchBoundFixture::spawn_nested_fixture_watchdog(
+                &mut owner,
+                backwrap::offline_fixture::FixtureWatchdogSpec {
+                    cgroup_path: wrong_group.path(),
+                    ..spec()
+                },
+                &payload_cgroup,
+                "image-fixture".into(),
+            )
+        }
+        .is_err()
+    );
+    assert!(!payload_cgroup.populated()?);
+    assert_eq!(owner.head()?.unwrap().state, State::Preparing);
     // SAFETY: the guest protects the channels, cgroup, journal and mount.
     let mut launch = unsafe {
-        backwrap::offline_fixture::LaunchBoundFixture::spawn(
+        backwrap::offline_fixture::LaunchBoundFixture::spawn_fixture_watchdog(
             &mut owner,
-            command,
+            spec(),
             &payload_cgroup,
             "image-fixture".into(),
-            [29; 16],
         )
     }?;
     launch.exchange(Duration::from_secs(5))?;
@@ -246,6 +366,17 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(!export_cgroup.populated()?);
     drop(unrelated);
     let export_view = std::fs::File::open(&export_payload)?;
+    let path_only_view = std::fs::File::from(rustix::fs::open(
+        &export_payload,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    assert!(unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &path_only_view) }.is_err());
+    drop(path_only_view);
+    assert_eq!(
+        unsafe { libc::fcntl(export_view.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+        libc::FD_CLOEXEC
+    );
     let wrong_group = RsyncCopySpec {
         cgroup_path: other_group.path(),
         ..export_spec()
@@ -265,6 +396,61 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         unsafe { export.spawn_rsync(wrong_destination, &export_cgroup, &export_view) }.is_err()
     );
     assert!(!export_cgroup.populated()?);
+    // Hold the trusted copy tool before it resolves either directory descriptor.
+    let copy_barrier = root.join("copy-barrier");
+    let copy_ready = root.join("copy-ready");
+    let leaked_marker = root.join("copy-leaked-fd");
+    let delayed_copy = root.join("delayed-copy");
+    let unrelated_file = std::fs::File::open(&lower)?;
+    let leaked_fd = unsafe { libc::fcntl(unrelated_file.as_raw_fd(), libc::F_DUPFD, 200) };
+    if leaked_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let unrelated_fd = unsafe { std::fs::File::from_raw_fd(leaked_fd) };
+    std::fs::write(
+        &delayed_copy,
+        format!(
+            "#!/bin/sh\n[ ! -e /proc/self/fd/{} ] || : > {}\n: > {}\nwhile [ ! -e {} ]; do /bin/busybox sleep 0.01; done\nexec /usr/bin/rsync \"$@\"\n",
+            leaked_fd,
+            leaked_marker.display(),
+            copy_ready.display(),
+            copy_barrier.display()
+        ),
+    )?;
+    std::fs::set_permissions(&delayed_copy, std::fs::Permissions::from_mode(0o700))?;
+    let delayed_spec = RsyncCopySpec {
+        rsync: &delayed_copy,
+        ..export_spec()
+    };
+    unsafe { export.spawn_rsync(delayed_spec, &export_cgroup, &export_view) }?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !copy_ready.exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("copy barrier did not become ready"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !leaked_marker.exists(),
+        "unapproved descriptor reached copy payload"
+    );
+    drop(unrelated_fd);
+    drop(unrelated_file);
+    let moved_payload = export_mount.join("payload-held");
+    std::fs::rename(&export_payload, &moved_payload)?;
+    std::fs::create_dir(&export_payload)?;
+    std::fs::write(&copy_barrier, b"continue")?;
+    let pinned_result = export.wait_copy(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&pinned_result), CopyResult::Completed);
+    assert_eq!(std::fs::read(moved_payload.join("file"))?, b"stage copy");
+    assert!(!export_payload.join("file").exists());
+    let pinned_owner = unsafe { export.take_copy() }?;
+    drop(pinned_owner);
+    std::fs::remove_dir(&export_payload)?;
+    std::fs::rename(&moved_payload, &export_payload)?;
+    std::fs::remove_file(&copy_barrier)?;
+    std::fs::remove_file(&copy_ready)?;
+    std::fs::remove_file(&delayed_copy)?;
     let failed_spec = RsyncCopySpec {
         rsync: Path::new("/bin/false"),
         ..export_spec()

@@ -30,6 +30,30 @@ fn run() -> Result<(), String> {
     } else {
         first
     };
+    let copy_directories = if first == "--copy-directory-fds" {
+        let parse_fd = |value: std::ffi::OsString| {
+            value
+                .to_str()
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|fd| *fd >= 3)
+        };
+        Some([
+            parse_fd(args.next().ok_or("missing source directory descriptor")?)
+                .ok_or("invalid source directory descriptor")?,
+            parse_fd(
+                args.next()
+                    .ok_or("missing destination directory descriptor")?,
+            )
+            .ok_or("invalid destination directory descriptor")?,
+        ])
+    } else {
+        None
+    };
+    let first = if copy_directories.is_some() {
+        args.next().ok_or("missing gate descriptor")?
+    } else {
+        first
+    };
     let identity_fd = if first == "--identity-fd" {
         Some(
             args.next()
@@ -73,6 +97,14 @@ fn run() -> Result<(), String> {
     if policy == "trusted-copy" && gate_fd.is_none() {
         return Err("trusted-copy mode requires a supervisor gate".into());
     }
+    if copy_directories.is_some()
+        && (policy != "trusted-copy"
+            || gate_fd.is_none()
+            || capability_drop
+            || identity_fd.is_some())
+    {
+        return Err("copy directory descriptors require gated trusted-copy mode".into());
+    }
     if policy != "landlock"
         && policy != "offline-seccomp"
         && policy != "offline-restricted"
@@ -95,6 +127,31 @@ fn run() -> Result<(), String> {
     }
     if identity_fd == Some(status_fd) || identity_fd == gate_fd && identity_fd.is_some() {
         return Err("identity, gate and status descriptors must be distinct".into());
+    }
+    if let Some(directories) = copy_directories {
+        if directories[0] == directories[1]
+            || directories
+                .iter()
+                .any(|fd| Some(*fd) == gate_fd || *fd == status_fd)
+        {
+            return Err(
+                "copy directory descriptors must be distinct from control descriptors".into(),
+            );
+        }
+        for fd in directories {
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: fstat initializes the supplied buffer on success.
+            if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0
+                || unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFDIR
+            {
+                return Err("copy descriptor must name an open directory".into());
+            }
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0
+            {
+                return Err("cannot retain copy directory descriptor".into());
+            }
+        }
     }
     let executable = args.next().ok_or("missing absolute executable")?;
     if !std::path::Path::new(&executable).is_absolute() {
@@ -169,6 +226,9 @@ fn run() -> Result<(), String> {
     }
     if let Some(identity) = identity_fd {
         preserved.push(identity);
+    }
+    if let Some(directories) = copy_directories {
+        preserved.extend(directories);
     }
     preserved.sort_unstable();
     unsafe { backwrap::descriptors::close_except(&preserved) }

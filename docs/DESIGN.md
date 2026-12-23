@@ -95,8 +95,12 @@ invalidates the previous observation. A successful observation does not prove
 correct copy paths, complete metadata fidelity, quiescence or crash recovery.
 Before a copy starts, the owner compares the source and destination paths to
 its retained directory handles using live mount and inode observations. The
-caller must still prevent path, mount and descriptor changes throughout use;
-these checks cannot authenticate ownership or prevent later replacement.
+trusted-copy protocol passes those directory handles across the watchdog,
+worker and exec helper, and rsync addresses them through trusted procfs. This
+pins the selected directories even if their names are replaced after launch;
+it does not protect their contents, prevent mount changes, authenticate the
+executable or cgroup path, or establish quiescence. The caller must protect
+procfs, the mount namespace, the directories and all aliases throughout use.
 The requested copy cgroup path is also compared to the retained cgroup handle
 before spawning; this does not protect it from replacement or migration.
 This is not yet a complete runtime exporter or crash-recovery mechanism.
@@ -1125,6 +1129,11 @@ The mounted and launch-bound owners also expose checked journal-head resync
 without releasing their borrows. This checks only the caller-identified visible
 record and directory syncs; it does not establish operation completion or
 authorize another lifecycle operation.
+An optional controlled-fixture watchdog specification builds the trusted
+watchdog arguments and compares its cgroup path with the retained recovery
+handle before spawn. The caller must protect every path and the hierarchy
+through use; this point-in-time comparison does not authenticate the watchdog,
+bind its payload to the mounted root, or prevent later replacement or migration.
 
 The current worker now reports a fixed versioned exec-observed frame and the
 watchdog monitor can forward a launch-nonce-bound frame over a dedicated

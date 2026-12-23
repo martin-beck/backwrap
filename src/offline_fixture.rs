@@ -143,6 +143,61 @@ pub struct MountedFixtureOwner<'a> {
     failed_retained_before_publication: bool,
 }
 
+/// Inputs for the internal controlled-fixture watchdog.
+pub struct FixtureWatchdogSpec<'a> {
+    pub supervisor: &'a Path,
+    pub cgroup_path: &'a Path,
+    pub helper: &'a Path,
+    pub executable: &'a Path,
+    pub arguments: &'a [std::ffi::OsString],
+    pub timeout: std::time::Duration,
+    pub nonce: [u8; 16],
+}
+
+impl FixtureWatchdogSpec<'_> {
+    fn command(&self) -> io::Result<Command> {
+        self.command_with_mode("watchdog")
+    }
+
+    fn command_with_mode(&self, mode: &'static str) -> io::Result<Command> {
+        use std::fmt::Write as _;
+        if [
+            self.supervisor,
+            self.cgroup_path,
+            self.helper,
+            self.executable,
+        ]
+        .iter()
+        .any(|path| !path.is_absolute())
+            || self.nonce == [0; 16]
+            || self.timeout.as_millis() == 0
+            || self.timeout.as_millis() > u64::MAX as u128
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fixture watchdog requires absolute paths, nonzero nonce and positive millisecond timeout",
+            ));
+        }
+        let mut nonce = String::with_capacity(32);
+        for byte in self.nonce {
+            write!(&mut nonce, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        let mut command = Command::new(self.supervisor);
+        command
+            .arg(mode)
+            .arg(self.cgroup_path)
+            .arg(self.helper)
+            .arg(self.executable)
+            .arg(self.timeout.as_millis().to_string())
+            .arg(nonce)
+            .args(self.arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(command)
+    }
+}
+
 /// A single trusted watchdog exchange bound to a borrowed fixture owner.
 /// Dropping this value does not stop processes or unmount the fixture.
 #[must_use = "retain independent recovery authority until cleanup is verified"]
@@ -394,6 +449,61 @@ fn complete_process_recovery(
 }
 
 impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
+    /// Start the internal fixture watchdog with the retained cgroup identity.
+    /// The caller still selects and protects the executable, payload and mount.
+    ///
+    /// # Safety
+    /// Meet all `spawn` obligations. Paths and the cgroup hierarchy must stay
+    /// protected through execution; the identity comparison is point-in-time.
+    /// This does not establish process or mount quiescence or crash recovery.
+    pub unsafe fn spawn_fixture_watchdog(
+        fixture: &'a mut MountedFixtureOwner<'mount>,
+        spec: FixtureWatchdogSpec<'_>,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        transaction_id: String,
+    ) -> io::Result<Self> {
+        // SAFETY: the caller accepts the direct watchdog ownership obligations.
+        unsafe { Self::spawn_fixture_mode(fixture, spec, cgroup, transaction_id, false) }
+    }
+
+    /// Start a nested-helper watchdog while retaining fixture recovery authority.
+    ///
+    /// # Safety
+    /// Meet all `spawn_fixture_watchdog` obligations, and protect the trusted
+    /// nested launcher, helper, tracing thread, channels and process identities.
+    /// A wrapper status does not independently establish nested payload status.
+    /// This does not establish quiescence or crash recovery.
+    pub unsafe fn spawn_nested_fixture_watchdog(
+        fixture: &'a mut MountedFixtureOwner<'mount>,
+        spec: FixtureWatchdogSpec<'_>,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        transaction_id: String,
+    ) -> io::Result<Self> {
+        // SAFETY: the caller accepts the nested watchdog ownership obligations.
+        unsafe { Self::spawn_fixture_mode(fixture, spec, cgroup, transaction_id, true) }
+    }
+
+    unsafe fn spawn_fixture_mode(
+        fixture: &'a mut MountedFixtureOwner<'mount>,
+        spec: FixtureWatchdogSpec<'_>,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        transaction_id: String,
+        nested: bool,
+    ) -> io::Result<Self> {
+        let command = if nested {
+            spec.command_with_mode("nested-watchdog")?
+        } else {
+            spec.command()?
+        };
+        if !cgroup.matches_path(spec.cgroup_path)? {
+            return Err(io::Error::other(
+                "fixture watchdog cgroup path does not match retained cgroup",
+            ));
+        }
+        // SAFETY: the caller accepts the trusted watchdog ownership obligations.
+        unsafe { Self::spawn(fixture, command, cgroup, transaction_id, spec.nonce) }
+    }
+
     /// Spawn one trusted watchdog and retain its channels with the fixture.
     ///
     /// # Safety
@@ -1856,6 +1966,75 @@ fn release_after_readiness(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fixture_watchdog_spec_builds_bounded_launch_and_rejects_bad_inputs() {
+        use super::FixtureWatchdogSpec;
+        use std::{ffi::OsString, path::Path, time::Duration};
+        let args = [
+            OsString::from("payload"),
+            OsString::from("argument with spaces"),
+        ];
+        let spec = FixtureWatchdogSpec {
+            supervisor: Path::new("/watchdog"),
+            cgroup_path: Path::new("/group"),
+            helper: Path::new("/helper"),
+            executable: Path::new("/payload"),
+            arguments: &args,
+            timeout: Duration::from_secs(3),
+            nonce: [29; 16],
+        };
+        let command = spec.command().unwrap();
+        assert_eq!(command.get_program(), "/watchdog");
+        let nested = spec.command_with_mode("nested-watchdog").unwrap();
+        assert_eq!(nested.get_args().next().unwrap(), "nested-watchdog");
+        let actual: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            actual,
+            [
+                "watchdog",
+                "/group",
+                "/helper",
+                "/payload",
+                "3000",
+                "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+                "payload",
+                "argument with spaces"
+            ]
+        );
+        assert!(
+            FixtureWatchdogSpec {
+                nonce: [0; 16],
+                ..spec
+            }
+            .command()
+            .is_err()
+        );
+        assert!(
+            FixtureWatchdogSpec {
+                nonce: [0; 16],
+                ..spec
+            }
+            .command_with_mode("nested-watchdog")
+            .is_err()
+        );
+        assert!(
+            FixtureWatchdogSpec {
+                timeout: Duration::ZERO,
+                ..spec
+            }
+            .command()
+            .is_err()
+        );
+        assert!(
+            FixtureWatchdogSpec {
+                helper: Path::new("relative"),
+                ..spec
+            }
+            .command()
+            .is_err()
+        );
+    }
+
     #[test]
     fn teardown_requires_reap_and_cleanup_without_termination_error() {
         use crate::supervisor_recovery::WatchdogRecoveryEvidence;
