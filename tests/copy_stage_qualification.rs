@@ -202,19 +202,56 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(export.phase(), ExportPhase::Mounted);
     assert!(export_mount.join("lost+found").is_dir());
     assert!(unsafe { export.detach_loop() }.is_err());
+    let export_payload = export_mount.join("export-owner-payload");
+    std::fs::create_dir(&export_payload)?;
+    let export_group = tempfile::Builder::new()
+        .prefix("backwrap-export-copy-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    // SAFETY: this disposable guest owns the new cgroup.
+    let export_cgroup = unsafe { Cgroup::open(export_group.path()) }?;
+    let export_spec = || RsyncCopySpec {
+        supervisor: Path::new("/backwrap-copy-supervisor"),
+        helper: Path::new("/backwrap-exec-helper"),
+        rsync: Path::new("/usr/bin/rsync"),
+        cgroup_path: export_group.path(),
+        source: &source,
+        destination: &export_payload,
+        timeout: Duration::from_secs(12),
+    };
+    let unrelated = std::fs::File::open(&source)?;
+    // SAFETY: guest paths and cgroup are protected; the view is intentionally wrong.
+    assert!(unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &unrelated) }.is_err());
+    assert!(!export_cgroup.populated()?);
+    drop(unrelated);
+    let export_view = std::fs::File::open(&export_payload)?;
+    // SAFETY: guest owns the source, image, mount, paths and recovery cgroup.
+    unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &export_view) }?;
+    assert_eq!(export.phase(), ExportPhase::CopyStarted);
+    assert!(unsafe { export.unmount() }.is_err());
+    let result = export.wait_copy(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&result), CopyResult::Completed);
+    assert_eq!(std::fs::read(export_payload.join("file"))?, b"stage copy");
+    assert!(!export_cgroup.populated()?);
+    // SAFETY: the test retains the returned owner through independent cleanup.
+    let copy_owner = unsafe { export.take_copy() }?;
+    assert_eq!(export.phase(), ExportPhase::Mounted);
+    drop(export_view);
     let held = std::fs::File::open(&export_mount)?;
     assert!(unsafe { export.unmount() }.is_err());
     assert_eq!(export.phase(), ExportPhase::Mounted);
     drop(held);
     // SAFETY: the guest has released all mount users.
     unsafe { export.unmount() }?;
+    drop(copy_owner);
     assert_eq!(export.phase(), ExportPhase::LoopAttached);
     // SAFETY: no mount or other user has used the retained loop device.
     unsafe { export.detach_loop() }?;
     assert_eq!(export.phase(), ExportPhase::Formatted);
-    let (source_handle, mut stage, _, retained_device, retained_mount) = export.into_parts();
+    let (source_handle, mut stage, _, retained_device, retained_mount, retained_copy) =
+        export.into_parts();
     assert!(retained_device.is_none());
     assert!(retained_mount.is_none());
+    assert!(retained_copy.is_none());
     assert!(launch.matches_merged_root(&source_handle)?);
     drop(source_handle);
     let spare_loop = std::fs::OpenOptions::new()

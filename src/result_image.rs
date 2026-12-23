@@ -38,6 +38,8 @@ pub enum ExportPhase {
     LoopAttached,
     /// The retained loop device is mounted in a caller-protected namespace.
     Mounted,
+    /// A supervised copy has started and its recovery owner is retained.
+    CopyStarted,
 }
 
 /// Retains the source, stage and any loop device through initial export phases.
@@ -50,6 +52,7 @@ pub struct ExportOwner {
     phase: ExportPhase,
     loop_device: Option<File>,
     mount_target: Option<PathBuf>,
+    copy: Option<crate::supervisor_recovery::TrustedCopyOwner>,
 }
 
 impl ExportOwner {
@@ -74,6 +77,7 @@ impl ExportOwner {
             phase: ExportPhase::Staged,
             loop_device: None,
             mount_target: None,
+            copy: None,
         })
     }
 
@@ -184,6 +188,11 @@ impl ExportOwner {
     /// Meet all obligations of `StagedImageMount::unmount`; success is not
     /// evidence of durable contents or safe publication.
     pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        if self.copy.is_some() {
+            return Err(io::Error::other(
+                "retain the mount until copy ownership is explicitly released",
+            ));
+        }
         let target = self
             .mount_target
             .as_ref()
@@ -192,6 +201,80 @@ impl ExportOwner {
         self.mount_target = None;
         self.phase = ExportPhase::LoopAttached;
         Ok(())
+    }
+
+    /// Start a supervised copy while retaining source, stage and mount state.
+    ///
+    /// # Safety
+    /// Meet 60MountedStagedCopy::spawn_rsync60 obligations. The caller must
+    /// ensure the spec names the retained source, destination and cgroup and
+    /// preserve independent recovery authority; identity checks are snapshots.
+    pub unsafe fn spawn_rsync(
+        &mut self,
+        spec: RsyncCopySpec<'_>,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        view: &File,
+    ) -> io::Result<()> {
+        if self.phase != ExportPhase::Mounted || self.copy.is_some() {
+            return Err(io::Error::other(
+                "mounted image without an active copy required",
+            ));
+        }
+        let command = spec.command()?;
+        let mount = self
+            .mount_target
+            .as_ref()
+            .ok_or_else(|| io::Error::other("retained mount missing"))?;
+        let device = self
+            .loop_device
+            .as_ref()
+            .ok_or_else(|| io::Error::other("retained loop device missing"))?;
+        validate_copy_view(&self.stage, device, mount, view)?;
+        // SAFETY: the caller accepts the trusted watchdog and recovery contract.
+        self.copy = Some(unsafe {
+            crate::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(
+                command, cgroup,
+            )
+        }?);
+        self.phase = ExportPhase::CopyStarted;
+        Ok(())
+    }
+
+    /// Observe one copy result without releasing the owner or storage.
+    pub fn wait_copy(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogResultEvidence> {
+        self.copy
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no retained copy"))?
+            .wait(timeout)
+    }
+
+    /// Retry process recovery without releasing the copy or storage.
+    pub fn recover_copy(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogRecoveryEvidence> {
+        Ok(self
+            .copy
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no retained copy"))?
+            .recover(timeout))
+    }
+
+    /// Return the copy owner without authorizing cleanup or publication.
+    ///
+    /// # Safety
+    /// The caller must retain the returned recovery authority, protect the
+    /// mount and stage, and independently establish quiescence before unmount.
+    pub unsafe fn take_copy(&mut self) -> io::Result<crate::supervisor_recovery::TrustedCopyOwner> {
+        let copy = self
+            .copy
+            .take()
+            .ok_or_else(|| io::Error::other("no retained copy"))?;
+        self.phase = ExportPhase::Mounted;
+        Ok(copy)
     }
 
     /// Return the source, stage and any loop device without cleanup or authorization.
@@ -203,6 +286,7 @@ impl ExportOwner {
         ExportPhase,
         Option<File>,
         Option<PathBuf>,
+        Option<crate::supervisor_recovery::TrustedCopyOwner>,
     ) {
         (
             self.source,
@@ -210,6 +294,7 @@ impl ExportOwner {
             self.phase,
             self.loop_device,
             self.mount_target,
+            self.copy,
         )
     }
 }
@@ -984,31 +1069,9 @@ impl<'a, 'b, 'c> MountedStagedCopy<'a, 'b, 'c> {
         if !mount.active {
             return Err(io::Error::other("staged image mount is not active"));
         }
-        let mount_root = File::open(&mount.target)?;
-        let mount_id = |file: &File| -> io::Result<u64> {
-            let stat = rustix::fs::statx(
-                file,
-                "",
-                rustix::fs::AtFlags::EMPTY_PATH,
-                rustix::fs::StatxFlags::TYPE | rustix::fs::StatxFlags::MNT_ID,
-            )?;
-            let required = rustix::fs::StatxFlags::TYPE | rustix::fs::StatxFlags::MNT_ID;
-            if stat.stx_mask & required.bits() != required.bits()
-                || stat.stx_mode & libc::S_IFMT as u16 != libc::S_IFDIR as u16
-            {
-                return Err(io::Error::other("directory mount identity is unavailable"));
-            }
-            Ok(stat.stx_mnt_id)
-        };
-        if mount_id(&mount_root)? != mount_id(view)? {
-            return Err(io::Error::other("view is not on the retained mount"));
-        }
+        let mount_target = mount.target.clone();
         let (device, stage) = mount.parts();
-        if !stage.matches_writable_loop_view(device, view)? {
-            return Err(io::Error::other(
-                "staged image and writable loop view do not match",
-            ));
-        }
+        validate_copy_view(stage, device, &mount_target, view)?;
         // SAFETY: the caller accepts the retained watchdog recovery contract.
         let copy = unsafe {
             crate::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(
@@ -1053,6 +1116,39 @@ impl<'a, 'b, 'c> MountedStagedCopy<'a, 'b, 'c> {
     ) {
         (self.copy, self.mount, self.cgroup)
     }
+}
+
+fn validate_copy_view(
+    stage: &StagedImage,
+    device: &File,
+    mount: &Path,
+    view: &File,
+) -> io::Result<()> {
+    let mount_root = File::open(mount)?;
+    let mount_id = |file: &File| -> io::Result<u64> {
+        let stat = rustix::fs::statx(
+            file,
+            "",
+            rustix::fs::AtFlags::EMPTY_PATH,
+            rustix::fs::StatxFlags::TYPE | rustix::fs::StatxFlags::MNT_ID,
+        )?;
+        let required = rustix::fs::StatxFlags::TYPE | rustix::fs::StatxFlags::MNT_ID;
+        if stat.stx_mask & required.bits() != required.bits()
+            || stat.stx_mode & libc::S_IFMT as u16 != libc::S_IFDIR as u16
+        {
+            return Err(io::Error::other("directory mount identity is unavailable"));
+        }
+        Ok(stat.stx_mnt_id)
+    };
+    if mount_id(&mount_root)? != mount_id(view)? {
+        return Err(io::Error::other("view is not on the retained mount"));
+    }
+    if !stage.matches_writable_loop_view(device, view)? {
+        return Err(io::Error::other(
+            "staged image and writable loop view do not match",
+        ));
+    }
+    Ok(())
 }
 
 /// A copy retaining a mutable borrow of its launch-bound source fixture.
@@ -1626,12 +1722,13 @@ mod tests {
         );
         owner.recover_formatter(Duration::from_secs(1)).unwrap();
         assert_eq!(owner.phase(), ExportPhase::FormatFailed);
-        let (source_handle, stage, phase, device, mount) = owner.into_parts();
+        let (source_handle, stage, phase, device, mount, copy) = owner.into_parts();
         assert!(source_handle.metadata().unwrap().is_dir());
         assert_eq!(phase, ExportPhase::FormatFailed);
         assert_eq!(stage.path(), path);
         assert!(device.is_none());
         assert!(mount.is_none());
+        assert!(copy.is_none());
         assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
     }
 
@@ -1681,10 +1778,11 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(regular.metadata().unwrap().is_dir());
         assert_eq!(owner.phase(), ExportPhase::Formatted);
-        let (_, stage, _, device, mount) = owner.into_parts();
+        let (_, stage, _, device, mount, copy) = owner.into_parts();
         assert!(stage.path().is_file());
         assert!(device.is_none());
         assert!(mount.is_none());
+        assert!(copy.is_none());
     }
 
     #[test]
@@ -1704,10 +1802,11 @@ mod tests {
         owner.phase = ExportPhase::LoopAttached;
         assert!(unsafe { owner.detach_loop() }.is_err());
         assert_eq!(owner.phase(), ExportPhase::LoopAttached);
-        let (_, stage, _, device, mount) = owner.into_parts();
+        let (_, stage, _, device, mount, copy) = owner.into_parts();
         assert!(device.unwrap().metadata().unwrap().is_dir());
         assert!(stage.path().is_file());
         assert!(mount.is_none());
+        assert!(copy.is_none());
     }
 
     #[test]

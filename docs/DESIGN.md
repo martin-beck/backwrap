@@ -83,8 +83,11 @@ device and retain a mount path, returning the device on rejected attachment
 and retaining mount or device state after a failed cleanup operation. These
 are explicit trusted-caller operations, not
 proof of quiescence or completed kernel autoclear. Dropping the owner can
-request loop autoclear and does not unmount. This owner does not yet retain a copy process,
-read-only inspection or publication authority and is not a complete exporter.
+request loop autoclear and does not unmount. The owner also retains a trusted
+copy supervisor and prevents unmount while that handle remains attached; it
+does not prove source or destination path association, quiescence or recovery
+after owner death. It does not yet retain read-only inspection or publication
+authority and is not a complete exporter.
 
 One retained owner must carry the source, stage, formatter, loop device, mount,
 copy supervisor and recovery handles across create, format, attach, copy,
