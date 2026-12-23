@@ -581,7 +581,7 @@ impl ProtectedJournal {
         self.sync_expected_head_with(expected, &mut |_| Ok(()))
     }
 
-    fn sync_expected_head_with(
+    pub(crate) fn sync_expected_head_with(
         &self,
         expected: &Record,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
