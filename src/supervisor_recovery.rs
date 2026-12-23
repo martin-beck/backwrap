@@ -7341,6 +7341,17 @@ mod tests {
                     drop(merged_view);
                     drop(unrelated_view);
                     drop(owner);
+                    // SAFETY: this disposable guest protects and quiesces both layers.
+                    let layers = unsafe {
+                        crate::storage::inspect_interrupted_btrfs_pair(root.path(), &mut journal)
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        layers
+                            .read_baseline(std::path::Path::new("baseline-evidence"), 8)
+                            .unwrap(),
+                        b"baseline"
+                    );
                     continue;
                 }
                 if matches!(
