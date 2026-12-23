@@ -31,9 +31,33 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     std::fs::write(lower.join("file"), b"baseline")?;
     std::fs::write(lower.join("deleted"), b"remove")?;
     use backwrap::storage::StorageBackend;
+    use backwrap::transaction_record::{Backend, ProtectedJournal, Record, State};
     let namespace = backwrap::overlay_mount::PrivateMountNamespace::enter()?;
     let mut layer = backwrap::storage::OverlayStorage.prepare(root)?;
-    let mut overlay = namespace.mount_overlay(&lower, &mut layer, &source)?;
+    let journal_root = root.join("journal");
+    std::fs::create_dir(&journal_root)?;
+    std::fs::create_dir(journal_root.join("entries"))?;
+    std::fs::create_dir(journal_root.join("staging"))?;
+    std::fs::write(journal_root.join("lock"), b"")?;
+    // SAFETY: this disposable guest owns the journal and its paths.
+    let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
+    let initial = Record {
+        version: 1,
+        transaction_id: "image-fixture".into(),
+        backend: Backend::BtrfsOverlay,
+        state: State::Preparing,
+    };
+    // SAFETY: this synthetic fixture is the only journal writer.
+    unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+    let overlay = namespace.mount_overlay(&lower, &mut layer, &source)?;
+    // SAFETY: the disposable test controls both handles and the namespace.
+    let mut owner =
+        unsafe { backwrap::offline_fixture::MountedFixtureOwner::new(&mut journal, overlay) };
+    // SAFETY: this is a synthetic fixture transition, not an exec observation.
+    unsafe { owner.record_exec_observed("image-fixture") }.map_err(io::Error::other)?;
+    let merged_root = std::fs::File::open(&source)?;
+    assert!(owner.matches_merged_root(&merged_root)?);
+    drop(merged_root);
     std::fs::write(source.join("file"), b"stage copy")?;
     std::fs::remove_file(source.join("deleted"))?;
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
@@ -695,8 +719,10 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     };
     result?;
     drop(unrelated);
-    overlay.unmount()?;
-    drop(overlay);
+    // SAFETY: the guest has stopped every copy and closed merged-view handles.
+    unsafe { owner.finalize_retained("image-fixture") }.map_err(io::Error::other)?;
+    assert_eq!(owner.head()?.unwrap().state, State::Retained);
+    drop(owner);
     layer.discard()?;
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
     assert!(lower.join("deleted").is_file());
