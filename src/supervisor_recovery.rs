@@ -8003,13 +8003,50 @@ mod tests {
             };
             // SAFETY: the trusted test parent provides its protected dedicated cgroup.
             let cgroup = unsafe { Cgroup::from_owned_fd(group_fd) }.unwrap();
+            let journal_path = std::env::var_os("BACKWRAP_GUARDIAN_JOURNAL").unwrap();
+            // SAFETY: the test protects this path and only the owner holds its lock.
+            assert!(
+                unsafe {
+                    crate::transaction_record::ProtectedJournal::open(std::path::Path::new(
+                        &journal_path,
+                    ))
+                }
+                .is_err()
+            );
             std::io::stderr().write_all(b"G").unwrap();
             monitor_owner_pidfd(&cgroup, &owner_fd, Duration::from_secs(8)).unwrap();
+            // SAFETY: the owner exited, and this guest still protects the journal paths.
+            let journal = unsafe {
+                crate::transaction_record::ProtectedJournal::open(std::path::Path::new(
+                    &journal_path,
+                ))
+            }
+            .unwrap();
+            let head = journal.head().unwrap().unwrap();
+            assert_eq!(head.transaction_id, "guardian-test");
+            assert_eq!(head.state, crate::transaction_record::State::Active);
             return;
         }
         if std::env::var_os(OWNER).is_some() {
             let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
             let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+            let journal_path = std::env::var_os("BACKWRAP_GUARDIAN_JOURNAL").unwrap();
+            // SAFETY: the test owns this private journal and its fixed paths.
+            let journal = unsafe {
+                crate::transaction_record::ProtectedJournal::open(std::path::Path::new(
+                    &journal_path,
+                ))
+            }
+            .unwrap();
+            let record = crate::transaction_record::Record {
+                version: 1,
+                transaction_id: "guardian-test".into(),
+                backend: crate::transaction_record::Backend::BtrfsOverlay,
+                state: crate::transaction_record::State::Preparing,
+            };
+            // SAFETY: these synthetic transitions are protected test evidence only.
+            unsafe { journal.initialize(&record) }.unwrap();
+            unsafe { journal.append(crate::transaction_record::State::Active) }.unwrap();
             // SAFETY: the guest exclusively owns the test cgroup and gated helper.
             let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
             let helper = match unsafe {
@@ -8037,6 +8074,10 @@ mod tests {
             .prefix("backwrap-guardian-")
             .tempdir_in(parent)
             .unwrap();
+        let journal_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(journal_root.path().join("entries")).unwrap();
+        std::fs::create_dir(journal_root.path().join("staging")).unwrap();
+        std::fs::write(journal_root.path().join("lock"), b"").unwrap();
         // SAFETY: this guest protects this dedicated cgroup throughout the test.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
         let mut owner = Command::new(std::env::current_exe().unwrap())
@@ -8048,6 +8089,7 @@ mod tests {
             ])
             .env(OWNER, "1")
             .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .env("BACKWRAP_GUARDIAN_JOURNAL", journal_root.path())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -8075,6 +8117,7 @@ mod tests {
             ])
             .env(GUARDIAN, group_fd.to_string())
             .env("BACKWRAP_GUARDIAN_OWNER_FD", owner_fd.to_string())
+            .env("BACKWRAP_GUARDIAN_JOURNAL", journal_root.path())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: only the intended child copies of the descriptors are made inheritable.
