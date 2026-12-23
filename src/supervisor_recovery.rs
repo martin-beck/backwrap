@@ -10613,6 +10613,22 @@ mod tests {
                 .is_err()
             );
             assert_eq!(monitor.recovery.journal_head().unwrap().unwrap(), expected);
+            for failed_sync in [Stage::DirectorySync, Stage::StagingSync] {
+                let result = unsafe {
+                    monitor.recover_after_reconciliation(Duration::from_secs(3), |journal| {
+                        journal.sync_expected_head_with(&expected, &mut |at| {
+                            if at == failed_sync {
+                                Err(io::Error::other("injected resync failure"))
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    })
+                };
+                assert!(result.is_err());
+                assert_eq!(monitor.recovery.journal_head().unwrap().unwrap(), expected);
+                assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            }
             let evidence = unsafe {
                 monitor.recover_after_expected_head_sync(&expected, Duration::from_secs(3))
             }
