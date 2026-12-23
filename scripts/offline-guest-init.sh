@@ -156,6 +156,13 @@ if [ "$result" -eq 0 ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/transaction-owner-launch-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --test-threads=1 transaction_owner::tests:: --nocapture > /tmp/gated-transaction-owner-test.log 2>&1 || result=$?
+    cat /tmp/gated-transaction-owner-test.log
+    grep -q "^test transaction_owner::tests::failed_guardian_handoff_never_releases_owner_gate ... ok$" /tmp/gated-transaction-owner-test.log || result=1
+    grep -q "^test transaction_owner::tests::guardian_and_owner_handoff_gate_and_death ... ok$" /tmp/gated-transaction-owner-test.log || result=1
+    grep -q "^test result: ok. 2 passed; 0 failed;" /tmp/gated-transaction-owner-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_death_fences_owner_before_unknown --nocapture > /tmp/guardian-owner-death-test.log 2>&1 || result=$?
     cat /tmp/guardian-owner-death-test.log
     grep -q "^test supervisor_recovery::tests::guardian_owner_death_fences_owner_before_unknown ... ok$" /tmp/guardian-owner-death-test.log || result=1

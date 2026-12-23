@@ -22,6 +22,10 @@ path = "src/bin/fixture_supervisor.rs"
 name = "backwrap-transaction-guardian"
 path = "src/bin/transaction_guardian.rs"
 
+[[bin]]
+name = "backwrap-transaction-owner"
+path = "src/bin/transaction_owner.rs"
+
 [[test]]
 name = "landlock_fixture_child"
 path = "tests/support/landlock_fixture_child.rs"
