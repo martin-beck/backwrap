@@ -1056,6 +1056,20 @@ fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_
                 observer.wait_for_exec(Duration::from_secs(5))?,
                 StartEvidence::KernelExecTransition
             );
+            // This private fixture channel demonstrates protocol composition;
+            // it does not authenticate a production launch or prevent effects.
+            let (mut event_sender, mut event_receiver) = std::os::unix::net::UnixStream::pair()?;
+            let nonce = [41; 16];
+            backwrap::supervisor_recovery::send_exec_observed(
+                &mut event_sender,
+                nonce,
+                Duration::from_secs(5),
+            )?;
+            backwrap::supervisor_recovery::receive_exec_observed(
+                &mut event_receiver,
+                nonce,
+                Duration::from_secs(5),
+            )?;
             observer.detach_after_exec()?;
             assert!(observer.detach_after_exec().is_err());
         } else {
