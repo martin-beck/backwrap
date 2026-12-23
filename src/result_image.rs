@@ -646,6 +646,57 @@ impl<'a> StagedLoop<'a> {
         (&self.device, self.stage)
     }
 
+    /// Mount this configured ext4 image on an empty directory in a private
+    /// mount namespace. Dropping the returned value does not unmount.
+    ///
+    /// # Safety
+    /// Protect both paths and their ancestors against replacement, ensure the
+    /// device path names this retained device, and use a private namespace.
+    /// Retain recovery authority and establish quiescence before cleanup.
+    /// This does not validate image contents or prove exclusive ownership.
+    pub unsafe fn mount_ext4<'b>(
+        &'b mut self,
+        device_path: &Path,
+        target: &Path,
+    ) -> io::Result<StagedImageMount<'b, 'a>> {
+        use std::os::unix::fs::FileTypeExt;
+        if !self.active || !device_path.is_absolute() || !target.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "active device and absolute mount paths required",
+            ));
+        }
+        let metadata = std::fs::metadata(device_path)?;
+        if !metadata.file_type().is_block_device()
+            || metadata.rdev() != self.device.metadata()?.rdev()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "device path does not match the retained loop device",
+            ));
+        }
+        if std::fs::read_dir(target)?.next().transpose()?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "image mount target must be empty",
+            ));
+        }
+        rustix::mount::mount(
+            device_path,
+            target,
+            "ext4",
+            rustix::mount::MountFlags::NODEV
+                | rustix::mount::MountFlags::NOSUID
+                | rustix::mount::MountFlags::NOEXEC,
+            None,
+        )?;
+        Ok(StagedImageMount {
+            attached: self,
+            target: target.to_owned(),
+            active: true,
+        })
+    }
+
     /// Request detachment after every mount and user has stopped. An error
     /// retains this handle for inspection or retry. A successful ioctl alone
     /// is not proof that deferred kernel autoclear has completed.
@@ -659,6 +710,34 @@ impl<'a> StagedLoop<'a> {
             if unsafe { libc::ioctl(self.device.as_raw_fd(), 0x4c01) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            self.active = false;
+        }
+        Ok(())
+    }
+}
+
+/// A caller-protected staged image mount. Drop does not unmount or detach it.
+#[must_use = "explicitly unmount after all users have stopped"]
+pub struct StagedImageMount<'a, 'b> {
+    attached: &'a mut StagedLoop<'b>,
+    target: PathBuf,
+    active: bool,
+}
+
+impl StagedImageMount<'_, '_> {
+    /// Borrow the attached device and staged image without releasing ownership.
+    pub fn parts(&mut self) -> (&File, &mut StagedImage) {
+        self.attached.parts()
+    }
+
+    /// Unmount after all users have stopped; failures retain this handle.
+    ///
+    /// # Safety
+    /// Protect mount identity and independently establish quiescence; a
+    /// successful unmount does not establish durable image data.
+    pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        if self.active {
+            rustix::mount::unmount(&self.target, rustix::mount::UnmountFlags::empty())?;
             self.active = false;
         }
         Ok(())
