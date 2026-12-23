@@ -10932,6 +10932,270 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and transaction guardian executable"]
+    fn guardian_owner_fences_active_mounted_transaction() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::net::UnixDatagram;
+        use std::os::unix::process::CommandExt;
+        const MODE: &str = "BACKWRAP_FENCED_MOUNTED_OWNER";
+        const TEST: &str =
+            "supervisor_recovery::tests::guardian_owner_fences_active_mounted_transaction";
+        const ID: &str = "fenced-mounted";
+
+        if std::env::var_os(MODE).is_some() {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_MOUNTED_JOURNAL").unwrap());
+            let storage =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_MOUNTED_STORAGE").unwrap());
+            let group_path =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_MOUNTED_GROUP").unwrap());
+            let fd = std::env::var("BACKWRAP_OWNER_SOCKET")
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+            // SAFETY: the isolated launcher transfers exclusive ownership of this socket.
+            let socket = unsafe { UnixDatagram::from_raw_fd(fd) };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(12)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(12)))
+                .unwrap();
+            let group = unsafe { Cgroup::open(&group_path) }.unwrap();
+            let journal = unsafe { receive_preparing_journal_and_ack(&socket, &root, &group, ID) }
+                .unwrap_or_else(|_| panic!("owner journal handoff failed"));
+            let mut storage_owner =
+                unsafe { crate::storage::PreparingStorageOwner::new(journal, ID.into()) };
+            unsafe { storage_owner.prepare(&storage.join("source"), &storage) }.unwrap();
+            let (journal, layer) = storage_owner.prepared_parts().unwrap();
+            let target = storage.join("merged");
+            std::fs::create_dir(&target).unwrap();
+            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
+            let _mount = namespace
+                .mount_overlay(&storage.join("baseline"), layer, &target)
+                .unwrap();
+            std::fs::write(target.join("file"), b"changed").unwrap();
+            let mut command = Command::new("/backwrap-fixture-supervisor");
+            command.args([
+                "nested-watchdog",
+                group_path.to_str().unwrap(),
+                "/backwrap-exec-helper",
+                "/bin/busybox",
+                "12000",
+                "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+                "sh",
+                "-c",
+                "printf payload > \"$1\"; exec /bin/busybox sleep 30",
+                "fixture",
+                target.join("payload").to_str().unwrap(),
+            ]);
+            let (mut watchdog, mut result, mut event, _lifetime) =
+                unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, group) }.unwrap();
+            let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+                &mut event,
+                &mut result,
+                [29; 16],
+                Duration::from_secs(12),
+                || {
+                    unsafe { journal.append(State::Active) }
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    writeln!(std::io::stderr(), "active")?;
+                    Ok(())
+                },
+            );
+            panic!(
+                "nested workload unexpectedly completed: {:?}",
+                evidence.exchange
+            );
+        }
+
+        let group_dir = tempfile::Builder::new()
+            .prefix("backwrap-fenced-group-")
+            .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+            .unwrap();
+        let storage = tempfile::Builder::new()
+            .prefix("backwrap-fenced-storage-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())
+            .unwrap();
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(storage.path().join("source"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(storage.path().join("source/file"), b"baseline").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: ID.into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        unsafe { journal.publish_cgroup_identity(ID, &group) }.unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
+        sender
+            .set_write_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
+        let child_fd = receiver.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(MODE, "1")
+            .env("BACKWRAP_MOUNTED_JOURNAL", root.path())
+            .env("BACKWRAP_MOUNTED_STORAGE", storage.path())
+            .env("BACKWRAP_MOUNTED_GROUP", group_dir.path())
+            .env("BACKWRAP_OWNER_SOCKET", child_fd.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        // SAFETY: only the private owner channel is deliberately inherited.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3_u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(child_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        };
+        let mut owner =
+            unsafe { crate::pidfd_lifecycle::OwnedChild::acquire(command.spawn().unwrap()) }
+                .unwrap_or_else(|_| panic!("owner pidfd unavailable"));
+        drop(receiver);
+        let mut guardian = unsafe {
+            TransactionGuardianProcess::spawn(
+                std::path::Path::new("/backwrap-transaction-guardian"),
+                &group,
+                owner.identity().as_fd(),
+                root.path(),
+                storage.path(),
+                ID,
+                Duration::from_secs(8),
+            )
+        }
+        .unwrap();
+        let mut guardian_handoff = unsafe { PreparingJournalHandoff::new(&journal, &group, ID) };
+        unsafe { guardian.handoff(&mut guardian_handoff) }.unwrap();
+        let mut owner_handoff = unsafe { PreparingJournalHandoff::new(&journal, &group, ID) };
+        unsafe { owner_handoff.send_once(&sender) }.unwrap();
+        let mut output = BufReader::new(owner.take_stderr().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "active");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !storage.path().join("overlay/upper/payload").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "nested payload did not write its marker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(group.populated().unwrap());
+        assert_eq!(journal.head().unwrap().unwrap().state, State::Active);
+        let guardian_id =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(guardian.child_mut()) }.unwrap();
+        guardian_id.kill().unwrap();
+        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        let fence = unsafe { monitor.fence_owner(Duration::from_secs(8)) };
+        assert!(!fence.guardian.unwrap().success());
+        assert!(!fence.owner.unwrap().success());
+        assert_eq!(
+            monitor.recovery.journal_head().unwrap().unwrap().state,
+            State::Active
+        );
+        assert!(
+            unsafe {
+                monitor.recover_after_reconciliation(Duration::from_secs(8), |_| {
+                    Err(io::Error::other("unresolved"))
+                })
+            }
+            .is_err()
+        );
+        assert_eq!(
+            monitor.recovery.journal_head().unwrap().unwrap().state,
+            State::Active
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert!(
+            unsafe {
+                monitor.recover_after_reconciliation(Duration::from_secs(8), |journal| {
+                    let mut wrong = journal
+                        .head()?
+                        .ok_or_else(|| io::Error::other("missing fenced head"))?;
+                    wrong.state = State::Preparing;
+                    journal.sync_expected_head(&wrong)
+                })
+            }
+            .is_err()
+        );
+        assert_eq!(
+            monitor.recovery.journal_head().unwrap().unwrap().state,
+            State::Active
+        );
+        let recovered = unsafe {
+            monitor.recover_after_reconciliation(Duration::from_secs(8), |journal| {
+                let head = journal
+                    .head()?
+                    .ok_or_else(|| io::Error::other("missing fenced head"))?;
+                if head.state != State::Active {
+                    return Err(io::Error::other("unexpected fenced head"));
+                }
+                journal.sync_expected_head(&head)
+            })
+        }
+        .unwrap();
+        recovered.cleanup.unwrap();
+        assert_eq!(
+            recovered.publication.unwrap().state,
+            State::ExecutionUnknown
+        );
+        let view = unsafe {
+            crate::storage::inspect_interrupted_btrfs_pair(
+                storage.path(),
+                &mut monitor.recovery.journal,
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            view.read_baseline(std::path::Path::new("file"), 16)
+                .unwrap(),
+            b"baseline"
+        );
+        assert_eq!(
+            view.read_upper(std::path::Path::new("file"), 16).unwrap(),
+            b"changed"
+        );
+        assert_eq!(
+            view.read_upper(std::path::Path::new("payload"), 16)
+                .unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
     #[ignore = "requires disposable Btrfs, cgroup and BACKWRAP_TEST_HELPER"]
     fn guardian_retains_owner_created_mounted_transaction() {
         use std::io::{Read, Write};
