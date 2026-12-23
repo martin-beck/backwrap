@@ -4026,7 +4026,7 @@ impl WatchdogProcess {
     /// lifetime endpoint is never duplicated, inherited or leaked. Closure
     /// is only a liveness signal, not proof of durable transaction recovery.
     pub unsafe fn spawn_with_lifetime_channel(
-        mut command: std::process::Command,
+        command: std::process::Command,
         cgroup: Cgroup,
     ) -> io::Result<(
         Self,
@@ -4034,8 +4034,30 @@ impl WatchdogProcess {
         std::os::unix::net::UnixStream,
         std::os::unix::net::UnixStream,
     )> {
-        use std::os::unix::process::CommandExt;
         let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+        // SAFETY: the caller accepts the same watchdog ownership contract.
+        let (watchdog, result, event) =
+            unsafe { Self::spawn_with_supplied_lifetime_channel(command, cgroup, child) }?;
+        Ok((watchdog, result, event, parent))
+    }
+
+    /// Spawn with an already connected watchdog-side lifetime endpoint.
+    /// This permits the sole writer to be monitored before the watchdog starts.
+    ///
+    /// # Safety
+    /// Meet `spawn_with_lifetime_channel` obligations. The caller must ensure
+    /// the supplied endpoint is connected to its exclusive, already-monitored
+    /// writer, and independently recover on monitor, spawn, or owner failure.
+    pub unsafe fn spawn_with_supplied_lifetime_channel(
+        mut command: std::process::Command,
+        cgroup: Cgroup,
+        child: std::os::unix::net::UnixStream,
+    ) -> io::Result<(
+        Self,
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    )> {
+        use std::os::unix::process::CommandExt;
         let fd = child.as_raw_fd();
         command.env("BACKWRAP_WATCHDOG_LIFETIME_FD", fd.to_string());
         // SAFETY: this pre-exec closure only changes the lifetime descriptor.
@@ -4051,7 +4073,7 @@ impl WatchdogProcess {
         let (watchdog, result, event) =
             unsafe { Self::spawn_with_result_and_exec_channel(command, cgroup) }?;
         drop(child);
-        Ok((watchdog, result, event, parent))
+        Ok((watchdog, result, event))
     }
 
     /// Spawn a trusted watchdog with separate result and exec-event channels.

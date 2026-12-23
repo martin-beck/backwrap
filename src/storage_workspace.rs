@@ -72,6 +72,28 @@ impl<'a> MountedWorkspace<'a> {
         &self.target
     }
 
+    /// Check that the protected path still names this live overlay root.
+    ///
+    /// This is a point-in-time observation, not ownership or quiescence
+    /// evidence. The caller must protect the path, mount and namespace through
+    /// every later use. An attempted unmount invalidates this observation even
+    /// when unmount failed, because the retained root descriptor was released.
+    pub fn verify_active_root(&self) -> io::Result<()> {
+        use rustix::fs::{self, Mode, OFlags};
+
+        let current = fs::open(
+            &self.target,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if !self.mount.matches_root(&current)? {
+            return Err(io::Error::other(
+                "workspace path does not match the retained overlay root",
+            ));
+        }
+        Ok(())
+    }
+
     /// Borrow the journal for a separately authorized lifecycle transition.
     ///
     /// # Safety
