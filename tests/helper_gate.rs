@@ -562,6 +562,16 @@ fn helper_transfers_pidfd_from_nested_pid_namespace() {
 #[test]
 #[ignore = "requires a disposable guest with user and PID namespaces and ptrace"]
 fn outer_tracer_observes_nested_helper_exec() {
+    nested_tracer_fixture(false);
+}
+
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn outer_tracer_observes_bwrap_helper_in_cgroup() {
+    nested_tracer_fixture(true);
+}
+
+fn nested_tracer_fixture(bwrap: bool) {
     fn wait_trace_stop(pid: i32) -> std::io::Result<i32> {
         let started = std::time::Instant::now();
         loop {
@@ -596,10 +606,66 @@ fn outer_tracer_observes_nested_helper_exec() {
     let status_fd = status_writer.as_raw_fd();
     let gate_fd = gate_reader.as_raw_fd();
     let identity_fd = sender.as_raw_fd();
-    let mut command = Command::new("/usr/bin/unshare");
+    let cgroup = if bwrap {
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").expect("guest cgroup parent");
+        Some(
+            tempfile::Builder::new()
+                .prefix("nested-tracer-")
+                .tempdir_in(parent)
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let group = cgroup.as_ref().map(|directory| {
+        // SAFETY: this disposable guest owns the dedicated empty cgroup.
+        unsafe { backwrap::process_lifecycle::Cgroup::open(directory.path()) }.unwrap()
+    });
+    let mut command = if bwrap {
+        Command::new("/usr/bin/bwrap")
+    } else {
+        Command::new("/usr/bin/unshare")
+    };
+    if bwrap {
+        command
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-net",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--die-with-parent",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind",
+                "/lib",
+                "/lib",
+                "--ro-bind",
+                "/lib64",
+                "/lib64",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--bind",
+            ])
+            .arg(temp.path())
+            .arg(temp.path())
+            .arg("--ro-bind")
+            .arg(helper())
+            .arg("/backwrap-helper")
+            .arg("--")
+            .arg("/backwrap-helper");
+    } else {
+        command
+            .args(["--user", "--map-root-user", "--pid", "--fork"])
+            .arg(helper());
+    }
     command
-        .args(["--user", "--map-root-user", "--pid", "--fork"])
-        .arg(helper())
         .args([
             "--identity-fd",
             &identity_fd.to_string(),
@@ -638,6 +704,18 @@ fn outer_tracer_observes_nested_helper_exec() {
             return Err(
                 std::io::Error::other("pidfd names the wrapper, not the nested helper").into(),
             );
+        }
+        if let Some(directory) = &cgroup {
+            let procs = directory.path().join("cgroup.procs");
+            std::fs::write(&procs, wrapper.id().to_string())?;
+            std::fs::write(&procs, retained.outer_pid().to_string())?;
+            // SAFETY: the gated processes remain live and cannot migrate in this fixture.
+            unsafe {
+                group
+                    .as_ref()
+                    .unwrap()
+                    .verify_gated_process(retained.outer_pid())
+            }?;
         }
         read_test_ready(reader, Duration::from_secs(5))?;
         if marker.exists() {
@@ -686,9 +764,17 @@ fn outer_tracer_observes_nested_helper_exec() {
         if std::fs::read(&marker)? != b"ran" {
             return Err(std::io::Error::other("nested payload marker differs").into());
         }
+        if let Some(owned) = &group {
+            if owned.populated()? {
+                return Err(std::io::Error::other("fixture cgroup remains populated").into());
+            }
+        }
         Ok(())
     })();
     if result.is_err() {
+        if let Some(owned) = &group {
+            let _ = owned.terminate_and_wait(Duration::from_secs(5));
+        }
         cleanup_test_group_if_owned(wrapper_reaped, || {
             // The unreaped direct child pins this test-owned process-group ID.
             unsafe { libc::kill(-(wrapper.id() as i32), libc::SIGKILL) };

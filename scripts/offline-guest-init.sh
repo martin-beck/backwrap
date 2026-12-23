@@ -127,5 +127,15 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact outer_tracer_observes_nested_helper_exec
     result=$?
 fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    if ! grep -qs " cgroup2 " /proc/mounts; then
+        mount -t cgroup2 cgroup2 /sys/fs/cgroup || result=$?
+    fi
+    if [ "$result" -eq 0 ]; then mkdir -p /sys/fs/cgroup/backwrap-test-parent || result=$?; fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact outer_tracer_observes_bwrap_helper_in_cgroup
+        result=$?
+    fi
+fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f
