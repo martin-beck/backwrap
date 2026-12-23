@@ -5633,16 +5633,37 @@ mod tests {
                         std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                     assert!(events.lines().any(|line| line == "populated 0"));
                     assert!(launch.matches_merged_root(&merged_view).unwrap());
-                    // SAFETY: the guest owns the fixture, resolved the visible
-                    // journal head, and observed the failed exchange and cleanup.
-                    unsafe { launch.record_failed_exchange() }.unwrap();
-                    assert_eq!(launch.head().unwrap().unwrap().state, State::ActiveFailed);
-                    assert!(unsafe { launch.record_failed_exchange() }.is_err());
-                    drop(launch);
+                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    // SAFETY: no recovery has been retained yet.
+                    assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
+                    let recovery = teardown.recover_processes(Duration::from_secs(3));
+                    assert!(recovery.reaped_status.is_some());
+                    assert!(recovery.termination_error.is_none());
+                    assert!(recovery.cgroup_cleanup.is_ok());
+                    // SAFETY: the guest owns the fixture and has stopped its users.
+                    unsafe { teardown.record_failed_exchange_after_recovery() }.unwrap();
+                    assert_eq!(teardown.head().unwrap().unwrap().state, State::ActiveFailed);
+                    assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
+                    // SAFETY: the retained views must prevent unmount.
+                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
+                    assert_eq!(
+                        teardown.head().unwrap().unwrap().state,
+                        State::FailedFinalizing
+                    );
+                    assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
                     drop(merged_view);
                     drop(unrelated_view);
-                    // SAFETY: guest owns the stopped processes and all mount users.
-                    unsafe { owner.finalize_failed_retained("task") }.unwrap();
+                    // SAFETY: guest owns all users, and the same owner observed the unmount error.
+                    unsafe { teardown.retry_failed_retained_after_unmount_error() }.unwrap();
+                    assert_eq!(
+                        teardown.head().unwrap().unwrap().state,
+                        State::FailedRetained
+                    );
+                    assert!(
+                        unsafe { teardown.retry_failed_retained_after_unmount_error() }.is_err()
+                    );
+                    drop(teardown.into_launch());
                     drop(owner);
                     // SAFETY: guest protects this retained failed container.
                     let upper = unsafe {
@@ -5764,12 +5785,29 @@ mod tests {
                     let events =
                         std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                     assert!(events.lines().any(|line| line == "populated 0"));
-                    drop(launch);
-                    assert!(owner.matches_merged_root(&merged_view).unwrap());
+                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    // SAFETY: absent recovery must prevent a journal transition.
+                    assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
+                    let recovery = teardown.recover_processes(Duration::from_secs(3));
+                    assert!(recovery.reaped_status.is_some());
+                    assert!(recovery.termination_error.is_none());
+                    assert!(recovery.cgroup_cleanup.is_ok());
+                    // SAFETY: the guest owns all processes and resolved this failed exchange.
+                    unsafe { teardown.record_failed_exchange_after_recovery() }.unwrap();
+                    assert_eq!(
+                        teardown.head().unwrap().unwrap().state,
+                        State::PreparingFailed
+                    );
+                    assert!(teardown.matches_merged_root(&merged_view).unwrap());
                     drop(merged_view);
                     drop(unrelated_view);
                     // SAFETY: all guest processes and mount views are stopped.
-                    unsafe { owner.unmount() }.unwrap();
+                    unsafe { teardown.finalize_failed_retained_after_recovery() }.unwrap();
+                    assert_eq!(
+                        teardown.head().unwrap().unwrap().state,
+                        State::FailedRetained
+                    );
+                    drop(teardown.into_launch());
                     continue;
                 }
                 exchanged.unwrap();
@@ -5800,6 +5838,9 @@ mod tests {
                     assert!(evidence.reaped_status.is_some());
                     assert!(evidence.termination_error.is_none());
                     assert!(evidence.cgroup_cleanup.is_ok());
+                    // SAFETY: successful exchanges cannot be recorded as failures.
+                    assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
                     // SAFETY: retained views deliberately keep the mount busy.
                     if case == "owned-teardown-retain" {
                         assert!(unsafe { teardown.finalize_retained_after_recovery() }.is_err());
