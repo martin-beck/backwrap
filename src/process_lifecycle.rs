@@ -8,7 +8,7 @@
 //! migration, reap children, or protect the cgroup hierarchy.
 
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,12 @@ pub struct Cgroup {
 }
 
 impl Cgroup {
+    /// Borrow the retained directory for transfer to a trusted recovery owner.
+    /// The caller must protect the descriptor and coordinate exclusive authority.
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.directory.as_fd()
+    }
+
     /// Observe whether a directory path names this retained cgroup.
     /// This point-in-time comparison does not protect the path or hierarchy.
     pub fn matches_path(&self, path: &Path) -> io::Result<bool> {
@@ -62,6 +68,17 @@ impl Cgroup {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
+        // SAFETY: the caller accepts the same exclusive ownership obligations.
+        unsafe { Self::from_owned_fd(directory) }
+    }
+
+    /// Retain an already-open cgroup directory across a trusted process handoff.
+    ///
+    /// # Safety
+    /// The caller must authenticate the descriptor source and establish the
+    /// dedicated protected cgroup and migration guarantees required by `open`.
+    /// Type and root checks cannot prove identity, ownership, or exclusivity.
+    pub unsafe fn from_owned_fd(directory: OwnedFd) -> io::Result<Self> {
         // SAFETY: zero is a valid initialization and fstatfs fills this struct.
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: directory is an open fd and stat is writable for the syscall.
@@ -247,6 +264,14 @@ fn parse_populated(content: &str) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retained_descriptor_rejects_non_cgroup_filesystems() {
+        use std::os::fd::OwnedFd;
+        let directory: OwnedFd = std::fs::File::open("/tmp").unwrap().into();
+        // SAFETY: an invalid test descriptor cannot identify a protected cgroup.
+        assert!(unsafe { super::Cgroup::from_owned_fd(directory) }.is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -7981,6 +7981,128 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn guardian_retains_cgroup_descriptor_after_owner_death() {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
+        const GUARDIAN: &str = "BACKWRAP_GUARDIAN_CGROUP_FD";
+        const OWNER: &str = "BACKWRAP_GUARDIAN_TEST_OWNER";
+        if let Ok(value) = std::env::var(GUARDIAN) {
+            let group_fd: i32 = value.parse().unwrap();
+            let owner_fd: i32 = std::env::var("BACKWRAP_GUARDIAN_OWNER_FD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // SAFETY: this dedicated guardian inherits two distinct owned descriptors.
+            let (group_fd, owner_fd) = unsafe {
+                (
+                    std::os::fd::OwnedFd::from_raw_fd(group_fd),
+                    std::os::fd::OwnedFd::from_raw_fd(owner_fd),
+                )
+            };
+            // SAFETY: the trusted test parent provides its protected dedicated cgroup.
+            let cgroup = unsafe { Cgroup::from_owned_fd(group_fd) }.unwrap();
+            std::io::stderr().write_all(b"G").unwrap();
+            monitor_owner_pidfd(&cgroup, &owner_fd, Duration::from_secs(8)).unwrap();
+            return;
+        }
+        if std::env::var_os(OWNER).is_some() {
+            let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
+            let path = std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap();
+            // SAFETY: the guest exclusively owns the test cgroup and gated helper.
+            let cgroup = unsafe { Cgroup::open(std::path::Path::new(&path)) }.unwrap();
+            let helper = match unsafe {
+                crate::supervisor::spawn_helper(
+                    std::path::Path::new(&helper_path),
+                    "offline-seccomp",
+                    std::path::Path::new("/bin/sleep"),
+                    &["30".into()],
+                    Duration::from_secs(3),
+                )
+            } {
+                Ok(helper) => helper,
+                Err(_) => panic!("helper readiness failed"),
+            };
+            // SAFETY: the helper is gated and this owner exclusively controls waits.
+            let identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
+            unsafe { cgroup.attach_gated_child(&identity, &helper.child) }.unwrap();
+            std::io::stderr().write_all(b"H").unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-guardian-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this guest protects this dedicated cgroup throughout the test.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::guardian_retains_cgroup_descriptor_after_owner_death",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(OWNER, "1")
+            .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // SAFETY: the test exclusively owns the unreaped child.
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let mut marker = [0];
+        owner
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut marker)
+            .unwrap();
+        assert_eq!(marker, *b"H");
+        assert!(cgroup.populated().unwrap());
+        let group_fd = cgroup.as_fd().as_raw_fd();
+        let owner_fd = identity.as_fd().as_raw_fd();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "supervisor_recovery::tests::guardian_retains_cgroup_descriptor_after_owner_death",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(GUARDIAN, group_fd.to_string())
+            .env("BACKWRAP_GUARDIAN_OWNER_FD", owner_fd.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: only the intended child copies of the descriptors are made inheritable.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in [group_fd, owner_fd] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut guardian = command.spawn().unwrap();
+        guardian
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut marker)
+            .unwrap();
+        assert_eq!(marker, *b"G");
+        identity.kill().unwrap();
+        owner.wait().unwrap();
+        assert!(guardian.wait().unwrap().success());
+        assert!(!cgroup.populated().unwrap());
+    }
+
+    #[test]
     #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
     fn reaps_adopted_descendant_after_worker_death() {
         const CHILD: &str = "BACKWRAP_SUBREAPER_TEST_CHILD";
