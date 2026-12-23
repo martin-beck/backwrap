@@ -21,7 +21,37 @@ use crate::transaction_record::{
 /// A provider for transaction-owned writable filesystem layers.
 pub trait StorageBackend {
     /// Prepare a new private transaction beneath a trusted parent directory.
-    fn prepare(&self, parent: &Path) -> io::Result<OverlayTransaction>;
+    fn prepare(&self, parent: &Path) -> Result<OverlayTransaction, PrepareError>;
+}
+
+/// A preparation failure and the private directory created by this attempt.
+/// The path is not a durable identity or permission to delete the directory.
+#[derive(Debug)]
+pub struct PrepareError {
+    pub error: io::Error,
+    pub partial_directory: Option<PathBuf>,
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "overlay preparation failed: {}", self.error)?;
+        if let Some(path) = &self.partial_directory {
+            write!(formatter, "; preserve partial directory {}", path.display())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PrepareError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<PrepareError> for io::Error {
+    fn from(error: PrepareError) -> Self {
+        io::Error::new(error.error.kind(), error)
+    }
 }
 
 /// Creates empty upper and work directories suitable for an OverlayFS mount.
@@ -349,23 +379,49 @@ fn read_inspected(inspected: &OwnedFd, proc_path: &Path, max_bytes: usize) -> io
 }
 
 impl StorageBackend for OverlayStorage {
-    fn prepare(&self, parent: &Path) -> io::Result<OverlayTransaction> {
-        // Keep ownership of any partial preparation if a later step fails.
+    fn prepare(&self, parent: &Path) -> Result<OverlayTransaction, PrepareError> {
+        self.prepare_with(parent, &mut |_| Ok(()))
+    }
+}
+
+impl OverlayStorage {
+    fn prepare_with(
+        &self,
+        parent: &Path,
+        inject: &mut impl FnMut(&str) -> io::Result<()>,
+    ) -> Result<OverlayTransaction, PrepareError> {
+        // Retain the name before any fallible setup; never silently remove
+        // partial state after creation.
         let temporary = tempfile::Builder::new()
             .prefix("backwrap-")
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)?;
-        let handle = fs::open(
-            temporary.path(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        fs::fchmod(&handle, Mode::from_bits_truncate(0o700))?;
-        for name in ["upper", "work"] {
-            fs::mkdirat(&handle, name, Mode::from_bits_truncate(0o700))?;
-        }
+            .tempdir_in(parent)
+            .map_err(|error| PrepareError {
+                error,
+                partial_directory: None,
+            })?;
+        let directory = temporary.keep();
+        let setup = (|| -> io::Result<OwnedFd> {
+            inject("created")?;
+            let handle = fs::open(
+                &directory,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            fs::fchmod(&handle, Mode::from_bits_truncate(0o700))?;
+            inject("opened")?;
+            for name in ["upper", "work"] {
+                fs::mkdirat(&handle, name, Mode::from_bits_truncate(0o700))?;
+                inject(name)?;
+            }
+            Ok(handle)
+        })();
+        let handle = setup.map_err(|error| PrepareError {
+            error,
+            partial_directory: Some(directory.clone()),
+        })?;
         Ok(OverlayTransaction {
-            directory: temporary.keep(),
+            directory,
             handle,
             mounted: false,
             btrfs_container: false,
@@ -740,6 +796,67 @@ fn clear_directory(directory: &impl AsFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_failures_preserve_partial_directory() -> io::Result<()> {
+        for fail_at in ["created", "opened", "upper", "work"] {
+            let parent = tempfile::tempdir()?;
+            let result = OverlayStorage.prepare_with(parent.path(), &mut |stage| {
+                if stage == fail_at {
+                    Err(io::Error::other("injected preparation failure"))
+                } else {
+                    Ok(())
+                }
+            });
+            let error = result.unwrap_err();
+            let entries = std::fs::read_dir(parent.path())?.collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(entries.len(), 1, "{fail_at}");
+            let path = entries[0].path();
+            assert_eq!(error.partial_directory.as_ref(), Some(&path));
+            assert!(path.is_dir());
+            assert_eq!(
+                std::fs::metadata(&path)?.permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                path.join("upper").exists(),
+                matches!(fail_at, "upper" | "work")
+            );
+            assert_eq!(path.join("work").exists(), fail_at == "work");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_partial_preparations_return_distinct_paths() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let path = parent.path().to_owned();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    OverlayStorage
+                        .prepare_with(&path, &mut |stage| {
+                            if stage == "created" {
+                                barrier.wait();
+                                Err(io::Error::other("injected"))
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .unwrap_err()
+                })
+            })
+            .collect();
+        let mut paths = Vec::new();
+        for thread in threads {
+            paths.push(thread.join().unwrap().partial_directory.unwrap());
+        }
+        assert_ne!(paths[0], paths[1]);
+        assert!(paths.iter().all(|path| path.is_dir()));
+        Ok(())
+    }
     use crate::transaction_record::Record;
 
     #[test]
