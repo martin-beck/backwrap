@@ -1335,6 +1335,14 @@ sender. A disposable guest exercises this transfer between distinct owner and
 guardian processes before releasing a gated payload. The caller must protect
 the channel and paths and retain independent recovery authority; the reply
 neither authenticates the guardian nor proves it survives the transfer.
+A dedicated internal transaction guardian can adopt a preparing journal and
+retain its lock, cgroup and owner pidfd in a separate process. After owner
+exit it attempts cgroup cleanup and records ExecutionUnknown, preserving the
+two outcomes separately and continuing to hold its lock. An adoption or ACK
+failure retains any received lock. This trusted primitive is not a complete
+runtime: the caller must authenticate and protect all endpoints, arrange
+independent guardian-death recovery, exclude concurrent writers, and establish
+mount quiescence. It does not implement a restart protocol or cleanup permit.
 During nested launches, the watchdog also checks its private owner-lifetime
 channel while waiting for helper readiness, ptrace stops and exec-event
 acknowledgement. Owner loss in those waits interrupts the attempt and retains
