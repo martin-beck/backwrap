@@ -93,6 +93,10 @@ quiescence, view identity and protected paths independently. Inspection also
 requires a successful supervised copy observation; each new copy attempt
 invalidates the previous observation. A successful observation does not prove
 correct copy paths, complete metadata fidelity, quiescence or crash recovery.
+Before a copy starts, the owner compares the source and destination paths to
+its retained directory handles using live mount and inode observations. The
+caller must still prevent path, mount and descriptor changes throughout use;
+these checks cannot authenticate ownership or prevent later replacement.
 This is not yet a complete runtime exporter or crash-recovery mechanism.
 For controlled fixtures, a borrowed adapter checks that the export source is
 the retained fixture merged root and keeps the teardown owner borrowed

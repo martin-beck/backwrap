@@ -241,6 +241,19 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(!export_cgroup.populated()?);
     drop(unrelated);
     let export_view = std::fs::File::open(&export_payload)?;
+    let wrong_source = RsyncCopySpec {
+        source: &lower,
+        ..export_spec()
+    };
+    assert!(unsafe { export.spawn_rsync(wrong_source, &export_cgroup, &export_view) }.is_err());
+    let wrong_destination = RsyncCopySpec {
+        destination: &source,
+        ..export_spec()
+    };
+    assert!(
+        unsafe { export.spawn_rsync(wrong_destination, &export_cgroup, &export_view) }.is_err()
+    );
+    assert!(!export_cgroup.populated()?);
     let failed_spec = RsyncCopySpec {
         rsync: Path::new("/bin/false"),
         ..export_spec()
