@@ -114,6 +114,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         transaction_id: &str,
     ) -> io::Result<Self> {
         let command = spec.command(workspace.path())?;
+        workspace.verify_active_root()?;
         let head = workspace
             .journal()
             .head()?
@@ -171,6 +172,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         authorization: &mut crate::execution_authorization::AuthorizationReceiver,
     ) -> io::Result<Self> {
         let command = spec.command(workspace.path())?;
+        workspace.verify_active_root()?;
         let head = workspace
             .journal()
             .head()?
@@ -218,12 +220,13 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         })
     }
 
-    /// Exchange once after checking the exact prepublished Active record.
+    /// Exchange once after checking the prepublished Active record value.
     ///
     /// `Ok` means the observations are complete, not that the payload succeeded;
     /// inspect the terminal outcome in [`Self::evidence`]. A nonzero payload exit
     /// is retained as an observed failure. On any error, keep this value and
-    /// independent recovery authority alive.
+    /// independent recovery authority alive. Value equality does not identify
+    /// a particular journal sequence; the caller must exclude other writers.
     pub fn exchange(&mut self, timeout: Duration) -> io::Result<()> {
         if self.attempted {
             return Err(io::Error::other(
@@ -1015,6 +1018,135 @@ mod tests {
         );
         assert_eq!(std::fs::read(source.join("file"))?, b"before");
         unsafe { mounted.unmount() }?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and mount namespace in the guest"]
+    fn inactive_or_uncertain_mount_never_authorizes_launch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::execution_authorization::{AuthorizationReceiver, AuthorizationState, Guardian};
+        use crate::overlay_mount::PrivateMountNamespace;
+        use crate::storage::PreparingStorageOwner;
+        use crate::transaction_record::{ProtectedJournal, Record};
+        use std::os::fd::FromRawFd;
+
+        let parent = tempfile::Builder::new()
+            .prefix("offline-inactive-mount-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").ok_or("missing Btrfs parent")?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"baseline")?;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("entries"))?;
+        std::fs::create_dir(root.path().join("staging"))?;
+        std::fs::write(root.path().join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "inactive-mount".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let group_path = PathBuf::from(
+            std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").ok_or("missing cgroup parent")?,
+        )
+        .join("inactive-mount");
+        std::fs::create_dir(&group_path)?;
+        let mut storage = unsafe { PreparingStorageOwner::new(journal, "inactive-mount".into()) };
+        unsafe { storage.prepare(&source, parent.path()) }?;
+        let namespace = PrivateMountNamespace::enter()?;
+        let group = unsafe { Cgroup::open(&group_path) }?;
+        unsafe {
+            storage
+                .journal()
+                .publish_cgroup_identity("inactive-mount", &group)
+        }?;
+        let target = parent.path().join("merged");
+        std::fs::create_dir(&target)?;
+        let mut mounted =
+            unsafe { MountedWorkspace::mount(&mut storage, &namespace, parent.path(), &target) }?;
+        mounted.verify_active_root()?;
+
+        let make_spec = || OfflineLaunchSpec {
+            supervisor: "/backwrap-offline-supervisor".into(),
+            cgroup_path: group_path.clone(),
+            helper: "/backwrap-exec-helper".into(),
+            executable: "/bin/busybox".into(),
+            arguments: vec!["sh".into(), "-c".into(), "touch /work/unexpected".into()],
+            timeout: Duration::from_secs(2),
+            nonce: [35; 16],
+            socket_policy: SocketPolicy::SeccompOffline,
+        };
+        let mut guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        let make_guardian = |child: &std::process::Child| -> io::Result<Guardian> {
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe { Guardian::from_authenticated_pidfd(std::os::fd::OwnedFd::from_raw_fd(raw)) }
+        };
+        let nested = target.join("nested");
+        std::fs::create_dir(&nested)?;
+        rustix::mount::mount(
+            "tmpfs",
+            &nested,
+            "tmpfs",
+            rustix::mount::MountFlags::empty(),
+            None::<&std::ffi::CStr>,
+        )?;
+        assert!(unsafe { mounted.unmount() }.is_err());
+        assert!(mounted.verify_active_root().is_err());
+
+        // A failed unmount invalidates the retained root observation, then a
+        // later successful unmount exposes the original host directory.
+        for inactive in [false, true] {
+            if inactive {
+                rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
+                unsafe { mounted.unmount() }?;
+                std::fs::write(target.join("host-sentinel"), b"preserve")?;
+                assert!(mounted.verify_active_root().is_err());
+            }
+            assert!(
+                unsafe {
+                    OfflinePayloadLaunch::spawn(&mut mounted, make_spec(), &group, "inactive-mount")
+                }
+                .is_err()
+            );
+            let (_sender, receiver) = std::os::unix::net::UnixStream::pair()?;
+            let mut authorization = AuthorizationReceiver::new(receiver);
+            assert!(
+                unsafe {
+                    OfflinePayloadLaunch::spawn_guarded(
+                        &mut mounted,
+                        make_spec(),
+                        &group,
+                        "inactive-mount",
+                        make_guardian(&guardian)?,
+                        &mut authorization,
+                    )
+                }
+                .is_err()
+            );
+            assert_eq!(authorization.state(), AuthorizationState::Pending);
+            assert_eq!(mounted.journal().head()?.unwrap().state, State::Preparing);
+            assert!(!group.populated()?);
+            assert!(!target.join("unexpected").exists());
+            assert_eq!(std::fs::read(source.join("file"))?, b"baseline");
+        }
+        assert_eq!(std::fs::read(target.join("host-sentinel"))?, b"preserve");
+        guardian.kill()?;
+        guardian.wait()?;
         Ok(())
     }
 
