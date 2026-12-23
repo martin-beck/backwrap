@@ -37,8 +37,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         },
     ];
     let source_c = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    let source_file_c = std::ffi::CString::new(source.join("file").as_os_str().as_encoded_bytes())?;
     // SAFETY: this disposable guest owns the source directory and valid timespecs.
     if unsafe { libc::utimensat(libc::AT_FDCWD, source_c.as_ptr(), fixed.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: this disposable guest owns the source file and valid timespecs.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, source_file_c.as_ptr(), fixed.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: this disposable guest owns the stage, paths and child wait state.
@@ -98,6 +103,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         ));
     }
     std::fs::create_dir(&payload)?;
+    std::fs::write(payload.join("file"), b"wrong data")?;
+    let payload_file_c =
+        std::ffi::CString::new(payload.join("file").as_os_str().as_encoded_bytes())?;
+    // SAFETY: this disposable guest owns the destination file and valid timespecs.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, payload_file_c.as_ptr(), fixed.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let distinct = [
         libc::timespec {
             tv_sec: 1_600_000_000,
