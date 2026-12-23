@@ -509,6 +509,102 @@ mod tests {
 
     #[test]
     #[ignore = "requires disposable cgroup, bubblewrap and offline supervisor in the guest"]
+    fn offline_watchdog_rejects_lost_exec_ack_and_recovers() {
+        use std::process::Stdio;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-offline-lost-ack-")
+            .tempdir_in(parent)
+            .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        // SAFETY: this disposable guest protects the cgroup and all launch paths.
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        let mut command = Command::new("/backwrap-offline-supervisor");
+        command.args([
+            "watchdog",
+            group.path().to_str().unwrap(),
+            "/backwrap-exec-helper",
+            workspace.path().to_str().unwrap(),
+            "/bin/busybox",
+            "12000",
+            "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f",
+            "sleep",
+            "30",
+        ]);
+        command.stdout(Stdio::null());
+        // SAFETY: this test owns the watchdog and private channels.
+        let (mut watchdog, mut result, mut event, lifetime) =
+            unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+        let mut published = false;
+        let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [31; 16],
+            Duration::from_secs(12),
+            || {
+                published = true;
+                Err(io::Error::other("injected publication failure"))
+            },
+        );
+        assert!(published);
+        assert!(evidence.exchange.is_err());
+        assert!(evidence.recovery.wait.is_ok());
+        assert!(evidence.recovery.termination_error.is_none());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(evidence.watchdog_result.is_none());
+        drop(lifetime);
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup, bubblewrap and offline supervisor in the guest"]
+    fn offline_watchdog_helper_setup_failure_never_executes() {
+        use std::process::Stdio;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-offline-setup-failure-")
+            .tempdir_in(parent)
+            .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        // SAFETY: this disposable guest protects the cgroup and all launch paths.
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        let mut command = Command::new("/backwrap-offline-supervisor");
+        command.args([
+            "watchdog",
+            group.path().to_str().unwrap(),
+            "/missing-exec-helper",
+            workspace.path().to_str().unwrap(),
+            "/bin/busybox",
+            "12000",
+            "20202020202020202020202020202020",
+            "sh",
+            "-c",
+            "echo bad > /work/started",
+        ]);
+        command.stdout(Stdio::null());
+        // SAFETY: this test owns the watchdog and private channels.
+        let (mut watchdog, mut result, mut event, lifetime) =
+            unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+        let mut published = false;
+        let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [32; 16],
+            Duration::from_secs(12),
+            || {
+                published = true;
+                Ok(())
+            },
+        );
+        assert!(!published);
+        assert!(evidence.exchange.is_err());
+        assert!(evidence.recovery.wait.is_ok());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(!workspace.path().join("started").exists());
+        drop(lifetime);
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup, bubblewrap and offline supervisor in the guest"]
     fn offline_watchdog_stops_payload_after_owner_death() {
         use std::io::{Read, Write};
         use std::process::Stdio;
