@@ -846,6 +846,75 @@ impl<'a, 'b, 'c> MountedStagedCopy<'a, 'b, 'c> {
     }
 }
 
+/// A copy retaining a mutable borrow of its launch-bound source fixture.
+/// Dropping it does not stop processes, unmount storage, or prove quiescence.
+#[must_use = "retain independent recovery authority until cleanup is verified"]
+pub struct FixtureImageCopy<'a, 'b, 'c, 'd, 'e> {
+    copy: MountedStagedCopy<'a, 'b, 'c>,
+    fixture: &'a mut crate::offline_fixture::LaunchBoundFixture<'d, 'e>,
+}
+
+impl<'a, 'b, 'c, 'd, 'e> FixtureImageCopy<'a, 'b, 'c, 'd, 'e> {
+    /// Start a supervised copy after checking the supplied source root.
+    ///
+    /// # Safety
+    /// Meet all obligations of `MountedStagedCopy::spawn_rsync`; protect the
+    /// source root and path, and ensure the spec names that exact stable root.
+    /// Independently establish process and mount quiescence before copying and
+    /// preserve recovery authority. This check is not ownership authentication.
+    pub unsafe fn spawn_rsync(
+        fixture: &'a mut crate::offline_fixture::LaunchBoundFixture<'d, 'e>,
+        source_root: &File,
+        spec: RsyncCopySpec<'_>,
+        cgroup: &'a crate::process_lifecycle::Cgroup,
+        mount: &'a mut StagedImageMount<'b, 'c>,
+        view: &File,
+    ) -> io::Result<Self> {
+        if !fixture.matches_merged_root(source_root)? {
+            return Err(io::Error::other("source is not the fixture merged root"));
+        }
+        // SAFETY: the caller accepts the complete copy and recovery contract.
+        let copy = unsafe { MountedStagedCopy::spawn_rsync(spec, cgroup, mount, view) }?;
+        Ok(Self { copy, fixture })
+    }
+
+    /// Observe the copy result while retaining the source and destination owners.
+    pub fn wait(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogResultEvidence> {
+        self.copy.wait(timeout)
+    }
+
+    /// Retry process recovery without authorizing storage cleanup.
+    pub fn recover(
+        &mut self,
+        timeout: Duration,
+    ) -> crate::supervisor_recovery::WatchdogRecoveryEvidence {
+        self.copy.recover(timeout)
+    }
+
+    /// Observe cgroup population at one instant, not proof of quiescence.
+    pub fn populated(&self) -> io::Result<bool> {
+        self.copy.populated()
+    }
+
+    /// Observe the source journal without releasing either owner.
+    pub fn head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.fixture.head()
+    }
+
+    /// Return all owners without cleanup or publication authorization.
+    pub fn into_parts(
+        self,
+    ) -> (
+        MountedStagedCopy<'a, 'b, 'c>,
+        &'a mut crate::offline_fixture::LaunchBoundFixture<'d, 'e>,
+    ) {
+        (self.copy, self.fixture)
+    }
+}
+
 /// A reopened image associated with a matching, caller-supplied tree view.
 /// This association is not kernel-verified and is not publication authority.
 pub struct InspectedImage {
