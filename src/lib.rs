@@ -45,6 +45,8 @@ pub mod supervisor_gate;
 pub mod supervisor_recovery;
 #[cfg(target_os = "linux")]
 pub mod supervisor_transfer;
+#[cfg(target_os = "linux")]
+pub mod transaction_owner;
 pub mod transaction_record;
 #[cfg(target_os = "linux")]
 pub mod unix_abstract;
