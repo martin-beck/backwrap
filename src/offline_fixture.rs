@@ -139,6 +139,7 @@ pub struct GuestBaseline {
 pub struct MountedFixtureOwner<'a> {
     journal: &'a mut crate::transaction_record::ProtectedJournal,
     mount: OverlayMount<'a>,
+    retained_before_publication: bool,
 }
 
 /// A single trusted watchdog exchange bound to a borrowed fixture owner.
@@ -344,6 +345,27 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) unsafe fn finalize_retained_with_test_fault(
+        &mut self,
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        if self.finalization_attempted {
+            return Err(io::Error::other("fixture finalization already attempted").into());
+        }
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_successful_fixture_observations(evidence)?;
+        self.finalization_attempted = true;
+        // SAFETY: the test caller accepts the same live-owner obligations.
+        unsafe {
+            self.fixture
+                .finalize_retained_with(&self.transaction_id, inject)
+        }
+    }
+
     /// Retry after this live fixture owner observed a definite unmount error.
     /// The launch observations remain attached to this owner. An ambiguous
     /// publication, lost owner, or crash is not resolved by this operation.
@@ -368,6 +390,30 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         unsafe {
             self.fixture
                 .retry_retained_after_unmount_error(&self.transaction_id)
+        }
+    }
+
+    /// Retry a definitely unpublished retained record without releasing the
+    /// launch observations or repeating the completed unmount.
+    ///
+    /// # Safety
+    /// The caller must meet `MountedFixtureOwner::retry_retained_after_unpublished_record`
+    /// obligations. Observations do not prove quiescence or ownership.
+    pub unsafe fn retry_retained_after_unpublished_record(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        if !self.finalization_attempted {
+            return Err(io::Error::other("fixture finalization was not attempted").into());
+        }
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_successful_fixture_observations(evidence)?;
+        // SAFETY: the caller accepts the same live-owner obligations.
+        unsafe {
+            self.fixture
+                .retry_retained_after_unpublished_record(&self.transaction_id)
         }
     }
 }
@@ -408,7 +454,11 @@ impl<'a> MountedFixtureOwner<'a> {
         let (directory, journal) = baseline.into_parts();
         layer.check_btrfs_journal(journal)?;
         let mount = namespace.mount_overlay_fd(&directory, layer, target)?;
-        Ok(Self { journal, mount })
+        Ok(Self {
+            journal,
+            mount,
+            retained_before_publication: false,
+        })
     }
 
     /// Mount a checked guest baseline and transfer its journal into the owner.
@@ -439,7 +489,11 @@ impl<'a> MountedFixtureOwner<'a> {
     ) -> io::Result<Self> {
         let (directory, journal) = baseline.into_parts();
         let mount = namespace.mount_overlay_fd(&directory, layer, target)?;
-        Ok(Self { journal, mount })
+        Ok(Self {
+            journal,
+            mount,
+            retained_before_publication: false,
+        })
     }
 
     /// Couple already-created fixture handles; no payload is started.
@@ -453,7 +507,11 @@ impl<'a> MountedFixtureOwner<'a> {
         journal: &'a mut crate::transaction_record::ProtectedJournal,
         mount: OverlayMount<'a>,
     ) -> Self {
-        Self { journal, mount }
+        Self {
+            journal,
+            mount,
+            retained_before_publication: false,
+        }
     }
 
     /// Inspect the protected journal while retaining the mount handle.
@@ -702,8 +760,57 @@ impl<'a> MountedFixtureOwner<'a> {
         // SAFETY: the caller independently verified all mount users stopped.
         unsafe { self.unmount() }?;
         // SAFETY: the unmount completed and the caller protects the layer.
-        unsafe { self.journal.append_with(State::Retained, inject) }?;
-        Ok(())
+        let result = unsafe { self.journal.append_with(State::Retained, inject) };
+        self.retained_before_publication = matches!(
+            result,
+            Err(crate::transaction_record::PublishError::BeforePublication(
+                _
+            ))
+        );
+        result.map(|_| ())
+    }
+
+    /// Retry the retained record only after this owner observed a successful
+    /// unmount followed by a definite pre-publication failure. No unmount is
+    /// repeated. Indeterminate publication, owner loss and crash are excluded.
+    ///
+    /// # Safety
+    /// The caller must protect the layer and journal, resolve all unrelated
+    /// ambiguity, independently ensure users remain stopped, and exclude any
+    /// intervening mount, write, or journal mutation.
+    pub unsafe fn retry_retained_after_unpublished_record(
+        &mut self,
+        transaction_id: &str,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        use crate::transaction_record::{Backend, State};
+        if !self.retained_before_publication {
+            return Err(io::Error::other("no definite unpublished retained record").into());
+        }
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::other("journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Finalizing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixture retry does not match finalizing journal",
+            )
+            .into());
+        }
+        // Clear first so an ambiguous or unexpected retry cannot be repeated.
+        self.retained_before_publication = false;
+        // SAFETY: the caller accepts the live-owner and quiescence obligations.
+        let result = unsafe { self.journal.append(State::Retained) };
+        self.retained_before_publication = matches!(
+            result,
+            Err(crate::transaction_record::PublishError::BeforePublication(
+                _
+            ))
+        );
+        result.map(|_| ())
     }
 
     /// Resume controlled finalization after a previously confirmed unmount error.
@@ -742,8 +849,14 @@ impl<'a> MountedFixtureOwner<'a> {
         // SAFETY: the caller independently verified quiescence and the prior error.
         unsafe { self.unmount() }?;
         // SAFETY: the unmount completed and the caller protects the layer.
-        unsafe { self.journal.append(State::Retained) }?;
-        Ok(())
+        let result = unsafe { self.journal.append(State::Retained) };
+        self.retained_before_publication = matches!(
+            result,
+            Err(crate::transaction_record::PublishError::BeforePublication(
+                _
+            ))
+        );
+        result.map(|_| ())
     }
 
     /// Attempt unmount after all fixture users have stopped.
@@ -1559,6 +1672,17 @@ mod tests {
             assert_eq!(owner.head()?, Some(visible));
             assert!(!owner.mount.observed_unmount_failure());
             assert!(unsafe { owner.retry_retained_after_unmount_error("task") }.is_err());
+            assert!(unsafe { owner.retry_retained_after_unpublished_record("other") }.is_err());
+            if index == 0 {
+                // SAFETY: this live owner observed unmount and a definite
+                // pre-publication failure; no writers or mount users remain.
+                unsafe { owner.retry_retained_after_unpublished_record("task") }?;
+                assert_eq!(owner.head()?.unwrap().state, State::Retained);
+            } else {
+                // SAFETY: an ambiguous publication must never be retried.
+                assert!(unsafe { owner.retry_retained_after_unpublished_record("task") }.is_err());
+            }
+            assert!(unsafe { owner.retry_retained_after_unpublished_record("task") }.is_err());
             drop(owner);
             assert_eq!(std::fs::read(layer.upper().join("evidence"))?, b"preserve");
             layer.discard()?;

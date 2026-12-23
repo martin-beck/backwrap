@@ -5324,6 +5324,8 @@ mod tests {
             "reject",
             "lost-ack",
             "owned-success",
+            "owned-unpublished-retained",
+            "owned-ambiguous-retained",
             "owned-bad-nonce",
             "owned-busy",
             "owned-lost-ack",
@@ -5703,6 +5705,66 @@ mod tests {
                 let events =
                     std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                 assert!(events.lines().any(|line| line == "populated 0"));
+                if matches!(
+                    case,
+                    "owned-unpublished-retained" | "owned-ambiguous-retained"
+                ) {
+                    // SAFETY: this validates the guard before finalization starts.
+                    assert!(unsafe { launch.retry_retained_after_unpublished_record() }.is_err());
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    let fault = if case == "owned-unpublished-retained" {
+                        crate::transaction_record::Stage::Write
+                    } else {
+                        crate::transaction_record::Stage::DirectorySync
+                    };
+                    // SAFETY: the guest owns all mount users and the cgroup is empty.
+                    let failure = unsafe {
+                        launch.finalize_retained_with_test_fault(&mut |stage| {
+                            if stage == fault {
+                                Err(io::Error::other("retained fault"))
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    }
+                    .unwrap_err();
+                    if case == "owned-unpublished-retained" {
+                        assert!(matches!(
+                            failure,
+                            crate::transaction_record::PublishError::BeforePublication(_)
+                        ));
+                        assert_eq!(launch.head().unwrap().unwrap().state, State::Finalizing);
+                        // SAFETY: this owner observed a completed unmount and definite non-publication.
+                        unsafe { launch.retry_retained_after_unpublished_record() }.unwrap();
+                    } else {
+                        assert!(matches!(
+                            failure,
+                            crate::transaction_record::PublishError::PublishedButNotDurable(_)
+                        ));
+                        // SAFETY: the ambiguous-publication guard must reject this retry.
+                        assert!(
+                            unsafe { launch.retry_retained_after_unpublished_record() }.is_err()
+                        );
+                    }
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Retained);
+                    // SAFETY: duplicate recovery is rejected by this live owner.
+                    assert!(unsafe { launch.retry_retained_after_unpublished_record() }.is_err());
+                    drop(launch);
+                    drop(owner);
+                    // SAFETY: the guest owns the quiescent retained fixture.
+                    let upper = unsafe {
+                        crate::storage::reopen_retained_btrfs_overlay(root.path(), &mut journal)
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        upper
+                            .read_file(std::path::Path::new("marker"), 128)
+                            .unwrap(),
+                        expected
+                    );
+                    continue;
+                }
                 if case == "owned-busy" {
                     // SAFETY: this validates the guard before finalization starts.
                     assert!(unsafe { launch.retry_retained_after_unmount_error() }.is_err());
