@@ -6485,6 +6485,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup, bubblewrap and BACKWRAP_TEST_HELPER"]
+    fn nested_guardian_death_records_unknown_after_real_payload_exec() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-nested-unknown-")
+            .tempdir_in(parent)
+            .unwrap();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("started");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        // SAFETY: this disposable guest protects the journal and cgroup.
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let initial = Record {
+            version: 1,
+            transaction_id: "nested-unknown".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.unwrap();
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        unsafe { journal.publish_cgroup_identity(&initial.transaction_id, &cgroup) }.unwrap();
+        unsafe { journal.append(State::Active) }.unwrap();
+        let mut command = Command::new("/backwrap-fixture-supervisor");
+        command.args([
+            "nested-watchdog",
+            group.path().to_str().unwrap(),
+            "/backwrap-exec-helper",
+            "/bin/busybox",
+            "12000",
+            "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+            "sh",
+            "-c",
+            "echo started > \"$1\"; exec /bin/busybox sleep 30",
+            "fixture",
+            marker.to_str().unwrap(),
+        ]);
+        // SAFETY: the owner retains the protected cgroup, private channels and wait state.
+        let (watchdog, _result, mut event, _lifetime) =
+            unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+        let mut outer = unsafe { OuterGuardianRecovery::new(watchdog, journal) };
+        super::receive_exec_observed_and_ack(&mut event, [29; 16], Duration::from_secs(12), || {
+            Ok(())
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "nested payload did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(outer.watchdog.cgroup.populated().unwrap());
+        outer.watchdog.child.kill().unwrap();
+        // SAFETY: guardian death leaves this active execution unresolved; all handles remain protected.
+        let evidence = unsafe { outer.recover_and_record_unknown(Duration::from_secs(5)) };
+        assert!(
+            evidence
+                .recovery
+                .wait
+                .as_ref()
+                .is_ok_and(|status| !status.success())
+        );
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert_eq!(evidence.publication.unwrap().state, State::ExecutionUnknown);
+        assert_eq!(
+            outer.journal_head().unwrap().unwrap().state,
+            State::ExecutionUnknown
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+    }
+
+    #[test]
     fn nested_readiness_rejects_truncation_and_invalid_content() {
         use std::io::Write;
         for bytes in [&b"READY\n"[..], &b"READY"[..], &b"FAILED"[..]] {
