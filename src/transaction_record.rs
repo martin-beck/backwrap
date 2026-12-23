@@ -79,6 +79,12 @@ impl BtrfsIdentityRecord {
 
 #[cfg(target_os = "linux")]
 impl ProtectedJournal {
+    /// Duplicate the held lock description for a trusted recovery guardian.
+    /// The guardian must not unlock it and must protect the paired paths.
+    pub fn duplicate_lock_for_guardian(&self) -> io::Result<std::os::fd::OwnedFd> {
+        self.lock.duplicate_for_guardian()
+    }
+
     /// Publish one no-clobber Btrfs identity sidecar while holding the lock.
     /// A sync failure after publication is ambiguous and must be preserved.
     ///
@@ -456,6 +462,13 @@ impl ProtectedJournal {
 
 #[cfg(target_os = "linux")]
 impl JournalLock {
+    /// Duplicate the locked open file description for a trusted guardian.
+    /// The lock stays held until the last duplicate is closed. This does not
+    /// authenticate the guardian or protect journal paths from replacement.
+    pub fn duplicate_for_guardian(&self) -> io::Result<std::os::fd::OwnedFd> {
+        self._file.as_fd().try_clone_to_owned()
+    }
+
     /// Acquire a nonblocking exclusive lock on a pre-existing regular file.
     /// The caller must protect its path and prevent replacement for the lock
     /// lifetime. Uncooperative writers are not fenced.
@@ -1398,6 +1411,145 @@ mod tests {
                 Err(error) => return Err(error),
             }
         };
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guardian_duplicate_retains_lock_after_original_is_dropped() -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("lock");
+        std::fs::write(&path, b"")?;
+        let original = JournalLock::acquire(&path)?;
+        let guardian = original.duplicate_for_guardian()?;
+        // SAFETY: F_GETFD only reads flags on the live duplicated descriptor.
+        let flags = unsafe { libc::fcntl(guardian.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        drop(original);
+        assert!(JournalLock::acquire(&path).is_err());
+        drop(guardian);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match JournalLock::acquire(&path) {
+                Ok(_) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guardian_process_retains_lock_after_owner_is_killed() -> io::Result<()> {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const MODE: &str = "BACKWRAP_JOURNAL_GUARDIAN_MODE";
+        const FD: &str = "BACKWRAP_JOURNAL_GUARDIAN_FD";
+        const TEST: &str =
+            "transaction_record::tests::guardian_process_retains_lock_after_owner_is_killed";
+        match std::env::var(MODE).as_deref() {
+            Ok("guardian") => {
+                let fd: i32 = std::env::var(FD).unwrap().parse().unwrap();
+                // SAFETY: this dedicated child inherited exactly this lock fd.
+                let guardian = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+                std::io::stderr().write_all(b"G")?;
+                let mut release = [0];
+                let control: i32 = std::env::var("BACKWRAP_JOURNAL_CONTROL_FD")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                // SAFETY: the dedicated control pipe was inherited from the parent.
+                let result = unsafe { libc::read(control, release.as_mut_ptr().cast(), 1) };
+                assert_eq!(result, 1);
+                drop(guardian);
+                return Ok(());
+            }
+            Ok("owner") => {
+                let path = std::env::var_os("BACKWRAP_JOURNAL_GUARDIAN_PATH").unwrap();
+                let lock = JournalLock::acquire(Path::new(&path))?;
+                let inherited = lock.duplicate_for_guardian()?;
+                let fd = inherited.as_raw_fd();
+                let control: i32 = std::env::var("BACKWRAP_JOURNAL_CONTROL_FD")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut command = Command::new(std::env::current_exe()?);
+                command
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(MODE, "guardian")
+                    .env(FD, fd.to_string())
+                    .stdin(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                // SAFETY: only the dedicated child copy is made inheritable.
+                unsafe {
+                    command.pre_exec(move || {
+                        for fd in [fd, control] {
+                            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                let _guardian = command.spawn()?;
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                return Ok(());
+            }
+            _ => {}
+        }
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("lock");
+        std::fs::write(&path, b"")?;
+        let (control, mut release) = std::os::unix::net::UnixStream::pair()?;
+        let control_fd = control.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", TEST, "--nocapture"])
+            .env(MODE, "owner")
+            .env("BACKWRAP_JOURNAL_GUARDIAN_PATH", &path)
+            .env("BACKWRAP_JOURNAL_CONTROL_FD", control_fd.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: only the dedicated child copy is made inheritable.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(control_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut owner = command.spawn()?;
+        drop(control);
+        let mut marker = [0];
+        owner.stderr.as_mut().unwrap().read_exact(&mut marker)?;
+        assert_eq!(marker, *b"G");
+        owner.kill()?;
+        owner.wait()?;
+        assert!(JournalLock::acquire(&path).is_err());
+        release.write_all(b"X")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match JournalLock::acquire(&path) {
+                Ok(_) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 
