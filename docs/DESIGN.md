@@ -1232,6 +1232,12 @@ ownership, and that procfs and PID namespace observations match. A retained pidf
 numeric PID after reaping. Once a terminal ptrace status is consumed or a
 detach succeeds, no further numeric-PID operation may use this owner.
 
+The nested observer can also stop at the trusted helper one-byte gate-read
+syscall and check its architecture, syscall number, descriptor and length.
+A rejected stop is recovery-only and cannot be resumed as a verified launch.
+This check does not authenticate the pipe, establish exclusive gate ownership,
+or compose the watchdog release protocol; those remain separate obligations.
+
 Timeout, unexpected stop, tracer death, lost wait ownership and failed detach
 are ambiguous: retain the exact pidfd and independent cgroup recovery; do not
 release storage or assert that the tracee or descendants are gone. Drop must

@@ -49,6 +49,7 @@ enum NestedState {
     Unattached,
     Attached,
     Stopped,
+    RejectedStop,
     ExecStopped,
     Finished,
 }
@@ -90,13 +91,17 @@ impl NestedTracee {
     /// Seize and interrupt the gated tracee. Errors retain this owner, possibly
     /// with a tracee still attached or stopped; they do not prove termination.
     pub fn attach(&mut self, timeout: Duration) -> io::Result<()> {
+        self.attach_with_options(timeout, libc::PTRACE_O_TRACEEXEC)
+    }
+
+    fn attach_with_options(&mut self, timeout: Duration, options: libc::c_int) -> io::Result<()> {
         if self.state != NestedState::Unattached {
             return Err(io::Error::other(
                 "nested tracee is already attached or resolved",
             ));
         }
         let pid = self.active_pid()?;
-        ptrace(libc::PTRACE_SEIZE, pid, libc::PTRACE_O_TRACEEXEC as usize)?;
+        ptrace(libc::PTRACE_SEIZE, pid, options as usize)?;
         self.state = NestedState::Attached;
         ptrace(libc::PTRACE_INTERRUPT, pid, 0)?;
         let status = wait_event(pid, timeout)?;
@@ -112,6 +117,35 @@ impl NestedTracee {
                 "unexpected nested trace stop during attachment",
             ));
         }
+        self.state = NestedState::Stopped;
+        Ok(())
+    }
+
+    /// Attach to the gated nested helper and verify its next syscall is the
+    /// expected one-byte gate read. Errors retain tracing ownership.
+    /// This does not authenticate the pipe or authorize gate release.
+    ///
+    /// # Safety
+    /// The caller must meet `NestedTracee::new` requirements and ensure the
+    /// trusted helper is poised immediately before its gate read, with a
+    /// stable descriptor table and an exclusively held gate writer.
+    pub unsafe fn attach_at_gate(&mut self, gate_fd: i32, timeout: Duration) -> io::Result<()> {
+        self.attach_with_options(
+            timeout,
+            libc::PTRACE_O_TRACEEXEC | libc::PTRACE_O_TRACESYSGOOD,
+        )?;
+        let pid = self.active_pid()?;
+        ptrace(libc::PTRACE_SYSCALL, pid, 0)?;
+        self.state = NestedState::Attached;
+        let status = wait_event(pid, timeout)?;
+        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+            self.state = NestedState::Finished;
+            return Err(io::Error::other("nested tracee exited before gate read"));
+        }
+        if libc::WIFSTOPPED(status) {
+            self.state = NestedState::RejectedStop;
+        }
+        validate_gate_stop(pid, status, gate_fd)?;
         self.state = NestedState::Stopped;
         Ok(())
     }
@@ -159,7 +193,10 @@ impl NestedTracee {
         use std::os::fd::AsRawFd;
         if !matches!(
             self.state,
-            NestedState::Attached | NestedState::Stopped | NestedState::ExecStopped
+            NestedState::Attached
+                | NestedState::Stopped
+                | NestedState::RejectedStop
+                | NestedState::ExecStopped
         ) {
             return Err(io::Error::other("nested tracee is not attached"));
         }
@@ -423,67 +460,7 @@ impl ArmedExec {
             self.reaped();
             return Err(ObservationError::Exited(ExitStatus::from_raw(status)));
         }
-        if !libc::WIFSTOPPED(status)
-            || libc::WSTOPSIG(status) != (libc::SIGTRAP | 0x80)
-            || status >> 16 != 0
-        {
-            return Err(io::Error::other("unexpected stop before gate read").into());
-        }
-        let mut info = std::mem::MaybeUninit::<libc::ptrace_syscall_info>::zeroed();
-        // SAFETY: the tracee is stopped and the kernel writes at most the provided buffer size.
-        let size = unsafe {
-            libc::ptrace(
-                libc::PTRACE_GET_SYSCALL_INFO,
-                pid,
-                std::mem::size_of::<libc::ptrace_syscall_info>(),
-                info.as_mut_ptr(),
-            )
-        };
-        if size < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        if (size as usize)
-            < std::mem::offset_of!(libc::ptrace_syscall_info, u)
-                + std::mem::size_of::<libc::__c_anonymous_ptrace_syscall_info_entry>()
-        {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidData, "short syscall observation").into(),
-            );
-        }
-        // SAFETY: the returned byte count covers the entry variant; op selects it.
-        let info = unsafe { info.assume_init() };
-        if info.op != libc::PTRACE_SYSCALL_INFO_ENTRY {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidData, "not a syscall entry stop").into(),
-            );
-        }
-        #[cfg(target_arch = "x86_64")]
-        let expected_arch = 0xc000003e;
-        #[cfg(target_arch = "aarch64")]
-        let expected_arch = 0xc00000b7;
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        return Err(io::Error::other("unsupported gate syscall architecture").into());
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if info.arch != expected_arch {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "unexpected gate syscall architecture",
-            )
-            .into());
-        }
-        // SAFETY: the kernel identified the entry variant above.
-        let entry = unsafe { info.u.entry };
-        if entry.nr != libc::SYS_read as u64
-            || entry.args[0] != gate_fd as u64
-            || entry.args[2] != 1
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "next syscall is not the expected gate read",
-            )
-            .into());
-        }
-        Ok(())
+        validate_gate_stop(pid, status, gate_fd).map_err(Into::into)
     }
 
     /// Resume the child and wait for its next kernel-reported exec transition.
@@ -532,6 +509,73 @@ impl ArmedExec {
         self.active = false;
         self.child.take();
     }
+}
+
+fn validate_gate_stop(pid: libc::pid_t, status: libc::c_int, gate_fd: i32) -> io::Result<()> {
+    if gate_fd < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid gate descriptor",
+        ));
+    }
+    if !libc::WIFSTOPPED(status)
+        || libc::WSTOPSIG(status) != (libc::SIGTRAP | 0x80)
+        || status >> 16 != 0
+    {
+        return Err(io::Error::other("unexpected stop before gate read"));
+    }
+    let mut info = std::mem::MaybeUninit::<libc::ptrace_syscall_info>::zeroed();
+    // SAFETY: the tracee is stopped and the kernel writes at most the provided buffer size.
+    let size = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GET_SYSCALL_INFO,
+            pid,
+            std::mem::size_of::<libc::ptrace_syscall_info>(),
+            info.as_mut_ptr(),
+        )
+    };
+    if size < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (size as usize)
+        < std::mem::offset_of!(libc::ptrace_syscall_info, u)
+            + std::mem::size_of::<libc::__c_anonymous_ptrace_syscall_info_entry>()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short syscall observation",
+        ));
+    }
+    // SAFETY: the returned byte count covers the entry variant; op selects it.
+    let info = unsafe { info.assume_init() };
+    if info.op != libc::PTRACE_SYSCALL_INFO_ENTRY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a syscall entry stop",
+        ));
+    }
+    #[cfg(target_arch = "x86_64")]
+    let expected_arch = 0xc000003e;
+    #[cfg(target_arch = "aarch64")]
+    let expected_arch = 0xc00000b7;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return Err(io::Error::other("unsupported gate syscall architecture"));
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if info.arch != expected_arch {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected gate syscall architecture",
+        ));
+    }
+    // SAFETY: the kernel identified the entry variant above.
+    let entry = unsafe { info.u.entry };
+    if entry.nr != libc::SYS_read as u64 || entry.args[0] != gate_fd as u64 || entry.args[2] != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "next syscall is not the expected gate read",
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for ArmedExec {
