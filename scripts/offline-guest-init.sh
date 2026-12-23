@@ -96,6 +96,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     fi
 fi
 if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::nested_watchdog_stops_payload_after_owner_process_death --nocapture > /tmp/nested-owner-death-test.log 2>&1 || result=$?
+    cat /tmp/nested-owner-death-test.log
+    grep -q "^test supervisor_recovery::tests::nested_watchdog_stops_payload_after_owner_process_death ... ok$" /tmp/nested-owner-death-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/nested-owner-death-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     /identity-test --ignored --exact offline_fixture::tests::mounted_fixture_owner_retains_handles_after_busy_unmount --nocapture > /tmp/owner-test.log 2>&1 || result=$?
     cat /tmp/owner-test.log
     grep -q 'test offline_fixture::tests::mounted_fixture_owner_retains_handles_after_busy_unmount ... ok' /tmp/owner-test.log || result=1
