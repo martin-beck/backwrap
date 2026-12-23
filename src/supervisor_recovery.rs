@@ -6018,7 +6018,19 @@ mod tests {
         peer.write_all(b"unexpected").unwrap();
         assert!(super::ensure_nested_owner_live(&owner).is_err());
         let (owner, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // A concurrent fork can temporarily retain a duplicate of this endpoint.
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(peer);
+        assert!(super::ensure_nested_owner_live(&owner).is_err());
+    }
+
+    #[test]
+    fn nested_owner_liveness_tracks_duplicate_peer_until_shutdown() {
+        let (owner, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let retained_peer = peer.try_clone().unwrap();
+        drop(peer);
+        assert!(super::ensure_nested_owner_live(&owner).is_ok());
+        retained_peer.shutdown(std::net::Shutdown::Both).unwrap();
         assert!(super::ensure_nested_owner_live(&owner).is_err());
     }
 
