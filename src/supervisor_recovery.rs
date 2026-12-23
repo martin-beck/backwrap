@@ -5324,6 +5324,7 @@ mod tests {
             "owned-real-supervisor",
             "owned-real-supervisor-failure",
             "owned-real-supervisor-restricted",
+            "owned-real-supervisor-restricted-probe",
             "owned-real-supervisor-signal",
         ] {
             if case.starts_with("owned-") && !btrfs {
@@ -5426,14 +5427,22 @@ mod tests {
                     "printf changed > \"$1\""
                 };
                 command
-                    .arg(if case == "owned-real-supervisor-restricted" {
+                    .arg(if case.starts_with("owned-real-supervisor-restricted") {
                         "restricted-watchdog"
                     } else {
                         "watchdog"
                     })
                     .arg(directory.path())
-                    .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap())
-                    .args([
+                    .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap());
+                if case == "owned-real-supervisor-restricted-probe" {
+                    command.args([
+                        "/backwrap-restricted-payload",
+                        "3000",
+                        "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+                        "--probe",
+                    ]);
+                } else {
+                    command.args([
                         "/bin/busybox",
                         "3000",
                         "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
@@ -5441,8 +5450,9 @@ mod tests {
                         "-c",
                         script,
                         "fixture",
-                    ])
-                    .arg(target.join("marker"));
+                    ]);
+                }
+                command.arg(target.join("marker"));
                 command
             } else {
                 let mut command = Command::new(std::env::current_exe().unwrap());
@@ -5636,7 +5646,12 @@ mod tests {
                 }
                 exchanged.unwrap();
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
-                assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"changed");
+                let expected = if case == "owned-real-supervisor-restricted-probe" {
+                    &b"RESTRICTED_PAYLOAD_PASSED"[..]
+                } else {
+                    &b"changed"[..]
+                };
+                assert_eq!(std::fs::read(target.join("marker")).unwrap(), expected);
                 let events =
                     std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                 assert!(events.lines().any(|line| line == "populated 0"));
@@ -5671,7 +5686,7 @@ mod tests {
                     upper
                         .read_file(std::path::Path::new("marker"), 128)
                         .unwrap(),
-                    b"changed"
+                    expected
                 );
                 continue;
             }
