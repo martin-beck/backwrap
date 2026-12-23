@@ -54,6 +54,12 @@ enum NestedState {
     Finished,
 }
 
+fn rejected_nested_stop(state: &mut NestedState, status: libc::c_int) {
+    if libc::WIFSTOPPED(status) {
+        *state = NestedState::RejectedStop;
+    }
+}
+
 impl NestedTracee {
     /// Retain the identity without attaching or authorizing gate release.
     ///
@@ -110,9 +116,7 @@ impl NestedTracee {
             return Err(io::Error::other("nested tracee exited during attachment"));
         }
         if !is_event(status, libc::PTRACE_EVENT_STOP) {
-            if libc::WIFSTOPPED(status) {
-                self.state = NestedState::Stopped;
-            }
+            rejected_nested_stop(&mut self.state, status);
             return Err(io::Error::other(
                 "unexpected nested trace stop during attachment",
             ));
@@ -165,9 +169,7 @@ impl NestedTracee {
             return Err(io::Error::other("nested tracee exited before exec"));
         }
         if !is_event(status, libc::PTRACE_EVENT_EXEC) {
-            if libc::WIFSTOPPED(status) {
-                self.state = NestedState::Stopped;
-            }
+            rejected_nested_stop(&mut self.state, status);
             return Err(io::Error::other(
                 "unexpected nested trace status before exec",
             ));
@@ -666,6 +668,19 @@ fn is_event(status: libc::c_int, event: libc::c_int) -> bool {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn unexpected_initial_or_exec_stops_are_recovery_only() {
+        let signal_stop = (libc::SIGUSR1 << 8) | 0x7f;
+        for state in [NestedState::Attached, NestedState::Stopped] {
+            let mut observed = state;
+            rejected_nested_stop(&mut observed, signal_stop);
+            assert!(matches!(observed, NestedState::RejectedStop));
+        }
+        let mut observed = NestedState::Attached;
+        rejected_nested_stop(&mut observed, 0);
+        assert!(matches!(observed, NestedState::Attached));
+    }
 
     #[test]
     fn reap_timeout_preserves_child_for_termination_and_retry() {

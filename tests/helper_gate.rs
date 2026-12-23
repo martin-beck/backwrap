@@ -578,6 +578,7 @@ fn tracee_owner_unexpected_signal_stop_remains_recoverable() {
     let error = observer.wait_for_exec(Duration::from_secs(5)).unwrap_err();
     assert!(error.to_string().contains("unexpected nested trace status"));
     assert!(observer.detach_after_exec().is_err());
+    assert!(observer.wait_for_exec(Duration::from_millis(10)).is_err());
     observer.terminate_and_wait(Duration::from_secs(5)).unwrap();
     assert!(!temp.path().join("ran").exists());
     drop(child);
