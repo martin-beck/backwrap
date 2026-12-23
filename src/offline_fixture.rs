@@ -158,6 +158,86 @@ pub struct LaunchBoundFixture<'a, 'mount> {
     finalization_attempted: bool,
 }
 
+/// A trusted teardown attempt retaining the original launch and mount owner.
+/// Dropping it does not stop processes, unmount or discard transaction storage.
+#[must_use = "retain this owner until process and mount recovery is resolved"]
+pub struct FixtureTeardown<'a, 'mount> {
+    launch: LaunchBoundFixture<'a, 'mount>,
+    recovery: Option<crate::supervisor_recovery::WatchdogRecoveryEvidence>,
+    unmounted: bool,
+}
+
+impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
+    /// Retain the launch owner without initiating cleanup.
+    pub fn new(launch: LaunchBoundFixture<'a, 'mount>) -> Self {
+        Self {
+            launch,
+            recovery: None,
+            unmounted: false,
+        }
+    }
+
+    /// Attempt watchdog recovery and cgroup cleanup, preserving both outcomes.
+    pub fn recover_processes(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> &crate::supervisor_recovery::WatchdogRecoveryEvidence {
+        self.recovery = Some(self.launch.recover(timeout));
+        self.recovery.as_ref().expect("recovery was just stored")
+    }
+
+    /// Inspect the most recent recovery attempt without consuming its evidence.
+    pub fn recovery(&self) -> Option<&crate::supervisor_recovery::WatchdogRecoveryEvidence> {
+        self.recovery.as_ref()
+    }
+
+    /// Observe the protected journal while retaining all teardown handles.
+    pub fn head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.launch.head()
+    }
+
+    /// Unmount after a complete process cleanup observation and independent
+    /// confirmation that all mount users stopped. This does not discard storage
+    /// or change the journal, and a failure retains the owner for inspection.
+    ///
+    /// # Safety
+    /// The caller must protect the fixture, journal, cgroup and namespace,
+    /// prevent migration, new users and mount changes, independently establish
+    /// quiescence and resolve ambiguous prior operations. Recovery observations
+    /// are not proof of those conditions or authority to discard storage.
+    pub unsafe fn unmount_after_recovery(&mut self) -> io::Result<()> {
+        if self.unmounted {
+            return Ok(());
+        }
+        let recovery = self
+            .recovery
+            .as_ref()
+            .ok_or_else(|| io::Error::other("process recovery has not been attempted"))?;
+        if !complete_process_recovery(recovery) {
+            return Err(io::Error::other(
+                "process recovery is incomplete; retain fixture ownership",
+            ));
+        }
+        // SAFETY: the caller independently establishes quiescence and ownership.
+        unsafe { self.launch.fixture.unmount() }?;
+        self.unmounted = true;
+        Ok(())
+    }
+
+    /// Return all original handles without further cleanup or authority claims.
+    pub fn into_launch(self) -> LaunchBoundFixture<'a, 'mount> {
+        self.launch
+    }
+}
+
+fn complete_process_recovery(
+    recovery: &crate::supervisor_recovery::WatchdogRecoveryEvidence,
+) -> bool {
+    recovery.reaped_status.is_some()
+        && recovery.termination_error.is_none()
+        && recovery.cgroup_cleanup.is_ok()
+}
+
 impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
     /// Spawn one trusted watchdog and retain its channels with the fixture.
     ///
@@ -1597,6 +1677,31 @@ fn release_after_readiness(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn teardown_requires_reap_and_cleanup_without_termination_error() {
+        use crate::supervisor_recovery::WatchdogRecoveryEvidence;
+        use std::{io, os::unix::process::ExitStatusExt};
+        let status = std::process::ExitStatus::from_raw(0);
+        let mut evidence = WatchdogRecoveryEvidence {
+            wait: Ok(status),
+            termination_error: None,
+            reaped_status: Some(status),
+            cgroup_cleanup: Ok(()),
+        };
+        assert!(super::complete_process_recovery(&evidence));
+        evidence.reaped_status = None;
+        assert!(!super::complete_process_recovery(&evidence));
+        evidence.reaped_status = Some(status);
+        evidence.termination_error = Some(io::Error::other("termination"));
+        assert!(!super::complete_process_recovery(&evidence));
+        evidence.termination_error = None;
+        evidence.cgroup_cleanup = Err(io::Error::other("cleanup"));
+        assert!(!super::complete_process_recovery(&evidence));
+        evidence.cgroup_cleanup = Ok(());
+        evidence.wait = Err(io::Error::other("original wait timed out"));
+        assert!(super::complete_process_recovery(&evidence));
+    }
+
     #[test]
     fn successful_fixture_observations_reject_missing_or_inconsistent_evidence() {
         use crate::supervisor_recovery::{
