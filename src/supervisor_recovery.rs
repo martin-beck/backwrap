@@ -6569,6 +6569,7 @@ mod tests {
                     let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
                     // SAFETY: this disposable guest protects paths and has no outside users.
                     assert!(unsafe { teardown.inspect_interrupted_layers(root.path()) }.is_err());
+                    assert!(unsafe { teardown.record_execution_unknown_after_recovery() }.is_err());
                     assert!(
                         teardown
                             .recover_processes(Duration::from_secs(3))
@@ -6594,8 +6595,30 @@ mod tests {
                     // This is a post-ack watchdog failure, not a failed exchange.
                     // Keep the unresolved transaction mounted for independent recovery.
                     assert!(unsafe { teardown.record_failed_exchange_after_recovery() }.is_err());
+                    // SAFETY: the guest owns and quiesces the fixture and its journal.
+                    unsafe { teardown.record_execution_unknown_after_recovery() }.unwrap();
+                    assert_eq!(
+                        teardown.head().unwrap().unwrap().state,
+                        State::ExecutionUnknown
+                    );
+                    assert!(unsafe { teardown.record_execution_unknown_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.finalize_retained_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
+                    let inspection =
+                        unsafe { teardown.inspect_interrupted_layers(root.path()) }.unwrap();
+                    assert!(
+                        !inspection
+                            .read_upper(std::path::Path::new("marker"), 32)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    drop(inspection);
                     let launch = teardown.into_launch();
-                    assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                    assert_eq!(
+                        launch.head().unwrap().unwrap().state,
+                        State::ExecutionUnknown
+                    );
                     drop(launch);
                     drop(merged_view);
                     drop(unrelated_view);
