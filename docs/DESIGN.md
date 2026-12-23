@@ -404,6 +404,11 @@ authorize this retry; this is not general recovery or proof of durability.
 The corresponding failed-output path records `failed-retained`, never an
 ordinary successful result. Its live-owner retry has the same pre-publication,
 quiescence and protected-state prerequisites and excludes ambiguous outcomes.
+The launch-bound fixture can retain its watchdog observations while recording
+and finalizing a completed failed payload. It checks exchange, watchdog wait,
+cgroup cleanup and failed payload observations, but the caller must establish
+their association with the protected fixture and independently establish
+quiescence; these observations are not authentication or recovery authority.
 Entry sizes and counts are bounded; filesystem calls have no time bound.
 Append helpers discover the numbered head under the lock before publishing
 normal or recovery transitions; correct lock binding, operation evidence and

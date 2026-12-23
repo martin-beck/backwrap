@@ -417,6 +417,83 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
                 .retry_retained_after_unpublished_record(&self.transaction_id)
         }
     }
+
+    /// Record a completed failed payload while retaining launch observations.
+    ///
+    /// # Safety
+    /// The caller must protect the fixture, journal, cgroup and channels,
+    /// independently establish the observed launch association and quiescence,
+    /// and resolve prior ambiguous publications. Observations do not prove any
+    /// of these properties or authorize cleanup.
+    pub unsafe fn record_active_failed(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_failed_fixture_observations(evidence)?;
+        // SAFETY: the caller accepts the same failure and ownership obligations.
+        unsafe { self.fixture.record_active_failed(&self.transaction_id) }
+    }
+
+    /// Retain failed output without releasing this launch owner.
+    ///
+    /// # Safety
+    /// The caller must meet the obligations of `record_active_failed` and
+    /// `MountedFixtureOwner::finalize_failed_retained`; observations do not
+    /// establish quiescence, durable ownership or crash recovery.
+    pub unsafe fn finalize_failed_retained(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_failed_fixture_observations(evidence)?;
+        // SAFETY: the caller accepts the failed-finalization obligations.
+        unsafe { self.fixture.finalize_failed_retained(&self.transaction_id) }
+    }
+
+    /// Retry after this owner observed a definite failed-output unmount error.
+    ///
+    /// # Safety
+    /// The caller must meet `MountedFixtureOwner::retry_failed_retained_after_unmount_error`
+    /// obligations and independently establish the launch association and quiescence.
+    pub unsafe fn retry_failed_retained_after_unmount_error(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_failed_fixture_observations(evidence)?;
+        // SAFETY: the caller accepts the same live-owner obligations.
+        unsafe {
+            self.fixture
+                .retry_failed_retained_after_unmount_error(&self.transaction_id)
+        }
+    }
+
+    /// Retry an unpublished failed-output record without repeating unmount.
+    ///
+    /// # Safety
+    /// The caller must meet `MountedFixtureOwner::retry_failed_retained_after_unpublished_record`
+    /// obligations and independently establish the launch association and quiescence.
+    pub unsafe fn retry_failed_retained_after_unpublished_record(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_failed_fixture_observations(evidence)?;
+        // SAFETY: the caller accepts the same live-owner obligations.
+        unsafe {
+            self.fixture
+                .retry_failed_retained_after_unpublished_record(&self.transaction_id)
+        }
+    }
 }
 
 impl<'a> MountedFixtureOwner<'a> {
@@ -950,6 +1027,24 @@ fn validate_successful_fixture_observations(
     {
         return Err(io::Error::other(
             "fixture watchdog observations are incomplete or unsuccessful; retain recovery authority",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_failed_fixture_observations(
+    evidence: &crate::supervisor_recovery::WatchdogExchangeEvidence,
+) -> io::Result<()> {
+    let recovery = &evidence.recovery;
+    if evidence.exchange.is_err()
+        || !matches!((&recovery.wait, &recovery.reaped_status),
+            (Ok(wait), Some(reaped)) if wait.success() && wait == reaped)
+        || recovery.termination_error.is_some()
+        || recovery.cgroup_cleanup.is_err()
+        || !matches!(&evidence.watchdog_result, Some(Ok(outcome)) if !outcome.payload_status.success())
+    {
+        return Err(io::Error::other(
+            "fixture failed-payload observations are incomplete or inconsistent; retain recovery authority",
         ));
     }
     Ok(())
@@ -1501,6 +1596,25 @@ mod tests {
             worker_status: status(0),
         }));
         assert!(super::validate_successful_fixture_observations(&evidence).is_err());
+        assert!(super::validate_failed_fixture_observations(&evidence).is_ok());
+        evidence.recovery.reaped_status = None;
+        assert!(super::validate_failed_fixture_observations(&evidence).is_err());
+        evidence.recovery.reaped_status = Some(status(1));
+        assert!(super::validate_failed_fixture_observations(&evidence).is_err());
+        evidence.recovery.reaped_status = Some(status(0));
+        evidence.recovery.cgroup_cleanup = Err(io::Error::other("cleanup"));
+        assert!(super::validate_failed_fixture_observations(&evidence).is_err());
+        evidence.recovery.cgroup_cleanup = Ok(());
+        evidence.exchange = Err(io::Error::other("exchange"));
+        assert!(super::validate_failed_fixture_observations(&evidence).is_err());
+        evidence.exchange = Ok(());
+        evidence.watchdog_result = None;
+        assert!(super::validate_failed_fixture_observations(&evidence).is_err());
+        evidence.watchdog_result = Some(Ok(WatchdogOutcome {
+            payload_status: status(0),
+            worker_status: status(1),
+        }));
+        assert!(super::validate_failed_fixture_observations(&evidence).is_err());
     }
     use super::*;
 

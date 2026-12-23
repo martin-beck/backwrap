@@ -5622,41 +5622,42 @@ mod tests {
                     let events =
                         std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
                     assert!(events.lines().any(|line| line == "populated 0"));
-                    drop(launch);
                     // SAFETY: the guest protects the owner and observed failed execution.
-                    unsafe { owner.record_active_failed("task") }.unwrap();
+                    unsafe { launch.record_active_failed() }.unwrap();
                     if case == "owned-real-supervisor-restricted-failure-busy" {
                         // SAFETY: retained views deliberately force a busy unmount.
-                        assert!(unsafe { owner.finalize_failed_retained("task") }.is_err());
+                        assert!(unsafe { launch.finalize_failed_retained() }.is_err());
                         // SAFETY: the retained views still prevent unmount; the
                         // live owner preserves the same failed-finalizing state.
                         assert!(
-                            unsafe { owner.retry_failed_retained_after_unmount_error("task") }
-                                .is_err()
+                            unsafe { launch.retry_failed_retained_after_unmount_error() }.is_err()
                         );
                         assert_eq!(
-                            owner.head().unwrap().unwrap().state,
+                            launch.head().unwrap().unwrap().state,
                             State::FailedFinalizing
                         );
                         assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"failed");
                         assert_eq!(
-                            owner.head().unwrap().unwrap().state,
+                            launch.head().unwrap().unwrap().state,
                             State::FailedFinalizing
                         );
                         assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"failed");
                         // SAFETY: failed finalization cannot be blindly repeated.
-                        assert!(unsafe { owner.finalize_failed_retained("task") }.is_err());
+                        assert!(unsafe { launch.finalize_failed_retained() }.is_err());
                     }
                     drop(merged_view);
                     drop(unrelated_view);
                     if case == "owned-real-supervisor-restricted-failure-busy" {
                         // SAFETY: this live owner observed the definite unmount error;
                         // the guest stopped users and prevented intervening changes.
-                        unsafe { owner.retry_failed_retained_after_unmount_error("task") }.unwrap();
+                        unsafe { launch.retry_failed_retained_after_unmount_error() }.unwrap();
                     } else {
                         // SAFETY: the guest established quiescence and owns the mount.
-                        unsafe { owner.finalize_failed_retained("task") }.unwrap();
+                        unsafe { launch.finalize_failed_retained() }.unwrap();
                     }
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::FailedRetained);
+                    assert!(launch.evidence().is_some());
+                    drop(launch);
                     drop(owner);
                     // SAFETY: the guest protects the retained failed container.
                     let upper = unsafe {
