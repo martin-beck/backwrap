@@ -139,6 +139,42 @@ pub unsafe fn inspect_btrfs_pair<'a>(
     })
 }
 
+/// Inspect recorded layers after the owner of a preparing or active overlay
+/// has been lost. The recorded state does not establish what actually ran.
+///
+/// # Safety
+/// The caller must independently stop all process and mount users, protect
+/// the journal, storage, procfs and their ancestors, prevent changes, select
+/// the intended filesystem and resolve ambiguous prior publications. Cloned
+/// filesystems can duplicate identities. This observation does not establish
+/// ownership, quiescence, execution outcome or crash recovery, interpret the
+/// overlay, or authorize a mount, transition, retry, deletion or rollback.
+///
+/// ```compile_fail
+/// # fn example(parent: &std::path::Path, journal: &mut backwrap::transaction_record::ProtectedJournal) {
+/// let view = unsafe { backwrap::storage::inspect_interrupted_btrfs_pair(parent, journal) }.unwrap();
+/// let _ = journal.head();
+/// drop(view);
+/// # }
+/// ```
+pub unsafe fn inspect_interrupted_btrfs_pair<'a>(
+    parent: &Path,
+    journal: &'a mut ProtectedJournal,
+) -> io::Result<PairedInspection<'a>> {
+    const STATES: &[State] = &[State::Preparing, State::Active];
+    // SAFETY: the caller accepts the same protected, quiescent inspection scope.
+    let baseline =
+        unsafe { crate::storage_snapshot::open_baseline_at_states(parent, journal, STATES) }?;
+    // SAFETY: both checked layers are protected under the same journal lock.
+    let (container, upper) = unsafe { open_btrfs_overlay_at_states(parent, journal, STATES) }?;
+    Ok(PairedInspection {
+        baseline,
+        upper,
+        _container: container,
+        _journal: journal,
+    })
+}
+
 impl PairedInspection<'_> {
     /// Read one bounded regular file from the baseline.
     pub fn read_baseline(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
