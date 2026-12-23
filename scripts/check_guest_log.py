@@ -15,7 +15,7 @@ WARNING = re.compile(
 )
 
 
-def validate(path: Path, marker: str = "BACKWRAP_IMAGE_GUEST_RESULT") -> str | None:
+def validate(path: Path, marker: str = "BACKWRAP_IMAGE_GUEST_RESULT=0") -> str | None:
     try:
         with path.open("rb") as log:
             data = log.read(MAX_LOG_BYTES + 1)
@@ -29,11 +29,12 @@ def validate(path: Path, marker: str = "BACKWRAP_IMAGE_GUEST_RESULT") -> str | N
             "retain the guest artifacts and investigate the kernel warning before "
             "accepting qualification"
         )
-    prefix = re.escape(marker.encode("ascii"))
-    result = re.compile(rb"^" + prefix + rb"=0\r?$", re.MULTILINE)
+    expected = re.escape(marker.encode("ascii"))
+    prefix = re.escape(marker.split("=", 1)[0].encode("ascii"))
+    result = re.compile(rb"^" + expected + rb"\r?$", re.MULTILINE)
     any_result = re.compile(rb"^" + prefix + rb"=[^\r\n]*\r?$", re.MULTILINE)
     if len(result.findall(data)) != 1 or len(any_result.findall(data)) != 1:
-        return "guest console log does not contain exactly one successful image qualification result"
+        return f"guest console log does not contain exactly one successful result: {marker}"
     return None
 
 
@@ -42,13 +43,20 @@ def main() -> int:
     parser.add_argument("console", type=Path, help="retained guest console log")
     parser.add_argument(
         "--result-marker",
-        choices=("BACKWRAP_IMAGE_GUEST_RESULT", "BACKWRAP_GUEST_RESULT"),
-        default="BACKWRAP_IMAGE_GUEST_RESULT",
+        choices=(
+            "BACKWRAP_IMAGE_GUEST_RESULT=0",
+            "BACKWRAP_GUEST_RESULT=0",
+            "BACKWRAP_CONTROL=mount-only RESULT=0",
+            "BACKWRAP_CONTROL=subvolume RESULT=0",
+            "BACKWRAP_REBOOT_PHASE=prepare RESULT=0",
+            "BACKWRAP_REBOOT_PHASE=verify RESULT=0",
+        ),
+        default="BACKWRAP_IMAGE_GUEST_RESULT=0",
     )
     args = parser.parse_args()
     error = validate(args.console, args.result_marker)
     if error:
-        print(f"Image qualification failed: {error}. Console: {args.console}", file=sys.stderr)
+        print(f"Guest qualification failed: {error}. Console: {args.console}", file=sys.stderr)
         return 1
     return 0
 

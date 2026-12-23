@@ -74,13 +74,32 @@ class GuestLogTests(unittest.TestCase):
     def test_offline_wrapper_uses_shared_parser_and_marker(self):
         wrapper = (Path(__file__).parent / "offline-guest-test.sh").read_text()
         self.assertIn("check_guest_log.py", wrapper)
-        self.assertIn("--result-marker BACKWRAP_GUEST_RESULT", wrapper)
+        self.assertIn("--result-marker BACKWRAP_GUEST_RESULT=0", wrapper)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "console.log"
             path.write_bytes(b"BACKWRAP_GUEST_RESULT=0\n")
-            self.assertIsNone(check_guest_log.validate(path, "BACKWRAP_GUEST_RESULT"))
+            self.assertIsNone(check_guest_log.validate(path, "BACKWRAP_GUEST_RESULT=0"))
             path.write_bytes(b"BTRFS warning (device vda): unable to release extent buffer 1\nBACKWRAP_GUEST_RESULT=0\n")
-            self.assertIn("unreleased extent buffer", check_guest_log.validate(path, "BACKWRAP_GUEST_RESULT"))
+            self.assertIn("unreleased extent buffer", check_guest_log.validate(path, "BACKWRAP_GUEST_RESULT=0"))
+
+    def test_control_and_reboot_modes_require_exact_marker_and_reject_warning(self):
+        wrapper = (Path(__file__).parent / "offline-guest-test.sh").read_text()
+        self.assertIn("BACKWRAP_CONTROL=$BACKWRAP_BTRFS_CONTROL RESULT=0", wrapper)
+        self.assertIn("BACKWRAP_REBOOT_PHASE=$phase RESULT=0", wrapper)
+        for marker in (
+            "BACKWRAP_CONTROL=mount-only RESULT=0",
+            "BACKWRAP_CONTROL=subvolume RESULT=0",
+            "BACKWRAP_REBOOT_PHASE=prepare RESULT=0",
+            "BACKWRAP_REBOOT_PHASE=verify RESULT=0",
+        ):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "console.log"
+                path.write_bytes(marker.encode() + b"\n")
+                self.assertIsNone(check_guest_log.validate(path, marker))
+                path.write_bytes(marker.encode() + b"\nBTRFS warning (device vdb): unable to release extent buffer 1\n")
+                self.assertIn("unreleased extent buffer", check_guest_log.validate(path, marker))
+                path.write_bytes(marker.encode() + b"\n" + marker.encode() + b"\n")
+                self.assertIn("exactly one", check_guest_log.validate(path, marker))
 
 
 if __name__ == "__main__":
