@@ -22,6 +22,82 @@ fn pipe() -> (std::fs::File, std::fs::File) {
     }
 }
 
+fn cleanup_test_group_if_owned(reaped: bool, cleanup: impl FnOnce()) {
+    if !reaped {
+        cleanup();
+    }
+}
+
+#[test]
+fn post_reap_failure_does_not_signal_reused_group() {
+    let mut signalled = false;
+    cleanup_test_group_if_owned(true, || signalled = true);
+    assert!(!signalled);
+    cleanup_test_group_if_owned(false, || signalled = true);
+    assert!(signalled);
+}
+
+fn read_test_ready(mut reader: std::fs::File, timeout: Duration) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    let mut bytes = [0; 6];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "readiness timed out",
+            ));
+        }
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let count = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().clamp(1, 50) as i32) };
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if poll.revents & libc::POLLIN != 0 {
+            match reader.read(&mut bytes[offset..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "readiness closed",
+                    ));
+                }
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        } else if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "readiness failed",
+            ));
+        }
+    }
+    if bytes != *b"READY\n" {
+        return Err(std::io::Error::other("invalid readiness"));
+    }
+    Ok(())
+}
+
+#[test]
+fn readiness_timeout_is_bounded() {
+    let (reader, _writer) = pipe();
+    assert_eq!(
+        read_test_ready(reader, Duration::from_millis(20))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+}
+
 fn helper() -> std::ffi::OsString {
     std::env::var_os("BACKWRAP_TEST_HELPER")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-exec-helper").into())
@@ -552,6 +628,7 @@ fn outer_tracer_observes_nested_helper_exec() {
     command.process_group(0);
     let mut wrapper = command.spawn().unwrap();
     drop((status_writer, gate_reader, sender));
+    let mut wrapper_reaped = false;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         // SAFETY: this disposable test owns the only sending endpoint.
         let retained =
@@ -562,10 +639,8 @@ fn outer_tracer_observes_nested_helper_exec() {
                 std::io::Error::other("pidfd names the wrapper, not the nested helper").into(),
             );
         }
-        let mut status = BufReader::new(reader);
-        let mut ready = String::new();
-        status.read_line(&mut ready)?;
-        if ready != "READY\n" || marker.exists() {
+        read_test_ready(reader, Duration::from_secs(5))?;
+        if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
         }
         // The helper remains gated and the wrapper is its live parent.
@@ -593,6 +668,7 @@ fn outer_tracer_observes_nested_helper_exec() {
         let started = std::time::Instant::now();
         loop {
             if let Some(status) = wrapper.try_wait()? {
+                wrapper_reaped = true;
                 if !status.success() {
                     return Err(std::io::Error::other("namespace wrapper failed").into());
                 }
@@ -613,9 +689,11 @@ fn outer_tracer_observes_nested_helper_exec() {
         Ok(())
     })();
     if result.is_err() {
-        // The unreaped direct child pins this test-owned process-group ID.
-        unsafe { libc::kill(-(wrapper.id() as i32), libc::SIGKILL) };
-        let _ = wrapper.wait();
+        cleanup_test_group_if_owned(wrapper_reaped, || {
+            // The unreaped direct child pins this test-owned process-group ID.
+            unsafe { libc::kill(-(wrapper.id() as i32), libc::SIGKILL) };
+            let _ = wrapper.wait();
+        });
     }
     result.unwrap();
 }
