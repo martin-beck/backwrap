@@ -218,6 +218,16 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         self.fixture.head()
     }
 
+    /// Re-sync the expected visible journal head while retaining this owner.
+    /// The caller must protect the paths and independently identify the record.
+    /// Success does not establish quiescence or authorize another operation.
+    pub fn sync_expected_head(
+        &self,
+        expected: &crate::transaction_record::Record,
+    ) -> io::Result<()> {
+        self.fixture.sync_expected_head(expected)
+    }
+
     /// Observe whether a directory is the currently mounted merged root.
     ///
     /// This point-in-time comparison does not establish quiescence, prevent
@@ -449,6 +459,17 @@ impl<'a> MountedFixtureOwner<'a> {
     /// Inspect the protected journal while retaining the mount handle.
     pub fn head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
         self.journal.head()
+    }
+
+    /// Re-sync the expected visible head without releasing the journal or mount.
+    /// The caller must protect the paths and independently identify the record.
+    /// This does not resolve operation completion, prove quiescence, or permit
+    /// a retry, unmount, transition, or cleanup.
+    pub fn sync_expected_head(
+        &self,
+        expected: &crate::transaction_record::Record,
+    ) -> io::Result<()> {
+        self.journal.sync_expected_head(expected)
     }
 
     /// Compare a candidate directory with the live merged mount root while
@@ -1526,6 +1547,16 @@ mod tests {
                     State::Retained
                 }
             );
+            let visible = owner.head()?.unwrap();
+            let mut mismatch = visible.clone();
+            mismatch.state = State::Active;
+            assert_eq!(
+                owner.sync_expected_head(&mismatch).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(owner.head()?, Some(visible.clone()));
+            owner.sync_expected_head(&visible)?;
+            assert_eq!(owner.head()?, Some(visible));
             assert!(!owner.mount.observed_unmount_failure());
             assert!(unsafe { owner.retry_retained_after_unmount_error("task") }.is_err());
             drop(owner);

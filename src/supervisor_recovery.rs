@@ -5688,6 +5688,12 @@ mod tests {
                 }
                 exchanged.unwrap();
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
+                let active = launch.head().unwrap().unwrap();
+                let mut mismatch = active.clone();
+                mismatch.state = State::Preparing;
+                assert!(launch.sync_expected_head(&mismatch).is_err());
+                launch.sync_expected_head(&active).unwrap();
+                assert_eq!(launch.head().unwrap(), Some(active));
                 let expected = if case == "owned-real-supervisor-restricted-probe" {
                     &b"RESTRICTED_PAYLOAD_PASSED"[..]
                 } else {
