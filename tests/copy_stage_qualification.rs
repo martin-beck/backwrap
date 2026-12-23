@@ -262,13 +262,83 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     // SAFETY: no mount or other user has used the retained loop device.
     unsafe { export.detach_loop() }?;
     assert_eq!(export.phase(), ExportPhase::Formatted);
-    let (source_handle, mut stage, _, retained_device, retained_mount, retained_copy) =
+    let export_stage_path = export.stage_path().to_owned();
+    let export_readonly = root.join("export-readonly");
+    std::fs::create_dir(&export_readonly)?;
+    if !Command::new("/bin/mount")
+        .args(["-t", "ext4", "-o", "loop,ro,noload,nodev"])
+        .arg(&export_stage_path)
+        .arg(&export_readonly)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("export inspection mount failed"));
+    }
+    let candidate = std::fs::File::open(export_readonly.join("export-owner-payload"))?;
+    let device_number = std::os::unix::fs::MetadataExt::dev(&candidate.metadata()?);
+    let device_path = root.join("export-readonly-loop");
+    let device_path_c = std::ffi::CString::new(device_path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: this disposable guest owns the scratch device path.
+    if unsafe { libc::mknod(device_path_c.as_ptr(), libc::S_IFBLK | 0o600, device_number) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_device = std::fs::File::open(&device_path)?;
+    let wrong_view = std::fs::File::open(&source)?;
+    // SAFETY: the guest protects the stage and deliberately supplies a wrong view.
+    assert!(
+        unsafe {
+            export.inspect_open_loop(
+                &read_device,
+                &wrong_view,
+                backwrap::export_fidelity::Limits::default(),
+            )
+        }
+        .is_err()
+    );
+    assert_eq!(export.phase(), ExportPhase::Formatted);
+    // SAFETY: both trees and the read-only loop are protected in this guest.
+    unsafe {
+        export.inspect_open_loop(
+            &read_device,
+            &candidate,
+            backwrap::export_fidelity::Limits::default(),
+        )
+    }
+    .map_err(|error| io::Error::other(format!("export inspection failed: {error:?}")))?;
+    assert_eq!(export.phase(), ExportPhase::Inspected);
+    std::fs::write(root.join("occupied-result.ext4"), b"preserve")?;
+    assert!(unsafe { export.publish("occupied-result.ext4") }.is_err());
+    assert_eq!(
+        std::fs::read(root.join("occupied-result.ext4"))?,
+        b"preserve"
+    );
+    assert_eq!(export.phase(), ExportPhase::Inspected);
+    // SAFETY: the guest protects the verified image and publication directory.
+    unsafe { export.publish("export-result.ext4") }
+        .map_err(|error| io::Error::other(format!("export publication failed: {error:?}")))?;
+    assert_eq!(export.phase(), ExportPhase::Published);
+    assert!(unsafe { export.publish("another-result.ext4") }.is_err());
+    drop(candidate);
+    drop(wrong_view);
+    drop(read_device);
+    if !Command::new("/bin/umount")
+        .arg(&export_readonly)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("export inspection unmount failed"));
+    }
+    let (source_handle, stage, _, retained_device, retained_mount, retained_copy, inspected) =
         export.into_parts();
-    assert!(retained_device.is_none());
-    assert!(retained_mount.is_none());
-    assert!(retained_copy.is_none());
+    assert!(retained_device.is_none() && retained_mount.is_none() && retained_copy.is_none());
+    assert!(inspected.is_some());
     assert!(launch.matches_merged_root(&source_handle)?);
     drop(source_handle);
+    drop(inspected);
+    drop(stage);
+    // Continue the remaining probes using a distinct copy of the published image.
+    let mut stage = unsafe { create_stage(root) }?;
+    std::fs::copy(root.join("export-result.ext4"), stage.path())?;
     let spare_loop = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

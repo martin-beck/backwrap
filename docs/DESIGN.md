@@ -86,8 +86,11 @@ proof of quiescence or completed kernel autoclear. Dropping the owner can
 request loop autoclear and does not unmount. The owner also retains a trusted
 copy supervisor and prevents unmount while that handle remains attached; it
 does not prove source or destination path association, quiescence or recovery
-after owner death. It does not yet retain read-only inspection or publication
-authority and is not a complete exporter.
+after owner death. It can compare a caller-protected read-only loop view against
+the retained source, then publish the same inspected image without replacement;
+uncertain directory sync prevents an automatic retry. The caller must establish
+copy completion, quiescence, view identity and protected paths independently.
+This is not yet a complete runtime exporter or crash-recovery mechanism.
 
 One retained owner must carry the source, stage, formatter, loop device, mount,
 copy supervisor and recovery handles across create, format, attach, copy,
