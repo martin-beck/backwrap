@@ -108,31 +108,49 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
     // SAFETY: this disposable guest owns the cgroup and all of its children.
     let payload_cgroup = unsafe { Cgroup::open(payload_group.path()) }?;
-    let mut command = Command::new("/backwrap-fixture-supervisor");
-    command
-        .arg("watchdog")
-        .arg(payload_group.path())
-        .args([
-            "/backwrap-exec-helper",
-            "/bin/busybox",
-            "3000",
-            "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
-            "sh",
-            "-c",
-            "printf %s \"stage copy\" > \"$1/file\"; rm \"$1/deleted\"",
-            "fixture",
-        ])
-        .arg(&source)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    let arguments = [
+        "sh".into(),
+        "-c".into(),
+        "printf %s \"stage copy\" > \"$1/file\"; rm \"$1/deleted\"".into(),
+        "fixture".into(),
+        source.as_os_str().to_owned(),
+    ];
+    let spec = || backwrap::offline_fixture::FixtureWatchdogSpec {
+        supervisor: Path::new("/backwrap-fixture-supervisor"),
+        cgroup_path: payload_group.path(),
+        helper: Path::new("/backwrap-exec-helper"),
+        executable: Path::new("/bin/busybox"),
+        arguments: &arguments,
+        timeout: Duration::from_secs(3),
+        nonce: [29; 16],
+    };
+    let wrong_group = tempfile::Builder::new()
+        .prefix("backwrap-wrong-payload-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    // SAFETY: this guest owns both protected, empty cgroups and the fixture.
+    assert!(
+        unsafe {
+            backwrap::offline_fixture::LaunchBoundFixture::spawn_fixture_watchdog(
+                &mut owner,
+                backwrap::offline_fixture::FixtureWatchdogSpec {
+                    cgroup_path: wrong_group.path(),
+                    ..spec()
+                },
+                &payload_cgroup,
+                "image-fixture".into(),
+            )
+        }
+        .is_err()
+    );
+    assert!(!payload_cgroup.populated()?);
+    assert_eq!(owner.head()?.unwrap().state, State::Preparing);
     // SAFETY: the guest protects the channels, cgroup, journal and mount.
     let mut launch = unsafe {
-        backwrap::offline_fixture::LaunchBoundFixture::spawn(
+        backwrap::offline_fixture::LaunchBoundFixture::spawn_fixture_watchdog(
             &mut owner,
-            command,
+            spec(),
             &payload_cgroup,
             "image-fixture".into(),
-            [29; 16],
         )
     }?;
     launch.exchange(Duration::from_secs(5))?;
