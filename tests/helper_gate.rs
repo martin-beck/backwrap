@@ -578,6 +578,7 @@ fn tracee_owner_unexpected_signal_stop_remains_recoverable() {
     let error = observer.wait_for_exec(Duration::from_secs(5)).unwrap_err();
     assert!(error.to_string().contains("unexpected nested trace status"));
     assert!(observer.detach_after_exec().is_err());
+    assert!(observer.wait_for_exec(Duration::from_millis(10)).is_err());
     observer.terminate_and_wait(Duration::from_secs(5)).unwrap();
     assert!(!temp.path().join("ran").exists());
     drop(child);
@@ -780,6 +781,18 @@ fn nested_unexpected_signal_stop_is_recovered() {
     nested_tracer_fixture(NestedFixture::UnexpectedSignal);
 }
 
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_gate_read_is_verified_before_release() {
+    nested_tracer_fixture(NestedFixture::VerifiedGateRead);
+}
+
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_wrong_gate_read_is_rejected_and_recovered() {
+    nested_tracer_fixture(NestedFixture::WrongGateRead);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NestedFixture {
     Unshare,
@@ -794,6 +807,8 @@ enum NestedFixture {
     ParentExit,
     SurvivingDescendant,
     UnexpectedSignal,
+    VerifiedGateRead,
+    WrongGateRead,
 }
 
 fn nested_tracer_fixture(case: NestedFixture) {
@@ -1105,6 +1120,52 @@ fn nested_tracer_fixture(case: NestedFixture) {
         read_test_ready(reader, Duration::from_secs(5))?;
         if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
+        }
+        if case == NestedFixture::VerifiedGateRead {
+            // SAFETY: this test owns the gated helper, descriptor and trace state.
+            let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+            unsafe { observer.attach_at_gate(gate_fd, Duration::from_secs(5)) }?;
+            gate_writer.as_mut().unwrap().write_all(b"G")?;
+            observer.wait_for_exec(Duration::from_secs(5))?;
+            observer.detach_after_exec()?;
+            if !wrapper.wait()?.success() {
+                return Err(std::io::Error::other("nested wrapper failed").into());
+            }
+            wrapper_reaped = true;
+            if !marker.exists() {
+                return Err(std::io::Error::other("verified gate did not execute payload").into());
+            }
+            group
+                .as_ref()
+                .unwrap()
+                .terminate_and_wait(Duration::from_secs(5))?;
+            return Ok(());
+        }
+        if case == NestedFixture::WrongGateRead {
+            // SAFETY: this test owns the gated helper, descriptor and trace state.
+            let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+            let error = unsafe { observer.attach_at_gate(gate_fd + 1, Duration::from_secs(5)) }
+                .expect_err("wrong gate descriptor must be rejected");
+            if !error
+                .to_string()
+                .contains("next syscall is not the expected gate read")
+                || observer.detach_after_exec().is_ok()
+                || observer.wait_for_exec(Duration::from_millis(10)).is_ok()
+            {
+                return Err(std::io::Error::other("wrong gate was accepted").into());
+            }
+            drop(gate_writer.take());
+            observer.terminate_and_wait(Duration::from_secs(5))?;
+            group
+                .as_ref()
+                .unwrap()
+                .terminate_and_wait(Duration::from_secs(5))?;
+            let _ = wrapper.wait()?;
+            wrapper_reaped = true;
+            if marker.exists() || group.as_ref().unwrap().populated()? {
+                return Err(std::io::Error::other("wrong gate cleanup failed").into());
+            }
+            return Ok(());
         }
         if unexpected_signal_case {
             // SAFETY: this test exclusively owns the gated helper, tracer and cgroup.
