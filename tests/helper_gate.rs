@@ -711,66 +711,100 @@ fn helper_transfers_pidfd_from_nested_pid_namespace() {
 #[test]
 #[ignore = "requires a disposable guest with user and PID namespaces and ptrace"]
 fn outer_tracer_observes_nested_helper_exec() {
-    nested_tracer_fixture(false, false, false, false, false, false, false);
+    nested_tracer_fixture(NestedFixture::Unshare);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_bwrap_helper_in_cgroup() {
-    nested_tracer_fixture(true, false, false, false, false, false, false);
+    nested_tracer_fixture(NestedFixture::Bwrap);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_preplaced_bwrap_helper() {
-    nested_tracer_fixture(true, true, false, false, false, false, false);
+    nested_tracer_fixture(NestedFixture::Preplaced);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn preplaced_bwrap_helper_gate_closure_denies_exec() {
-    nested_tracer_fixture(true, true, true, false, false, false, false);
+    nested_tracer_fixture(NestedFixture::ClosedGate);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_tracee_timeout_retains_identity_for_recovery() {
-    nested_tracer_fixture(true, true, false, true, false, false, false);
+    nested_tracer_fixture(NestedFixture::Timeout);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_death_before_release_is_recovered() {
-    nested_tracer_fixture(true, true, true, true, false, false, false);
+    nested_tracer_fixture(NestedFixture::ObserverDeathBefore);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_death_after_release_is_recovered() {
-    nested_tracer_fixture(true, true, true, false, true, false, false);
+    nested_tracer_fixture(NestedFixture::ObserverDeathAfter);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_lost_ack_is_recovered() {
-    nested_tracer_fixture(true, true, true, false, true, true, false);
+    nested_tracer_fixture(NestedFixture::LostAck);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_lost_event_is_recovered() {
-    nested_tracer_fixture(true, true, true, false, true, false, true);
+    nested_tracer_fixture(NestedFixture::LostEvent);
 }
 
-fn nested_tracer_fixture(
-    bwrap: bool,
-    preplace: bool,
-    close_gate: bool,
-    timeout_case: bool,
-    post_release_case: bool,
-    lost_ack_case: bool,
-    lost_event_case: bool,
-) {
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_wrapper_death_before_release_is_recovered() {
+    nested_tracer_fixture(NestedFixture::ParentExit);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedFixture {
+    Unshare,
+    Bwrap,
+    Preplaced,
+    ClosedGate,
+    Timeout,
+    ObserverDeathBefore,
+    ObserverDeathAfter,
+    LostAck,
+    LostEvent,
+    ParentExit,
+}
+
+fn nested_tracer_fixture(case: NestedFixture) {
+    let bwrap = case != NestedFixture::Unshare;
+    let preplace = !matches!(case, NestedFixture::Unshare | NestedFixture::Bwrap);
+    let close_gate = matches!(
+        case,
+        NestedFixture::ClosedGate
+            | NestedFixture::ObserverDeathBefore
+            | NestedFixture::ObserverDeathAfter
+            | NestedFixture::LostAck
+            | NestedFixture::LostEvent
+            | NestedFixture::ParentExit
+    );
+    let timeout_case = matches!(
+        case,
+        NestedFixture::Timeout | NestedFixture::ObserverDeathBefore
+    );
+    let post_release_case = matches!(
+        case,
+        NestedFixture::ObserverDeathAfter | NestedFixture::LostAck | NestedFixture::LostEvent
+    );
+    let lost_ack_case = case == NestedFixture::LostAck;
+    let lost_event_case = case == NestedFixture::LostEvent;
+    let parent_exit_case = case == NestedFixture::ParentExit;
     use std::os::fd::IntoRawFd;
     const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
     if std::env::var_os(LAUNCHER).is_some() {
@@ -1047,6 +1081,34 @@ fn nested_tracer_fixture(
         read_test_ready(reader, Duration::from_secs(5))?;
         if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
+        }
+        if parent_exit_case {
+            // SAFETY: the live unreaped wrapper is the exclusive direct child.
+            wrapper.kill()?;
+            let status = wrapper.wait()?;
+            wrapper_reaped = true;
+            if status.success() {
+                return Err(std::io::Error::other("wrapper did not fail").into());
+            }
+            drop(gate_writer.take());
+            // SAFETY: this disposable guest owns the dedicated cgroup.
+            group
+                .as_ref()
+                .unwrap()
+                .terminate_and_wait(Duration::from_secs(5))?;
+            let mut poll = libc::pollfd {
+                fd: retained.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll references a live local pollfd and retained pidfd.
+            if unsafe { libc::poll(&mut poll, 1, 5000) } != 1 || poll.revents & libc::POLLIN == 0 {
+                return Err(std::io::Error::other("nested helper exit not observed").into());
+            }
+            if marker.exists() || group.as_ref().unwrap().populated()? {
+                return Err(std::io::Error::other("wrapper death cleanup failed").into());
+            }
+            return Ok(());
         }
         if preplace && close_gate && (timeout_case || post_release_case) {
             let post_release = post_release_case;
