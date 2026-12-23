@@ -61,6 +61,45 @@ fn invalid_configuration_does_not_echo_input() {
 }
 
 #[test]
+fn configuration_commands_report_redacted_locations() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("backwrap.toml");
+    let inputs = [
+        ("version = 1\nunknown_sensitive = 'value_sensitive'\n", 2),
+        (
+            "version = 1\n[lifecycle]\nauto_rollback = 'value_sensitive'\n",
+            3,
+        ),
+        (
+            "version = 1\n[isolation]\nunix_sockets = 'value_sensitive'\n",
+            3,
+        ),
+        ("version = 1\n[lifecycle]\nauto_rollback = [\n", 3),
+        ("version = 1\nversion = 1\n# value_sensitive\n", 2),
+        (
+            "version = 1\r\n[isolation]\r\nunknown_sensitive = 'value_sensitive'\r\n",
+            3,
+        ),
+    ];
+    for (input, line) in inputs {
+        fs::write(&file, input).unwrap();
+        for args in [
+            vec!["config", "check"],
+            vec!["lifecycle-plan", "--config"],
+            vec!["socket-plan", "--config"],
+        ] {
+            let result = command().args(args).arg(&file).output().unwrap();
+            assert!(!result.status.success());
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains(&format!("line {line}, column ")), "{error}");
+            assert!(!error.contains("unknown_sensitive"));
+            assert!(!error.contains("value_sensitive"));
+            assert!(error.len() < 250);
+        }
+    }
+}
+
+#[test]
 fn lifecycle_preview_defaults_to_retain_and_does_not_create_export() {
     let directory = tempfile::tempdir().unwrap();
     let destination = directory.path().join("result");
