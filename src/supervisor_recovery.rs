@@ -2608,23 +2608,15 @@ impl OuterGuardianRecovery {
     /// unmount, rollback, or a later journal transition.
     pub unsafe fn recover_and_record_unknown(&mut self, timeout: Duration) -> OuterUnknownEvidence {
         let recovery = self.watchdog.wait_and_recover_evidence(timeout);
-        let publication = if self.unknown_publication_attempted {
-            Err(io::Error::other(
-                "unknown outcome publication already attempted; retain and inspect journal",
-            )
-            .into())
-        } else {
-            self.unknown_publication_attempted = true;
-            // SAFETY: the caller accepts the unresolved outcome and journal obligations.
-            unsafe {
+        // SAFETY: the caller accepts the unresolved outcome and journal obligations.
+        unknown_evidence_with(
+            recovery,
+            &mut self.unknown_publication_attempted,
+            || unsafe {
                 self.journal
                     .append(crate::transaction_record::State::ExecutionUnknown)
-            }
-        };
-        OuterUnknownEvidence {
-            recovery,
-            publication,
-        }
+            },
+        )
     }
 
     /// Return the still-owned handles without authorizing any cleanup.
@@ -2639,6 +2631,29 @@ pub struct OuterUnknownEvidence {
     pub recovery: WatchdogRecoveryEvidence,
     pub publication:
         Result<crate::transaction_record::Record, crate::transaction_record::PublishError>,
+}
+
+fn unknown_evidence_with(
+    recovery: WatchdogRecoveryEvidence,
+    attempted: &mut bool,
+    publish: impl FnOnce() -> Result<
+        crate::transaction_record::Record,
+        crate::transaction_record::PublishError,
+    >,
+) -> OuterUnknownEvidence {
+    let publication = if *attempted {
+        Err(io::Error::other(
+            "unknown outcome publication already attempted; retain and inspect journal",
+        )
+        .into())
+    } else {
+        *attempted = true;
+        publish()
+    };
+    OuterUnknownEvidence {
+        recovery,
+        publication,
+    }
 }
 
 /// Owns the watchdog and its private result channel for one trusted copy.
@@ -3316,6 +3331,44 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unknown_outcome_retains_cleanup_and_publication_failures_and_refuses_retry() {
+        use super::{WatchdogRecoveryEvidence, unknown_evidence_with};
+        use crate::transaction_record::PublishError;
+        use std::io;
+        let failed_cleanup = || WatchdogRecoveryEvidence {
+            wait: Err(io::Error::other("wait failed")),
+            termination_error: Some(io::Error::other("termination failed")),
+            reaped_status: None,
+            cgroup_cleanup: Err(io::Error::other("cleanup failed")),
+        };
+        for ambiguous in [false, true] {
+            let mut attempted = false;
+            let evidence = unknown_evidence_with(failed_cleanup(), &mut attempted, || {
+                let error = io::Error::other("publication failed");
+                Err(if ambiguous {
+                    PublishError::PublishedButNotDurable(error)
+                } else {
+                    PublishError::BeforePublication(error)
+                })
+            });
+            assert!(evidence.recovery.wait.is_err());
+            assert!(evidence.recovery.termination_error.is_some());
+            assert!(evidence.recovery.cgroup_cleanup.is_err());
+            assert_eq!(
+                matches!(
+                    evidence.publication,
+                    Err(PublishError::PublishedButNotDurable(_))
+                ),
+                ambiguous
+            );
+            let retry = unknown_evidence_with(failed_cleanup(), &mut attempted, || {
+                panic!("publication retried")
+            });
+            assert!(retry.publication.is_err());
+            assert!(retry.recovery.cgroup_cleanup.is_err());
+        }
+    }
     #[test]
     fn owner_monitor_rejects_non_pidfds_and_accepts_live_and_dead_pidfds() {
         use std::os::fd::{AsFd, OwnedFd};
