@@ -2490,6 +2490,50 @@ pub unsafe fn receive_journal_and_ack(
     cgroup: &Cgroup,
     transaction_id: &str,
 ) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
+    // SAFETY: the caller accepts the same handoff obligations.
+    unsafe {
+        receive_journal_at_state_and_ack(
+            socket,
+            root,
+            cgroup,
+            transaction_id,
+            crate::transaction_record::State::Active,
+        )
+    }
+}
+
+/// Adopt a preparing journal before allowing any payload release.
+///
+/// # Safety
+/// The caller must meet all requirements of [`receive_journal_and_ack`],
+/// retain independent recovery, and keep the payload gated until its separate
+/// launch authorization completes. An ACK only confirms lock adoption and
+/// observation, not permission to release or proof of a later exec.
+pub unsafe fn receive_preparing_journal_and_ack(
+    socket: &std::os::unix::net::UnixDatagram,
+    root: &std::path::Path,
+    cgroup: &Cgroup,
+    transaction_id: &str,
+) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
+    // SAFETY: the caller accepts the same handoff obligations.
+    unsafe {
+        receive_journal_at_state_and_ack(
+            socket,
+            root,
+            cgroup,
+            transaction_id,
+            crate::transaction_record::State::Preparing,
+        )
+    }
+}
+
+unsafe fn receive_journal_at_state_and_ack(
+    socket: &std::os::unix::net::UnixDatagram,
+    root: &std::path::Path,
+    cgroup: &Cgroup,
+    transaction_id: &str,
+    expected: crate::transaction_record::State,
+) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
     let lock = crate::supervisor_transfer::receive_descriptor(socket)
         .map_err(JournalHandoffError::Receive)?;
     // SAFETY: the caller authenticates the transferred lock and protected path.
@@ -2499,12 +2543,10 @@ pub unsafe fn receive_journal_and_ack(
         let head = journal
             .head()?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
-        if head.transaction_id != transaction_id
-            || head.state != crate::transaction_record::State::Active
-        {
+        if head.transaction_id != transaction_id || head.state != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "guardian journal does not match active transaction",
+                "guardian journal does not match expected transaction and phase",
             ));
         }
         journal.verify_cgroup_identity(cgroup)?;
@@ -8798,7 +8840,34 @@ mod tests {
         };
         unsafe { journal.initialize(&record) }.unwrap();
         unsafe { journal.publish_cgroup_identity("handoff", &group) }.unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        crate::supervisor_transfer::send_descriptor(&sender, lock.as_fd()).unwrap();
+        let retained = match unsafe {
+            receive_preparing_journal_and_ack(&receiver, root.path(), &group, "handoff")
+        } {
+            Ok(journal) => journal,
+            Err(_) => panic!("preparing handoff failed"),
+        };
+        let mut ack = [0];
+        assert_eq!(sender.recv(&mut ack).unwrap(), 1);
+        assert_eq!(ack, *b"A");
+        assert_eq!(retained.head().unwrap().unwrap().state, State::Preparing);
+        drop(retained);
         unsafe { journal.append(State::Active) }.unwrap();
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        crate::supervisor_transfer::send_descriptor(&sender, lock.as_fd()).unwrap();
+        let received =
+            unsafe { receive_preparing_journal_and_ack(&receiver, root.path(), &group, "handoff") };
+        let retained = match received {
+            Err(JournalHandoffError::Retained { journal, .. }) => journal,
+            _ => panic!("active journal accepted as preparing"),
+        };
+        assert_eq!(retained.head().unwrap().unwrap().state, State::Active);
+        drop(retained);
 
         let (sender, receiver) = UnixDatagram::pair().unwrap();
         receiver
