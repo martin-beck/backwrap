@@ -5179,6 +5179,7 @@ mod tests {
             "owned-panic",
             "owned-payload-failure",
             "owned-real-supervisor",
+            "owned-real-supervisor-failure",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -5270,8 +5271,13 @@ mod tests {
                 .unwrap();
             // SAFETY: the guest test exclusively owns this cgroup and all children.
             let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
-            let mut command = if case == "owned-real-supervisor" {
+            let mut command = if case.starts_with("owned-real-supervisor") {
                 let mut command = Command::new("/backwrap-fixture-supervisor");
+                let script = if case == "owned-real-supervisor-failure" {
+                    "printf failed > \"$1\"; exit 23"
+                } else {
+                    "printf changed > \"$1\""
+                };
                 command
                     .arg("watchdog")
                     .arg(directory.path())
@@ -5282,7 +5288,7 @@ mod tests {
                         "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
                         "sh",
                         "-c",
-                        "printf changed > \"$1\"",
+                        script,
                         "fixture",
                     ])
                     .arg(target.join("marker"));
@@ -5414,7 +5420,10 @@ mod tests {
                 let exchanged = launch.exchange(Duration::from_secs(5));
                 assert!(launch.evidence().is_some());
                 assert!(launch.exchange(Duration::from_secs(5)).is_err());
-                if case == "owned-payload-failure" {
+                if matches!(
+                    case,
+                    "owned-payload-failure" | "owned-real-supervisor-failure"
+                ) {
                     assert!(exchanged.is_err());
                     let evidence = launch.evidence().unwrap();
                     assert!(evidence.exchange.is_ok());
