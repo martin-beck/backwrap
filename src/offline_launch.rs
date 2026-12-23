@@ -453,6 +453,105 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires disposable cgroup, bubblewrap and offline supervisor in the guest"]
+    fn offline_watchdog_stops_payload_after_owner_death() {
+        use std::io::{Read, Write};
+        use std::process::Stdio;
+        use std::time::Instant;
+        const MODE: &str = "BACKWRAP_OFFLINE_DEATH_OWNER";
+        const TEST: &str =
+            "offline_launch::tests::offline_watchdog_stops_payload_after_owner_death";
+        if std::env::var_os(MODE).is_some() {
+            let group = PathBuf::from(std::env::var_os("BACKWRAP_TEST_CGROUP").unwrap());
+            let workspace = PathBuf::from(std::env::var_os("BACKWRAP_TEST_WORKSPACE").unwrap());
+            // SAFETY: this disposable guest protects the cgroup and launch paths.
+            let cgroup = unsafe { Cgroup::open(&group) }.unwrap();
+            let mut command = Command::new("/backwrap-offline-supervisor");
+            command.args([
+                "watchdog",
+                group.to_str().unwrap(),
+                "/backwrap-exec-helper",
+                workspace.to_str().unwrap(),
+                "/bin/busybox",
+                "12000",
+                "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+                "sh",
+                "-c",
+                "echo started > /work/started; exec /bin/busybox sleep 30",
+            ]);
+            // SAFETY: this child owns the watchdog and private channels.
+            let (mut watchdog, mut result, mut event, lifetime) =
+                unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+            let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+                &mut event,
+                &mut result,
+                [29; 16],
+                Duration::from_secs(12),
+                || {
+                    std::io::stderr().write_all(b"A")?;
+                    Ok(())
+                },
+            );
+            drop(lifetime);
+            panic!("owner unexpectedly completed: {:?}", evidence.exchange);
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-offline-death-")
+            .tempdir_in(parent)
+            .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        // SAFETY: this observer independently owns the disposable cgroup recovery handle.
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(MODE, "1")
+            .env("BACKWRAP_TEST_CGROUP", group.path())
+            .env("BACKWRAP_TEST_WORKSPACE", workspace.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut acknowledgment = [0];
+        owner
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut acknowledgment)
+            .unwrap();
+        if acknowledgment != *b"A" {
+            let mut diagnostic = Vec::from(acknowledgment);
+            owner
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_to_end(&mut diagnostic)
+                .unwrap();
+            let status = owner.wait().unwrap();
+            panic!(
+                "owner failed before acknowledgment ({status}): {}",
+                String::from_utf8_lossy(&diagnostic)
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !workspace.path().join("started").exists() {
+            assert!(Instant::now() < deadline, "payload did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cgroup.populated().unwrap());
+        owner.kill().unwrap();
+        assert!(!owner.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cgroup.populated().unwrap() {
+            if Instant::now() >= deadline {
+                let _ = cgroup.terminate_and_wait(Duration::from_secs(3));
+                panic!("offline watchdog failed to clean up after owner death");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     #[ignore = "requires disposable Btrfs, cgroup and offline supervisor in the guest"]
     fn restricted_workspace_payload_executes_without_host_workspace_changes()
     -> Result<(), Box<dyn std::error::Error>> {
