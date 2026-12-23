@@ -226,6 +226,11 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
     // SAFETY: this disposable guest owns the new cgroup.
     let export_cgroup = unsafe { Cgroup::open(export_group.path()) }?;
+    let other_group = tempfile::Builder::new()
+        .prefix("backwrap-other-copy-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    assert!(export_cgroup.matches_path(export_group.path())?);
+    assert!(!export_cgroup.matches_path(other_group.path())?);
     let export_spec = || RsyncCopySpec {
         supervisor: Path::new("/backwrap-copy-supervisor"),
         helper: Path::new("/backwrap-exec-helper"),
@@ -241,6 +246,12 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(!export_cgroup.populated()?);
     drop(unrelated);
     let export_view = std::fs::File::open(&export_payload)?;
+    let wrong_group = RsyncCopySpec {
+        cgroup_path: other_group.path(),
+        ..export_spec()
+    };
+    assert!(unsafe { export.spawn_rsync(wrong_group, &export_cgroup, &export_view) }.is_err());
+    assert!(!export_cgroup.populated()?);
     let wrong_source = RsyncCopySpec {
         source: &lower,
         ..export_spec()
