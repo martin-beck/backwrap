@@ -54,7 +54,7 @@ pub struct Transaction<T: Teardown> {
 /// A failed preparation retains the teardown adapter and its recovery handles.
 /// Partial storage may have been created and still needs independent inspection.
 pub struct PrepareError<T> {
-    pub error: io::Error,
+    pub error: crate::storage::PrepareError,
     pub teardown: T,
 }
 
@@ -255,7 +255,8 @@ mod tests {
                 Ok(_) => panic!("missing parent unexpectedly succeeded"),
                 Err(failure) => failure,
             };
-        assert_eq!(failure.error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(failure.error.error.kind(), io::ErrorKind::NotFound);
+        assert!(failure.error.partial_directory.is_none());
         assert!(Rc::ptr_eq(&failure.teardown.0, &harness));
         assert!(harness.borrow().calls.is_empty());
     }
