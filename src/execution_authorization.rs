@@ -143,6 +143,7 @@ impl AuthorizationSender {
                 "invalid authorization acknowledgment",
             ));
         }
+        require_eof(&mut self.peer, guardian, started, timeout)?;
         guardian.check()?;
         self.state = AuthorizationState::Acknowledged;
         Ok(())
@@ -197,23 +198,43 @@ impl AuthorizationReceiver {
         }
         // The sender must half-close after exactly one frame: duplicates and
         // extra bytes are rejected before an acknowledgment is sent.
-        let mut extra = [0];
-        wait_io(&self.peer, guardian, started, timeout, libc::POLLIN)?;
-        match self.peer.read(&mut extra) {
-            Ok(0) => {}
+        require_eof(&mut self.peer, guardian, started, timeout)?;
+        let ack = frame(ACK, nonce);
+        transfer(&mut self.peer, guardian, started, timeout, Some(&ack), None)?;
+        self.peer.shutdown(Shutdown::Write)?;
+        guardian.check()?;
+        self.state = AuthorizationState::Acknowledged;
+        Ok(())
+    }
+}
+
+fn require_eof(
+    peer: &mut UnixStream,
+    guardian: &Guardian,
+    started: Instant,
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut extra = [0];
+    loop {
+        wait_io(peer, guardian, started, timeout, libc::POLLIN)?;
+        match peer.read(&mut extra) {
+            Ok(0) => return Ok(()),
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "extra authorization data",
                 ));
             }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         }
-        let ack = frame(ACK, nonce);
-        transfer(&mut self.peer, guardian, started, timeout, Some(&ack), None)?;
-        guardian.check()?;
-        self.state = AuthorizationState::Acknowledged;
-        Ok(())
     }
 }
 
@@ -546,6 +567,60 @@ mod tests {
                 .authorize(&guardian, [7; 16], Duration::from_secs(2))
                 .is_err()
         );
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_or_trailing_ack_is_rejected_without_retry() {
+        for extra in [frame(ACK, [9; 16]).to_vec(), vec![42]] {
+            let process = TestGuardian::start();
+            let guardian = process.guardian();
+            let (sender, mut receiver) = UnixStream::pair().unwrap();
+            let peer = thread::spawn(move || {
+                let mut grant = [0; FRAME_LEN];
+                receiver.read_exact(&mut grant).unwrap();
+                receiver.write_all(&frame(ACK, [9; 16])).unwrap();
+                receiver.write_all(&extra).unwrap();
+                receiver.shutdown(Shutdown::Write).unwrap();
+            });
+            let mut sender = AuthorizationSender::new(sender);
+            assert!(
+                sender
+                    .authorize(&guardian, [9; 16], Duration::from_secs(2))
+                    .is_err()
+            );
+            assert_eq!(sender.state(), AuthorizationState::Uncertain);
+            assert!(
+                sender
+                    .authorize(&guardian, [9; 16], Duration::from_secs(2))
+                    .is_err()
+            );
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ack_without_eof_times_out_and_is_terminal() {
+        let process = TestGuardian::start();
+        let guardian = process.guardian();
+        let (sender, mut receiver) = UnixStream::pair().unwrap();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let peer = thread::spawn(move || {
+            let mut grant = [0; FRAME_LEN];
+            receiver.read_exact(&mut grant).unwrap();
+            receiver.write_all(&frame(ACK, [10; 16])).unwrap();
+            wait.recv().unwrap();
+        });
+        let mut sender = AuthorizationSender::new(sender);
+        let result = sender.authorize(&guardian, [10; 16], Duration::from_millis(100));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(sender.state(), AuthorizationState::Uncertain);
+        assert!(
+            sender
+                .authorize(&guardian, [10; 16], Duration::from_secs(1))
+                .is_err()
+        );
+        ready.send(()).unwrap();
         peer.join().unwrap();
     }
 
