@@ -760,7 +760,8 @@ impl<'a, 'b, 'c> MountedStagedCopy<'a, 'b, 'c> {
     /// # Safety
     /// Protect all paths, handles and aliases, and satisfy the contracts of
     /// `RsyncCopySpec` and `TrustedCopyOwner::spawn_with_retained_cgroup`.
-    /// The caller must ensure the destination names the intended view, the
+    /// The caller must protect the retained mount target and namespace, ensure
+    /// the destination is reached through that same mount and names the view, the
     /// cgroup path names the retained cgroup, source and destination are stable
     /// and disjoint, and independent recovery authority remains available.
     /// This observation does not establish quiescence or exclusive ownership.
@@ -773,6 +774,25 @@ impl<'a, 'b, 'c> MountedStagedCopy<'a, 'b, 'c> {
         let command = spec.command()?;
         if !mount.active {
             return Err(io::Error::other("staged image mount is not active"));
+        }
+        let mount_root = File::open(&mount.target)?;
+        let mount_id = |file: &File| -> io::Result<u64> {
+            let stat = rustix::fs::statx(
+                file,
+                "",
+                rustix::fs::AtFlags::EMPTY_PATH,
+                rustix::fs::StatxFlags::TYPE | rustix::fs::StatxFlags::MNT_ID,
+            )?;
+            let required = rustix::fs::StatxFlags::TYPE | rustix::fs::StatxFlags::MNT_ID;
+            if stat.stx_mask & required.bits() != required.bits()
+                || stat.stx_mode & libc::S_IFMT as u16 != libc::S_IFDIR as u16
+            {
+                return Err(io::Error::other("directory mount identity is unavailable"));
+            }
+            Ok(stat.stx_mnt_id)
+        };
+        if mount_id(&mount_root)? != mount_id(view)? {
+            return Err(io::Error::other("view is not on the retained mount"));
         }
         let (device, stage) = mount.parts();
         if !stage.matches_writable_loop_view(device, view)? {

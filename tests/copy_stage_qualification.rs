@@ -119,6 +119,28 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         .is_err()
     );
     assert!(!cgroup.populated()?);
+    let alias = root.join("alias");
+    std::fs::create_dir(&alias)?;
+    if !Command::new("/bin/mount")
+        .arg("--bind")
+        .arg(&internal_payload)
+        .arg(&alias)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("fixture bind mount failed"));
+    }
+    let alias_view = std::fs::File::open(&alias)?;
+    // SAFETY: this disposable guest owns the same-filesystem bind mount.
+    assert!(
+        unsafe { MountedStagedCopy::spawn_rsync(spec(), &cgroup, &mut image_mount, &alias_view) }
+            .is_err()
+    );
+    assert!(!cgroup.populated()?);
+    drop(alias_view);
+    if !Command::new("/bin/umount").arg(&alias).status()?.success() {
+        return Err(io::Error::other("fixture bind unmount failed"));
+    }
     let view = std::fs::File::open(&internal_payload)?;
     // SAFETY: this guest controls the associated view, cgroup and all recovery.
     let mut copy =
