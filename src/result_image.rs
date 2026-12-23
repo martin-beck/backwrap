@@ -34,15 +34,19 @@ pub enum ExportPhase {
     Formatted,
     /// Formatting failed or was interrupted; preserve the stage for diagnosis.
     FormatFailed,
+    /// The formatted image is bound to an exclusively protected loop device.
+    LoopAttached,
 }
 
-/// Retains the source descriptor and staged image through initial formatting.
-/// Dropping this value does not terminate an unresolved formatter or delete data.
+/// Retains the source, stage and any loop device through initial export phases.
+/// Dropping it does not terminate an unresolved formatter, unmount or delete data;
+/// closing a retained loop descriptor requests kernel autoclear.
 #[must_use = "retain independent formatter recovery authority"]
 pub struct ExportOwner {
     source: File,
     stage: StagedImage,
     phase: ExportPhase,
+    loop_device: Option<File>,
 }
 
 impl ExportOwner {
@@ -65,6 +69,7 @@ impl ExportOwner {
             source,
             stage,
             phase: ExportPhase::Staged,
+            loop_device: None,
         })
     }
 
@@ -104,9 +109,47 @@ impl ExportOwner {
         self.stage.recover_formatter(timeout)
     }
 
-    /// Return the retained source and stage without cleanup or authorization.
-    pub fn into_parts(self) -> (File, StagedImage, ExportPhase) {
-        (self.source, self.stage, self.phase)
+    /// Bind the formatted stage to a loop device without relinquishing either.
+    /// A rejected attachment returns the supplied device to its caller.
+    ///
+    /// # Safety
+    /// The caller must satisfy `StagedLoop::attach` obligations, and preserve
+    /// the protected source and stage until independent recovery is complete.
+    pub unsafe fn attach_loop(&mut self, device: File) -> Result<(), (io::Error, File)> {
+        if self.phase != ExportPhase::Formatted {
+            return Err((
+                io::Error::other("formatted stage required for loop attachment"),
+                device,
+            ));
+        }
+        if let Err(error) = configure_staged_loop(&self.stage, &device) {
+            return Err((error, device));
+        }
+        self.loop_device = Some(device);
+        self.phase = ExportPhase::LoopAttached;
+        Ok(())
+    }
+
+    /// Request detachment after independently establishing all users stopped.
+    /// Failure preserves the device and phase for recovery or retry.
+    ///
+    /// # Safety
+    /// Meet all obligations of `StagedLoop::detach`; this is not proof of
+    /// quiescence or of completed deferred kernel autoclear.
+    pub unsafe fn detach_loop(&mut self) -> io::Result<()> {
+        let device = self
+            .loop_device
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no retained loop device to detach"))?;
+        detach_staged_loop(device)?;
+        self.loop_device = None;
+        self.phase = ExportPhase::Formatted;
+        Ok(())
+    }
+
+    /// Return the source, stage and any loop device without cleanup or authorization.
+    pub fn into_parts(self) -> (File, StagedImage, ExportPhase, Option<File>) {
+        (self.source, self.stage, self.phase, self.loop_device)
     }
 }
 
@@ -698,28 +741,7 @@ impl<'a> StagedLoop<'a> {
     /// paths and aliases; ensure the device is not shared or reconfigured;
     /// and retain independent recovery authority until every user has stopped.
     pub unsafe fn attach(stage: &'a mut StagedImage, device: File) -> io::Result<Self> {
-        use std::os::unix::fs::FileTypeExt;
-        if !device.metadata()?.file_type().is_block_device() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "loop device must be a block device",
-            ));
-        }
-        if stage.formatter.is_some() {
-            return Err(io::Error::other("formatter recovery is unresolved"));
-        }
-        let config = LoopConfig {
-            fd: stage.file.as_raw_fd() as u32,
-            info: LoopInfo64 {
-                flags: 4,
-                ..LoopInfo64::default()
-            },
-            ..LoopConfig::default()
-        };
-        // SAFETY: LOOP_CONFIGURE reads one initialized Linux loop_config.
-        if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c0a, &config) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        configure_staged_loop(stage, &device)?;
         Ok(Self {
             device,
             stage,
@@ -792,14 +814,45 @@ impl<'a> StagedLoop<'a> {
     /// that no mount, open user, or competing reconfiguration remains.
     pub unsafe fn detach(&mut self) -> io::Result<()> {
         if self.active {
-            // SAFETY: caller protects the configured device and excludes users.
-            if unsafe { libc::ioctl(self.device.as_raw_fd(), 0x4c01) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            detach_staged_loop(&self.device)?;
             self.active = false;
         }
         Ok(())
     }
+}
+
+fn configure_staged_loop(stage: &StagedImage, device: &File) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    if !device.metadata()?.file_type().is_block_device() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "loop device must be a block device",
+        ));
+    }
+    if stage.formatter.is_some() {
+        return Err(io::Error::other("formatter recovery is unresolved"));
+    }
+    let config = LoopConfig {
+        fd: stage.file.as_raw_fd() as u32,
+        info: LoopInfo64 {
+            flags: 4,
+            ..LoopInfo64::default()
+        },
+        ..LoopConfig::default()
+    };
+    // SAFETY: LOOP_CONFIGURE reads one initialized Linux loop_config.
+    if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c0a, &config) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn detach_staged_loop(device: &File) -> io::Result<()> {
+    // SAFETY: callers protect the configured device and exclude its users.
+    if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c01) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A caller-protected staged image mount. Drop does not unmount or detach it.
@@ -1503,10 +1556,11 @@ mod tests {
         );
         owner.recover_formatter(Duration::from_secs(1)).unwrap();
         assert_eq!(owner.phase(), ExportPhase::FormatFailed);
-        let (source_handle, stage, phase) = owner.into_parts();
+        let (source_handle, stage, phase, device) = owner.into_parts();
         assert!(source_handle.metadata().unwrap().is_dir());
         assert_eq!(phase, ExportPhase::FormatFailed);
         assert_eq!(stage.path(), path);
+        assert!(device.is_none());
         assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
     }
 
@@ -1531,6 +1585,56 @@ mod tests {
             unsafe { owner.format_ext4(Path::new("/bin/true"), 16 << 20, Duration::from_secs(1)) }
                 .is_err()
         );
+    }
+
+    #[test]
+    fn export_owner_returns_rejected_loop_and_preserves_phase() {
+        use super::{ExportOwner, ExportPhase};
+        use std::{fs, path::Path, time::Duration};
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        // SAFETY: this test owns both paths and exclusive child wait authority.
+        let mut owner =
+            unsafe { ExportOwner::create(fs::File::open(&source).unwrap(), &destination) }.unwrap();
+        let regular = fs::File::open(&source).unwrap();
+        let (_, regular) = unsafe { owner.attach_loop(regular) }.unwrap_err();
+        assert!(regular.metadata().unwrap().is_dir());
+        assert_eq!(owner.phase(), ExportPhase::Staged);
+        assert!(unsafe { owner.detach_loop() }.is_err());
+        unsafe { owner.format_ext4(Path::new("/bin/true"), 16 << 20, Duration::from_secs(1)) }
+            .unwrap();
+        let (error, regular) = unsafe { owner.attach_loop(regular) }.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(regular.metadata().unwrap().is_dir());
+        assert_eq!(owner.phase(), ExportPhase::Formatted);
+        let (_, stage, _, device) = owner.into_parts();
+        assert!(stage.path().is_file());
+        assert!(device.is_none());
+    }
+
+    #[test]
+    fn export_owner_keeps_device_when_detachment_fails() {
+        use super::{ExportOwner, ExportPhase};
+        use std::fs;
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        // SAFETY: this test owns both disjoint temporary paths.
+        let mut owner =
+            unsafe { ExportOwner::create(fs::File::open(&source).unwrap(), &destination) }.unwrap();
+        // Inject a descriptor that cannot accept LOOP_CLR_FD.
+        owner.loop_device = Some(fs::File::open(&source).unwrap());
+        owner.phase = ExportPhase::LoopAttached;
+        assert!(unsafe { owner.detach_loop() }.is_err());
+        assert_eq!(owner.phase(), ExportPhase::LoopAttached);
+        let (_, stage, _, device) = owner.into_parts();
+        assert!(device.unwrap().metadata().unwrap().is_dir());
+        assert!(stage.path().is_file());
     }
 
     #[test]
