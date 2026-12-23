@@ -78,11 +78,12 @@ Unsupported or unobservable properties, comparison limits, missing privileges,
 and mismatches must fail export rather than be represented as a successful
 complete result. Limits and required host tools must be explicit inputs.
 
-The initial retained export owner can format a stage and bind it to a loop
-device, returning the device on rejected attachment and retaining it after a
-failed detachment. Detachment is an explicit trusted-caller operation, not
+The initial retained export owner can format a stage, bind it to a loop
+device and retain a mount path, returning the device on rejected attachment
+and retaining mount or device state after a failed cleanup operation. These
+are explicit trusted-caller operations, not
 proof of quiescence or completed kernel autoclear. Dropping the owner can
-request loop autoclear. This owner does not yet retain a mount, copy process,
+request loop autoclear and does not unmount. This owner does not yet retain a copy process,
 read-only inspection or publication authority and is not a complete exporter.
 
 One retained owner must carry the source, stage, formatter, loop device, mount,

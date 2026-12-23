@@ -191,11 +191,30 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         .open("/dev/loop6")?;
     assert!(unsafe { export.attach_loop(competing) }.is_err());
     assert_eq!(export.phase(), ExportPhase::LoopAttached);
+    let export_mount = root.join("export-owned-mount");
+    std::fs::create_dir(&export_mount)?;
+    std::fs::write(export_mount.join("occupied"), b"keep")?;
+    assert!(unsafe { export.mount_ext4(Path::new("/dev/loop7"), &export_mount) }.is_err());
+    assert_eq!(export.phase(), ExportPhase::LoopAttached);
+    std::fs::remove_file(export_mount.join("occupied"))?;
+    // SAFETY: this disposable guest protects the device and private mount namespace.
+    unsafe { export.mount_ext4(Path::new("/dev/loop7"), &export_mount) }?;
+    assert_eq!(export.phase(), ExportPhase::Mounted);
+    assert!(export_mount.join("lost+found").is_dir());
+    assert!(unsafe { export.detach_loop() }.is_err());
+    let held = std::fs::File::open(&export_mount)?;
+    assert!(unsafe { export.unmount() }.is_err());
+    assert_eq!(export.phase(), ExportPhase::Mounted);
+    drop(held);
+    // SAFETY: the guest has released all mount users.
+    unsafe { export.unmount() }?;
+    assert_eq!(export.phase(), ExportPhase::LoopAttached);
     // SAFETY: no mount or other user has used the retained loop device.
     unsafe { export.detach_loop() }?;
     assert_eq!(export.phase(), ExportPhase::Formatted);
-    let (source_handle, mut stage, _, retained_device) = export.into_parts();
+    let (source_handle, mut stage, _, retained_device, retained_mount) = export.into_parts();
     assert!(retained_device.is_none());
+    assert!(retained_mount.is_none());
     assert!(launch.matches_merged_root(&source_handle)?);
     drop(source_handle);
     let spare_loop = std::fs::OpenOptions::new()

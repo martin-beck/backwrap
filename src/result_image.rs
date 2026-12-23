@@ -36,6 +36,8 @@ pub enum ExportPhase {
     FormatFailed,
     /// The formatted image is bound to an exclusively protected loop device.
     LoopAttached,
+    /// The retained loop device is mounted in a caller-protected namespace.
+    Mounted,
 }
 
 /// Retains the source, stage and any loop device through initial export phases.
@@ -47,6 +49,7 @@ pub struct ExportOwner {
     stage: StagedImage,
     phase: ExportPhase,
     loop_device: Option<File>,
+    mount_target: Option<PathBuf>,
 }
 
 impl ExportOwner {
@@ -70,6 +73,7 @@ impl ExportOwner {
             stage,
             phase: ExportPhase::Staged,
             loop_device: None,
+            mount_target: None,
         })
     }
 
@@ -137,6 +141,11 @@ impl ExportOwner {
     /// Meet all obligations of `StagedLoop::detach`; this is not proof of
     /// quiescence or of completed deferred kernel autoclear.
     pub unsafe fn detach_loop(&mut self) -> io::Result<()> {
+        if self.mount_target.is_some() {
+            return Err(io::Error::other(
+                "unmount the retained image before detaching its loop device",
+            ));
+        }
         let device = self
             .loop_device
             .as_ref()
@@ -147,9 +156,61 @@ impl ExportOwner {
         Ok(())
     }
 
+    /// Mount the retained loop device without releasing the source or stage.
+    ///
+    /// # Safety
+    /// Meet all obligations of `StagedLoop::mount_ext4`, protect the source,
+    /// stage and mount namespace, and retain independent recovery authority.
+    pub unsafe fn mount_ext4(&mut self, device_path: &Path, target: &Path) -> io::Result<()> {
+        if self.phase != ExportPhase::LoopAttached {
+            return Err(io::Error::other(
+                "attached loop device required before mounting",
+            ));
+        }
+        let device = self
+            .loop_device
+            .as_ref()
+            .ok_or_else(|| io::Error::other("retained loop device missing"))?;
+        mount_staged_loop(device, device_path, target)?;
+        self.mount_target = Some(target.to_owned());
+        self.phase = ExportPhase::Mounted;
+        Ok(())
+    }
+
+    /// Request unmount after independently establishing all users stopped.
+    /// Failure preserves the mount path, device and stage for recovery.
+    ///
+    /// # Safety
+    /// Meet all obligations of `StagedImageMount::unmount`; success is not
+    /// evidence of durable contents or safe publication.
+    pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        let target = self
+            .mount_target
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no retained image mount"))?;
+        rustix::mount::unmount(target, rustix::mount::UnmountFlags::empty())?;
+        self.mount_target = None;
+        self.phase = ExportPhase::LoopAttached;
+        Ok(())
+    }
+
     /// Return the source, stage and any loop device without cleanup or authorization.
-    pub fn into_parts(self) -> (File, StagedImage, ExportPhase, Option<File>) {
-        (self.source, self.stage, self.phase, self.loop_device)
+    pub fn into_parts(
+        self,
+    ) -> (
+        File,
+        StagedImage,
+        ExportPhase,
+        Option<File>,
+        Option<PathBuf>,
+    ) {
+        (
+            self.source,
+            self.stage,
+            self.phase,
+            self.loop_device,
+            self.mount_target,
+        )
     }
 }
 
@@ -767,37 +828,13 @@ impl<'a> StagedLoop<'a> {
         device_path: &Path,
         target: &Path,
     ) -> io::Result<StagedImageMount<'b, 'a>> {
-        use std::os::unix::fs::FileTypeExt;
-        if !self.active || !device_path.is_absolute() || !target.is_absolute() {
+        if !self.active {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "active device and absolute mount paths required",
             ));
         }
-        let metadata = std::fs::metadata(device_path)?;
-        if !metadata.file_type().is_block_device()
-            || metadata.rdev() != self.device.metadata()?.rdev()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "device path does not match the retained loop device",
-            ));
-        }
-        if std::fs::read_dir(target)?.next().transpose()?.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "image mount target must be empty",
-            ));
-        }
-        rustix::mount::mount(
-            device_path,
-            target,
-            "ext4",
-            rustix::mount::MountFlags::NODEV
-                | rustix::mount::MountFlags::NOSUID
-                | rustix::mount::MountFlags::NOEXEC,
-            None,
-        )?;
+        mount_staged_loop(&self.device, device_path, target)?;
         Ok(StagedImageMount {
             attached: self,
             target: target.to_owned(),
@@ -852,6 +889,39 @@ fn detach_staged_loop(device: &File) -> io::Result<()> {
     if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c01) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+fn mount_staged_loop(device: &File, device_path: &Path, target: &Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    if !device_path.is_absolute() || !target.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "absolute mount paths required",
+        ));
+    }
+    let metadata = std::fs::metadata(device_path)?;
+    if !metadata.file_type().is_block_device() || metadata.rdev() != device.metadata()?.rdev() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "device path does not match the retained loop device",
+        ));
+    }
+    if std::fs::read_dir(target)?.next().transpose()?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "image mount target must be empty",
+        ));
+    }
+    rustix::mount::mount(
+        device_path,
+        target,
+        "ext4",
+        rustix::mount::MountFlags::NODEV
+            | rustix::mount::MountFlags::NOSUID
+            | rustix::mount::MountFlags::NOEXEC,
+        None,
+    )?;
     Ok(())
 }
 
@@ -1556,11 +1626,12 @@ mod tests {
         );
         owner.recover_formatter(Duration::from_secs(1)).unwrap();
         assert_eq!(owner.phase(), ExportPhase::FormatFailed);
-        let (source_handle, stage, phase, device) = owner.into_parts();
+        let (source_handle, stage, phase, device, mount) = owner.into_parts();
         assert!(source_handle.metadata().unwrap().is_dir());
         assert_eq!(phase, ExportPhase::FormatFailed);
         assert_eq!(stage.path(), path);
         assert!(device.is_none());
+        assert!(mount.is_none());
         assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
     }
 
@@ -1610,9 +1681,10 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(regular.metadata().unwrap().is_dir());
         assert_eq!(owner.phase(), ExportPhase::Formatted);
-        let (_, stage, _, device) = owner.into_parts();
+        let (_, stage, _, device, mount) = owner.into_parts();
         assert!(stage.path().is_file());
         assert!(device.is_none());
+        assert!(mount.is_none());
     }
 
     #[test]
@@ -1632,9 +1704,10 @@ mod tests {
         owner.phase = ExportPhase::LoopAttached;
         assert!(unsafe { owner.detach_loop() }.is_err());
         assert_eq!(owner.phase(), ExportPhase::LoopAttached);
-        let (_, stage, _, device) = owner.into_parts();
+        let (_, stage, _, device, mount) = owner.into_parts();
         assert!(device.unwrap().metadata().unwrap().is_dir());
         assert!(stage.path().is_file());
+        assert!(mount.is_none());
     }
 
     #[test]
