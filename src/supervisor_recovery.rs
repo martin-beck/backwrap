@@ -8390,7 +8390,67 @@ mod tests {
         const MODE: &str = "BACKWRAP_MOUNTED_GUARDIAN_MODE";
         const TEST: &str =
             "supervisor_recovery::tests::guardian_retains_owner_created_mounted_transaction";
-        if std::env::var_os(MODE).is_some() {
+        if std::env::var(MODE).as_deref() == Ok("guardian") {
+            let parse = |name| std::env::var(name).unwrap().parse::<i32>().unwrap();
+            let socket_fd = parse("BACKWRAP_MOUNTED_GUARDIAN_SOCKET");
+            let group_fd = parse("BACKWRAP_COMBINED_GROUP_FD");
+            let owner_fd = parse("BACKWRAP_COMBINED_OWNER_FD");
+            assert!(socket_fd != group_fd && socket_fd != owner_fd && group_fd != owner_fd);
+            // SAFETY: this dedicated child exclusively owns its inherited handles.
+            let (socket, group, owner) = unsafe {
+                (
+                    UnixDatagram::from_raw_fd(socket_fd),
+                    std::os::fd::OwnedFd::from_raw_fd(group_fd),
+                    std::os::fd::OwnedFd::from_raw_fd(owner_fd),
+                )
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let lock = crate::supervisor_transfer::receive_descriptor(&socket).unwrap();
+            let root = std::env::var_os("BACKWRAP_MOUNTED_JOURNAL").unwrap();
+            let storage = std::env::var_os("BACKWRAP_MOUNTED_STORAGE").unwrap();
+            // SAFETY: the isolated test protects its paths, peers and transferred handles.
+            let group = unsafe { Cgroup::from_owned_fd(group) }.unwrap();
+            let mut journal = unsafe {
+                crate::transaction_record::ProtectedJournal::adopt_lock(
+                    std::path::Path::new(&root),
+                    lock,
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                journal.head().unwrap().unwrap().state,
+                crate::transaction_record::State::Active
+            );
+            assert_eq!(socket.send(b"A").unwrap(), 1);
+            monitor_owner_pidfd(&group, &owner, Duration::from_secs(8)).unwrap();
+            assert!(!group.populated().unwrap());
+            assert!(
+                unsafe {
+                    crate::transaction_record::ProtectedJournal::open(std::path::Path::new(&root))
+                }
+                .is_err()
+            );
+            let view = unsafe {
+                crate::storage::inspect_interrupted_btrfs_pair(
+                    std::path::Path::new(&storage),
+                    &mut journal,
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                view.read_baseline(std::path::Path::new("file"), 16)
+                    .unwrap(),
+                b"baseline"
+            );
+            assert_eq!(
+                view.read_upper(std::path::Path::new("file"), 16).unwrap(),
+                b"changed"
+            );
+            return;
+        }
+        if std::env::var(MODE).as_deref() == Ok("owner") {
             let fd = std::env::var("BACKWRAP_MOUNTED_GUARDIAN_SOCKET")
                 .unwrap()
                 .parse::<i32>()
@@ -8490,7 +8550,6 @@ mod tests {
         }
         let mut owner = command.spawn().unwrap();
         drop(sender);
-        let lock = crate::supervisor_transfer::receive_descriptor(&receiver).unwrap();
         let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
         let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
         let mut helper = unsafe {
@@ -8506,30 +8565,25 @@ mod tests {
         let helper_identity =
             unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
         unsafe { group.attach_gated_child(&helper_identity, &helper.child) }.unwrap();
-        let (group_fd, owner_fd, lock_fd) = (
+        let (group_fd, owner_fd, socket_fd) = (
             group.as_fd().as_raw_fd(),
             identity.as_fd().as_raw_fd(),
-            lock.as_raw_fd(),
+            receiver.as_raw_fd(),
         );
         let mut guardian_command = Command::new(std::env::current_exe().unwrap());
         guardian_command
-            .args([
-                "--exact",
-                "supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("BACKWRAP_COMBINED_GUARDIAN_MODE", "guardian")
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(MODE, "guardian")
             .env("BACKWRAP_COMBINED_GROUP_FD", group_fd.to_string())
             .env("BACKWRAP_COMBINED_OWNER_FD", owner_fd.to_string())
-            .env("BACKWRAP_COMBINED_LOCK_FD", lock_fd.to_string())
-            .env("BACKWRAP_COMBINED_JOURNAL", journal_root.path())
-            .env("BACKWRAP_COMBINED_STORAGE", storage.path())
+            .env("BACKWRAP_MOUNTED_GUARDIAN_SOCKET", socket_fd.to_string())
+            .env("BACKWRAP_MOUNTED_JOURNAL", journal_root.path())
+            .env("BACKWRAP_MOUNTED_STORAGE", storage.path())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         unsafe {
             guardian_command.pre_exec(move || {
-                for fd in [group_fd, owner_fd, lock_fd] {
+                for fd in [group_fd, owner_fd, socket_fd] {
                     if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -8538,16 +8592,8 @@ mod tests {
             });
         }
         let mut guardian = guardian_command.spawn().unwrap();
+        drop(receiver);
         let mut marker = [0];
-        guardian
-            .stderr
-            .as_mut()
-            .unwrap()
-            .read_exact(&mut marker)
-            .unwrap();
-        assert_eq!(marker, *b"G");
-        drop(lock);
-        assert_eq!(receiver.send(b"A").unwrap(), 1);
         owner
             .stderr
             .as_mut()
