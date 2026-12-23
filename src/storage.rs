@@ -24,12 +24,14 @@ pub trait StorageBackend {
     fn prepare(&self, parent: &Path) -> Result<OverlayTransaction, PrepareError>;
 }
 
-/// A preparation failure and the private directory created by this attempt.
-/// The path is not a durable identity or permission to delete the directory.
+/// A preparation failure and any private directory created by this attempt.
+/// The handle, when present, pins the live directory but does not prove
+/// ownership, durable identity or permission to delete it.
 #[derive(Debug)]
 pub struct PrepareError {
     pub error: io::Error,
     pub partial_directory: Option<PathBuf>,
+    pub partial_handle: Option<OwnedFd>,
 }
 
 impl std::fmt::Display for PrepareError {
@@ -399,30 +401,36 @@ impl OverlayStorage {
             .map_err(|error| PrepareError {
                 error,
                 partial_directory: None,
+                partial_handle: None,
             })?;
         let directory = temporary.keep();
-        let setup = (|| -> io::Result<OwnedFd> {
+        let mut handle = None;
+        let setup = (|| -> io::Result<()> {
             inject("created")?;
-            let handle = fs::open(
+            handle = Some(fs::open(
                 &directory,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
-            )?;
-            fs::fchmod(&handle, Mode::from_bits_truncate(0o700))?;
+            )?);
+            let directory_handle = handle.as_ref().expect("directory was just opened");
+            fs::fchmod(directory_handle, Mode::from_bits_truncate(0o700))?;
             inject("opened")?;
             for name in ["upper", "work"] {
-                fs::mkdirat(&handle, name, Mode::from_bits_truncate(0o700))?;
+                fs::mkdirat(directory_handle, name, Mode::from_bits_truncate(0o700))?;
                 inject(name)?;
             }
-            Ok(handle)
+            Ok(())
         })();
-        let handle = setup.map_err(|error| PrepareError {
-            error,
-            partial_directory: Some(directory.clone()),
-        })?;
+        if let Err(error) = setup {
+            return Err(PrepareError {
+                error,
+                partial_directory: Some(directory),
+                partial_handle: handle,
+            });
+        }
         Ok(OverlayTransaction {
             directory,
-            handle,
+            handle: handle.expect("successful preparation opened the directory"),
             mounted: false,
             btrfs_container: false,
         })
@@ -813,6 +821,15 @@ mod tests {
             assert_eq!(entries.len(), 1, "{fail_at}");
             let path = entries[0].path();
             assert_eq!(error.partial_directory.as_ref(), Some(&path));
+            assert_eq!(error.partial_handle.is_some(), fail_at != "created");
+            if let Some(handle) = &error.partial_handle {
+                let observed = fs::fstat(handle)?;
+                let current = fs::lstat(&path)?;
+                assert_eq!(
+                    (observed.st_dev, observed.st_ino),
+                    (current.st_dev, current.st_ino)
+                );
+            }
             assert!(path.is_dir());
             assert_eq!(
                 std::fs::metadata(&path)?.permissions().mode() & 0o777,
@@ -855,6 +872,40 @@ mod tests {
         }
         assert_ne!(paths[0], paths[1]);
         assert!(paths.iter().all(|path| path.is_dir()));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_handle_survives_path_replacement_and_error_conversion() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let error = OverlayStorage
+            .prepare_with(parent.path(), &mut |stage| {
+                if stage == "upper" {
+                    Err(io::Error::other("injected"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        let path = error.partial_directory.as_ref().unwrap();
+        let original = fs::fstat(error.partial_handle.as_ref().unwrap())?;
+        let renamed = parent.path().join("renamed");
+        std::fs::rename(path, &renamed)?;
+        std::fs::create_dir(path)?;
+        let replacement = fs::lstat(path)?;
+        assert_ne!(
+            (original.st_dev, original.st_ino),
+            (replacement.st_dev, replacement.st_ino)
+        );
+        let wrapped: io::Error = error.into();
+        let retained = wrapped
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<PrepareError>()
+            .unwrap();
+        let held = fs::fstat(retained.partial_handle.as_ref().unwrap())?;
+        let moved = fs::lstat(&renamed)?;
+        assert_eq!((held.st_dev, held.st_ino), (moved.st_dev, moved.st_ino));
         Ok(())
     }
     use crate::transaction_record::Record;
