@@ -182,6 +182,10 @@ impl OverlayMount<'_> {
     pub(crate) fn observed_unmount_failure(&self) -> bool {
         self.active && self.unmount_failed
     }
+
+    pub(crate) fn clear_unmount_failure(&mut self) {
+        self.unmount_failed = false;
+    }
 }
 
 fn same_live_directory(left: &OwnedFd, right: &impl AsFd) -> io::Result<bool> {

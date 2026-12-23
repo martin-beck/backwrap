@@ -551,6 +551,7 @@ impl<'a> MountedFixtureOwner<'a> {
             )
             .into());
         }
+        self.mount.clear_unmount_failure();
         // SAFETY: the caller independently verified quiescence and ownership.
         unsafe { self.journal.append(State::FailedFinalizing) }?;
         // SAFETY: the caller independently verified all mount users stopped.
@@ -568,7 +569,8 @@ impl<'a> MountedFixtureOwner<'a> {
     /// establish that this live owner previously published FailedFinalizing
     /// and received a definite unmount error, and exclude all intervening
     /// remounts or writes. Never call after an ambiguous publication, lost
-    /// handle, or process crash.
+    /// handle, or process crash. The owner-local check is necessary but does
+    /// not verify quiescence, mount identity, or resolve ambiguous publication.
     pub unsafe fn retry_failed_retained_after_unmount_error(
         &mut self,
         transaction_id: &str,
@@ -629,6 +631,7 @@ impl<'a> MountedFixtureOwner<'a> {
             )
             .into());
         }
+        self.mount.clear_unmount_failure();
         // SAFETY: the caller independently verified quiescence and ownership.
         unsafe { self.journal.append(State::Finalizing) }?;
         // SAFETY: the caller independently verified all mount users stopped.
@@ -646,6 +649,7 @@ impl<'a> MountedFixtureOwner<'a> {
     /// that this live owner previously published Finalizing and received a
     /// definite unmount error, and exclude all intervening remounts or writes.
     /// Never call after an ambiguous publication, lost handle, or process crash.
+    /// The owner-local check does not verify quiescence or mount identity.
     pub unsafe fn retry_retained_after_unmount_error(
         &mut self,
         transaction_id: &str,
@@ -1456,6 +1460,14 @@ mod tests {
             let mut layer = OverlayStorage.prepare(root)?;
             let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
             let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+            let nested = target.join("nested");
+            rustix::mount::mount_bind(&nested, &nested)?;
+            // SAFETY: this test deliberately induces a prior unrelated failure.
+            assert!(unsafe { owner.unmount() }.is_err());
+            assert!(owner.mount.observed_unmount_failure());
+            // The finalization boundary invalidates earlier failure evidence.
+            owner.mount.clear_unmount_failure();
+            rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
             let error = if failed {
                 unsafe { owner.retry_failed_retained_after_unmount_error("task") }
             } else {
