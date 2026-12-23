@@ -73,6 +73,56 @@ pub type ExportOwnerParts = (
     Option<InspectedImage>,
 );
 
+/// Keeps a launch-bound fixture borrowed while its protected source is exported.
+/// This association is an observation, not proof of process quiescence.
+#[must_use = "retain fixture and independent recovery authority until safe"]
+pub struct FixtureExportOwner<'a, 'b, 'c> {
+    fixture: &'a mut crate::offline_fixture::LaunchBoundFixture<'b, 'c>,
+    export: ExportOwner,
+}
+
+impl<'a, 'b, 'c> FixtureExportOwner<'a, 'b, 'c> {
+    /// Create an exporter after observing that the source is the fixture root.
+    ///
+    /// # Safety
+    /// Meet all obligations of ExportOwner::create; independently establish
+    /// source quiescence, prevent mount changes and retain recovery authority.
+    pub unsafe fn create(
+        fixture: &'a mut crate::offline_fixture::LaunchBoundFixture<'b, 'c>,
+        source: File,
+        directory: &Path,
+    ) -> io::Result<Self> {
+        if !fixture.matches_merged_root(&source)? {
+            return Err(io::Error::other(
+                "export source is not the fixture merged root",
+            ));
+        }
+        // SAFETY: the caller accepts the same protected and quiescent source obligations.
+        let export = unsafe { ExportOwner::create(source, directory) }?;
+        Ok(Self { fixture, export })
+    }
+
+    /// Borrow the exporter while retaining the fixture owner.
+    pub fn export(&mut self) -> &mut ExportOwner {
+        &mut self.export
+    }
+
+    /// Observe the fixture journal without implying ownership or quiescence.
+    pub fn head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.fixture.head()
+    }
+
+    /// Return the fixture and exporter without cleanup or authorization.
+    pub fn into_parts(
+        self,
+    ) -> (
+        &'a mut crate::offline_fixture::LaunchBoundFixture<'b, 'c>,
+        ExportOwner,
+    ) {
+        (self.fixture, self.export)
+    }
+}
+
 impl ExportOwner {
     /// Create a stage without changing the source or starting a formatter.
     ///

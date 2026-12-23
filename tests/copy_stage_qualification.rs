@@ -6,8 +6,8 @@
 
 use backwrap::process_lifecycle::Cgroup;
 use backwrap::result_image::{
-    CopyResult, ExportOwner, ExportPhase, FixtureImageCopy, MountedImageCopy, MountedStagedCopy,
-    PublishError, RsyncCopySpec, StagedLoop, classify_copy_result, create_stage,
+    CopyResult, ExportPhase, FixtureExportOwner, FixtureImageCopy, MountedImageCopy,
+    MountedStagedCopy, PublishError, RsyncCopySpec, StagedLoop, classify_copy_result, create_stage,
     inspect_open_loop_image_view,
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
@@ -167,7 +167,17 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the guest protects the disjoint source and destination paths.
-    let mut export = unsafe { ExportOwner::create(std::fs::File::open(&source)?, root) }?;
+    // SAFETY: this guest owns both roots; the first is deliberately unrelated.
+    assert!(
+        unsafe { FixtureExportOwner::create(&mut launch, std::fs::File::open(&lower)?, root) }
+            .is_err()
+    );
+    assert_eq!(launch.head()?.unwrap().state, State::Active);
+    // SAFETY: the guest protects the matched source and independently stopped its users.
+    let mut bound_export =
+        unsafe { FixtureExportOwner::create(&mut launch, std::fs::File::open(&source)?, root) }?;
+    assert_eq!(bound_export.head()?.unwrap().state, State::Active);
+    let export = bound_export.export();
     assert_eq!(export.phase(), ExportPhase::Staged);
     // SAFETY: this disposable guest owns the stage, paths and child wait state.
     unsafe {
@@ -328,6 +338,7 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     {
         return Err(io::Error::other("export inspection unmount failed"));
     }
+    let (_, export) = bound_export.into_parts();
     let (source_handle, stage, _, retained_device, retained_mount, retained_copy, inspected) =
         export.into_parts();
     assert!(retained_device.is_none() && retained_mount.is_none() && retained_copy.is_none());
