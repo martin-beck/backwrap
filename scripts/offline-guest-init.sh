@@ -161,11 +161,30 @@ if [ "$result" -eq 0 ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/transaction-owner-launch-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --test-threads=1 transaction_owner::tests:: --nocapture > /tmp/gated-transaction-owner-test.log 2>&1 || result=$?
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::failed_guardian_handoff_never_releases_owner_gate --nocapture > /tmp/gated-transaction-owner-test.log 2>&1 || result=$?
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::guardian_and_owner_handoff_gate_and_death --nocapture >> /tmp/gated-transaction-owner-test.log 2>&1 || result=$?
     cat /tmp/gated-transaction-owner-test.log
     grep -q "^test transaction_owner::tests::failed_guardian_handoff_never_releases_owner_gate ... ok$" /tmp/gated-transaction-owner-test.log || result=1
     grep -q "^test transaction_owner::tests::guardian_and_owner_handoff_gate_and_death ... ok$" /tmp/gated-transaction-owner-test.log || result=1
-    grep -q "^test result: ok. 2 passed; 0 failed;" /tmp/gated-transaction-owner-test.log || result=1
+    [ "$(grep -c '^test result: ok. 1 passed; 0 failed;' /tmp/gated-transaction-owner-test.log)" -eq 2 ] || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::gated_owner_prepares_and_retains_workspace --nocapture > /tmp/gated-workspace-test.log 2>&1 || result=$?
+    cat /tmp/gated-workspace-test.log
+    grep -q '^test transaction_owner::tests::gated_owner_prepares_and_retains_workspace ... ok$' /tmp/gated-workspace-test.log || result=1
+    grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/gated-workspace-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::replaced_workspace_parent_is_rejected_before_handoff --nocapture > /tmp/gated-workspace-replacement-test.log 2>&1 || result=$?
+    cat /tmp/gated-workspace-replacement-test.log
+    grep -q '^test transaction_owner::tests::replaced_workspace_parent_is_rejected_before_handoff ... ok$' /tmp/gated-workspace-replacement-test.log || result=1
+    grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/gated-workspace-replacement-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::lost_workspace_result_cannot_be_retried --nocapture > /tmp/gated-workspace-lost-result-test.log 2>&1 || result=$?
+    cat /tmp/gated-workspace-lost-result-test.log
+    grep -q '^test transaction_owner::tests::lost_workspace_result_cannot_be_retried ... ok$' /tmp/gated-workspace-lost-result-test.log || result=1
+    grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/gated-workspace-lost-result-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_death_fences_owner_before_unknown --nocapture > /tmp/guardian-owner-death-test.log 2>&1 || result=$?

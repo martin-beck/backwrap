@@ -50,6 +50,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .into_string()
         .map_err(|_| "invalid timeout")?
         .parse::<u64>()?;
+    let workspace = match args.next() {
+        None => None,
+        Some(source) => {
+            let parent = PathBuf::from(args.next().ok_or("missing workspace parent")?);
+            let target = PathBuf::from(args.next().ok_or("missing workspace target")?);
+            let source = PathBuf::from(source);
+            if !source.is_absolute() || !parent.is_absolute() || !target.is_absolute() {
+                return Err("workspace paths must be absolute".into());
+            }
+            Some((source, parent, target))
+        }
+    };
     if gate_fd == socket_fd
         || !root.is_absolute()
         || !group_path.is_absolute()
@@ -132,6 +144,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             std::thread::park();
             std::hint::black_box((&journal, &group));
+        }
+    }
+    if let Some((source, parent, target)) = workspace {
+        // SAFETY: the trusted launcher protects these paths and journal.
+        let mut storage =
+            unsafe { backwrap::storage::PreparingStorageOwner::new(journal, transaction) };
+        if unsafe { storage.prepare(&source, &parent) }.is_err() {
+            let _ = socket.send(b"F");
+            loop {
+                std::thread::park();
+                std::hint::black_box((&storage, &group));
+            }
+        }
+        let namespace = match backwrap::overlay_mount::PrivateMountNamespace::enter() {
+            Ok(namespace) => namespace,
+            Err(_) => {
+                let _ = socket.send(b"F");
+                loop {
+                    std::thread::park();
+                    std::hint::black_box((&storage, &group));
+                }
+            }
+        };
+        // SAFETY: the trusted launcher protects these paths and retains recovery.
+        let mounted = unsafe {
+            backwrap::storage_workspace::MountedWorkspace::mount(
+                &mut storage,
+                &namespace,
+                &parent,
+                &target,
+            )
+        };
+        match mounted {
+            Ok(mounted) => {
+                let _ = socket.send(b"M");
+                loop {
+                    std::thread::park();
+                    std::hint::black_box((&mounted, &group));
+                }
+            }
+            Err(_) => {
+                let _ = socket.send(b"F");
+                loop {
+                    std::thread::park();
+                    std::hint::black_box((&storage, &group));
+                }
+            }
         }
     }
     // Keep ownership live; storage preparation and payload launch are not yet wired.
