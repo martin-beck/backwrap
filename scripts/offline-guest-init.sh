@@ -107,8 +107,8 @@ if [ "$result" -eq 0 ]; then
     grep -q "^test supervisor_recovery::tests::guardian_retains_cgroup_descriptor_after_owner_death ... ok$" /tmp/guardian-cgroup-test.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-cgroup-test.log || result=1
 fi
-if [ "$result" -eq 0 ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death --nocapture > /tmp/guardian-combined-test.log 2>&1 || result=$?
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death --nocapture > /tmp/guardian-combined-test.log 2>&1 || result=$?
     cat /tmp/guardian-combined-test.log
     grep -q "^test supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death ... ok$" /tmp/guardian-combined-test.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-combined-test.log || result=1
