@@ -189,6 +189,10 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         // The sender must grant this exact launch before any watchdog exists.
         // Failure is terminal in the receiver; retain outer recovery authority.
         authorization.receive(&guardian, spec.nonce, spec.timeout)?;
+        // Record a conservative active state before any watchdog can release a
+        // payload. A failed or ambiguous publication forbids spawn and must be
+        // reconciled by independently retained recovery authority.
+        unsafe { workspace.journal_mut().append(State::Active) }.map_err(io::Error::other)?;
         let (writer, reader) = std::os::unix::net::UnixStream::pair()?;
         let monitor = crate::execution_authorization::GuardianMonitor::start(guardian, writer)?;
         // SAFETY: the monitor owns the sole writer before the watchdog starts.
@@ -227,9 +231,17 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             self.nonce,
             timeout,
             || {
-                // SAFETY: spawn requires exclusive journal and independent recovery ownership.
-                unsafe { workspace.journal_mut().append(State::Active) }
-                    .map_err(io::Error::other)?;
+                // Guarded launches publish Active before watchdog startup;
+                // legacy launches still publish on the observed exec event.
+                match workspace.journal().head()?.map(|head| head.state) {
+                    Some(State::Preparing) => {
+                        // SAFETY: spawn requires exclusive journal and independent recovery ownership.
+                        unsafe { workspace.journal_mut().append(State::Active) }
+                            .map_err(io::Error::other)?;
+                    }
+                    Some(State::Active) => {}
+                    _ => return Err(io::Error::other("launch journal state is unexpected")),
+                }
                 Ok(())
             },
         );
@@ -1159,6 +1171,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(
+            launch.workspace.journal().head()?.unwrap().state,
+            State::Active
+        );
         guardian.kill()?;
         guardian.wait()?;
         assert!(launch.exchange(Duration::from_secs(15)).is_err());
