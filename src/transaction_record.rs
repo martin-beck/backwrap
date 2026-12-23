@@ -30,6 +30,14 @@ pub struct ProtectedJournal {
     staging: std::path::PathBuf,
 }
 
+/// A failed lock adoption and the still-owned descriptor.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct JournalAdoptionError {
+    pub error: io::Error,
+    pub lock: std::os::fd::OwnedFd,
+}
+
 /// Bounded association between a journal and a named Btrfs subvolume. This
 /// record is not proof of ownership and does not authorize destructive work.
 #[cfg(target_os = "linux")]
@@ -278,6 +286,37 @@ impl ProtectedJournal {
     /// lock file, entries and staging directories must be pre-existing,
     /// stable and private; staging must not alias the entries directory.
     pub unsafe fn open(root: &Path) -> io::Result<Self> {
+        // SAFETY: this wrapper retains the path-protection requirements.
+        unsafe { Self::open_with_lock(root, None) }
+    }
+
+    /// Adopt a lock description transferred by a trusted guardian.
+    /// An error returns the descriptor without unlocking it.
+    ///
+    /// # Safety
+    /// The caller must meet `open` requirements and authenticate that the
+    /// supplied descriptor is the already exclusively locked open-file
+    /// description for this journal. File identity checks do not prove a lock,
+    /// authenticate its sender, or establish recovery ownership.
+    pub unsafe fn adopt_lock(
+        root: &Path,
+        lock: std::os::fd::OwnedFd,
+    ) -> Result<Self, JournalAdoptionError> {
+        let duplicate = match lock.as_fd().try_clone_to_owned() {
+            Ok(duplicate) => duplicate,
+            Err(error) => return Err(JournalAdoptionError { error, lock }),
+        };
+        // SAFETY: the caller accepts the same protected and authenticated scope.
+        match unsafe { Self::open_with_lock(root, Some(duplicate)) } {
+            Ok(journal) => Ok(journal),
+            Err(error) => Err(JournalAdoptionError { error, lock }),
+        }
+    }
+
+    unsafe fn open_with_lock(
+        root: &Path,
+        inherited: Option<std::os::fd::OwnedFd>,
+    ) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         if !root.is_absolute() {
             return Err(io::Error::new(
@@ -303,7 +342,28 @@ impl ProtectedJournal {
                 "journal entries must be a directory",
             ));
         }
-        let lock = JournalLock::acquire(&root.join("lock"))?;
+        let lock = if let Some(inherited) = inherited {
+            use std::os::unix::fs::MetadataExt;
+            let file = std::fs::File::from(inherited);
+            let path_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(root.join("lock"))?;
+            let supplied = file.metadata()?;
+            let observed = path_file.metadata()?;
+            if !supplied.is_file()
+                || !observed.is_file()
+                || (supplied.dev(), supplied.ino()) != (observed.dev(), observed.ino())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "guardian lock does not match journal lock",
+                ));
+            }
+            JournalLock { _file: file }
+        } else {
+            JournalLock::acquire(&root.join("lock"))?
+        };
         let staging = root.join("staging");
         let stage = std::fs::OpenOptions::new()
             .read(true)
@@ -1411,6 +1471,47 @@ mod tests {
                 Err(error) => return Err(error),
             }
         };
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guardian_adoption_preserves_lock_and_rejects_mismatched_paths() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the private journal paths.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let record = Record {
+            version: 1,
+            transaction_id: "guardian".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&record) }.unwrap();
+        let lock = journal.duplicate_lock_for_guardian()?;
+        drop(journal);
+        let other = parent.path().join("other");
+        std::fs::create_dir(&other)?;
+        std::fs::create_dir(other.join("entries"))?;
+        std::fs::create_dir(other.join("staging"))?;
+        std::fs::write(other.join("lock"), b"")?;
+        // SAFETY: the mismatch must return the original still-locked descriptor.
+        let failed = match unsafe { ProtectedJournal::adopt_lock(&other, lock) } {
+            Ok(_) => panic!("mismatched journal lock accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(failed.error.kind(), io::ErrorKind::InvalidData);
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        // SAFETY: this descriptor originated from the same protected journal.
+        let adopted = unsafe { ProtectedJournal::adopt_lock(&root, failed.lock) }.unwrap();
+        assert_eq!(adopted.head()?.unwrap(), record);
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        drop(adopted);
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
         Ok(())
     }
 
