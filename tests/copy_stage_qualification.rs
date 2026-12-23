@@ -151,6 +151,39 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
     let (copy, _, _) = copy.into_parts();
     drop(copy);
+    let failed_spec = RsyncCopySpec {
+        supervisor: Path::new("/backwrap-missing-copy-supervisor"),
+        ..spec()
+    };
+    // SAFETY: this guest retains the mount and cgroup after failed spawn.
+    assert!(
+        matches!(unsafe { MountedStagedCopy::spawn_rsync(failed_spec, &cgroup, &mut image_mount, &view) }, Err(error) if error.kind() == io::ErrorKind::NotFound)
+    );
+    assert!(!cgroup.populated()?);
+    assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
+    let copy_wrapper = root.join("slow-copy");
+    std::fs::write(&copy_wrapper, b"#!/bin/sh\nexec /bin/busybox sleep 30\n")?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&copy_wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let timeout_spec = RsyncCopySpec {
+        rsync: &copy_wrapper,
+        ..spec()
+    };
+    // The test uses a trusted wrapper which ignores rsync arguments and waits.
+    // SAFETY: this guest owns the wrapper, cgroup and all recovery authority.
+    let mut timed =
+        unsafe { MountedStagedCopy::spawn_rsync(timeout_spec, &cgroup, &mut image_mount, &view) }?;
+    let evidence = timed.wait(Duration::from_millis(100))?;
+    assert_eq!(classify_copy_result(&evidence), CopyResult::Unknown);
+    assert!(evidence.recovery.wait.is_err());
+    assert!(evidence.recovery.cgroup_cleanup.is_ok());
+    let recovery = timed.recover(Duration::from_secs(3));
+    assert!(recovery.cgroup_cleanup.is_ok());
+    assert!(!timed.populated()?);
+    let (copy, mount, _) = timed.into_parts();
+    assert!(mount.parts().1.path().is_file());
+    assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
+    drop(copy);
     drop(view);
     let nested = internal_mount.join("nested");
     std::fs::create_dir(&nested)?;
