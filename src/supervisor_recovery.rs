@@ -2559,6 +2559,7 @@ pub struct WatchdogProcess {
 pub struct OuterGuardianRecovery {
     watchdog: WatchdogProcess,
     journal: crate::transaction_record::ProtectedJournal,
+    unknown_publication_attempted: bool,
 }
 
 impl OuterGuardianRecovery {
@@ -2575,7 +2576,11 @@ impl OuterGuardianRecovery {
         watchdog: WatchdogProcess,
         journal: crate::transaction_record::ProtectedJournal,
     ) -> Self {
-        Self { watchdog, journal }
+        Self {
+            watchdog,
+            journal,
+            unknown_publication_attempted: false,
+        }
     }
 
     /// Observe the journal without relinquishing its lock.
@@ -2590,10 +2595,50 @@ impl OuterGuardianRecovery {
         self.watchdog.wait_and_recover_evidence(timeout)
     }
 
+    /// Attempt guardian recovery and record an unresolved active execution.
+    /// The two outcomes remain separate, and all owned handles remain held.
+    /// Publication is attempted once; even a pre-publication error requires
+    /// independent inspection before another attempt or state transition.
+    ///
+    /// # Safety
+    /// In addition to `new` requirements, the caller must establish that the
+    /// execution outcome is unresolved, protect journal and cgroup paths,
+    /// exclude other writers, and resolve any earlier ambiguous publication.
+    /// This operation neither proves guardian death nor authorizes cleanup,
+    /// unmount, rollback, or a later journal transition.
+    pub unsafe fn recover_and_record_unknown(&mut self, timeout: Duration) -> OuterUnknownEvidence {
+        let recovery = self.watchdog.wait_and_recover_evidence(timeout);
+        let publication = if self.unknown_publication_attempted {
+            Err(io::Error::other(
+                "unknown outcome publication already attempted; retain and inspect journal",
+            )
+            .into())
+        } else {
+            self.unknown_publication_attempted = true;
+            // SAFETY: the caller accepts the unresolved outcome and journal obligations.
+            unsafe {
+                self.journal
+                    .append(crate::transaction_record::State::ExecutionUnknown)
+            }
+        };
+        OuterUnknownEvidence {
+            recovery,
+            publication,
+        }
+    }
+
     /// Return the still-owned handles without authorizing any cleanup.
     pub fn into_parts(self) -> (WatchdogProcess, crate::transaction_record::ProtectedJournal) {
         (self.watchdog, self.journal)
     }
+}
+
+/// Independent recovery and durable-publication outcomes for an unknown run.
+#[must_use = "inspect recovery and publication separately"]
+pub struct OuterUnknownEvidence {
+    pub recovery: WatchdogRecoveryEvidence,
+    pub publication:
+        Result<crate::transaction_record::Record, crate::transaction_record::PublishError>,
 }
 
 /// Owns the watchdog and its private result channel for one trusted copy.
@@ -7991,6 +8036,7 @@ mod tests {
             state: State::Preparing,
         };
         unsafe { journal.initialize(&record) }.unwrap();
+        unsafe { journal.append(State::Active) }.unwrap();
         let lock = journal.duplicate_lock_for_guardian().unwrap();
         let adopted = unsafe { ProtectedJournal::adopt_lock(root.path(), lock) }.unwrap();
         let mut command = Command::new("/bin/busybox");
@@ -8001,11 +8047,27 @@ mod tests {
         drop(journal);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         outer.watchdog.child.kill().unwrap();
-        let evidence = outer.wait_and_recover(Duration::from_secs(3));
-        assert!(evidence.wait.as_ref().is_ok_and(|status| !status.success()));
-        assert!(evidence.termination_error.is_none());
-        assert!(evidence.cgroup_cleanup.is_ok());
-        assert_eq!(outer.journal_head().unwrap(), Some(record));
+        let evidence = unsafe { outer.recover_and_record_unknown(Duration::from_secs(3)) };
+        assert!(
+            evidence
+                .recovery
+                .wait
+                .as_ref()
+                .is_ok_and(|status| !status.success())
+        );
+        assert!(evidence.recovery.termination_error.is_none());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert_eq!(evidence.publication.unwrap().state, State::ExecutionUnknown);
+        assert_eq!(
+            outer.journal_head().unwrap().unwrap().state,
+            State::ExecutionUnknown
+        );
+        let repeated = unsafe { outer.recover_and_record_unknown(Duration::from_secs(3)) };
+        assert!(repeated.publication.is_err());
+        assert_eq!(
+            outer.journal_head().unwrap().unwrap().state,
+            State::ExecutionUnknown
+        );
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         let (watchdog, journal) = outer.into_parts();
         drop(watchdog);
