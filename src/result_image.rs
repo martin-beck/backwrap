@@ -206,7 +206,7 @@ impl ExportOwner {
     /// Start a supervised copy while retaining source, stage and mount state.
     ///
     /// # Safety
-    /// Meet 60MountedStagedCopy::spawn_rsync60 obligations. The caller must
+    /// Meet MountedStagedCopy::spawn_rsync obligations. The caller must
     /// ensure the spec names the retained source, destination and cgroup and
     /// preserve independent recovery authority; identity checks are snapshots.
     pub unsafe fn spawn_rsync(

@@ -224,6 +224,21 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(!export_cgroup.populated()?);
     drop(unrelated);
     let export_view = std::fs::File::open(&export_payload)?;
+    let failed_spec = RsyncCopySpec {
+        rsync: Path::new("/bin/false"),
+        ..export_spec()
+    };
+    // SAFETY: this guest owns the paths and intentionally failing trusted tool.
+    unsafe { export.spawn_rsync(failed_spec, &export_cgroup, &export_view) }?;
+    let failed = export.wait_copy(Duration::from_secs(20))?;
+    assert_ne!(classify_copy_result(&failed), CopyResult::Completed);
+    assert_eq!(export.phase(), ExportPhase::CopyStarted);
+    assert!(unsafe { export.unmount() }.is_err());
+    assert!(!export_cgroup.populated()?);
+    // SAFETY: the test retains failed-copy recovery authority through cleanup.
+    let failed_owner = unsafe { export.take_copy() }?;
+    assert_eq!(export.phase(), ExportPhase::Mounted);
+    drop(failed_owner);
     // SAFETY: guest owns the source, image, mount, paths and recovery cgroup.
     unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &export_view) }?;
     assert_eq!(export.phase(), ExportPhase::CopyStarted);
