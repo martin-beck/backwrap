@@ -149,6 +149,12 @@ if [ "$result" -eq 0 ]; then
     grep -q "^test supervisor_recovery::tests::transaction_guardian_process_retains_unknown_after_owner_death ... ok$" /tmp/transaction-guardian-test.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/transaction-guardian-test.log || result=1
 fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction --nocapture > /tmp/guardian-nested-owner-test.log 2>&1 || result=$?
+    cat /tmp/guardian-nested-owner-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction ... ok$" /tmp/guardian-nested-owner-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-nested-owner-test.log || result=1
+fi
 if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::nested_watchdog_stops_payload_after_owner_process_death --nocapture > /tmp/nested-owner-death-test.log 2>&1 || result=$?
     cat /tmp/nested-owner-death-test.log
