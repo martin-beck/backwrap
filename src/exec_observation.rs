@@ -101,6 +101,15 @@ impl NestedTracee {
     }
 
     fn attach_with_options(&mut self, timeout: Duration, options: libc::c_int) -> io::Result<()> {
+        self.attach_with_options_and_check(timeout, options, &mut || Ok(()))
+    }
+
+    fn attach_with_options_and_check(
+        &mut self,
+        timeout: Duration,
+        options: libc::c_int,
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.state != NestedState::Unattached {
             return Err(io::Error::other(
                 "nested tracee is already attached or resolved",
@@ -110,7 +119,7 @@ impl NestedTracee {
         ptrace(libc::PTRACE_SEIZE, pid, options as usize)?;
         self.state = NestedState::Attached;
         ptrace(libc::PTRACE_INTERRUPT, pid, 0)?;
-        let status = wait_event(pid, timeout)?;
+        let status = wait_event_with_check(pid, timeout, check)?;
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
             self.state = NestedState::Finished;
             return Err(io::Error::other("nested tracee exited during attachment"));
@@ -134,14 +143,31 @@ impl NestedTracee {
     /// trusted helper is poised immediately before its gate read, with a
     /// stable descriptor table and an exclusively held gate writer.
     pub unsafe fn attach_at_gate(&mut self, gate_fd: i32, timeout: Duration) -> io::Result<()> {
-        self.attach_with_options(
+        // SAFETY: this wrapper retains the same caller obligations.
+        unsafe { self.attach_at_gate_with_check(gate_fd, timeout, &mut || Ok(())) }
+    }
+
+    /// Like `attach_at_gate`, also checking a caller-owned liveness source
+    /// while waiting. Errors leave the tracee owned for explicit recovery.
+    ///
+    /// # Safety
+    /// The caller must meet all `attach_at_gate` obligations. The callback
+    /// must be bounded and must not alter tracing, wait state or the gate.
+    pub(crate) unsafe fn attach_at_gate_with_check(
+        &mut self,
+        gate_fd: i32,
+        timeout: Duration,
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.attach_with_options_and_check(
             timeout,
             libc::PTRACE_O_TRACEEXEC | libc::PTRACE_O_TRACESYSGOOD,
+            check,
         )?;
         let pid = self.active_pid()?;
         ptrace(libc::PTRACE_SYSCALL, pid, 0)?;
         self.state = NestedState::Attached;
-        let status = wait_event(pid, timeout)?;
+        let status = wait_event_with_check(pid, timeout, check)?;
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
             self.state = NestedState::Finished;
             return Err(io::Error::other("nested tracee exited before gate read"));
@@ -157,13 +183,23 @@ impl NestedTracee {
     /// Continue a stopped tracee and observe an exec event. The caller must
     /// separately control the gate. Errors retain unresolved tracing state.
     pub fn wait_for_exec(&mut self, timeout: Duration) -> io::Result<StartEvidence> {
+        self.wait_for_exec_with_check(timeout, &mut || Ok(()))
+    }
+
+    /// Observe exec while checking a bounded caller-owned liveness source.
+    /// Errors retain unresolved tracing state for independent recovery.
+    pub(crate) fn wait_for_exec_with_check(
+        &mut self,
+        timeout: Duration,
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<StartEvidence> {
         if self.state != NestedState::Stopped {
             return Err(io::Error::other("nested tracee is not stopped for exec"));
         }
         let pid = self.active_pid()?;
         ptrace(libc::PTRACE_CONT, pid, 0)?;
         self.state = NestedState::Attached;
-        let status = wait_event(pid, timeout)?;
+        let status = wait_event_with_check(pid, timeout, check)?;
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
             self.state = NestedState::Finished;
             return Err(io::Error::other("nested tracee exited before exec"));
@@ -636,8 +672,17 @@ fn ptrace(request: libc::c_uint, pid: libc::pid_t, data: usize) -> io::Result<()
 }
 
 fn wait_event(pid: libc::pid_t, timeout: Duration) -> io::Result<libc::c_int> {
+    wait_event_with_check(pid, timeout, &mut || Ok(()))
+}
+
+fn wait_event_with_check(
+    pid: libc::pid_t,
+    timeout: Duration,
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<libc::c_int> {
     let start = Instant::now();
     loop {
+        check()?;
         let mut status = 0;
         // SAFETY: status points to writable memory and pid is a caller-owned child.
         let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
@@ -668,6 +713,58 @@ fn is_event(status: libc::c_int, event: libc::c_int) -> bool {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn trace_wait_checks_owner_before_consuming_events() {
+        let start = Instant::now();
+        let error = wait_event_with_check(
+            std::process::id() as i32,
+            Duration::from_secs(5),
+            &mut || {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "owner disconnected",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn trace_wait_interrupts_when_owner_dies_while_waiting() {
+        use std::os::unix::net::UnixStream;
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let (owner, peer) = UnixStream::pair().unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            peer.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let start = Instant::now();
+        let result = wait_event_with_check(child.id() as i32, Duration::from_secs(5), &mut || {
+            let mut poll = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(&owner),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut poll, 1, 0) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if poll.revents != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "owner disconnected",
+                ));
+            }
+            Ok(())
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        closer.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn unexpected_initial_or_exec_stops_are_recovery_only() {

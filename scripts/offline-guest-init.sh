@@ -154,6 +154,10 @@ if [ "$result" -eq 0 ]; then
     cat /tmp/nested-owner-death-test.log
     grep -q "^test supervisor_recovery::tests::nested_watchdog_stops_payload_after_owner_process_death ... ok$" /tmp/nested-owner-death-test.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/nested-owner-death-test.log || result=1
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /identity-test --ignored --exact supervisor_recovery::tests::nested_watchdog_stops_payload_when_owner_dies_during_exec_ack --nocapture > /tmp/nested-owner-ack-test.log 2>&1 || result=$?
+    cat /tmp/nested-owner-ack-test.log
+    grep -q "^test supervisor_recovery::tests::nested_watchdog_stops_payload_when_owner_dies_during_exec_ack ... ok$" /tmp/nested-owner-ack-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/nested-owner-ack-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
     /identity-test --ignored --exact offline_fixture::tests::mounted_fixture_owner_retains_handles_after_busy_unmount --nocapture > /tmp/owner-test.log 2>&1 || result=$?
