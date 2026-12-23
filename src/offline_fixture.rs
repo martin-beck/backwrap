@@ -298,7 +298,24 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         unsafe { self.launch.record_active_failed() }
     }
 
-    /// Finalize a failed payload without releasing the teardown owner.
+    /// Record an interrupted exchange while retaining all teardown handles.
+    ///
+    /// # Safety
+    /// The caller must meet `LaunchBoundFixture::record_failed_exchange`
+    /// obligations and independently maintain quiescence and protected paths.
+    pub unsafe fn record_failed_exchange_after_recovery(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        if self.unmounted {
+            return Err(io::Error::other("fixture was already unmounted").into());
+        }
+        // SAFETY: the caller accepts the same failure and ownership obligations.
+        unsafe { self.launch.record_failed_exchange() }
+    }
+
+    /// Finalize a failed payload or interrupted exchange without releasing
+    /// the teardown owner.
     ///
     /// # Safety
     /// The caller must meet `LaunchBoundFixture::finalize_failed_retained`
@@ -666,17 +683,7 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
     pub unsafe fn record_failed_exchange(
         &mut self,
     ) -> Result<(), crate::transaction_record::PublishError> {
-        if !self.attempted {
-            return Err(io::Error::other("fixture exchange was not attempted").into());
-        }
-        let failed = self
-            .evidence
-            .as_ref()
-            .is_some_and(|evidence| evidence.exchange.is_err())
-            || self.watchdog.unwind_recovery_evidence().is_some();
-        if !failed {
-            return Err(io::Error::other("fixture exchange failure was not observed").into());
-        }
+        self.require_failed_exchange()?;
         let head = self
             .fixture
             .head()?
@@ -694,20 +701,18 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         }
     }
 
-    /// Retain failed output without releasing this launch owner.
+    /// Retain failed output after a failed payload or interrupted exchange,
+    /// without releasing this launch owner.
     ///
     /// # Safety
-    /// The caller must meet the obligations of `record_active_failed` and
-    /// `MountedFixtureOwner::finalize_failed_retained`; observations do not
-    /// establish quiescence, durable ownership or crash recovery.
+    /// The caller must independently verify a failed outcome and meet the
+    /// obligations of `record_active_failed` or `record_failed_exchange`, as
+    /// applicable, and `MountedFixtureOwner::finalize_failed_retained`.
+    /// Observations do not establish quiescence, durable ownership or recovery.
     pub unsafe fn finalize_failed_retained(
         &mut self,
     ) -> Result<(), crate::transaction_record::PublishError> {
-        let evidence = self
-            .evidence
-            .as_ref()
-            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
-        validate_failed_fixture_observations(evidence)?;
+        self.require_failed_outcome()?;
         // SAFETY: the caller accepts the failed-finalization obligations.
         unsafe { self.fixture.finalize_failed_retained(&self.transaction_id) }
     }
@@ -720,11 +725,7 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
     pub unsafe fn retry_failed_retained_after_unmount_error(
         &mut self,
     ) -> Result<(), crate::transaction_record::PublishError> {
-        let evidence = self
-            .evidence
-            .as_ref()
-            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
-        validate_failed_fixture_observations(evidence)?;
+        self.require_failed_outcome()?;
         // SAFETY: the caller accepts the same live-owner obligations.
         unsafe {
             self.fixture
@@ -740,16 +741,37 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
     pub unsafe fn retry_failed_retained_after_unpublished_record(
         &mut self,
     ) -> Result<(), crate::transaction_record::PublishError> {
-        let evidence = self
-            .evidence
-            .as_ref()
-            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
-        validate_failed_fixture_observations(evidence)?;
+        self.require_failed_outcome()?;
         // SAFETY: the caller accepts the same live-owner obligations.
         unsafe {
             self.fixture
                 .retry_failed_retained_after_unpublished_record(&self.transaction_id)
         }
+    }
+
+    fn require_failed_exchange(&self) -> io::Result<()> {
+        if !self.attempted {
+            return Err(io::Error::other("fixture exchange was not attempted"));
+        }
+        if self.evidence.as_ref().is_none_or(|e| e.exchange.is_ok())
+            && self.watchdog.unwind_recovery_evidence().is_none()
+        {
+            return Err(io::Error::other(
+                "fixture exchange failure was not observed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_failed_outcome(&self) -> io::Result<()> {
+        if self.require_failed_exchange().is_ok() {
+            return Ok(());
+        }
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_failed_fixture_observations(evidence)
     }
 }
 
