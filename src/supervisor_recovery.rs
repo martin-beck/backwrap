@@ -6787,6 +6787,7 @@ mod tests {
             "owned-unpublished-retained",
             "owned-ambiguous-retained",
             "owned-bad-nonce",
+            "owned-unattempted-preparing",
             "owned-unattempted-active",
             "owned-busy",
             "owned-lost-ack",
@@ -7204,7 +7205,7 @@ mod tests {
                     drop(owner);
                     continue;
                 }
-                if case == "owned-bad-nonce" {
+                if case == "owned-unattempted-preparing" {
                     // A watchdog may have released the payload before the owner
                     // consumes any event; no exchange evidence is not success.
                     let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
@@ -7320,6 +7321,28 @@ mod tests {
                 let exchanged = launch.exchange(Duration::from_secs(5));
                 assert!(launch.evidence().is_some());
                 assert!(launch.exchange(Duration::from_secs(5)).is_err());
+                if case == "owned-bad-nonce" {
+                    assert!(exchanged.is_err());
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Preparing);
+                    let mut teardown = crate::offline_fixture::FixtureTeardown::new(launch);
+                    let recovery = teardown.recover_processes(Duration::from_secs(3));
+                    assert!(recovery.reaped_status.is_some());
+                    assert!(recovery.cgroup_cleanup.is_ok());
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
+                    // SAFETY: this disposable guest owns and quiesces the fixture.
+                    unsafe { teardown.record_failed_exchange_after_recovery() }.unwrap();
+                    assert_eq!(
+                        teardown.head().unwrap().unwrap().state,
+                        State::ExecutionUnknown
+                    );
+                    assert!(unsafe { teardown.unmount_after_recovery() }.is_err());
+                    assert!(unsafe { teardown.finalize_failed_retained_after_recovery() }.is_err());
+                    drop(teardown.into_launch());
+                    drop(merged_view);
+                    drop(unrelated_view);
+                    drop(owner);
+                    continue;
+                }
                 if matches!(
                     case,
                     "owned-payload-failure"
