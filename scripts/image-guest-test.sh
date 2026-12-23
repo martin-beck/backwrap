@@ -53,5 +53,5 @@ echo "Guest artifacts: $work_dir"
 timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m "${BACKWRAP_GUEST_MEMORY_MIB:-1024}" -smp 2 \
     -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" \
     -drive "file=$disk,format=raw,if=virtio" -append "console=ttyS0 panic=-1 rdinit=/init" > "$work_dir/console.log" 2>&1
-grep -q "^BACKWRAP_IMAGE_GUEST_RESULT=0" "$work_dir/console.log"
+python3 "$(dirname "$0")/check_guest_log.py" "$work_dir/console.log"
 echo "Image qualification passed: $work_dir"

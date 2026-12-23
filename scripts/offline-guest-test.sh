@@ -75,7 +75,7 @@ if [ -n "${BACKWRAP_BTRFS_CONTROL:-}" ]; then
     timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init backwrap_control=$BACKWRAP_BTRFS_CONTROL" > "$work_dir/control.log" 2>&1
-    grep -q "BACKWRAP_CONTROL=$BACKWRAP_BTRFS_CONTROL RESULT=0" "$work_dir/control.log"
+    python3 "$(dirname "$0")/check_guest_log.py" --result-marker "BACKWRAP_CONTROL=$BACKWRAP_BTRFS_CONTROL RESULT=0" "$work_dir/control.log"
     echo "Btrfs control passed: $work_dir"
 elif [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
     [ -n "$disk" ] || { echo "two-boot test requires a disposable Btrfs image" >&2; exit 1; }
@@ -83,12 +83,12 @@ elif [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
         timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
             -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
             -append "console=ttyS0 panic=-1 rdinit=/init backwrap_phase=$phase" > "$work_dir/$phase.log" 2>&1
-        grep -q "BACKWRAP_REBOOT_PHASE=$phase RESULT=0" "$work_dir/$phase.log"
+        python3 "$(dirname "$0")/check_guest_log.py" --result-marker "BACKWRAP_REBOOT_PHASE=$phase RESULT=0" "$work_dir/$phase.log"
     done
     echo "Two-boot guest passed: $work_dir"
 else
     timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
-    grep -q "BACKWRAP_GUEST_RESULT=0" "$work_dir/console.log"
+    python3 "$(dirname "$0")/check_guest_log.py" --result-marker BACKWRAP_GUEST_RESULT=0 "$work_dir/console.log"
 fi
