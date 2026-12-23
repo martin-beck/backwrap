@@ -605,6 +605,71 @@ mod tests {
 
     #[test]
     #[ignore = "requires disposable cgroup, bubblewrap and offline supervisor in the guest"]
+    fn offline_watchdog_seccomp_install_failure_never_executes() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group = tempfile::Builder::new()
+            .prefix("backwrap-offline-seccomp-failure-")
+            .tempdir_in(parent)
+            .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        // SAFETY: this disposable guest protects the cgroup and all launch paths.
+        let cgroup = unsafe { Cgroup::open(group.path()) }.unwrap();
+        let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+            [(libc::SYS_seccomp, vec![])].into_iter().collect(),
+            seccompiler::SeccompAction::Allow,
+            seccompiler::SeccompAction::Errno(libc::EPERM as u32),
+            std::env::consts::ARCH.try_into().unwrap(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let mut command = Command::new("/backwrap-offline-supervisor");
+        command.args([
+            "watchdog",
+            group.path().to_str().unwrap(),
+            "/backwrap-exec-helper",
+            workspace.path().to_str().unwrap(),
+            "/bin/busybox",
+            "12000",
+            "21212121212121212121212121212121",
+            "sh",
+            "-c",
+            "echo bad > /work/started",
+        ]);
+        command.stdout(Stdio::null());
+        // SAFETY: this test-owned filter only denies further seccomp installation;
+        // it is inherited by the real helper and cannot weaken any policy.
+        unsafe {
+            command.pre_exec(move || seccompiler::apply_filter(&program).map_err(io::Error::other));
+        }
+        // SAFETY: this test owns the watchdog and private channels.
+        let (mut watchdog, mut result, mut event, lifetime) =
+            unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, cgroup) }.unwrap();
+        let mut published = false;
+        let evidence = watchdog.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [33; 16],
+            Duration::from_secs(12),
+            || {
+                published = true;
+                Ok(())
+            },
+        );
+        assert!(!published);
+        assert!(evidence.exchange.is_err());
+        assert!(evidence.recovery.wait.is_ok());
+        assert!(evidence.recovery.termination_error.is_none());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(evidence.watchdog_result.is_none());
+        assert!(!workspace.path().join("started").exists());
+        drop(lifetime);
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup, bubblewrap and offline supervisor in the guest"]
     fn offline_watchdog_stops_payload_after_owner_death() {
         use std::io::{Read, Write};
         use std::process::Stdio;
