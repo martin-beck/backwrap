@@ -189,6 +189,12 @@ pub unsafe fn receive_helper_pidfd_and_ack(socket: &UnixDatagram) -> io::Result<
 
 /// Send one pidfd and a one-byte protocol marker over a connected datagram.
 pub fn send(socket: &UnixDatagram, pidfd: BorrowedFd<'_>) -> io::Result<()> {
+    send_descriptor(socket, pidfd)
+}
+
+/// Send a descriptor over a private, authenticated channel. The receiver must
+/// independently validate its identity and retain authority on all failures.
+pub(crate) fn send_descriptor(socket: &UnixDatagram, descriptor: BorrowedFd<'_>) -> io::Result<()> {
     let mut byte = b'P';
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -209,7 +215,7 @@ pub fn send(socket: &UnixDatagram, pidfd: BorrowedFd<'_>) -> io::Result<()> {
         (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as usize;
         libc::CMSG_DATA(cmsg)
             .cast::<libc::c_int>()
-            .write_unaligned(pidfd.as_raw_fd());
+            .write_unaligned(descriptor.as_raw_fd());
         if libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) != 1 {
             return Err(io::Error::last_os_error());
         }
@@ -219,6 +225,25 @@ pub fn send(socket: &UnixDatagram, pidfd: BorrowedFd<'_>) -> io::Result<()> {
 
 /// Receive exactly one descriptor without leaking descriptors on malformed input.
 pub fn receive(socket: &UnixDatagram) -> io::Result<OwnedFd> {
+    let fd = receive_descriptor(socket)?;
+    // Signal 0 validates this is a pidfd without affecting the target process.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+/// Receive one descriptor without authenticating its sender or identity.
+pub(crate) fn receive_descriptor(socket: &UnixDatagram) -> io::Result<OwnedFd> {
     let mut byte = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -266,24 +291,10 @@ pub fn receive(socket: &UnixDatagram) -> io::Result<OwnedFd> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid pidfd transfer",
+            "invalid descriptor transfer",
         ));
     }
-    let fd = fds.pop().unwrap();
-    // Signal 0 validates this is a pidfd without affecting the target process.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd.as_raw_fd(),
-            0,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fd)
+    Ok(fds.pop().unwrap())
 }
 
 /// Send a pidfd and wait for confirmation that the receiving process retained it.
@@ -432,6 +443,30 @@ fn pidfd_target(pidfd: &impl AsFd) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_descriptor_transfer_preserves_open_file_description() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"retained").unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        send_descriptor(&sender, file.as_fd()).unwrap();
+        let fd = receive_descriptor(&receiver).unwrap();
+        let mut retained = std::fs::File::from(fd);
+        let mut text = String::new();
+        retained.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "retained");
+        assert_eq!(file.stream_position().unwrap(), 8);
+    }
+
+    #[test]
+    fn pidfd_receiver_rejects_transferred_regular_file() {
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        let file = tempfile::tempfile().unwrap();
+        send_descriptor(&sender, file.as_fd()).unwrap();
+        assert!(receive(&receiver).is_err());
+    }
 
     #[test]
     fn kernel_sender_reports_actual_sender_not_socketpair_creator() {
