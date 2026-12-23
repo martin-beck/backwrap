@@ -229,6 +229,23 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     );
     assert!(!payload_cgroup.populated()?);
     assert_eq!(owner.head()?.unwrap().state, State::Preparing);
+    // Nested mode must retain the same cgroup identity check before launch.
+    assert!(
+        unsafe {
+            backwrap::offline_fixture::LaunchBoundFixture::spawn_nested_fixture_watchdog(
+                &mut owner,
+                backwrap::offline_fixture::FixtureWatchdogSpec {
+                    cgroup_path: wrong_group.path(),
+                    ..spec()
+                },
+                &payload_cgroup,
+                "image-fixture".into(),
+            )
+        }
+        .is_err()
+    );
+    assert!(!payload_cgroup.populated()?);
+    assert_eq!(owner.head()?.unwrap().state, State::Preparing);
     // SAFETY: the guest protects the channels, cgroup, journal and mount.
     let mut launch = unsafe {
         backwrap::offline_fixture::LaunchBoundFixture::spawn_fixture_watchdog(
