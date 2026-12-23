@@ -106,6 +106,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-owner-death.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::guardian_exit_before_watchdog_spawn_denies_payload --nocapture > /tmp/offline-pre-monitor.log 2>&1 || result=$?
+        cat /tmp/offline-pre-monitor.log
+        grep -q "^test offline_launch::tests::guardian_exit_before_watchdog_spawn_denies_payload ... ok$" /tmp/offline-pre-monitor.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-pre-monitor.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_reports_nonzero_and_encoded_signal_exit_status --nocapture > /tmp/offline-exit-status.log 2>&1 || result=$?
         cat /tmp/offline-exit-status.log
         grep -q "^test offline_launch::tests::offline_watchdog_reports_nonzero_and_encoded_signal_exit_status ... ok$" /tmp/offline-exit-status.log || result=1
