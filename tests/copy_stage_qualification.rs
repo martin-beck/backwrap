@@ -281,6 +281,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     assert!(!export_cgroup.populated()?);
     drop(unrelated);
     let export_view = std::fs::File::open(&export_payload)?;
+    let path_only_view = std::fs::File::from(rustix::fs::open(
+        &export_payload,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    assert!(unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &path_only_view) }.is_err());
+    drop(path_only_view);
     let wrong_group = RsyncCopySpec {
         cgroup_path: other_group.path(),
         ..export_spec()
@@ -300,6 +307,46 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         unsafe { export.spawn_rsync(wrong_destination, &export_cgroup, &export_view) }.is_err()
     );
     assert!(!export_cgroup.populated()?);
+    // Hold the trusted copy tool before it resolves either directory descriptor.
+    let copy_barrier = root.join("copy-barrier");
+    let copy_ready = root.join("copy-ready");
+    let delayed_copy = root.join("delayed-copy");
+    std::fs::write(
+        &delayed_copy,
+        format!(
+            "#!/bin/sh\n: > {}\nwhile [ ! -e {} ]; do /bin/busybox sleep 0.01; done\nexec /usr/bin/rsync \"$@\"\n",
+            copy_ready.display(),
+            copy_barrier.display()
+        ),
+    )?;
+    std::fs::set_permissions(&delayed_copy, std::fs::Permissions::from_mode(0o700))?;
+    let delayed_spec = RsyncCopySpec {
+        rsync: &delayed_copy,
+        ..export_spec()
+    };
+    unsafe { export.spawn_rsync(delayed_spec, &export_cgroup, &export_view) }?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !copy_ready.exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("copy barrier did not become ready"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let moved_payload = export_mount.join("payload-held");
+    std::fs::rename(&export_payload, &moved_payload)?;
+    std::fs::create_dir(&export_payload)?;
+    std::fs::write(&copy_barrier, b"continue")?;
+    let pinned_result = export.wait_copy(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&pinned_result), CopyResult::Completed);
+    assert_eq!(std::fs::read(moved_payload.join("file"))?, b"stage copy");
+    assert!(!export_payload.join("file").exists());
+    let pinned_owner = unsafe { export.take_copy() }?;
+    drop(pinned_owner);
+    std::fs::remove_dir(&export_payload)?;
+    std::fs::rename(&moved_payload, &export_payload)?;
+    std::fs::remove_file(&copy_barrier)?;
+    std::fs::remove_file(&copy_ready)?;
+    std::fs::remove_file(&delayed_copy)?;
     let failed_spec = RsyncCopySpec {
         rsync: Path::new("/bin/false"),
         ..export_spec()
