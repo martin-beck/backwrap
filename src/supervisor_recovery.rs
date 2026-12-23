@@ -2463,6 +2463,65 @@ fn validate_owner_pidfd(owner_pidfd: &std::os::fd::OwnedFd) -> io::Result<()> {
     }
 }
 
+/// A failed journal handoff and any received recovery authority.
+pub enum JournalHandoffError {
+    Receive(io::Error),
+    Adopt(crate::transaction_record::JournalAdoptionError),
+    Retained {
+        error: io::Error,
+        journal: crate::transaction_record::ProtectedJournal,
+    },
+}
+
+/// Adopt a transferred journal lock, validate its association, then acknowledge.
+/// On failure, return any received lock or adopted journal to the caller.
+///
+/// # Safety
+/// The caller must exclusively control and authenticate both socket endpoints,
+/// protect all journal and cgroup paths and ancestors, authenticate the lock
+/// and cgroup as the intended transaction, and retain separate recovery
+/// authority across lost or ambiguous acknowledgements. The socket must have
+/// bounded read and write deadlines. Identity comparisons do not authenticate
+/// authority or authorize payload release. The caller must independently
+/// resolve ambiguous journal and association publications before handoff.
+pub unsafe fn receive_journal_and_ack(
+    socket: &std::os::unix::net::UnixDatagram,
+    root: &std::path::Path,
+    cgroup: &Cgroup,
+    transaction_id: &str,
+) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
+    let lock = crate::supervisor_transfer::receive_descriptor(socket)
+        .map_err(JournalHandoffError::Receive)?;
+    // SAFETY: the caller authenticates the transferred lock and protected path.
+    let journal = unsafe { crate::transaction_record::ProtectedJournal::adopt_lock(root, lock) }
+        .map_err(JournalHandoffError::Adopt)?;
+    let validation = (|| {
+        let head = journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.state != crate::transaction_record::State::Active
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "guardian journal does not match active transaction",
+            ));
+        }
+        journal.verify_cgroup_identity(cgroup)?;
+        if socket.send(b"A")? != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "guardian journal acknowledgement failed",
+            ));
+        }
+        Ok(())
+    })();
+    match validation {
+        Ok(()) => Ok(journal),
+        Err(error) => Err(JournalHandoffError::Retained { error, journal }),
+    }
+}
+
 /// Retains the live handles associated with an interrupted transaction.
 ///
 /// This is an ownership container for already established authority, not a
@@ -8600,6 +8659,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
+    fn journal_handoff_retains_authority_on_failure() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::os::unix::net::UnixDatagram;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group_dir = tempfile::Builder::new()
+            .prefix("backwrap-journal-handoff-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup and journal.
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let record = Record {
+            version: 1,
+            transaction_id: "handoff".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&record) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("handoff", &group) }.unwrap();
+        unsafe { journal.append(State::Active) }.unwrap();
+
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        crate::supervisor_transfer::send_descriptor(&sender, lock.as_fd()).unwrap();
+        let received = unsafe {
+            receive_journal_and_ack(&receiver, &root.path().join("missing"), &group, "handoff")
+        };
+        let lock = match received {
+            Err(JournalHandoffError::Adopt(error)) => error.lock,
+            _ => panic!("expected retained lock"),
+        };
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(lock);
+
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        crate::supervisor_transfer::send_descriptor(&sender, lock.as_fd()).unwrap();
+        let received = unsafe { receive_journal_and_ack(&receiver, root.path(), &group, "wrong") };
+        let retained = match received {
+            Err(JournalHandoffError::Retained { journal, .. }) => journal,
+            _ => panic!("expected retained journal"),
+        };
+        assert_eq!(retained.head().unwrap().unwrap().state, State::Active);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(retained);
+
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        crate::supervisor_transfer::send_descriptor(&sender, lock.as_fd()).unwrap();
+        drop(sender);
+        let received =
+            unsafe { receive_journal_and_ack(&receiver, root.path(), &group, "handoff") };
+        let retained = match received {
+            Err(JournalHandoffError::Retained { journal, .. }) => journal,
+            _ => panic!("expected retained journal after ack failure"),
+        };
+        assert_eq!(retained.head().unwrap().unwrap().state, State::Active);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+    }
+
+    #[test]
     #[ignore = "requires disposable Btrfs, cgroup and BACKWRAP_TEST_HELPER"]
     fn guardian_retains_owner_created_mounted_transaction() {
         use std::io::{Read, Write};
@@ -8626,18 +8752,22 @@ mod tests {
             socket
                 .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
-            let lock = crate::supervisor_transfer::receive_descriptor(&socket).unwrap();
             let root = std::env::var_os("BACKWRAP_MOUNTED_JOURNAL").unwrap();
             let storage = std::env::var_os("BACKWRAP_MOUNTED_STORAGE").unwrap();
             // SAFETY: the isolated test protects its paths, peers and transferred handles.
             let group = unsafe { Cgroup::from_owned_fd(group) }.unwrap();
-            let journal = unsafe {
-                crate::transaction_record::ProtectedJournal::adopt_lock(
+            let journal = match unsafe {
+                receive_journal_and_ack(
+                    &socket,
                     std::path::Path::new(&root),
-                    lock,
+                    &group,
+                    "owner-mounted",
                 )
-            }
-            .unwrap();
+            } {
+                Ok(journal) => journal,
+                Err(_) => panic!("journal handoff failed"),
+            };
+            assert_eq!(socket.send(b"R").unwrap(), 1);
             // SAFETY: this isolated test establishes and protects the association.
             let guardian =
                 unsafe { GuardianTransaction::new(journal, group, owner, storage.into()) };
@@ -8681,7 +8811,6 @@ mod tests {
             );
             guardian.cgroup = correct;
             guardian.verify_cgroup_identity().unwrap();
-            assert_eq!(socket.send(b"A").unwrap(), 1);
             // SAFETY: this test substitutes an unrelated descriptor to exercise
             // the failure path, restoring the authenticated pidfd immediately.
             let real_owner = std::mem::replace(
@@ -8798,6 +8927,8 @@ mod tests {
             let mut ack = [0];
             assert_eq!(socket.recv(&mut ack).unwrap(), 1);
             assert_eq!(ack, *b"A");
+            assert_eq!(socket.recv(&mut ack).unwrap(), 1);
+            assert_eq!(ack, *b"R");
             // SAFETY: this dedicated fixture owns the gated child, cgroup and wait state;
             // the guardian has already retained independent cleanup authority.
             let started = unsafe {
