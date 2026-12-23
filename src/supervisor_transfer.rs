@@ -303,6 +303,10 @@ pub(crate) fn receive_descriptor(socket: &UnixDatagram) -> io::Result<OwnedFd> {
 /// prove placement, tracing, or permission to release the execution gate.
 pub fn send_and_wait(socket: &UnixDatagram, pidfd: BorrowedFd<'_>) -> io::Result<()> {
     send(socket, pidfd)?;
+    receive_ack(socket)
+}
+
+pub(crate) fn receive_ack(socket: &UnixDatagram) -> io::Result<()> {
     let mut reply = [0; 1];
     // MSG_TRUNC returns the full datagram length so a valid prefix with extra
     // bytes cannot be mistaken for an exact acknowledgement.

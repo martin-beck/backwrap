@@ -2473,6 +2473,75 @@ pub enum JournalHandoffError {
     },
 }
 
+/// A one-shot transfer of a preparing journal to a recovery guardian.
+/// The sender keeps its journal and cgroup handles for the entire transfer.
+#[must_use = "retain journal authority until handoff is independently resolved"]
+pub struct PreparingJournalHandoff<'a> {
+    journal: &'a crate::transaction_record::ProtectedJournal,
+    cgroup: &'a Cgroup,
+    transaction_id: &'a str,
+    attempted: bool,
+}
+
+impl<'a> PreparingJournalHandoff<'a> {
+    /// Create a transfer bound to retained sender handles.
+    ///
+    /// # Safety
+    /// The caller must protect and authenticate the journal, cgroup and
+    /// transaction association, exclude concurrent writers, and retain
+    /// independent process and storage recovery authority. This constructor
+    /// neither authorizes execution nor authenticates a future receiver.
+    pub unsafe fn new(
+        journal: &'a crate::transaction_record::ProtectedJournal,
+        cgroup: &'a Cgroup,
+        transaction_id: &'a str,
+    ) -> Self {
+        Self {
+            journal,
+            cgroup,
+            transaction_id,
+            attempted: false,
+        }
+    }
+
+    /// Send once and wait for an exact acknowledgement.
+    ///
+    /// # Safety
+    /// The socket must have bounded read and write deadlines and be exclusively
+    /// controlled by the intended trusted receiver. The caller must keep the
+    /// payload gated, protect all paths and retained handles, and resolve any
+    /// ambiguous send, acknowledgement or prior publication independently. A
+    /// successful acknowledgement does not authorize release or prove that the
+    /// guardian remains alive; an error must not be retried on this object.
+    pub unsafe fn send_once(
+        &mut self,
+        socket: &std::os::unix::net::UnixDatagram,
+    ) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "journal handoff already attempted; retain recovery authority",
+            ));
+        }
+        self.attempted = true;
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != self.transaction_id
+            || head.state != crate::transaction_record::State::Preparing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal does not match expected preparing transaction",
+            ));
+        }
+        self.journal.verify_cgroup_identity(self.cgroup)?;
+        let lock = self.journal.duplicate_lock_for_guardian()?;
+        crate::supervisor_transfer::send_descriptor(socket, lock.as_fd())?;
+        crate::supervisor_transfer::receive_ack(socket)
+    }
+}
+
 /// Adopt a transferred journal lock, validate its association, then acknowledge.
 /// On failure, return any received lock or adopted journal to the caller.
 ///
@@ -9187,6 +9256,66 @@ mod tests {
     }
 
     #[test]
+    fn preparing_handoff_fails_closed_and_retains_sender_lock() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::os::unix::net::UnixDatagram;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        // SAFETY: this test exclusively owns the temporary journal.
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "task".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        // SAFETY: the live current cgroup is used only for identity observation.
+        let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("task", &group) }.unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        // SAFETY: test exclusively controls the journal and socket pair.
+        let mut wrong = unsafe { PreparingJournalHandoff::new(&journal, &group, "wrong") };
+        assert!(unsafe { wrong.send_once(&sender) }.is_err());
+        assert!(unsafe { wrong.send_once(&sender) }.is_err());
+        assert!(crate::supervisor_transfer::receive_descriptor(&receiver).is_err());
+        let thread = std::thread::spawn(move || {
+            let _retained = crate::supervisor_transfer::receive_descriptor(&receiver).unwrap();
+            receiver.send(b"Aextra").unwrap();
+        });
+        // SAFETY: the test controls both endpoints and keeps the journal live.
+        let mut handoff = unsafe { PreparingJournalHandoff::new(&journal, &group, "task") };
+        assert_eq!(
+            unsafe { handoff.send_once(&sender) }.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(unsafe { handoff.send_once(&sender) }.is_err());
+        thread.join().unwrap();
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert_eq!(journal.head().unwrap().unwrap().state, State::Preparing);
+        unsafe { journal.append(State::Active) }.unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        // SAFETY: the test controls both endpoints and the synthetic journal.
+        let mut active = unsafe { PreparingJournalHandoff::new(&journal, &group, "task") };
+        assert!(unsafe { active.send_once(&sender) }.is_err());
+        assert!(crate::supervisor_transfer::receive_descriptor(&receiver).is_err());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+    }
+
+    #[test]
     #[ignore = "requires disposable Btrfs, cgroup and BACKWRAP_TEST_HELPER"]
     fn guardian_retains_owner_created_mounted_transaction() {
         use std::io::{Read, Write};
@@ -9218,7 +9347,7 @@ mod tests {
             // SAFETY: the isolated test protects its paths, peers and transferred handles.
             let group = unsafe { Cgroup::from_owned_fd(group) }.unwrap();
             let journal = match unsafe {
-                receive_journal_and_ack(
+                receive_preparing_journal_and_ack(
                     &socket,
                     std::path::Path::new(&root),
                     &group,
@@ -9382,14 +9511,14 @@ mod tests {
                 unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
             unsafe { group.attach_gated_child(&helper_identity, &helper.child) }.unwrap();
             assert!(group.populated().unwrap());
-            unsafe { journal.append(crate::transaction_record::State::Active) }.unwrap();
-            let lock = journal.duplicate_lock_for_guardian().unwrap();
-            crate::supervisor_transfer::send_descriptor(&socket, lock.as_fd()).unwrap();
+            // SAFETY: this dedicated fixture protects the journal and guardian channel.
+            let mut handoff =
+                unsafe { PreparingJournalHandoff::new(&journal, &group, "owner-mounted") };
+            unsafe { handoff.send_once(&socket) }.unwrap();
             let mut ack = [0];
             assert_eq!(socket.recv(&mut ack).unwrap(), 1);
-            assert_eq!(ack, *b"A");
-            assert_eq!(socket.recv(&mut ack).unwrap(), 1);
             assert_eq!(ack, *b"R");
+            unsafe { journal.append(crate::transaction_record::State::Active) }.unwrap();
             // SAFETY: this dedicated fixture owns the gated child, cgroup and wait state;
             // the guardian has already retained independent cleanup authority.
             let started = unsafe {
