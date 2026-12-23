@@ -2512,6 +2512,18 @@ mod tests {
         assert!(unsafe { owner.recover_publication() }.is_err());
         assert_eq!(owner.phase(), ExportPhase::PublicationUncertain);
         fs::remove_file(destination.join("result.ext4")).unwrap();
+        std::os::unix::fs::symlink(
+            destination.join("original"),
+            destination.join("result.ext4"),
+        )
+        .unwrap();
+        assert!(unsafe { owner.recover_publication() }.is_err());
+        fs::remove_file(destination.join("result.ext4")).unwrap();
+        let fifo =
+            std::ffi::CString::new(destination.join("result.ext4").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(unsafe { owner.recover_publication() }.is_err());
+        fs::remove_file(destination.join("result.ext4")).unwrap();
         fs::rename(
             destination.join("original"),
             destination.join("result.ext4"),
