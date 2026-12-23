@@ -49,6 +49,27 @@ pub unsafe fn prepare_baseline(
     journal: &mut ProtectedJournal,
     transaction_id: &str,
 ) -> Result<PreparedBaseline, crate::transaction_record::PublishError> {
+    // SAFETY: the caller accepts the same protected and quiescent scope.
+    unsafe {
+        prepare_baseline_with(
+            source,
+            destination,
+            journal,
+            transaction_id,
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+        )
+    }
+}
+
+pub(crate) unsafe fn prepare_baseline_with(
+    source: &Path,
+    destination: &Path,
+    journal: &mut ProtectedJournal,
+    transaction_id: &str,
+    after_create: &mut impl FnMut() -> io::Result<()>,
+    publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+) -> Result<PreparedBaseline, crate::transaction_record::PublishError> {
     let head = journal
         .head()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
@@ -91,6 +112,7 @@ pub unsafe fn prepare_baseline(
     }
     // SAFETY: the caller accepts source quiescence and protected-path obligations.
     unsafe { create_baseline(source, destination) }?;
+    after_create()?;
     let root = fs::openat2(
         fs::CWD,
         parent,
@@ -118,7 +140,7 @@ pub unsafe fn prepare_baseline(
         uuid: identity.uuid,
     };
     // SAFETY: the caller protects the actual baseline and journal.
-    unsafe { journal.publish_baseline_identity(&record) }?;
+    journal.publish_baseline_identity_with(&record, publish)?;
     Ok(PreparedBaseline {
         path: destination.to_owned(),
         identity,

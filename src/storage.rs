@@ -108,6 +108,28 @@ impl PreparingStorageOwner {
     /// ambiguity obligations of the underlying snapshot and layer APIs.
     /// Failure can leave additional partial state that must be preserved.
     pub unsafe fn prepare(&mut self, source: &Path, parent: &Path) -> Result<(), PublishError> {
+        // SAFETY: the caller accepts the same preparation obligations.
+        unsafe {
+            self.prepare_with(
+                source,
+                parent,
+                &mut || Ok(()),
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+        }
+    }
+
+    unsafe fn prepare_with(
+        &mut self,
+        source: &Path,
+        parent: &Path,
+        after_baseline: &mut impl FnMut() -> io::Result<()>,
+        baseline_publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+        layer_create: &mut impl FnMut(&str) -> io::Result<()>,
+        layer_publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
         if self.attempted {
             return Err(io::Error::other(
                 "preparation already attempted; retain and inspect partial state",
@@ -117,23 +139,23 @@ impl PreparingStorageOwner {
         self.attempted = true;
         // SAFETY: the caller accepts the same protected and quiescent scope.
         unsafe {
-            crate::storage_snapshot::prepare_baseline(
+            crate::storage_snapshot::prepare_baseline_with(
                 source,
                 &parent.join("baseline"),
                 &mut self.journal,
                 &self.transaction_id,
+                after_baseline,
+                baseline_publish,
             )
         }?;
         // SAFETY: the caller protects the target parent and preserves partial results.
-        let layer = unsafe { BtrfsOverlayStorage.prepare_named(parent, "overlay") }?;
+        let layer = BtrfsOverlayStorage.prepare_named_with(parent, "overlay", layer_create)?;
         self.layer = Some(layer);
         // SAFETY: the caller protects the journal and retained layer association.
-        unsafe {
-            self.layer
-                .as_ref()
-                .expect("layer retained")
-                .bind_btrfs_journal(&self.journal, &self.transaction_id)
-        }?;
+        self.layer
+            .as_ref()
+            .expect("layer retained")
+            .bind_btrfs_journal_with(&self.journal, &self.transaction_id, layer_publish)?;
         self.ready = true;
         Ok(())
     }
@@ -1050,6 +1072,125 @@ mod tests {
         Ok(())
     }
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    #[ignore = "requires a disposable Btrfs guest"]
+    fn preparing_owner_retains_partial_storage_at_each_failure_stage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transaction_record::Stage;
+        let parent = tempfile::Builder::new()
+            .prefix("backwrap-preparing-faults-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        let stages = [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+            Stage::StagingSync,
+        ];
+        let mut cases = vec![
+            ("baseline-created", None),
+            ("created", None),
+            ("upper", None),
+            ("work", None),
+        ];
+        cases.extend(
+            stages
+                .into_iter()
+                .map(|stage| ("baseline-publish", Some(stage))),
+        );
+        cases.extend(
+            stages
+                .into_iter()
+                .map(|stage| ("layer-publish", Some(stage))),
+        );
+        for (index, (case, fail_stage)) in cases.into_iter().enumerate() {
+            let root = parent.path().join(format!("case-{index}"));
+            std::fs::create_dir(&root)?;
+            let source = root.join("source");
+            assert!(
+                std::process::Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()?
+                    .success()
+            );
+            let journal_path = root.join("journal");
+            std::fs::create_dir(&journal_path)?;
+            std::fs::create_dir(journal_path.join("entries"))?;
+            std::fs::create_dir(journal_path.join("staging"))?;
+            std::fs::write(journal_path.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "task".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }?;
+            let mut owner = unsafe { PreparingStorageOwner::new(journal, "task".into()) };
+            let fault = || io::Error::other("injected preparation failure");
+            let error = unsafe {
+                owner.prepare_with(
+                    &source,
+                    &root,
+                    &mut || {
+                        if case == "baseline-created" {
+                            Err(fault())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    &mut |at| {
+                        if case == "baseline-publish" && Some(at) == fail_stage {
+                            Err(fault())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    &mut |at| if case == at { Err(fault()) } else { Ok(()) },
+                    &mut |at| {
+                        if case == "layer-publish" && Some(at) == fail_stage {
+                            Err(fault())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            }
+            .unwrap_err();
+            let published = matches!(fail_stage, Some(Stage::DirectorySync | Stage::StagingSync));
+            assert_eq!(
+                matches!(error, PublishError::PublishedButNotDurable(_)),
+                published,
+                "case {index}"
+            );
+            assert!(owner.attempted());
+            assert!(owner.prepared_parts().is_none());
+            assert_eq!(owner.has_layer(), case == "layer-publish");
+            assert!(root.join("baseline").exists());
+            let baseline_visible =
+                case != "baseline-created" && (case != "baseline-publish" || published);
+            assert_eq!(
+                journal_path.join("baseline-identity.json").exists(),
+                baseline_visible,
+                "case {index}"
+            );
+            assert_eq!(
+                journal_path.join("btrfs-identity.json").exists(),
+                case == "layer-publish" && published,
+                "case {index}"
+            );
+            assert_eq!(
+                root.join("overlay").exists(),
+                matches!(case, "created" | "upper" | "work" | "layer-publish")
+            );
+            assert!(unsafe { owner.prepare(&source, &root) }.is_err());
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn preparing_owner_retains_journal_after_failed_attempt()
