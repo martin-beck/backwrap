@@ -503,6 +503,38 @@ fn helper_transfers_own_pidfd_before_policy_and_waits_for_gate() {
 }
 
 #[test]
+fn tracee_owner_recovers_after_exec_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (child, mut status, _gate, receiver) = spawn_with_identity(&marker);
+    // SAFETY: this test owns the only sender and the gated child.
+    let retained =
+        unsafe { backwrap::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }.unwrap();
+    assert_eq!(retained.outer_pid(), child.id());
+    let mut ready = String::new();
+    status.read_line(&mut ready).unwrap();
+    assert_eq!(ready, "READY\n");
+    // SAFETY: this thread exclusively controls the child, gate, tracing and waits.
+    let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+    assert!(observer.wait_for_exec(Duration::from_secs(1)).is_err());
+    observer.attach(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        observer
+            .wait_for_exec(Duration::from_millis(50))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert!(observer.detach_after_exec().is_err());
+    assert!(observer.identity().as_raw_fd() >= 0);
+    observer.terminate_and_wait(Duration::from_secs(5)).unwrap();
+    assert!(observer.terminate_and_wait(Duration::from_secs(5)).is_err());
+    assert!(!marker.exists());
+    // The trace wait above consumed the direct child status in this test.
+    drop(child);
+}
+
+#[test]
 #[ignore = "requires user and PID namespaces in a disposable guest"]
 fn helper_transfers_pidfd_from_nested_pid_namespace() {
     let temp = tempfile::tempdir().unwrap();
@@ -562,28 +594,34 @@ fn helper_transfers_pidfd_from_nested_pid_namespace() {
 #[test]
 #[ignore = "requires a disposable guest with user and PID namespaces and ptrace"]
 fn outer_tracer_observes_nested_helper_exec() {
-    nested_tracer_fixture(false, false, false);
+    nested_tracer_fixture(false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_bwrap_helper_in_cgroup() {
-    nested_tracer_fixture(true, false, false);
+    nested_tracer_fixture(true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn outer_tracer_observes_preplaced_bwrap_helper() {
-    nested_tracer_fixture(true, true, false);
+    nested_tracer_fixture(true, true, false, false);
 }
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn preplaced_bwrap_helper_gate_closure_denies_exec() {
-    nested_tracer_fixture(true, true, true);
+    nested_tracer_fixture(true, true, true, false);
 }
 
-fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool) {
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_tracee_timeout_retains_identity_for_recovery() {
+    nested_tracer_fixture(true, true, false, true);
+}
+
+fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool, timeout_case: bool) {
     use std::os::fd::IntoRawFd;
     const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
     if std::env::var_os(LAUNCHER).is_some() {
@@ -861,46 +899,93 @@ fn nested_tracer_fixture(bwrap: bool, preplace: bool, close_gate: bool) {
         if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
         }
-        // The helper remains gated and the wrapper is its live parent.
-        if unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, libc::PTRACE_O_TRACEEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        if unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut wait_status = wait_trace_stop(pid)?;
-        if !libc::WIFSTOPPED(wait_status) {
-            return Err(std::io::Error::other("nested helper did not stop").into());
-        }
-        if close_gate {
-            drop(gate_writer.take());
-        } else {
-            gate_writer.as_mut().unwrap().write_all(b"G")?;
-        }
-        if unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        wait_status = wait_trace_stop(pid)?;
-        if close_gate {
-            if libc::WIFSTOPPED(wait_status) && libc::WSTOPSIG(wait_status) == libc::SIGPIPE {
-                if unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, libc::SIGPIPE) } != 0 {
-                    return Err(std::io::Error::last_os_error().into());
+        if preplace && !close_gate {
+            // SAFETY: the disposable fixture retains the live gated helper,
+            // private channel and exclusive tracing/wait control.
+            let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+            assert!(observer.detach_after_exec().is_err());
+            observer.attach(Duration::from_secs(5))?;
+            assert!(observer.attach(Duration::from_secs(5)).is_err());
+            if timeout_case {
+                assert_eq!(
+                    observer
+                        .wait_for_exec(Duration::from_millis(50))
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::TimedOut
+                );
+                assert!(observer.detach_after_exec().is_err());
+                assert!(observer.wait_for_exec(Duration::from_millis(50)).is_err());
+                assert!(observer.identity().as_raw_fd() >= 0);
+                observer.terminate_and_wait(Duration::from_secs(5))?;
+                assert!(observer.terminate_and_wait(Duration::from_secs(5)).is_err());
+                assert!(observer.detach_after_exec().is_err());
+                group
+                    .as_ref()
+                    .unwrap()
+                    .terminate_and_wait(Duration::from_secs(5))?;
+                let _ = wrapper.wait()?;
+                wrapper_reaped = true;
+                if marker.exists() || group.as_ref().unwrap().populated()? {
+                    return Err(std::io::Error::other(
+                        "timeout recovery left effects or live tasks",
+                    )
+                    .into());
                 }
-                wait_status = wait_trace_stop(pid)?;
+                return Ok(());
             }
-            if !(libc::WIFSIGNALED(wait_status) && libc::WTERMSIG(wait_status) == libc::SIGPIPE
-                || libc::WIFEXITED(wait_status) && libc::WEXITSTATUS(wait_status) != 0)
+            gate_writer.as_mut().unwrap().write_all(b"G")?;
+            assert_eq!(
+                observer.wait_for_exec(Duration::from_secs(5))?,
+                StartEvidence::KernelExecTransition
+            );
+            observer.detach_after_exec()?;
+            assert!(observer.detach_after_exec().is_err());
+        } else {
+            // The helper remains gated and the wrapper is its live parent.
+            if unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, libc::PTRACE_O_TRACEEXEC) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut wait_status = wait_trace_stop(pid)?;
+            if !libc::WIFSTOPPED(wait_status) {
+                return Err(std::io::Error::other("nested helper did not stop").into());
+            }
+            if close_gate {
+                drop(gate_writer.take());
+            } else {
+                gate_writer.as_mut().unwrap().write_all(b"G")?;
+            }
+            if unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, 0) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            wait_status = wait_trace_stop(pid)?;
+            if close_gate {
+                if libc::WIFSTOPPED(wait_status) && libc::WSTOPSIG(wait_status) == libc::SIGPIPE {
+                    if unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, libc::SIGPIPE) } != 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    wait_status = wait_trace_stop(pid)?;
+                }
+                if !(libc::WIFSIGNALED(wait_status) && libc::WTERMSIG(wait_status) == libc::SIGPIPE
+                    || libc::WIFEXITED(wait_status) && libc::WEXITSTATUS(wait_status) != 0)
+                {
+                    return Err(std::io::Error::other(format!(
+                        "closed gate returned unexpected trace status {wait_status:#x}"
+                    ))
+                    .into());
+                }
+            } else if !libc::WIFSTOPPED(wait_status) || wait_status >> 16 != libc::PTRACE_EVENT_EXEC
             {
-                return Err(std::io::Error::other(format!(
-                    "closed gate returned unexpected trace status {wait_status:#x}"
-                ))
-                .into());
+                return Err(
+                    std::io::Error::other("nested helper exec event was not observed").into(),
+                );
             }
-        } else if !libc::WIFSTOPPED(wait_status) || wait_status >> 16 != libc::PTRACE_EVENT_EXEC {
-            return Err(std::io::Error::other("nested helper exec event was not observed").into());
-        }
-        if !close_gate && unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            if !close_gate && unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
         }
         let started = std::time::Instant::now();
         loop {
