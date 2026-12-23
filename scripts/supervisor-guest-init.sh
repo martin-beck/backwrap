@@ -20,9 +20,11 @@ if [ "$result" -eq 0 ]; then
     result=$?
 fi
 if [ "$result" -eq 0 ]; then
-    # This fixture requires a Btrfs disk and runs in offline-guest-init.sh.
+    # These fixtures require a Btrfs disk and run in offline-guest-init.sh.
     /test-binary --ignored --test-threads=1 supervisor_recovery::tests:: \
         --skip supervisor_recovery::tests::checked_btrfs_fixture_crosses_real_watchdog_boundary \
+        --skip supervisor_recovery::tests::guardian_adopts_journal_and_cgroup_after_owner_death \
+        --skip supervisor_recovery::tests::guardian_retains_owner_created_mounted_transaction \
         > /tmp/supervisor-recovery-test.log 2>&1
     result=$?
     cat /tmp/supervisor-recovery-test.log
