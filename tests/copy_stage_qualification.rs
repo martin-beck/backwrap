@@ -6,8 +6,8 @@
 
 use backwrap::process_lifecycle::Cgroup;
 use backwrap::result_image::{
-    CopyResult, MountedImageCopy, PublishError, RsyncCopySpec, StagedLoop, classify_copy_result,
-    create_stage, inspect_open_loop_image_view,
+    CopyResult, MountedImageCopy, MountedStagedCopy, PublishError, RsyncCopySpec, StagedLoop,
+    classify_copy_result, create_stage, inspect_open_loop_image_view,
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
@@ -94,6 +94,64 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     // SAFETY: this guest owns the loop and mount target and excludes other users.
     let mut image_mount = unsafe { attached.mount_ext4(Path::new("/dev/loop7"), &internal_mount) }?;
     assert!(internal_mount.join("lost+found").is_dir());
+    let internal_payload = internal_mount.join("owned-copy-payload");
+    std::fs::create_dir(&internal_payload)?;
+    let group = tempfile::Builder::new()
+        .prefix("backwrap-owned-copy-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    // SAFETY: this disposable guest owns the newly created cgroup.
+    let cgroup = unsafe { Cgroup::open(group.path()) }?;
+    let unrelated_view = std::fs::File::open(&source)?;
+    let spec = || RsyncCopySpec {
+        supervisor: Path::new("/backwrap-copy-supervisor"),
+        helper: Path::new("/backwrap-exec-helper"),
+        rsync: Path::new("/usr/bin/rsync"),
+        cgroup_path: group.path(),
+        source: &source,
+        destination: &internal_payload,
+        timeout: Duration::from_secs(12),
+    };
+    // SAFETY: this disposable guest owns the paths, image and cgroup.
+    assert!(
+        unsafe {
+            MountedStagedCopy::spawn_rsync(spec(), &cgroup, &mut image_mount, &unrelated_view)
+        }
+        .is_err()
+    );
+    assert!(!cgroup.populated()?);
+    let alias = root.join("alias");
+    std::fs::create_dir(&alias)?;
+    if !Command::new("/bin/mount")
+        .arg("--bind")
+        .arg(&internal_payload)
+        .arg(&alias)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("fixture bind mount failed"));
+    }
+    let alias_view = std::fs::File::open(&alias)?;
+    // SAFETY: this disposable guest owns the same-filesystem bind mount.
+    assert!(
+        unsafe { MountedStagedCopy::spawn_rsync(spec(), &cgroup, &mut image_mount, &alias_view) }
+            .is_err()
+    );
+    assert!(!cgroup.populated()?);
+    drop(alias_view);
+    if !Command::new("/bin/umount").arg(&alias).status()?.success() {
+        return Err(io::Error::other("fixture bind unmount failed"));
+    }
+    let view = std::fs::File::open(&internal_payload)?;
+    // SAFETY: this guest controls the associated view, cgroup and all recovery.
+    let mut copy =
+        unsafe { MountedStagedCopy::spawn_rsync(spec(), &cgroup, &mut image_mount, &view) }?;
+    let evidence = copy.wait(Duration::from_secs(20))?;
+    assert_eq!(classify_copy_result(&evidence), CopyResult::Completed);
+    assert!(!copy.populated()?);
+    assert_eq!(std::fs::read(internal_payload.join("file"))?, b"stage copy");
+    let (copy, _, _) = copy.into_parts();
+    drop(copy);
+    drop(view);
     let nested = internal_mount.join("nested");
     std::fs::create_dir(&nested)?;
     let nested_status = Command::new("/bin/mount")

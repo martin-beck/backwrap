@@ -744,6 +744,108 @@ impl StagedImageMount<'_, '_> {
     }
 }
 
+/// Keeps a supervised copy and its retained staged mount together. Dropping
+/// or splitting this value does not stop processes or authorize cleanup.
+#[must_use = "retain copy recovery and storage until independently safe"]
+pub struct MountedStagedCopy<'a, 'b, 'c> {
+    copy: crate::supervisor_recovery::TrustedCopyOwner,
+    mount: &'a mut StagedImageMount<'b, 'c>,
+    cgroup: &'a crate::process_lifecycle::Cgroup,
+}
+
+impl<'a, 'b, 'c> MountedStagedCopy<'a, 'b, 'c> {
+    /// Start rsync only after observing that the retained stage and view match.
+    /// On error the caller keeps the mount and cgroup handles.
+    ///
+    /// # Safety
+    /// Protect all paths, handles and aliases, and satisfy the contracts of
+    /// `RsyncCopySpec` and `TrustedCopyOwner::spawn_with_retained_cgroup`.
+    /// The caller must protect the retained mount target and namespace, ensure
+    /// the destination is reached through that same mount and names the view, the
+    /// cgroup path names the retained cgroup, source and destination are stable
+    /// and disjoint, and independent recovery authority remains available.
+    /// This observation does not establish quiescence or exclusive ownership.
+    pub unsafe fn spawn_rsync(
+        spec: RsyncCopySpec<'_>,
+        cgroup: &'a crate::process_lifecycle::Cgroup,
+        mount: &'a mut StagedImageMount<'b, 'c>,
+        view: &File,
+    ) -> io::Result<Self> {
+        let command = spec.command()?;
+        if !mount.active {
+            return Err(io::Error::other("staged image mount is not active"));
+        }
+        let mount_root = File::open(&mount.target)?;
+        let mount_id = |file: &File| -> io::Result<u64> {
+            let stat = rustix::fs::statx(
+                file,
+                "",
+                rustix::fs::AtFlags::EMPTY_PATH,
+                rustix::fs::StatxFlags::TYPE | rustix::fs::StatxFlags::MNT_ID,
+            )?;
+            let required = rustix::fs::StatxFlags::TYPE | rustix::fs::StatxFlags::MNT_ID;
+            if stat.stx_mask & required.bits() != required.bits()
+                || stat.stx_mode & libc::S_IFMT as u16 != libc::S_IFDIR as u16
+            {
+                return Err(io::Error::other("directory mount identity is unavailable"));
+            }
+            Ok(stat.stx_mnt_id)
+        };
+        if mount_id(&mount_root)? != mount_id(view)? {
+            return Err(io::Error::other("view is not on the retained mount"));
+        }
+        let (device, stage) = mount.parts();
+        if !stage.matches_writable_loop_view(device, view)? {
+            return Err(io::Error::other(
+                "staged image and writable loop view do not match",
+            ));
+        }
+        // SAFETY: the caller accepts the retained watchdog recovery contract.
+        let copy = unsafe {
+            crate::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(
+                command, cgroup,
+            )
+        }?;
+        Ok(Self {
+            copy,
+            mount,
+            cgroup,
+        })
+    }
+
+    /// Observe one result without releasing recovery or storage handles.
+    pub fn wait(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogResultEvidence> {
+        self.copy.wait(timeout)
+    }
+
+    /// Retry process recovery without authorizing storage cleanup.
+    pub fn recover(
+        &mut self,
+        timeout: Duration,
+    ) -> crate::supervisor_recovery::WatchdogRecoveryEvidence {
+        self.copy.recover(timeout)
+    }
+
+    /// Observe cgroup population at one instant, not proof of quiescence.
+    pub fn populated(&self) -> io::Result<bool> {
+        self.cgroup.populated()
+    }
+
+    /// Return handles without authorizing cleanup or publication.
+    pub fn into_parts(
+        self,
+    ) -> (
+        crate::supervisor_recovery::TrustedCopyOwner,
+        &'a mut StagedImageMount<'b, 'c>,
+        &'a crate::process_lifecycle::Cgroup,
+    ) {
+        (self.copy, self.mount, self.cgroup)
+    }
+}
+
 /// A reopened image associated with a matching, caller-supplied tree view.
 /// This association is not kernel-verified and is not publication authority.
 pub struct InspectedImage {
