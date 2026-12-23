@@ -91,6 +91,10 @@ the retained source, then publish the same inspected image without replacement;
 uncertain directory sync prevents an automatic retry. The caller must establish
 copy completion, quiescence, view identity and protected paths independently.
 This is not yet a complete runtime exporter or crash-recovery mechanism.
+For controlled fixtures, a borrowed adapter checks that the export source is
+the retained fixture merged root and keeps the launch-bound owner borrowed
+through inspection and publication. This observation does not establish
+quiescence, prevent owner death or authenticate the copy command paths.
 
 One retained owner must carry the source, stage, formatter, loop device, mount,
 copy supervisor and recovery handles across create, format, attach, copy,
