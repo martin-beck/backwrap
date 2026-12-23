@@ -148,12 +148,14 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         })
     }
 
-    /// Spawn only after the guardian monitor owns the watchdog lifetime writer.
+    /// Receive one-shot authorization, then monitor the guardian before spawn.
     ///
     /// # Safety
     /// In addition to `spawn` obligations, `guardian` must be authenticated as
-    /// the guardian holding this transaction, the caller must retain external
-    /// guardian-death recovery, and no lifetime descriptor may be duplicated or
+    /// the guardian holding this transaction, the authorization channel must be
+    /// exclusive and authenticated to the trusted authorizer, the nonce must
+    /// bind this exact launch, the caller must retain external guardian-death
+    /// recovery, and no lifetime descriptor may be duplicated or
     /// inherited by a payload. Guardian death can still race any operation.
     pub unsafe fn spawn_guarded(
         workspace: &'a mut MountedWorkspace<'mount>,
@@ -161,6 +163,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         cgroup: &Cgroup,
         transaction_id: &str,
         guardian: crate::execution_authorization::Guardian,
+        authorization: &mut crate::execution_authorization::AuthorizationReceiver,
     ) -> io::Result<Self> {
         let command = spec.command(workspace.path())?;
         let head = workspace
@@ -183,6 +186,9 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         }
         workspace.journal().verify_cgroup_identity(cgroup)?;
         let owned_cgroup = cgroup.try_clone()?;
+        // The sender must grant this exact launch before any watchdog exists.
+        // Failure is terminal in the receiver; retain outer recovery authority.
+        authorization.receive(&guardian, spec.nonce, spec.timeout)?;
         let (writer, reader) = std::os::unix::net::UnixStream::pair()?;
         let monitor = crate::execution_authorization::GuardianMonitor::start(guardian, writer)?;
         // SAFETY: the monitor owns the sole writer before the watchdog starts.
@@ -1078,6 +1084,9 @@ mod tests {
         let identity = make_guardian(&dead)?;
         dead.kill()?;
         dead.wait()?;
+        let (_sender, receiver) = std::os::unix::net::UnixStream::pair()?;
+        let mut authorization =
+            crate::execution_authorization::AuthorizationReceiver::new(receiver);
         assert!(
             unsafe {
                 OfflinePayloadLaunch::spawn_guarded(
@@ -1086,15 +1095,47 @@ mod tests {
                     &group,
                     "guarded-mounted",
                     identity,
+                    &mut authorization,
                 )
             }
             .is_err()
         );
         assert!(!mounted.path().join("started").exists());
         assert_eq!(mounted.journal().head()?.unwrap().state, State::Preparing);
+        let mut denied_guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        let denied_identity = make_guardian(&denied_guardian)?;
+        let (_sender, receiver) = std::os::unix::net::UnixStream::pair()?;
+        let mut denied = crate::execution_authorization::AuthorizationReceiver::new(receiver);
+        let mut denied_spec = make_spec();
+        denied_spec.timeout = Duration::from_millis(100);
+        assert!(
+            unsafe {
+                OfflinePayloadLaunch::spawn_guarded(
+                    &mut mounted,
+                    denied_spec,
+                    &group,
+                    "guarded-mounted",
+                    denied_identity,
+                    &mut denied,
+                )
+            }
+            .is_err()
+        );
+        denied_guardian.kill()?;
+        denied_guardian.wait()?;
+        assert!(!mounted.path().join("started").exists());
+        assert_eq!(mounted.journal().head()?.unwrap().state, State::Preparing);
         let marker = target.join("started");
         let mut guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
         let identity = make_guardian(&guardian)?;
+        let sender_guardian = make_guardian(&guardian)?;
+        let (sender, receiver) = std::os::unix::net::UnixStream::pair()?;
+        let mut authorization =
+            crate::execution_authorization::AuthorizationReceiver::new(receiver);
+        let authorizer = std::thread::spawn(move || {
+            let mut sender = crate::execution_authorization::AuthorizationSender::new(sender);
+            sender.authorize(&sender_guardian, [34; 16], Duration::from_secs(12))
+        });
         let mut launch = unsafe {
             OfflinePayloadLaunch::spawn_guarded(
                 &mut mounted,
@@ -1102,8 +1143,12 @@ mod tests {
                 &group,
                 "guarded-mounted",
                 identity,
+                &mut authorization,
             )
         }?;
+        authorizer
+            .join()
+            .map_err(|_| "authorization thread panicked")??;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !marker.exists() {
             if Instant::now() >= deadline {
