@@ -5671,14 +5671,29 @@ mod tests {
                 if case == "owned-busy" {
                     // SAFETY: this deliberately tests the mount-busy failure path.
                     assert!(unsafe { launch.finalize_retained() }.is_err());
-                    assert_ne!(launch.head().unwrap().unwrap().state, State::Retained);
+                    assert_eq!(launch.head().unwrap().unwrap().state, State::Finalizing);
+                    assert_eq!(std::fs::read(target.join("marker")).unwrap(), expected);
                     drop(merged_view);
                     drop(unrelated_view);
                     // SAFETY: the one-shot guard prevents a blind retry after failure.
                     assert!(unsafe { launch.finalize_retained() }.is_err());
                     drop(launch);
-                    // SAFETY: all mount views and guest processes are now stopped.
-                    unsafe { owner.unmount() }.unwrap();
+                    // SAFETY: the live owner observed the definite busy unmount,
+                    // all guest users stopped, and no remount or mutation occurred.
+                    unsafe { owner.retry_retained_after_unmount_error("task") }.unwrap();
+                    assert_eq!(owner.head().unwrap().unwrap().state, State::Retained);
+                    drop(owner);
+                    // SAFETY: the guest protects the retained quiescent container.
+                    let upper = unsafe {
+                        crate::storage::reopen_retained_btrfs_overlay(root.path(), &mut journal)
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        upper
+                            .read_file(std::path::Path::new("marker"), 128)
+                            .unwrap(),
+                        expected
+                    );
                     continue;
                 }
                 drop(merged_view);
