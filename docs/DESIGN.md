@@ -1335,6 +1335,12 @@ sender. A disposable guest exercises this transfer between distinct owner and
 guardian processes before releasing a gated payload. The caller must protect
 the channel and paths and retain independent recovery authority; the reply
 neither authenticates the guardian nor proves it survives the transfer.
+During nested launches, the watchdog also checks its private owner-lifetime
+channel while waiting for helper readiness, ptrace stops and exec-event
+acknowledgement. Owner loss in those waits interrupts the attempt and retains
+the existing cleanup obligations; it is not proof of process or storage
+quiescence. Setup descriptor transfer and individual kernel operations remain
+bounded by their existing timeouts, not by an immediate owner-death guarantee.
 For an independently established unresolved execution, the outer owner
 can attempt recovery and append ExecutionUnknown while retaining both results
 and all handles. The publication is single-attempt, including pre-publication
