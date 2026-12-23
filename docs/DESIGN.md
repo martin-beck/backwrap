@@ -306,6 +306,10 @@ parent while retaining the journal lock. The caller must bind the sidecar to
 the actual subvolume, select the intended filesystem, protect paths, establish
 quiescence and resolve ambiguous syncs. This is non-destructive identification,
 not an authenticated ownership proof, export, rollback or crash recovery.
+After an indeterminate sidecar publication, a protected-journal operation can
+validate the complete expected association and re-sync its parent and staging
+directories. The caller must independently identify the association and protect
+the paths; this neither verifies the actual subvolume nor authorizes recovery.
 A disposable two-boot KVM fixture verifies reopening after a clean unmount and
 guest shutdown on the same Btrfs image, and rejects a substituted subvolume. It
 does not simulate power loss or establish a production transaction boundary.
