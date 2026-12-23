@@ -12,6 +12,7 @@ use backwrap::result_image::{
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -271,6 +272,10 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     )?);
     assert!(unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &path_only_view) }.is_err());
     drop(path_only_view);
+    assert_eq!(
+        unsafe { libc::fcntl(export_view.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+        libc::FD_CLOEXEC
+    );
     let wrong_group = RsyncCopySpec {
         cgroup_path: other_group.path(),
         ..export_spec()
@@ -293,11 +298,20 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     // Hold the trusted copy tool before it resolves either directory descriptor.
     let copy_barrier = root.join("copy-barrier");
     let copy_ready = root.join("copy-ready");
+    let leaked_marker = root.join("copy-leaked-fd");
     let delayed_copy = root.join("delayed-copy");
+    let unrelated_file = std::fs::File::open(&lower)?;
+    let leaked_fd = unsafe { libc::fcntl(unrelated_file.as_raw_fd(), libc::F_DUPFD, 200) };
+    if leaked_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let unrelated_fd = unsafe { std::fs::File::from_raw_fd(leaked_fd) };
     std::fs::write(
         &delayed_copy,
         format!(
-            "#!/bin/sh\n: > {}\nwhile [ ! -e {} ]; do /bin/busybox sleep 0.01; done\nexec /usr/bin/rsync \"$@\"\n",
+            "#!/bin/sh\n[ ! -e /proc/self/fd/{} ] || : > {}\n: > {}\nwhile [ ! -e {} ]; do /bin/busybox sleep 0.01; done\nexec /usr/bin/rsync \"$@\"\n",
+            leaked_fd,
+            leaked_marker.display(),
             copy_ready.display(),
             copy_barrier.display()
         ),
@@ -315,6 +329,12 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        !leaked_marker.exists(),
+        "unapproved descriptor reached copy payload"
+    );
+    drop(unrelated_fd);
+    drop(unrelated_file);
     let moved_payload = export_mount.join("payload-held");
     std::fs::rename(&export_payload, &moved_payload)?;
     std::fs::create_dir(&export_payload)?;
