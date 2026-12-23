@@ -196,6 +196,12 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         self.launch.head()
     }
 
+    /// Compare a directory handle to this fixture's current merged root.
+    /// This point-in-time observation is not ownership or quiescence proof.
+    pub fn matches_merged_root(&self, root: &std::fs::File) -> io::Result<bool> {
+        self.launch.matches_merged_root(root)
+    }
+
     /// Unmount after a complete process cleanup observation and independent
     /// confirmation that all mount users stopped. This does not discard storage
     /// or change the journal, and a failure retains the owner for inspection.

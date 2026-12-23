@@ -73,11 +73,19 @@ pub type ExportOwnerParts = (
     Option<InspectedImage>,
 );
 
-/// Keeps a launch-bound fixture borrowed while its protected source is exported.
+/// Keeps a fixture teardown owner borrowed while its protected source is exported.
 /// This association is an observation, not proof of process quiescence.
+///
+/// ```compile_fail
+/// # fn example(teardown: &mut backwrap::offline_fixture::FixtureTeardown<'_, '_>, source: std::fs::File, directory: &std::path::Path) {
+/// let held = unsafe { backwrap::result_image::FixtureExportOwner::create(teardown, source, directory) }.unwrap();
+/// teardown.head();
+/// drop(held);
+/// # }
+/// ```
 #[must_use = "retain fixture and independent recovery authority until safe"]
 pub struct FixtureExportOwner<'a, 'b, 'c> {
-    fixture: &'a mut crate::offline_fixture::LaunchBoundFixture<'b, 'c>,
+    fixture: &'a mut crate::offline_fixture::FixtureTeardown<'b, 'c>,
     export: ExportOwner,
 }
 
@@ -88,7 +96,7 @@ impl<'a, 'b, 'c> FixtureExportOwner<'a, 'b, 'c> {
     /// Meet all obligations of ExportOwner::create; independently establish
     /// source quiescence, prevent mount changes and retain recovery authority.
     pub unsafe fn create(
-        fixture: &'a mut crate::offline_fixture::LaunchBoundFixture<'b, 'c>,
+        fixture: &'a mut crate::offline_fixture::FixtureTeardown<'b, 'c>,
         source: File,
         directory: &Path,
     ) -> io::Result<Self> {
@@ -116,7 +124,7 @@ impl<'a, 'b, 'c> FixtureExportOwner<'a, 'b, 'c> {
     pub fn into_parts(
         self,
     ) -> (
-        &'a mut crate::offline_fixture::LaunchBoundFixture<'b, 'c>,
+        &'a mut crate::offline_fixture::FixtureTeardown<'b, 'c>,
         ExportOwner,
     ) {
         (self.fixture, self.export)
