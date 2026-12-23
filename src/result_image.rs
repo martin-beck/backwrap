@@ -356,6 +356,15 @@ impl ExportOwner {
     /// Meet `InspectedImage::publish` obligations and keep the source and image
     /// stable. An uncertain publication must be inspected, never blindly retried.
     pub unsafe fn publish(&mut self, result_name: &str) -> Result<(), PublishError> {
+        // SAFETY: the caller accepts the same publication obligations.
+        unsafe { self.publish_with(result_name, &mut |_| Ok(())) }
+    }
+
+    unsafe fn publish_with(
+        &mut self,
+        result_name: &str,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
         if self.phase != ExportPhase::Inspected {
             return Err(io::Error::other("an inspected unpublished image is required").into());
         }
@@ -374,8 +383,13 @@ impl ExportOwner {
             .inspected
             .as_ref()
             .ok_or_else(|| io::Error::other("inspection handle missing"))?;
-        // SAFETY: the caller protects the inspected image and directory.
-        match unsafe { inspected.publish(directory, name, result_name) } {
+        match publish_with_identity(
+            directory,
+            name,
+            result_name,
+            Some(&inspected.image.file),
+            inject,
+        ) {
             Ok(()) => {
                 self.phase = ExportPhase::Published;
                 Ok(())
@@ -1943,6 +1957,48 @@ mod tests {
         assert!(unsafe { owner.publish("result.ext4") }.is_err());
         assert_eq!(owner.phase(), ExportPhase::Staged);
         assert!(owner.stage_path().exists());
+    }
+
+    #[test]
+    fn export_owner_fences_uncertain_publication() {
+        use super::{ExportOwner, ExportPhase, InspectedImage, PublishError, Stage, reopen_stage};
+        use std::{fs, io};
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        // SAFETY: this test owns both disjoint temporary paths.
+        let mut owner =
+            unsafe { ExportOwner::create(fs::File::open(&source).unwrap(), &destination) }.unwrap();
+        let name = owner
+            .stage_path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // Inject a previously inspected handle to isolate the publication transition.
+        owner.inspected = Some(InspectedImage {
+            image: unsafe { reopen_stage(&destination, &name) }.unwrap(),
+        });
+        owner.phase = ExportPhase::Inspected;
+        let error = unsafe {
+            owner.publish_with("result.ext4", &mut |stage| {
+                if stage == Stage::DirectorySync {
+                    Err(io::Error::other("injected sync failure"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        .unwrap_err();
+        assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+        assert_eq!(owner.phase(), ExportPhase::PublicationUncertain);
+        assert!(destination.join("result.ext4").is_file());
+        assert!(unsafe { owner.publish("another.ext4") }.is_err());
+        assert!(!destination.join("another.ext4").exists());
+        assert!(owner.inspected.is_some());
     }
 
     #[test]
