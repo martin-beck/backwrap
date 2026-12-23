@@ -314,8 +314,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     );
     assert_eq!(teardown.head()?.unwrap().state, State::Active);
     // SAFETY: the guest protects the matched source and independently stopped its users.
-    let mut bound_export =
+    let bound_export =
         unsafe { FixtureExportOwner::create(&mut teardown, std::fs::File::open(&source)?, root) }?;
+    assert_eq!(bound_export.head()?.unwrap().state, State::Active);
+    let mut bound_export = match bound_export.into_published() {
+        Ok(_) => return Err(io::Error::other("unpublished export was accepted")),
+        Err(owner) => *owner,
+    };
     assert_eq!(bound_export.head()?.unwrap().state, State::Active);
     let export = bound_export.export();
     assert_eq!(export.phase(), ExportPhase::Staged);
@@ -652,13 +657,11 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     {
         return Err(io::Error::other("export inspection unmount failed"));
     }
-    let (_, export) = bound_export.into_parts();
-    let (source_handle, stage, _, retained_device, retained_mount, retained_copy, inspected) =
-        export.into_parts();
-    assert!(retained_device.is_none() && retained_mount.is_none() && retained_copy.is_none());
-    assert!(inspected.is_some());
-    assert!(teardown.matches_merged_root(&source_handle)?);
-    drop(source_handle);
+    let published = match bound_export.into_published() {
+        Ok(published) => published,
+        Err(_) => return Err(io::Error::other("published export was rejected")),
+    };
+    let (_, stage, inspected) = published.into_parts();
     drop(inspected);
     drop(stage);
     let mut launch = teardown.into_launch();
