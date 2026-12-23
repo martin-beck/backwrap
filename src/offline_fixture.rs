@@ -300,6 +300,14 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
                 "process recovery is incomplete; retain fixture ownership",
             ));
         }
+        if matches!(
+            self.launch.head()?.map(|record| record.state),
+            Some(crate::transaction_record::State::ExecutionUnknown)
+        ) {
+            return Err(io::Error::other(
+                "execution outcome is unknown; retain fixture ownership and storage",
+            ));
+        }
         // SAFETY: the caller independently establishes quiescence and ownership.
         unsafe { self.launch.fixture.unmount() }?;
         self.unmounted = true;
@@ -372,6 +380,24 @@ impl<'a, 'mount> FixtureTeardown<'a, 'mount> {
         }
         // SAFETY: the caller accepts the same fixture and quiescence obligations.
         unsafe { self.launch.record_active_failed() }
+    }
+
+    /// Record an inconclusive execution outcome while retaining this owner.
+    ///
+    /// # Safety
+    /// The caller must protect the fixture, journal, cgroup and channels,
+    /// independently establish all users are stopped, preserve side effects,
+    /// and resolve ambiguous prior publications. Recovery observations are not
+    /// proof of quiescence, ownership, or authorization to clean up.
+    pub unsafe fn record_execution_unknown_after_recovery(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        self.require_recovery()?;
+        if self.unmounted {
+            return Err(io::Error::other("fixture was already unmounted").into());
+        }
+        // SAFETY: the caller accepts the same protected and quiescent scope.
+        unsafe { self.launch.record_execution_unknown() }
     }
 
     /// Record an interrupted exchange while retaining all teardown handles.
@@ -832,6 +858,24 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         unsafe { self.fixture.record_active_failed(&self.transaction_id) }
     }
 
+    /// Record an inconclusive watchdog result without classifying the payload.
+    /// This retains the mount and journal and does not permit cleanup.
+    ///
+    /// # Safety
+    /// The caller must protect this launch and independently establish its
+    /// association, stopped users and resolution of prior ambiguous writes.
+    pub unsafe fn record_execution_unknown(
+        &mut self,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        let evidence = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixture exchange has no retained evidence"))?;
+        validate_unknown_fixture_observations(evidence)?;
+        // SAFETY: the caller accepts the same failure and ownership obligations.
+        unsafe { self.fixture.record_execution_unknown(&self.transaction_id) }
+    }
+
     /// Record a failed exchange without dropping its launch owner. The visible
     /// journal head determines whether preparation or active execution failed;
     /// either case may already have produced filesystem side effects.
@@ -1156,6 +1200,36 @@ impl<'a> MountedFixtureOwner<'a> {
         Ok(())
     }
 
+    /// Record an unknown active execution outcome while preserving the mount.
+    ///
+    /// # Safety
+    /// The caller must own and protect the fixture and journal, establish
+    /// that the outcome is unresolved, stop all users, preserve side effects,
+    /// and resolve all prior ambiguous publications. This is not recovery.
+    pub unsafe fn record_execution_unknown(
+        &mut self,
+        transaction_id: &str,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        use crate::transaction_record::{Backend, State};
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Active
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixture outcome does not match active journal",
+            )
+            .into());
+        }
+        // SAFETY: the caller accepts the outcome and journal obligations.
+        unsafe { self.journal.append(State::ExecutionUnknown) }?;
+        Ok(())
+    }
+
     /// Retain the output of a failed launch or execution after an independently checked
     /// unmount, without reporting the execution as successful. A publication
     /// error can be indeterminate; an unmount error leaves FailedFinalizing.
@@ -1452,6 +1526,17 @@ impl<'a> MountedFixtureOwner<'a> {
     pub unsafe fn unmount(&mut self) -> io::Result<()> {
         self.mount.unmount()
     }
+}
+
+fn validate_unknown_fixture_observations(
+    evidence: &crate::supervisor_recovery::WatchdogExchangeEvidence,
+) -> io::Result<()> {
+    if evidence.exchange.is_err() || matches!(&evidence.watchdog_result, Some(Ok(_))) {
+        return Err(io::Error::other(
+            "fixture execution outcome is not observed as inconclusive",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_successful_fixture_observations(
@@ -2089,6 +2174,38 @@ mod tests {
         evidence.cgroup_cleanup = Ok(());
         evidence.wait = Err(io::Error::other("original wait timed out"));
         assert!(super::complete_process_recovery(&evidence));
+    }
+
+    #[test]
+    fn unknown_fixture_observations_require_an_inconclusive_acknowledged_exchange() {
+        use crate::supervisor_recovery::{
+            WatchdogExchangeEvidence, WatchdogOutcome, WatchdogRecoveryEvidence,
+        };
+        use std::{io, os::unix::process::ExitStatusExt};
+        let status = |code| std::process::ExitStatus::from_raw(code << 8);
+        let mut evidence = WatchdogExchangeEvidence {
+            exchange: Ok(()),
+            recovery: WatchdogRecoveryEvidence {
+                wait: Ok(status(0)),
+                termination_error: None,
+                reaped_status: Some(status(0)),
+                cgroup_cleanup: Ok(()),
+            },
+            watchdog_result: None,
+        };
+        assert!(super::validate_unknown_fixture_observations(&evidence).is_ok());
+        evidence.watchdog_result = Some(Err(io::Error::other("missing frame")));
+        assert!(super::validate_unknown_fixture_observations(&evidence).is_ok());
+        for code in [0, 1] {
+            evidence.watchdog_result = Some(Ok(WatchdogOutcome {
+                payload_status: status(code),
+                worker_status: status(0),
+            }));
+            assert!(super::validate_unknown_fixture_observations(&evidence).is_err());
+        }
+        evidence.watchdog_result = None;
+        evidence.exchange = Err(io::Error::other("exchange"));
+        assert!(super::validate_unknown_fixture_observations(&evidence).is_err());
     }
 
     #[test]
