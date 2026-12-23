@@ -1305,6 +1305,17 @@ are not evidence of no effects. Recovery must terminate and observe the cgroup,
 wait or reap only owned children, and leave ambiguous storage intact. An empty
 cgroup does not prove mount or namespace quiescence.
 
+A protected preparing journal may additionally record a boot-scoped observation
+of a retained cgroup directory (boot ID, device and inode). A no-clobber staged
+publication preserves ambiguous sync outcomes, and a retained cgroup can be
+compared with the record or used to resolve a matching uncertain publication.
+This detects mismatches and records from another boot; it is not authentication
+or recovery authority. Cgroup inode reuse, replaced paths or untrusted procfs
+can invalidate the comparison. The caller must protect the journal, hierarchy,
+and live descriptor, establish exclusive transaction ownership and keep an
+independent guardian. No cleanup or payload release is authorized by the
+association alone, and no production runtime currently composes this check.
+
 Before any integration claim, disposable stable-kernel KVM tests must exercise
 distinct outer and inner PID namespaces and prove the observed exec belongs to
 the intended helper, not the wrapper. Include a successful restricted payload
