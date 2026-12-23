@@ -258,7 +258,7 @@ impl GatedOwnerLaunch {
     }
 
     /// Release owner preparation only after both acknowledged handoffs.
-    /// A failed write is ambiguous and must never be retried.
+    /// A failed write or acknowledgement is ambiguous and must never be retried.
     ///
     /// # Safety
     /// The caller must independently verify guardian liveness and all protected
@@ -281,7 +281,15 @@ impl GatedOwnerLaunch {
         }
         self.release_attempted = true;
         let mut gate = self.gate.take().expect("unattempted gate is retained");
-        gate.write_all(b"G")
+        gate.write_all(b"G")?;
+        let mut acknowledgement = [0u8; 2];
+        let received = self.owner_channel.recv(&mut acknowledgement)?;
+        if received != 1 || acknowledgement[0..1] != *b"G" {
+            return Err(io::Error::other(
+                "invalid owner gate acknowledgement; retain authority",
+            ));
+        }
+        Ok(())
     }
 
     /// Retain the owner while testing recovery without granting gate access.

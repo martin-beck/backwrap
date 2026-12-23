@@ -127,6 +127,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::hint::black_box((&journal, &group));
         }
     }
+    if let Err(error) = socket.send(b"G") {
+        eprintln!("owner gate acknowledgement failed: {error}; retaining journal");
+        loop {
+            std::thread::park();
+            std::hint::black_box((&journal, &group));
+        }
+    }
     // Keep ownership live; storage preparation and payload launch are not yet wired.
     loop {
         std::thread::park();

@@ -66,6 +66,11 @@ export BACKWRAP_FIXTURE_HELPER=/backwrap-exec-helper
 export BACKWRAP_FIXTURE_RUNNER=/offline-fixture-child
 /offline-fixture-test --exact offline_fixture_in_disposable_guest --ignored --nocapture
 result=$?
+if [ "$result" -eq 0 ] && [ ! -x /usr/bin/btrfs ]; then
+    mount -t cgroup2 cgroup2 /sys/fs/cgroup || result=$?
+    mkdir /sys/fs/cgroup/backwrap-test-parent || result=$?
+    mkdir /btrfs || result=$?
+fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     for module in libblake2b raid6_pq xor btrfs; do
         insmod "/$module.ko" || result=$?
