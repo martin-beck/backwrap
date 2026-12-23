@@ -46,6 +46,7 @@ pub struct GatedOwnerLaunch {
     transaction_id: String,
     release_attempted: bool,
     gate_acknowledged: bool,
+    gate_acknowledgement_attempted: bool,
     handoff_attempted: bool,
     workspace_requested: bool,
     workspace_parent: Option<std::path::PathBuf>,
@@ -276,6 +277,7 @@ impl GatedOwnerLaunch {
             transaction_id: transaction_id.to_owned(),
             release_attempted: false,
             gate_acknowledged: false,
+            gate_acknowledgement_attempted: false,
             handoff_attempted: false,
             workspace_requested: workspace.is_some(),
             workspace_parent: workspace.as_ref().map(|paths| paths.parent.to_owned()),
@@ -427,6 +429,16 @@ impl GatedOwnerLaunch {
         self.release_attempted = true;
         let mut gate = self.gate.take().expect("unattempted gate is retained");
         gate.write_all(b"G")?;
+        self.receive_gate_acknowledgement()
+    }
+
+    fn receive_gate_acknowledgement(&mut self) -> io::Result<()> {
+        if self.gate_acknowledgement_attempted {
+            return Err(io::Error::other(
+                "owner gate acknowledgement already attempted",
+            ));
+        }
+        self.gate_acknowledgement_attempted = true;
         let mut acknowledgement = [0u8; 2];
         let received = self.owner_channel.recv(&mut acknowledgement)?;
         if received != 1 || acknowledgement[0..1] != *b"G" {
@@ -530,10 +542,108 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires disposable cgroup and dedicated owner/guardian executables"]
+    #[ignore = "requires disposable cgroup, Btrfs, and owner/guardian executables"]
     fn lost_workspace_result_cannot_be_retried() {
+        for successful_mount in [false, true] {
+            check_lost_workspace_result(successful_mount);
+        }
+    }
+
+    fn check_lost_workspace_result(successful_mount: bool) {
         let group_dir = tempfile::Builder::new()
             .prefix("workspace-result-group-")
+            .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "workspace".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("workspace", &group) }.unwrap();
+        let parent =
+            tempfile::tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap()).unwrap();
+        let source = parent.path().join("source");
+        if successful_mount {
+            assert!(
+                std::process::Command::new("btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::create_dir(parent.path().join("target")).unwrap();
+        }
+        let mut launch = match unsafe {
+            GatedOwnerLaunch::spawn_workspace(
+                Path::new("/backwrap-transaction-owner"),
+                root.path(),
+                group_dir.path(),
+                "workspace",
+                Duration::from_secs(2),
+                journal,
+                group,
+                WorkspaceSpec {
+                    source: &source,
+                    parent: parent.path(),
+                    target: &parent.path().join("target"),
+                },
+            )
+        } {
+            Ok(launch) => launch,
+            Err(_) => panic!("owner launch failed"),
+        };
+        unsafe {
+            launch.handoff_once(
+                Path::new("/backwrap-transaction-guardian"),
+                parent.path(),
+                Duration::from_secs(2),
+            )
+        }
+        .unwrap();
+        unsafe { launch.release_preparation() }.unwrap();
+        let mut discarded = [0u8; 2];
+        assert_eq!(launch.owner_channel.recv(&mut discarded).unwrap(), 1);
+        assert_eq!(discarded[0], if successful_mount { b'M' } else { b'F' });
+        launch
+            .owner_channel
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!(launch.workspace_preparation().is_err());
+        assert!(launch.workspace_preparation().is_err());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert!(launch.guardian_alive().unwrap());
+        launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+        launch.guardian_mut().unwrap().child_mut().wait().unwrap();
+        launch.owner_mut().kill().unwrap();
+        launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
+        if successful_mount {
+            assert!(
+                std::process::Command::new("btrfs")
+                    .args(["subvolume", "delete"])
+                    .arg(&source)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and dedicated owner/guardian executables"]
+    fn lost_gate_ack_does_not_authorize_workspace_result() {
+        let group_dir = tempfile::Builder::new()
+            .prefix("workspace-ack-group-")
             .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
             .unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -580,17 +690,18 @@ mod tests {
             )
         }
         .unwrap();
-        unsafe { launch.release_preparation() }.unwrap();
-        let mut discarded = [0u8; 2];
-        assert_eq!(launch.owner_channel.recv(&mut discarded).unwrap(), 1);
-        launch
-            .owner_channel
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        assert!(launch.workspace_preparation().is_err());
+        launch.release_attempted = true;
+        let mut gate = launch.gate.take().unwrap();
+        gate.write_all(b"G").unwrap();
+        let mut datagram = [0u8; 2];
+        let count = launch.owner_channel.recv(&mut datagram).unwrap();
+        assert_eq!((count, datagram[0]), (1, b'G'));
+        // The next datagram is F, not the discarded gate acknowledgement.
+        assert!(launch.receive_gate_acknowledgement().is_err());
+        assert!(launch.receive_gate_acknowledgement().is_err());
+        assert!(unsafe { launch.release_preparation() }.is_err());
         assert!(launch.workspace_preparation().is_err());
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
-        assert!(launch.guardian_alive().unwrap());
         launch.guardian_mut().unwrap().child_mut().kill().unwrap();
         launch.guardian_mut().unwrap().child_mut().wait().unwrap();
         launch.owner_mut().kill().unwrap();

@@ -180,11 +180,17 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q '^test transaction_owner::tests::replaced_workspace_parent_is_rejected_before_handoff ... ok$' /tmp/gated-workspace-replacement-test.log || result=1
     grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/gated-workspace-replacement-test.log || result=1
 fi
-if [ "$result" -eq 0 ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::lost_workspace_result_cannot_be_retried --nocapture > /tmp/gated-workspace-lost-result-test.log 2>&1 || result=$?
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::lost_workspace_result_cannot_be_retried --nocapture > /tmp/gated-workspace-lost-result-test.log 2>&1 || result=$?
     cat /tmp/gated-workspace-lost-result-test.log
     grep -q '^test transaction_owner::tests::lost_workspace_result_cannot_be_retried ... ok$' /tmp/gated-workspace-lost-result-test.log || result=1
     grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/gated-workspace-lost-result-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::lost_gate_ack_does_not_authorize_workspace_result --nocapture > /tmp/gated-workspace-lost-ack-test.log 2>&1 || result=$?
+    cat /tmp/gated-workspace-lost-ack-test.log
+    grep -q "^test transaction_owner::tests::lost_gate_ack_does_not_authorize_workspace_result ... ok$" /tmp/gated-workspace-lost-ack-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/gated-workspace-lost-ack-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_death_fences_owner_before_unknown --nocapture > /tmp/guardian-owner-death-test.log 2>&1 || result=$?
