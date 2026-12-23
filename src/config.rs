@@ -96,18 +96,23 @@ impl Default for Isolation {
 
 #[derive(Debug)]
 pub enum ConfigError {
-    Parse(toml::de::Error),
+    Parse { location: Option<(usize, usize)> },
     UnsupportedVersion(u32),
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // Parser errors may contain the entire source, including secrets.
-            Self::Parse(_) => write!(
-                formatter,
-                "invalid configuration: check TOML syntax, field names, and supported values"
-            ),
+            Self::Parse { location } => {
+                write!(formatter, "invalid configuration")?;
+                if let Some((line, column)) = location {
+                    write!(formatter, " at line {line}, column {column}")?;
+                }
+                write!(
+                    formatter,
+                    ": check TOML syntax, field names, and supported values"
+                )
+            }
             Self::UnsupportedVersion(version) => write!(
                 formatter,
                 "unsupported configuration version {version}; this build supports version 1"
@@ -119,11 +124,23 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 pub fn parse(input: &str) -> Result<Config, ConfigError> {
-    let config: Config = toml::from_str(input).map_err(ConfigError::Parse)?;
+    let config: Config =
+        toml::from_str(input).map_err(|error: toml::de::Error| ConfigError::Parse {
+            location: error
+                .span()
+                .and_then(|span| source_location(input, span.start)),
+        })?;
     if config.version != 1 {
         return Err(ConfigError::UnsupportedVersion(config.version));
     }
     Ok(config)
+}
+
+fn source_location(input: &str, offset: usize) -> Option<(usize, usize)> {
+    let prefix = input.get(..offset)?;
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = prefix.rsplit('\n').next()?.chars().count() + 1;
+    Some((line, column))
 }
 
 pub fn template() -> Result<String, toml::ser::Error> {
@@ -159,6 +176,47 @@ mod tests {
             parse("version = 2"),
             Err(ConfigError::UnsupportedVersion(2))
         ));
+    }
+
+    #[test]
+    fn source_locations_are_one_based_unicode_and_span_checked() {
+        let input = "first\néxample\nlast";
+        assert_eq!(source_location(input, 0), Some((1, 1)));
+        assert_eq!(source_location(input, 6), Some((2, 1)));
+        assert_eq!(source_location(input, 8), Some((2, 2)));
+        assert_eq!(source_location(input, 7), None);
+        assert_eq!(source_location(input, input.len()), Some((3, 5)));
+        assert_eq!(source_location(input, input.len() + 1), None);
+    }
+
+    #[test]
+    fn parse_error_output_never_contains_parser_input() {
+        for input in [
+            "version = 1\nsecret_key = 'sensitive-value'\n",
+            "version = 1\n[isolation]\nunix_sockets = 'sensitive-value'\n",
+            "version = 1\nkey = 'sensitive-value\u{1b}[31m",
+            "version = 1\nversion = 1\n# sensitive-value",
+            "version = 1\n[isolation]\nsecret_key = 'sensitive-value'\n",
+        ] {
+            let error = parse(input).unwrap_err();
+            for rendered in [error.to_string(), format!("{error:?}")] {
+                assert!(!rendered.contains("secret_key"));
+                assert!(!rendered.contains("sensitive-value"));
+                assert!(!rendered.contains('\u{1b}'));
+                assert!(rendered.len() < 200);
+            }
+        }
+        let large_input = format!(
+            "version = 1\nsecret_key = '{}'\n",
+            "sensitive-value".repeat(2000)
+        );
+        let error = parse(&large_input).unwrap_err().to_string();
+        assert!(!error.contains("sensitive-value"));
+        assert!(error.len() < 200);
+        assert_eq!(
+            ConfigError::Parse { location: None }.to_string(),
+            "invalid configuration: check TOML syntax, field names, and supported values"
+        );
     }
 
     #[test]
