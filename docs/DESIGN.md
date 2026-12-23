@@ -1343,6 +1343,12 @@ failure retains any received lock. This trusted primitive is not a complete
 runtime: the caller must authenticate and protect all endpoints, arrange
 independent guardian-death recovery, exclude concurrent writers, and establish
 mount quiescence. It does not implement a restart protocol or cleanup permit.
+An outer owner can retain a separate journal lock and cgroup handle while
+observing the guardian as its direct child. Once guardian death is observed,
+it can attempt cgroup cleanup and record ExecutionUnknown as separate results;
+timeouts do neither. This remains a caller-protected primitive: it requires
+exclusive wait and journal ownership, independent recovery if the outer owner
+dies, and separate proof of quiescence before inspecting or removing storage.
 During nested launches, the watchdog also checks its private owner-lifetime
 channel while waiting for helper readiness, ptrace stops and exec-event
 acknowledgement. Owner loss in those waits interrupts the attempt and retains
