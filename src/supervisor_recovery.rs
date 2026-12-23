@@ -3016,6 +3016,26 @@ impl GuardianOwnerRecovery {
         reconcile(&self.recovery.journal)?;
         Ok(unsafe { self.recovery.recover_after_death(timeout) })
     }
+
+    /// Re-sync an independently identified visible head after fencing, then
+    /// recover. A mismatch or sync failure retains authority and never appends.
+    ///
+    /// # Safety
+    /// The caller must independently identify the expected exact record and
+    /// establish that re-syncing it resolves every prior ambiguous publication.
+    /// All obligations of `recover_after_reconciliation` continue to apply;
+    /// this does not prove operation completion or filesystem quiescence.
+    pub unsafe fn recover_after_expected_head_sync(
+        &mut self,
+        expected: &crate::transaction_record::Record,
+        timeout: Duration,
+    ) -> io::Result<GuardianDeathEvidence> {
+        unsafe {
+            self.recover_after_reconciliation(timeout, |journal| {
+                journal.sync_expected_head(expected)
+            })
+        }
+    }
 }
 
 impl TransactionGuardianProcess {
@@ -10474,6 +10494,131 @@ mod tests {
                 monitor.recovery.journal_head().unwrap().unwrap().state,
                 expected
             );
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup"]
+    fn guardian_owner_reconciles_live_interrupted_writer() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, Stage, State};
+        use std::io::{BufRead, BufReader, Write};
+        const MODE: &str = "BACKWRAP_LIVE_WRITER_STAGE";
+        const TEST: &str =
+            "supervisor_recovery::tests::guardian_owner_reconciles_live_interrupted_writer";
+        if let Some(stage) = std::env::var_os(MODE) {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_LIVE_WRITER_ROOT").unwrap());
+            let fd = std::env::var("BACKWRAP_LIVE_WRITER_LOCK")
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+            use std::os::fd::{FromRawFd, OwnedFd};
+            let lock = unsafe { OwnedFd::from_raw_fd(fd) };
+            let journal = unsafe { ProtectedJournal::adopt_lock(&root, lock) }.unwrap();
+            let _ = unsafe {
+                journal.append_with(State::Active, &mut |at| {
+                    let hit = match at {
+                        Stage::FileSync => "file",
+                        Stage::DirectorySync => "directory",
+                        Stage::StagingSync => "staging",
+                        _ => "other",
+                    };
+                    if stage == hit {
+                        writeln!(std::io::stdout(), "ready").unwrap();
+                        std::io::stdout().flush().unwrap();
+                        loop {
+                            std::thread::park();
+                        }
+                    }
+                    Ok(())
+                })
+            };
+            panic!("writer did not reach requested stage");
+        }
+        for stage in ["file", "directory", "staging"] {
+            let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+            let group_dir = tempfile::Builder::new()
+                .prefix("backwrap-live-writer-")
+                .tempdir_in(parent)
+                .unwrap();
+            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("entries")).unwrap();
+            std::fs::create_dir(root.path().join("staging")).unwrap();
+            std::fs::write(root.path().join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+            let initial = Record {
+                version: 1,
+                transaction_id: "live-writer".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            unsafe { journal.initialize(&initial) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("live-writer", &group) }.unwrap();
+            let lock = journal.duplicate_lock_for_guardian().unwrap();
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let fd = lock.as_raw_fd();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(MODE, stage)
+                .env("BACKWRAP_LIVE_WRITER_ROOT", root.path())
+                .env("BACKWRAP_LIVE_WRITER_LOCK", fd.to_string())
+                .stdout(Stdio::piped());
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            let mut child = command.spawn().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line.trim() == "ready" {
+                    break;
+                }
+            }
+            let owner = unsafe { crate::pidfd_lifecycle::OwnedChild::acquire(child) }
+                .unwrap_or_else(|_| panic!("pidfd unavailable"));
+            let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let mut child = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            child.kill().unwrap();
+            let guardian = TransactionGuardianProcess { child, channel };
+            let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+            let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+            let fence = unsafe { monitor.fence_owner(Duration::from_secs(3)) };
+            assert!(fence.guardian.is_ok() && fence.owner.is_ok());
+            let expected = if stage == "file" {
+                initial.clone()
+            } else {
+                initial.transition(State::Active).unwrap()
+            };
+            let mut mismatch = expected.clone();
+            mismatch.transaction_id = "wrong".into();
+            assert!(
+                unsafe {
+                    monitor.recover_after_expected_head_sync(&mismatch, Duration::from_secs(3))
+                }
+                .is_err()
+            );
+            assert_eq!(monitor.recovery.journal_head().unwrap().unwrap(), expected);
+            let evidence = unsafe {
+                monitor.recover_after_expected_head_sync(&expected, Duration::from_secs(3))
+            }
+            .unwrap();
+            evidence.cleanup.unwrap();
+            assert_eq!(evidence.publication.unwrap().state, State::ExecutionUnknown);
             assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         }
     }

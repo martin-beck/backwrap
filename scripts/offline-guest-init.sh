@@ -156,6 +156,12 @@ if [ "$result" -eq 0 ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-owner-death-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_reconciles_live_interrupted_writer --nocapture > /tmp/guardian-live-writer-test.log 2>&1 || result=$?
+    cat /tmp/guardian-live-writer-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_owner_reconciles_live_interrupted_writer ... ok$" /tmp/guardian-live-writer-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-live-writer-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::transaction_guardian_process_retains_unknown_after_owner_death --nocapture > /tmp/transaction-guardian-test.log 2>&1 || result=$?
     cat /tmp/transaction-guardian-test.log
     grep -q "^test supervisor_recovery::tests::transaction_guardian_process_retains_unknown_after_owner_death ... ok$" /tmp/transaction-guardian-test.log || result=1

@@ -1378,6 +1378,11 @@ This requires caller-authenticated identities, exclusive journal writers and
 waiters, protected paths, and independent recovery if the monitor dies. It
 does not fence owner descendants that possess journal authority, resolve prior
 ambiguous writes, prove mount quiescence, or implement a production launcher.
+The monitor can explicitly re-sync an independently identified expected head
+after fencing. A controlled guest pauses a live journal writer before file sync
+and at both post-publication directory syncs, then fences it and checks mismatch
+rejection and expected-head re-sync. This does not identify the expected record
+for a real caller, resolve unrelated sidecars, or qualify a mounted workload.
 Another controlled guest test leaves the journal preparing and the exec event
 unacknowledged, observes an actual payload marker, kills the watchdog, and
 records ExecutionUnknown. It demonstrates the release-to-publication gap,
