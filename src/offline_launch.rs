@@ -88,6 +88,7 @@ pub struct OfflinePayloadLaunch<'a, 'mount> {
     event: std::os::unix::net::UnixStream,
     lifetime: Lifetime,
     nonce: [u8; 16],
+    active_record: crate::transaction_record::Record,
     evidence: Option<WatchdogExchangeEvidence>,
     attempted: bool,
 }
@@ -133,6 +134,9 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         }
         workspace.journal().verify_cgroup_identity(cgroup)?;
         let owned_cgroup = cgroup.try_clone()?;
+        // SAFETY: the caller retains exclusive publication and recovery authority.
+        let active_record =
+            unsafe { workspace.journal_mut().append(State::Active) }.map_err(io::Error::other)?;
         // SAFETY: the caller accepts exclusive watchdog and recovery obligations.
         let (watchdog, result, event, lifetime) =
             unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, owned_cgroup) }?;
@@ -143,6 +147,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             event,
             lifetime: Lifetime::Owner(lifetime),
             nonce: spec.nonce,
+            active_record,
             evidence: None,
             attempted: false,
         })
@@ -192,7 +197,8 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         // Record a conservative active state before any watchdog can release a
         // payload. A failed or ambiguous publication forbids spawn and must be
         // reconciled by independently retained recovery authority.
-        unsafe { workspace.journal_mut().append(State::Active) }.map_err(io::Error::other)?;
+        let active_record =
+            unsafe { workspace.journal_mut().append(State::Active) }.map_err(io::Error::other)?;
         let (writer, reader) = std::os::unix::net::UnixStream::pair()?;
         let monitor = crate::execution_authorization::GuardianMonitor::start(guardian, writer)?;
         // SAFETY: the monitor owns the sole writer before the watchdog starts.
@@ -206,12 +212,13 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             event,
             lifetime: Lifetime::Guardian(monitor),
             nonce: spec.nonce,
+            active_record,
             evidence: None,
             attempted: false,
         })
     }
 
-    /// Exchange once and record Active only after the nested exec is observed.
+    /// Exchange once after checking the exact prepublished Active record.
     ///
     /// `Ok` means the observations are complete, not that the payload succeeded;
     /// inspect the terminal outcome in [`Self::evidence`]. A nonzero payload exit
@@ -225,22 +232,17 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         }
         self.attempted = true;
         let workspace = &mut self.workspace;
+        let active_record = &self.active_record;
         let evidence = self.watchdog.exchange_exec_and_wait_result_evidence(
             &mut self.event,
             &mut self.result,
             self.nonce,
             timeout,
             || {
-                // Guarded launches publish Active before watchdog startup;
-                // legacy launches still publish on the observed exec event.
-                match workspace.journal().head()?.map(|head| head.state) {
-                    Some(State::Preparing) => {
-                        // SAFETY: spawn requires exclusive journal and independent recovery ownership.
-                        unsafe { workspace.journal_mut().append(State::Active) }
-                            .map_err(io::Error::other)?;
-                    }
-                    Some(State::Active) => {}
-                    _ => return Err(io::Error::other("launch journal state is unexpected")),
+                if workspace.journal().head()?.as_ref() != Some(active_record) {
+                    return Err(io::Error::other(
+                        "launch journal head changed; retain recovery authority",
+                    ));
                 }
                 Ok(())
             },
@@ -997,6 +999,10 @@ mod tests {
                 "offline-payload",
             )
         }?;
+        assert_eq!(
+            launch.workspace.journal().head()?.unwrap().state,
+            State::Active
+        );
         launch.exchange(Duration::from_secs(15))?;
         let evidence = launch.evidence().ok_or("missing observations")?;
         assert!(matches!(&evidence.watchdog_result, Some(Ok(outcome)) if outcome.success()));
