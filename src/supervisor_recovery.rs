@@ -2553,6 +2553,49 @@ pub struct WatchdogProcess {
     unwind_recovery_evidence: Option<WatchdogUnwindRecoveryEvidence>,
 }
 
+/// Keeps the outer watchdog and adopted journal lock together during recovery.
+/// Dropping this value does not stop processes or establish storage quiescence.
+#[must_use = "retain journal and watchdog authority through independent recovery"]
+pub struct OuterGuardianRecovery {
+    watchdog: WatchdogProcess,
+    journal: crate::transaction_record::ProtectedJournal,
+}
+
+impl OuterGuardianRecovery {
+    /// Bundle independently established outer recovery handles.
+    ///
+    /// # Safety
+    /// The caller must protect and authenticate the journal, watchdog and
+    /// dedicated cgroup as the same transaction, retain the adopted lock
+    /// before any payload release, and retain further recovery authority if
+    /// this outer owner dies. The handles must not be used concurrently by
+    /// another owner without explicit lifecycle coordination. This constructor
+    /// does not establish those conditions or prove mount quiescence.
+    pub unsafe fn new(
+        watchdog: WatchdogProcess,
+        journal: crate::transaction_record::ProtectedJournal,
+    ) -> Self {
+        Self { watchdog, journal }
+    }
+
+    /// Observe the journal without relinquishing its lock.
+    pub fn journal_head(&self) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.journal.head()
+    }
+
+    /// Wait for the guardian and attempt cgroup cleanup, preserving separate
+    /// outcomes and both handles on error. This neither reaps unrelated
+    /// descendants nor establishes mount or storage quiescence.
+    pub fn wait_and_recover(&mut self, timeout: Duration) -> WatchdogRecoveryEvidence {
+        self.watchdog.wait_and_recover_evidence(timeout)
+    }
+
+    /// Return the still-owned handles without authorizing any cleanup.
+    pub fn into_parts(self) -> (WatchdogProcess, crate::transaction_record::ProtectedJournal) {
+        (self.watchdog, self.journal)
+    }
+}
+
 /// Owns the watchdog and its private result channel for one trusted copy.
 /// Dropping this value does not terminate processes or unmount storage.
 #[must_use = "retain the owner until all process and storage recovery is complete"]
@@ -7923,6 +7966,50 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    #[test]
+    #[ignore = "requires a disposable cgroup and BACKWRAP_TEST_HELPER"]
+    fn outer_recovery_retains_journal_after_guardian_death() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-outer-journal-")
+            .tempdir_in(parent)
+            .unwrap();
+        // SAFETY: this test exclusively owns the disposable cgroup and journal.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let record = Record {
+            version: 1,
+            transaction_id: "outer-guardian".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&record) }.unwrap();
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        let adopted = unsafe { ProtectedJournal::adopt_lock(root.path(), lock) }.unwrap();
+        let mut command = Command::new("/bin/busybox");
+        command.args(["sleep", "30"]);
+        // SAFETY: this controlled fixture owns the child and protected cgroup.
+        let watchdog = unsafe { WatchdogProcess::spawn(&mut command, cgroup) }.unwrap();
+        let mut outer = unsafe { OuterGuardianRecovery::new(watchdog, adopted) };
+        drop(journal);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        outer.watchdog.child.kill().unwrap();
+        let evidence = outer.wait_and_recover(Duration::from_secs(3));
+        assert!(evidence.wait.as_ref().is_ok_and(|status| !status.success()));
+        assert!(evidence.termination_error.is_none());
+        assert!(evidence.cgroup_cleanup.is_ok());
+        assert_eq!(outer.journal_head().unwrap(), Some(record));
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        let (watchdog, journal) = outer.into_parts();
+        drop(watchdog);
+        drop(journal);
     }
 
     #[test]

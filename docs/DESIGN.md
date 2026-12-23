@@ -1316,6 +1316,13 @@ and live descriptor, establish exclusive transaction ownership and keep an
 independent guardian. No cleanup or payload release is authorized by the
 association alone, and no production runtime currently composes this check.
 
+An outer recovery owner can retain an adopted journal lock alongside the
+watchdog process and its cgroup handle. Waiting returns separate watchdog and
+cgroup cleanup observations while the owner retains both handles on failure.
+This composition does not authenticate their association, preserve authority
+if the outer owner dies, reap unrelated descendants, or establish mount
+quiescence. It is not yet a production guardian launch or restart protocol.
+
 Before any integration claim, disposable stable-kernel KVM tests must exercise
 distinct outer and inner PID namespaces and prove the observed exec belongs to
 the intended helper, not the wrapper. Include a successful restricted payload
