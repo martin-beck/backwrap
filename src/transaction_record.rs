@@ -294,6 +294,14 @@ impl ProtectedJournal {
     /// expected record, exclude non-cooperating writers and preserve storage.
     /// A mismatch, sync failure or crash leaves the outcome unresolved.
     pub fn sync_expected_head(&self, expected: &Record) -> io::Result<()> {
+        self.sync_expected_head_with(expected, &mut |_| Ok(()))
+    }
+
+    fn sync_expected_head_with(
+        &self,
+        expected: &Record,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
         expected.validate()?;
         let actual = self
             .head()?
@@ -304,7 +312,9 @@ impl ProtectedJournal {
                 "journal head differs from expected record",
             ));
         }
+        inject(Stage::DirectorySync)?;
         std::fs::File::open(&self.directory)?.sync_all()?;
+        inject(Stage::StagingSync)?;
         std::fs::File::open(&self.staging)?.sync_all()?;
         Ok(())
     }
@@ -955,6 +965,29 @@ mod tests {
         );
         journal.sync_expected_head(&active)?;
         assert_eq!(journal.head()?, Some(active.clone()));
+        for failure in [Stage::DirectorySync, Stage::StagingSync] {
+            let mut observed = Vec::new();
+            let error = journal
+                .sync_expected_head_with(&active, &mut |stage| {
+                    observed.push(stage);
+                    if stage == failure {
+                        Err(io::Error::other("injected resync failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "injected resync failure");
+            assert_eq!(
+                observed.len(),
+                if failure == Stage::DirectorySync {
+                    1
+                } else {
+                    2
+                }
+            );
+            assert_eq!(journal.head()?, Some(active.clone()));
+        }
         std::fs::write(root.join("entries/unexpected"), b"")?;
         assert!(journal.sync_expected_head(&active).is_err());
         Ok(())
