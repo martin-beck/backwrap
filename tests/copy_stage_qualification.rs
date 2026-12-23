@@ -142,6 +142,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     let merged_root = std::fs::File::open(&source)?;
     assert!(launch.matches_merged_root(&merged_root)?);
     drop(merged_root);
+    let mut teardown = backwrap::offline_fixture::FixtureTeardown::new(launch);
+    assert!(
+        teardown
+            .recover_processes(Duration::from_secs(3))
+            .reaped_status
+            .is_some()
+    );
     assert_eq!(std::fs::read(source.join("file"))?, b"stage copy");
     assert_eq!(std::fs::read(lower.join("file"))?, b"baseline");
     assert!(lower.join("deleted").is_file());
@@ -169,13 +176,13 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     // SAFETY: the guest protects the disjoint source and destination paths.
     // SAFETY: this guest owns both roots; the first is deliberately unrelated.
     assert!(
-        unsafe { FixtureExportOwner::create(&mut launch, std::fs::File::open(&lower)?, root) }
+        unsafe { FixtureExportOwner::create(&mut teardown, std::fs::File::open(&lower)?, root) }
             .is_err()
     );
-    assert_eq!(launch.head()?.unwrap().state, State::Active);
+    assert_eq!(teardown.head()?.unwrap().state, State::Active);
     // SAFETY: the guest protects the matched source and independently stopped its users.
     let mut bound_export =
-        unsafe { FixtureExportOwner::create(&mut launch, std::fs::File::open(&source)?, root) }?;
+        unsafe { FixtureExportOwner::create(&mut teardown, std::fs::File::open(&source)?, root) }?;
     assert_eq!(bound_export.head()?.unwrap().state, State::Active);
     let export = bound_export.export();
     assert_eq!(export.phase(), ExportPhase::Staged);
@@ -251,10 +258,10 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
     drop(failed_owner);
     // SAFETY: guest owns the source, image, mount, paths and recovery cgroup.
     unsafe { export.spawn_rsync(export_spec(), &export_cgroup, &export_view) }?;
-    assert_eq!(export.phase(), ExportPhase::CopyStarted);
-    assert!(unsafe { export.unmount() }.is_err());
     let result = export.wait_copy(Duration::from_secs(20))?;
     assert_eq!(classify_copy_result(&result), CopyResult::Completed);
+    assert_eq!(export.phase(), ExportPhase::CopyStarted);
+    assert!(unsafe { export.unmount() }.is_err());
     assert_eq!(std::fs::read(export_payload.join("file"))?, b"stage copy");
     assert!(!export_cgroup.populated()?);
     // SAFETY: the test retains the returned owner through independent cleanup.
@@ -343,10 +350,11 @@ fn supervised_copy_populates_retained_stage() -> io::Result<()> {
         export.into_parts();
     assert!(retained_device.is_none() && retained_mount.is_none() && retained_copy.is_none());
     assert!(inspected.is_some());
-    assert!(launch.matches_merged_root(&source_handle)?);
+    assert!(teardown.matches_merged_root(&source_handle)?);
     drop(source_handle);
     drop(inspected);
     drop(stage);
+    let mut launch = teardown.into_launch();
     // Continue the remaining probes using a distinct copy of the published image.
     let mut stage = unsafe { create_stage(root) }?;
     std::fs::copy(root.join("export-result.ext4"), stage.path())?;
