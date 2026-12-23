@@ -9,6 +9,7 @@ kernel=${2:?provide absolute path to a cgroup-v2-capable x86_64 kernel}
 helper=${3:?provide absolute path to backwrap-exec-helper}
 copy_supervisor=${4:?provide absolute path to backwrap-copy-supervisor}
 fixture_supervisor=${5:?provide absolute path to backwrap-fixture-supervisor}
+restricted_payload=${6:?provide absolute path to the restricted syscall probe}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-supervisor-guest.XXXXXX")
 mkdir -p "$work_dir/root/bin" "$work_dir/root/usr/bin" "$work_dir/root/dev" "$work_dir/root/proc" "$work_dir/root/sys" "$work_dir/root/tmp" \
     "$work_dir/root/lib/x86_64-linux-gnu" "$work_dir/root/lib64"
@@ -24,6 +25,7 @@ cp "$test_binary" "$work_dir/root/test-binary"
 cp "$helper" "$work_dir/root/backwrap-exec-helper"
 cp "$copy_supervisor" "$work_dir/root/backwrap-copy-supervisor"
 cp "$fixture_supervisor" "$work_dir/root/backwrap-fixture-supervisor"
+cp "$restricted_payload" "$work_dir/root/backwrap-restricted-payload"
 zstd -dc "${BACKWRAP_OVERLAY_MODULE:?provide the matching compressed overlay module}" > "$work_dir/root/overlay.ko"
 cp scripts/supervisor-guest-init.sh "$work_dir/root/init"
 chmod +x "$work_dir/root/init"

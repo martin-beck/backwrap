@@ -3,7 +3,9 @@
 
 #[cfg(target_os = "linux")]
 fn main() {
-    if std::env::var_os("BACKWRAP_RESTRICTED_PAYLOAD").is_none() {
+    if std::env::var_os("BACKWRAP_RESTRICTED_PAYLOAD").is_none()
+        && !std::env::args_os().any(|arg| arg == "--probe")
+    {
         return;
     }
     for syscall in [
@@ -18,6 +20,9 @@ fn main() {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EPERM)
         );
+    }
+    if let Some(path) = std::env::args_os().nth(2) {
+        std::fs::write(path, b"RESTRICTED_PAYLOAD_PASSED").unwrap();
     }
     println!("RESTRICTED_PAYLOAD_PASSED");
 }

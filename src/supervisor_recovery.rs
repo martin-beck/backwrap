@@ -2568,6 +2568,61 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable cgroup, CAP_SETPCAP and restricted payload probe"]
+    fn fixture_supervisor_restricted_mode_filters_final_payload() {
+        use super::{Cgroup, WatchdogProcess};
+        use std::{
+            process::{Command, Stdio},
+            time::Duration,
+        };
+
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("backwrap-restricted-probe-")
+            .tempdir_in(parent)
+            .unwrap();
+        let marker = tempfile::tempdir().unwrap();
+        let marker_path = marker.path().join("probe-passed");
+        // SAFETY: this disposable guest owns the cgroup and all child waits.
+        let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut command = Command::new(std::env::var_os("BACKWRAP_FIXTURE_SUPERVISOR").unwrap());
+        command
+            .arg("restricted-watchdog")
+            .arg(directory.path())
+            .arg(std::env::var_os("BACKWRAP_TEST_HELPER").unwrap())
+            .args([
+                "/backwrap-restricted-payload",
+                "3000",
+                "01010101010101010101010101010101",
+                "--probe",
+            ])
+            .arg(&marker_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: this guest owns both channels, the child and protected cgroup.
+        let (mut owner, mut result, mut event) =
+            unsafe { WatchdogProcess::spawn_with_result_and_exec_channel(command, cgroup) }
+                .unwrap();
+        let evidence = owner.exchange_exec_and_wait_result_evidence(
+            &mut event,
+            &mut result,
+            [1; 16],
+            Duration::from_secs(8),
+            || Ok(()),
+        );
+        assert!(evidence.exchange.is_ok());
+        assert!(evidence.recovery.cgroup_cleanup.is_ok());
+        assert!(evidence.recovery.reaped_status.is_some());
+        assert!(evidence.watchdog_result.unwrap().unwrap().success());
+        assert_eq!(
+            std::fs::read(marker_path).unwrap(),
+            b"RESTRICTED_PAYLOAD_PASSED"
+        );
+        let events = std::fs::read_to_string(directory.path().join("cgroup.events")).unwrap();
+        assert!(events.lines().any(|line| line == "populated 0"));
+    }
+
+    #[test]
     fn failed_spawn_always_attempts_cleanup_and_retains_failure_evidence() {
         use std::{cell::Cell, io};
 
@@ -5256,6 +5311,7 @@ mod tests {
             "owned-real-supervisor",
             "owned-real-supervisor-failure",
             "owned-real-supervisor-restricted",
+            "owned-real-supervisor-signal",
         ] {
             if case.starts_with("owned-") && !btrfs {
                 continue;
@@ -5351,6 +5407,8 @@ mod tests {
                 let mut command = Command::new("/backwrap-fixture-supervisor");
                 let script = if case == "owned-real-supervisor-failure" {
                     "printf failed > \"$1\"; exit 23"
+                } else if case == "owned-real-supervisor-signal" {
+                    "printf failed > \"$1\"; kill -TERM $$"
                 } else {
                     "printf changed > \"$1\""
                 };
@@ -5502,14 +5560,21 @@ mod tests {
                 assert!(launch.exchange(Duration::from_secs(5)).is_err());
                 if matches!(
                     case,
-                    "owned-payload-failure" | "owned-real-supervisor-failure"
+                    "owned-payload-failure"
+                        | "owned-real-supervisor-failure"
+                        | "owned-real-supervisor-signal"
                 ) {
                     assert!(exchanged.is_err());
                     let evidence = launch.evidence().unwrap();
                     assert!(evidence.exchange.is_ok());
                     assert!(evidence.recovery.cgroup_cleanup.is_ok());
                     let outcome = evidence.watchdog_result.as_ref().unwrap().as_ref().unwrap();
-                    assert_eq!(outcome.payload_status.code(), Some(23));
+                    if case == "owned-real-supervisor-signal" {
+                        use std::os::unix::process::ExitStatusExt;
+                        assert_eq!(outcome.payload_status.signal(), Some(libc::SIGTERM));
+                    } else {
+                        assert_eq!(outcome.payload_status.code(), Some(23));
+                    }
                     assert!(!outcome.success());
                     assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
                     // SAFETY: this checks failure evidence and must not unmount.
