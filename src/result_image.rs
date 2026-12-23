@@ -286,9 +286,10 @@ impl ExportOwner {
     ///
     /// # Safety
     /// Meet MountedStagedCopy::spawn_rsync obligations. The caller must
-    /// protect the spec paths and cgroup hierarchy, and preserve independent
-    /// recovery authority. Directory checks below are snapshots and do not
-    /// prevent replacement before or during execution.
+    /// protect the executable and cgroup paths and preserve independent recovery
+    /// authority. The procfs mount and mount namespace must remain trusted and
+    /// stable; descriptor pinning does not protect contents or establish
+    /// quiescence, mount integrity, or process recovery.
     pub unsafe fn spawn_rsync(
         &mut self,
         spec: RsyncCopySpec<'_>,
@@ -301,7 +302,7 @@ impl ExportOwner {
             ));
         }
         self.copy_completed = false;
-        let command = spec.command()?;
+        let command = spec.pinned_command(self.source.as_raw_fd(), view.as_raw_fd())?;
         let mount = self
             .mount_target
             .as_ref()
@@ -317,10 +318,24 @@ impl ExportOwner {
                 "copy cgroup path does not match retained cgroup",
             ));
         }
+        for descriptor in [&self.source, view] {
+            let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if flags & libc::O_PATH != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "copy directories require readable descriptors",
+                ));
+            }
+        }
         // SAFETY: the caller accepts the trusted watchdog and recovery contract.
         self.copy = Some(unsafe {
-            crate::supervisor_recovery::TrustedCopyOwner::spawn_with_retained_cgroup(
-                command, cgroup,
+            crate::supervisor_recovery::TrustedCopyOwner::spawn_with_copy_directories(
+                command,
+                cgroup,
+                [&self.source, view],
             )
         }?);
         self.phase = ExportPhase::CopyStarted;
@@ -544,7 +559,31 @@ pub struct RsyncCopySpec<'a> {
 }
 
 impl RsyncCopySpec<'_> {
+    fn pinned_command(&self, source_fd: i32, destination_fd: i32) -> io::Result<Command> {
+        if source_fd < 3 || destination_fd < 3 || source_fd == destination_fd {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "copy directory descriptors must be distinct and nonstandard",
+            ));
+        }
+        if !self.source.is_absolute() || !self.destination.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute source and destination paths are required",
+            ));
+        }
+        if rustix::fs::statfs("/proc/self/fd")?.f_type as u64 != libc::PROC_SUPER_MAGIC as u64 {
+            return Err(io::Error::other(
+                "copy requires a trusted procfs descriptor view",
+            ));
+        }
+        self.command_with_directories(Some((source_fd, destination_fd)))
+    }
     fn command(&self) -> io::Result<Command> {
+        self.command_with_directories(None)
+    }
+
+    fn command_with_directories(&self, directories: Option<(i32, i32)>) -> io::Result<Command> {
         if [
             self.supervisor,
             self.helper,
@@ -573,15 +612,24 @@ impl RsyncCopySpec<'_> {
         let mut source_arg = self.source.as_os_str().to_os_string();
         source_arg.push("/.");
         let mut command = Command::new(self.supervisor);
+        if let Some((source, destination)) = directories {
+            command.args([
+                "--copy-directory-fds",
+                &source.to_string(),
+                &destination.to_string(),
+            ]);
+        }
         command
             .arg("watchdog")
             .arg(self.cgroup_path)
             .arg(self.helper)
             .arg(self.rsync)
             .arg(milliseconds.to_string())
-            .args(["-aHAXSI", "--numeric-ids", "--modify-window=-1", "--"])
-            .arg(source_arg)
-            .arg(self.destination)
+            .args(["-aHAXSI", "--numeric-ids", "--modify-window=-1", "--"]);
+        if directories.is_none() {
+            command.arg(source_arg).arg(self.destination);
+        }
+        command
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2212,6 +2260,27 @@ mod tests {
             ]
         );
         assert_eq!(command.get_envs().count(), 0);
+
+        let pinned = spec.pinned_command(40, 41).unwrap();
+        assert_eq!(
+            pinned.get_args().collect::<Vec<_>>(),
+            [
+                "--copy-directory-fds",
+                "40",
+                "41",
+                "watchdog",
+                "/cgroup",
+                "/helper",
+                "/rsync",
+                "42",
+                "-aHAXSI",
+                "--numeric-ids",
+                "--modify-window=-1",
+                "--"
+            ]
+        );
+        assert!(spec.pinned_command(40, 40).is_err());
+        assert!(spec.pinned_command(2, 40).is_err());
 
         for index in 0..6 {
             let mut invalid = RsyncCopySpec { ..spec };

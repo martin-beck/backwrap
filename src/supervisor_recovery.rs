@@ -207,6 +207,7 @@ pub struct WorkerLaunchSpec {
     executable: std::path::PathBuf,
     args: Vec<std::ffi::OsString>,
     environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    retained_directories: Vec<std::fs::File>,
 }
 
 impl WorkerLaunchSpec {
@@ -223,7 +224,37 @@ impl WorkerLaunchSpec {
             executable,
             args: Vec::new(),
             environment: Vec::new(),
+            retained_directories: Vec::new(),
         })
+    }
+
+    /// Retain two explicitly trusted directory descriptors for a copy worker.
+    /// Their actual use is the responsibility of the trusted worker protocol.
+    pub fn retain_copy_directories(
+        &mut self,
+        source: &std::fs::File,
+        destination: &std::fs::File,
+    ) -> io::Result<&mut Self> {
+        if !self.retained_directories.is_empty()
+            || !source.metadata()?.is_dir()
+            || !destination.metadata()?.is_dir()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected two retained copy directories",
+            ));
+        }
+        // Avoid leaking a partial inheritance set when duplicating the second handle fails.
+        self.retained_directories = vec![source.try_clone()?, destination.try_clone()?];
+        Ok(self)
+    }
+
+    /// Return the descriptor numbers reserved for the trusted copy worker.
+    pub fn copy_directory_fds(&self) -> Option<(i32, i32)> {
+        match self.retained_directories.as_slice() {
+            [source, destination] => Some((source.as_raw_fd(), destination.as_raw_fd())),
+            _ => None,
+        }
     }
 
     pub fn args<I, S>(&mut self, args: I) -> &mut Self
@@ -318,6 +349,28 @@ pub unsafe fn spawn_gated_worker(
     let reader_fd = reader.as_raw_fd();
     let channel_fd = child_channel.as_raw_fd();
     let transfer_fd = child_transfer.as_raw_fd();
+    let retained: Vec<i32> = spec
+        .retained_directories
+        .iter()
+        .map(AsRawFd::as_raw_fd)
+        .collect();
+    if retained.iter().any(|fd| {
+        *fd < 3
+            || [
+                reader_fd,
+                writer.as_raw_fd(),
+                parent.as_raw_fd(),
+                channel_fd,
+                transfer.as_raw_fd(),
+                transfer_fd,
+            ]
+            .contains(fd)
+    }) {
+        return Err(WorkerLaunchError::BeforeSpawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid retained copy descriptor",
+        )));
+    }
     if [
         reader_fd,
         writer.as_raw_fd(),
@@ -356,6 +409,11 @@ pub unsafe fn spawn_gated_worker(
                 || libc::fcntl(transfer_fd, libc::F_SETFD, 0) < 0
             {
                 return Err(io::Error::last_os_error());
+            }
+            for fd in &retained {
+                if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -604,7 +662,7 @@ pub unsafe fn run_gated_worker(
     timeout: Duration,
 ) -> Result<std::process::ExitStatus, WorkerFailure> {
     // SAFETY: this caller owns the worker and helper wait state.
-    unsafe { run_gated_worker_inner(helper, policy, executable, args, timeout, false) }
+    unsafe { run_gated_worker_inner(helper, policy, executable, args, timeout, false, None) }
 }
 
 /// Execute a gated, trusted copy tool without applying an isolation policy.
@@ -622,7 +680,43 @@ pub unsafe fn run_trusted_copy_worker(
     timeout: Duration,
 ) -> Result<std::process::ExitStatus, WorkerFailure> {
     // SAFETY: the caller supplies the same dedicated worker ownership contract.
-    unsafe { run_gated_worker_inner(helper, "trusted-copy", executable, args, timeout, false) }
+    unsafe {
+        run_gated_worker_inner(
+            helper,
+            "trusted-copy",
+            executable,
+            args,
+            timeout,
+            false,
+            None,
+        )
+    }
+}
+
+/// Execute a gated copy while retaining the two supplied directory descriptors.
+///
+/// # Safety
+/// The caller must meet `run_trusted_copy_worker` requirements and keep both
+/// descriptors uniquely owned, open and stable until the helper has spawned.
+pub unsafe fn run_trusted_copy_worker_with_directories(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+    directories: [std::os::fd::RawFd; 2],
+) -> Result<std::process::ExitStatus, WorkerFailure> {
+    // SAFETY: the caller accepts the same lifecycle and descriptor contract.
+    unsafe {
+        run_gated_worker_inner(
+            helper,
+            "trusted-copy",
+            executable,
+            args,
+            timeout,
+            false,
+            Some(directories),
+        )
+    }
 }
 
 /// Run a gated restricted helper with mandatory capability reduction.
@@ -644,6 +738,7 @@ pub unsafe fn run_restricted_gated_worker(
             args,
             timeout,
             true,
+            None,
         )
     }
 }
@@ -655,6 +750,7 @@ unsafe fn run_gated_worker_inner(
     args: &[std::ffi::OsString],
     timeout: Duration,
     reduce_capabilities: bool,
+    directories: Option<[std::os::fd::RawFd; 2]>,
 ) -> Result<std::process::ExitStatus, WorkerFailure> {
     // SAFETY: the caller guarantees launcher-provided unique descriptors.
     let (reader, mut channel, transfer) =
@@ -675,6 +771,18 @@ unsafe fn run_gated_worker_inner(
         unsafe {
             crate::supervisor::spawn_restricted_helper_with_gate(
                 helper, executable, args, reader, timeout,
+            )
+        }
+    } else if let Some(directories) = directories {
+        // SAFETY: the caller retains both descriptors and helper lifecycle authority.
+        unsafe {
+            crate::supervisor::spawn_copy_helper_with_directories(
+                helper,
+                executable,
+                args,
+                reader,
+                timeout,
+                directories,
             )
         }
     } else {
@@ -1967,6 +2075,66 @@ impl TrustedCopyOwner {
         let owned = cgroup.try_clone()?;
         // SAFETY: the caller accepts the same watchdog and cgroup obligations.
         unsafe { Self::spawn(command, owned) }
+    }
+
+    /// Spawn the trusted copy watchdog with two retained directory handles.
+    ///
+    /// # Safety
+    /// Meet `spawn_with_retained_cgroup` requirements. Both directories must
+    /// remain stable and uniquely owned until the watchdog has been spawned.
+    /// The command must be fresh and contain no existing pre-exec hooks.
+    ///
+    /// ```compile_fail
+    /// # fn example(command: std::process::Command, group: &backwrap::process_lifecycle::Cgroup, a: &std::fs::File, b: &std::fs::File) {
+    /// let _ = unsafe { backwrap::supervisor_recovery::TrustedCopyOwner::spawn_with_copy_directories(command, group, [a, b]) };
+    /// let _ = command.spawn();
+    /// # }
+    /// ```
+    pub unsafe fn spawn_with_copy_directories(
+        mut command: std::process::Command,
+        cgroup: &Cgroup,
+        directories: [&std::fs::File; 2],
+    ) -> io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        let owned = cgroup.try_clone()?;
+        let fds = directories.map(AsRawFd::as_raw_fd);
+        if fds[0] < 3 || fds[1] < 3 || fds[0] == fds[1] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid copy directory descriptors",
+            ));
+        }
+        let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+        let result_fd = child.as_raw_fd();
+        command.env("BACKWRAP_WATCHDOG_RESULT_FD", result_fd.to_string());
+        // SAFETY: this is a fresh command, and all selected descriptors remain open through spawn.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                for fd in [result_fd, fds[0], fds[1]] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        // SAFETY: the caller accepts watchdog and cgroup lifecycle obligations.
+        let watchdog = unsafe { WatchdogProcess::spawn(&mut command, owned) }?;
+        drop(child);
+        Ok(Self {
+            watchdog,
+            result: parent,
+            result_attempted: false,
+        })
     }
 
     /// Start a trusted watchdog outside the copy cgroup. The watchdog must run

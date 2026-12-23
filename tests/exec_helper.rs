@@ -75,6 +75,61 @@ fn trusted_copy_cannot_run_without_a_gate() {
 }
 
 #[test]
+fn copy_directory_passthrough_rejects_non_copy_or_ungated_modes() {
+    let output = Command::new(env!("CARGO_BIN_EXE_backwrap-exec-helper"))
+        .args([
+            "--copy-directory-fds",
+            "3",
+            "4",
+            "offline-seccomp",
+            "5",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("gated trusted-copy"));
+}
+
+#[test]
+fn copy_directory_passthrough_rejects_duplicate_control_descriptors() {
+    let output = Command::new(env!("CARGO_BIN_EXE_backwrap-exec-helper"))
+        .args([
+            "--copy-directory-fds",
+            "3",
+            "4",
+            "--gate-fd",
+            "3",
+            "trusted-copy",
+            "5",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("distinct from control"));
+}
+
+#[test]
+fn copy_directory_passthrough_rejects_non_directory_descriptors() {
+    let output = Command::new(env!("CARGO_BIN_EXE_backwrap-exec-helper"))
+        .args([
+            "--copy-directory-fds",
+            "10000",
+            "10001",
+            "--gate-fd",
+            "10002",
+            "trusted-copy",
+            "10003",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("open directory"));
+}
+
+#[test]
 fn restricted_helper_executes_payload_and_denies_kernel_interfaces() {
     let (output, status) = invoke(
         "offline-restricted",

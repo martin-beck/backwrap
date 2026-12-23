@@ -131,7 +131,7 @@ pub unsafe fn spawn_helper_with_gate(
             args,
             gate_reader,
             timeout,
-            false,
+            (false, &[]),
         )
     }
 }
@@ -157,7 +157,34 @@ pub unsafe fn spawn_restricted_helper_with_gate(
             args,
             gate_reader,
             timeout,
-            true,
+            (true, &[]),
+        )
+    }
+}
+
+/// Spawn a trusted copy helper with two explicitly inherited directory handles.
+///
+/// # Safety
+/// The caller must meet `spawn_helper_with_gate` requirements and keep both
+/// directory descriptors stable and open until the child has spawned.
+pub unsafe fn spawn_copy_helper_with_directories(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    gate_reader: std::fs::File,
+    timeout: Duration,
+    directories: [std::os::fd::RawFd; 2],
+) -> Result<Child, HelperSpawnError> {
+    // SAFETY: the caller accepts the same ownership and descriptor contract.
+    unsafe {
+        spawn_helper_with_options(
+            helper,
+            "trusted-copy",
+            executable,
+            args,
+            gate_reader,
+            timeout,
+            (false, &directories),
         )
     }
 }
@@ -169,12 +196,13 @@ unsafe fn spawn_helper_with_options(
     args: &[std::ffi::OsString],
     gate_reader: std::fs::File,
     timeout: Duration,
-    reduce_capabilities: bool,
+    options: (bool, &[std::os::fd::RawFd]),
 ) -> Result<Child, HelperSpawnError> {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
     use std::process::Command;
+    let (reduce_capabilities, directories) = options;
     fn pipe() -> io::Result<(std::fs::File, std::fs::File)> {
         let mut fds = [0; 2];
         // SAFETY: fds contains two writable slots.
@@ -192,6 +220,18 @@ unsafe fn spawn_helper_with_options(
     let (mut status_reader, status_writer) = pipe().map_err(HelperSpawnError::BeforeSpawn)?;
     let status_fd = status_writer.as_raw_fd();
     let gate_fd = gate_reader.as_raw_fd();
+    if !directories.is_empty()
+        && (directories.len() != 2
+            || directories[0] == directories[1]
+            || directories.iter().any(|fd| {
+                *fd < 3 || *fd == status_reader.as_raw_fd() || *fd == status_fd || *fd == gate_fd
+            }))
+    {
+        return Err(HelperSpawnError::BeforeSpawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid copy directory descriptors",
+        )));
+    }
     if [status_reader.as_raw_fd(), status_fd, gate_fd]
         .iter()
         .any(|fd| *fd < 3)
@@ -210,6 +250,13 @@ unsafe fn spawn_helper_with_options(
     if reduce_capabilities {
         command.arg("--drop-capabilities");
     }
+    if !directories.is_empty() {
+        command.args([
+            "--copy-directory-fds",
+            &directories[0].to_string(),
+            &directories[1].to_string(),
+        ]);
+    }
     command
         .args([
             "--gate-fd",
@@ -220,12 +267,18 @@ unsafe fn spawn_helper_with_options(
         .arg(executable)
         .args(args);
     // SAFETY: the child changes only flags on the two intended descriptors.
+    let directories = directories.to_vec();
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(status_fd, libc::F_SETFD, 0) < 0
                 || libc::fcntl(gate_fd, libc::F_SETFD, 0) < 0
             {
                 return Err(io::Error::last_os_error());
+            }
+            for fd in &directories {
+                if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
