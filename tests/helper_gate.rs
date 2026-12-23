@@ -768,6 +768,12 @@ fn nested_wrapper_death_before_release_is_recovered() {
     nested_tracer_fixture(NestedFixture::ParentExit);
 }
 
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_reparented_descendant_is_recovered() {
+    nested_tracer_fixture(NestedFixture::SurvivingDescendant);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NestedFixture {
     Unshare,
@@ -780,6 +786,7 @@ enum NestedFixture {
     LostAck,
     LostEvent,
     ParentExit,
+    SurvivingDescendant,
 }
 
 fn nested_tracer_fixture(case: NestedFixture) {
@@ -805,6 +812,7 @@ fn nested_tracer_fixture(case: NestedFixture) {
     let lost_ack_case = case == NestedFixture::LostAck;
     let lost_event_case = case == NestedFixture::LostEvent;
     let parent_exit_case = case == NestedFixture::ParentExit;
+    let surviving_descendant_case = case == NestedFixture::SurvivingDescendant;
     use std::os::fd::IntoRawFd;
     const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
     if std::env::var_os(LAUNCHER).is_some() {
@@ -826,6 +834,11 @@ fn nested_tracer_fixture(case: NestedFixture) {
         let temp = std::env::var_os("BACKWRAP_NESTED_TEMP").unwrap();
         let helper = std::env::var_os("BACKWRAP_NESTED_HELPER").unwrap();
         let marker = std::env::var_os("BACKWRAP_NESTED_MARKER").unwrap();
+        let payload = if std::env::var_os("BACKWRAP_NESTED_DESCENDANT").is_some() {
+            "( sleep 30 & printf %s $! > \"$1\"; exit 0 ); printf done > \"$1.done\"; sleep 30"
+        } else {
+            "printf ran > \"$1\""
+        };
         for value in &descriptors {
             let fd: i32 = value.parse().unwrap();
             // SAFETY: these two distinct private descriptors are inherited by the fixture.
@@ -876,7 +889,7 @@ fn nested_tracer_fixture(case: NestedFixture) {
                 &descriptors[0],
                 "/bin/sh",
                 "-c",
-                "printf ran > \"$1\"",
+                payload,
                 "fixture",
             ])
             .arg(&marker)
@@ -954,6 +967,9 @@ fn nested_tracer_fixture(case: NestedFixture) {
             .env("BACKWRAP_NESTED_HELPER", helper())
             .env("BACKWRAP_NESTED_MARKER", &marker)
             .env("BACKWRAP_WORKER_GATE_FD", gate_fd.to_string());
+        if surviving_descendant_case {
+            command.env("BACKWRAP_NESTED_DESCENDANT", "1");
+        }
     } else if bwrap {
         command
             .args([
@@ -1081,6 +1097,71 @@ fn nested_tracer_fixture(case: NestedFixture) {
         read_test_ready(reader, Duration::from_secs(5))?;
         if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
+        }
+        if surviving_descendant_case {
+            gate_writer.as_mut().unwrap().write_all(b"G")?;
+            let started = std::time::Instant::now();
+            while !marker.with_extension("done").exists() {
+                if started.elapsed() >= Duration::from_secs(5) {
+                    return Err(std::io::Error::other("descendant marker timed out").into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let descendant: u32 = std::fs::read_to_string(&marker)?.parse()?;
+            if descendant == 0 {
+                return Err(std::io::Error::other("invalid nested descendant pid").into());
+            }
+            let procs =
+                std::fs::read_to_string(cgroup.as_ref().unwrap().path().join("cgroup.procs"))?;
+            let mut child_pid = None;
+            for pid in procs.lines() {
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+                if status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("NSpid:"))
+                    .and_then(|line| line.split_whitespace().last())
+                    .and_then(|value| value.parse::<u32>().ok())
+                    == Some(descendant)
+                {
+                    child_pid = Some(pid.parse::<i32>()?);
+                    break;
+                }
+            }
+            let child_pid = child_pid.ok_or_else(|| {
+                std::io::Error::other("reparented descendant not found in cgroup")
+            })?;
+            // SAFETY: this is a syscall with a positive pid and zero flags in a disposable guest.
+            let child_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) as i32 };
+            if child_fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: pidfd_open returned a newly owned descriptor.
+            let child_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(child_fd) };
+            let mut poll = libc::pollfd {
+                fd: child_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll references a live local pollfd and retained pidfd.
+            if unsafe { libc::poll(&mut poll, 1, 0) } != 0 {
+                return Err(std::io::Error::other("reparented descendant was not live").into());
+            }
+            group
+                .as_ref()
+                .unwrap()
+                .terminate_and_wait(Duration::from_secs(5))?;
+            // SAFETY: poll references the still-owned child pidfd.
+            if unsafe { libc::poll(&mut poll, 1, 5000) } != 1 || poll.revents & libc::POLLIN == 0 {
+                return Err(std::io::Error::other("descendant exit not observed").into());
+            }
+            let _ = wrapper.wait()?;
+            wrapper_reaped = true;
+            if group.as_ref().unwrap().populated()? {
+                return Err(
+                    std::io::Error::other("descendant remained after cgroup cleanup").into(),
+                );
+            }
+            return Ok(());
         }
         if parent_exit_case {
             // SAFETY: the live unreaped wrapper is the exclusive direct child.
