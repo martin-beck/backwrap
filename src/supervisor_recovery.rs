@@ -13520,6 +13520,9 @@ mod tests {
                 Err(_) => panic!("journal handoff failed"),
             };
             assert_eq!(socket.send(b"R").unwrap(), 1);
+            let mut active = [0u8; 1];
+            assert_eq!(socket.recv(&mut active).unwrap(), 1);
+            assert_eq!(active, *b"A");
             // SAFETY: this isolated test establishes and protects the association.
             let guardian =
                 unsafe { GuardianTransaction::new(journal, group, owner, storage.into()) };
@@ -13681,6 +13684,7 @@ mod tests {
             assert_eq!(socket.recv(&mut ack).unwrap(), 1);
             assert_eq!(ack, *b"R");
             unsafe { journal.append(crate::transaction_record::State::Active) }.unwrap();
+            assert_eq!(socket.send(b"A").unwrap(), 1);
             // SAFETY: this dedicated fixture owns the gated child, cgroup and wait state;
             // the guardian has already retained independent cleanup authority.
             let started = unsafe {
