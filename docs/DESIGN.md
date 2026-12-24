@@ -513,6 +513,9 @@ A protected-journal handle pairs a fixed lock and entries directory under one
 absolute caller-protected root. It rejects final-component symlinks but relies on the
 caller to keep ancestors and the root stable and private; it is not an
 filesystem ownership or quiescence proof.
+It rejects root, entries and staging directories with matching device and inode
+at construction, including direct bind aliases. This is a point-in-time check;
+it does not protect against subsequent replacement or prove path ownership.
 It can initialize an empty journal without replacing existing entries; the
 caller must verify transaction identity and resolve ambiguous prior syncs.
 Protected-journal writes stage outside the entries directory on the same

@@ -155,6 +155,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     fi
 fi
 if [ "$result" -eq 0 ]; then
+    BACKWRAP_JOURNAL_BIND_CHILD=1 /identity-test --ignored --exact transaction_record::tests::protected_journal_rejects_bind_alias_staging --nocapture > /tmp/journal-alias-test.log 2>&1 || result=$?
+    cat /tmp/journal-alias-test.log
+    grep -q "^test transaction_record::tests::protected_journal_rejects_bind_alias_staging ... ok$" /tmp/journal-alias-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/journal-alias-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::journal_handoff_retains_authority_on_failure --nocapture > /tmp/journal-handoff-test.log 2>&1 || result=$?
     cat /tmp/journal-handoff-test.log
     grep -q "^test supervisor_recovery::tests::journal_handoff_retains_authority_on_failure ... ok$" /tmp/journal-handoff-test.log || result=1
