@@ -11696,6 +11696,221 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires disposable cgroup, ptrace and transaction guardian executable"]
+    #[allow(clippy::zombie_processes)] // The disposable guest deliberately kills this launcher.
+    fn guardian_fences_at_exact_handoff_syscall_boundaries() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        use std::os::unix::net::UnixDatagram;
+        const MODE: &str = "BACKWRAP_HANDOFF_BOUNDARY_CHILD";
+        const TEST: &str =
+            "supervisor_recovery::tests::guardian_fences_at_exact_handoff_syscall_boundaries";
+        if let Some(mode) = std::env::var_os(MODE) {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_LAUNCHER_JOURNAL").unwrap());
+            let group_path =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_LAUNCHER_GROUP").unwrap());
+            std::fs::create_dir(root.join("entries")).unwrap();
+            std::fs::create_dir(root.join("staging")).unwrap();
+            std::fs::write(root.join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(&root) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "boundary".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .unwrap();
+            let group = unsafe { Cgroup::open(&group_path) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("boundary", &group) }.unwrap();
+            let mut owner = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            let control = UnixDatagram::unbound().unwrap();
+            control
+                .connect(std::env::var_os("BACKWRAP_HANDOFF_TEST_SOCKET").unwrap())
+                .unwrap();
+            let mut guardian = unsafe {
+                TransactionGuardianProcess::spawn_watching_launcher(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    &group,
+                    owner_id.as_fd(),
+                    &root,
+                    &root,
+                    "boundary",
+                    Duration::from_secs(8),
+                )
+            }
+            .unwrap();
+            let payload = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            std::fs::write(group_path.join("cgroup.procs"), payload.id().to_string()).unwrap();
+            let pid = guardian.child_mut().id() as libc::pid_t;
+            assert_eq!(
+                unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, libc::PTRACE_O_TRACESYSGOOD) },
+                0
+            );
+            assert_eq!(
+                unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0) },
+                0
+            );
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let wait_stop = || {
+                let mut status = 0;
+                loop {
+                    let result =
+                        unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+                    assert!(
+                        result >= 0,
+                        "ptrace wait failed: {}",
+                        io::Error::last_os_error()
+                    );
+                    if result == pid {
+                        assert!(libc::WIFSTOPPED(status));
+                        return status;
+                    }
+                    assert!(Instant::now() < deadline, "ptrace stop timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            wait_stop();
+            let mut lock_sent = false;
+            loop {
+                assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SYSCALL, pid, 0, 0) }, 0);
+                let status = wait_stop();
+                assert_eq!(libc::WSTOPSIG(status), libc::SIGTRAP | 0x80);
+                let mut info = std::mem::MaybeUninit::<libc::ptrace_syscall_info>::zeroed();
+                let size = unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_GET_SYSCALL_INFO,
+                        pid,
+                        std::mem::size_of::<libc::ptrace_syscall_info>(),
+                        info.as_mut_ptr(),
+                    )
+                };
+                assert!(size >= 0, "ptrace syscall inspection failed");
+                assert!(size as usize >= std::mem::offset_of!(libc::ptrace_syscall_info, u));
+                let info = unsafe { info.assume_init() };
+                if info.op != libc::PTRACE_SYSCALL_INFO_ENTRY {
+                    continue;
+                }
+                assert!(
+                    size as usize
+                        >= std::mem::offset_of!(libc::ptrace_syscall_info, u)
+                            + std::mem::size_of::<libc::__c_anonymous_ptrace_syscall_info_entry>()
+                );
+                let entry = unsafe { info.u.entry };
+                if entry.nr == libc::SYS_recvmsg as u64 && !lock_sent {
+                    let lock = journal.duplicate_lock_for_guardian().unwrap();
+                    crate::supervisor_transfer::send_descriptor(&guardian.channel, lock.as_fd())
+                        .unwrap();
+                    lock_sent = true;
+                    if mode == "pre-receive" {
+                        break;
+                    }
+                }
+                if mode == "pre-ack"
+                    && entry.nr == libc::SYS_sendto as u64
+                    && entry.args[2] == 1
+                    && lock_sent
+                {
+                    break;
+                }
+            }
+            crate::supervisor_transfer::send_descriptor(
+                &control,
+                journal.duplicate_lock_for_guardian().unwrap().as_fd(),
+            )
+            .unwrap();
+            writeln!(std::io::stderr(), "{} {}", pid, owner.id()).unwrap();
+            std::io::stderr().flush().unwrap();
+            loop {
+                std::thread::park();
+                std::hint::black_box((&mut owner, &payload, &guardian, &journal));
+            }
+        }
+        for mode in ["pre-receive", "pre-ack"] {
+            let group_dir = tempfile::Builder::new()
+                .prefix("backwrap-boundary-")
+                .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+                .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let control = UnixDatagram::bind(root.path().join("fixture.sock")).unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut launcher = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(MODE, mode)
+                .env("BACKWRAP_LAUNCHER_JOURNAL", root.path())
+                .env("BACKWRAP_LAUNCHER_GROUP", group_dir.path())
+                .env(
+                    "BACKWRAP_HANDOFF_TEST_SOCKET",
+                    root.path().join("fixture.sock"),
+                )
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let retained_lock = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
+            let stderr = launcher.stderr.take().unwrap();
+            let mut ready = libc::pollfd {
+                fd: stderr.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert!(unsafe { libc::poll(&mut ready, 1, 8000) } > 0);
+            let mut line = String::new();
+            BufReader::new(stderr).read_line(&mut line).unwrap();
+            let ids: Vec<i32> = line
+                .split_whitespace()
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(ids.len(), 2);
+            let pidfd = |pid: i32| {
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+                assert!(fd >= 0);
+                unsafe { OwnedFd::from_raw_fd(fd) }
+            };
+            let guardian = pidfd(ids[0]);
+            let owner = pidfd(ids[1]);
+            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            launcher.kill().unwrap();
+            launcher.wait().unwrap();
+            monitor_validated_owner_pidfd(&owner, Duration::from_secs(8)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while group.populated().unwrap() {
+                assert!(Instant::now() < deadline, "{mode}: payload not fenced");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                unsafe { ProtectedJournal::open(root.path()) }.is_err(),
+                "{mode}: retained external lock lost"
+            );
+            drop(retained_lock);
+            assert_eq!(
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        guardian.as_fd().as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                },
+                0
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires disposable Btrfs, cgroup and transaction guardian executable"]
     fn transaction_guardian_process_retains_unknown_after_owner_death() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
