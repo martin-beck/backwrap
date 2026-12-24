@@ -552,6 +552,14 @@ mod tests {
                 "/backwrap-restricted-payload",
                 source.join("restricted-payload"),
             )?;
+            let watchdog_marker = parent.path().join("watchdog-executed");
+            let watchdog_probe = parent.path().join("watchdog-probe");
+            std::fs::write(
+                &watchdog_probe,
+                format!("#!/bin/sh\n: > {}\nexit 97\n", watchdog_marker.display()),
+            )?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&watchdog_probe, std::fs::Permissions::from_mode(0o700))?;
             let target = parent.path().join("merged");
             std::fs::create_dir(&target)?;
             let root = tempfile::tempdir()?;
@@ -585,7 +593,7 @@ mod tests {
                         target: &target,
                     },
                     OfflineLaunchSpec {
-                        supervisor: "/backwrap-offline-supervisor".into(),
+                        supervisor: watchdog_probe,
                         cgroup_path: group_dir.path().to_owned(),
                         helper: "/backwrap-exec-helper".into(),
                         executable: "/work/restricted-payload".into(),
@@ -663,6 +671,7 @@ mod tests {
                     .guarded_payload_result(Duration::from_secs(8))
                     .is_err()
             );
+            assert!(!watchdog_marker.exists(), "watchdog executable was invoked");
             assert_eq!(
                 launch.journal().head_position()?,
                 Some(expected.previous.clone())
