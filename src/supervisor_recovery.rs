@@ -11996,9 +11996,11 @@ mod tests {
                         assert!(
                             info_size
                                 >= union_offset
-                                    + std::mem::size_of::<
+                                    + std::mem::offset_of!(
                                         libc::__c_anonymous_ptrace_syscall_info_exit,
-                                    >()
+                                        is_error
+                                    )
+                                    + std::mem::size_of::<u8>()
                         );
                         let exit = unsafe { info.u.exit };
                         format!(
