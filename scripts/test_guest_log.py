@@ -28,6 +28,15 @@ class GuestLogTests(unittest.TestCase):
         self.assertIn("unreleased extent buffer", error)
         self.assertIn("investigate", error)
 
+    def test_extent_warning_fails_before_success_marker(self):
+        error = self.check(
+            b"[ 0.88] BTRFS warning (device loop0): "
+            b"unable to release extent buffer 22036480 owner 3 gen 6 refs 4 flags 0x5\n"
+            b"BACKWRAP_IMAGE_GUEST_RESULT=0\n"
+        )
+        self.assertIn("unreleased extent buffer", error)
+        self.assertIn("investigate", error)
+
     def test_unrelated_warning_does_not_match(self):
         self.assertIsNone(self.check(b"BTRFS warning: unrelated\nBACKWRAP_IMAGE_GUEST_RESULT=0\n"))
 
