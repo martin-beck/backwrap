@@ -271,6 +271,18 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/descriptor-baseline-test.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::descriptor_workspace_rejects_mismatched_parent_before_spawn --nocapture > /tmp/descriptor-parent-reject.log 2>&1 || result=1
+    cat /tmp/descriptor-parent-reject.log
+    grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/descriptor-parent-reject.log || result=1
+    grep -q '^test transaction_owner::tests::descriptor_workspace_rejects_mismatched_parent_before_spawn ... ok$' /tmp/descriptor-parent-reject.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::descriptor_workspace_rejects_source_changes_after_spawn --nocapture > /tmp/descriptor-source-reject.log 2>&1 || result=1
+    cat /tmp/descriptor-source-reject.log
+    grep -q '^test transaction_owner::tests::descriptor_workspace_rejects_source_changes_after_spawn ... ok$' /tmp/descriptor-source-reject.log || result=1
+    grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/descriptor-source-reject.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload --nocapture > /tmp/owner-guarded-payload.log 2>&1 || result=$?
     cat /tmp/owner-guarded-payload.log
     grep -q '^test transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload ... ok$' /tmp/owner-guarded-payload.log || result=1

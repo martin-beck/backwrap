@@ -4,6 +4,79 @@
 //! Internal transaction owner for a protected workspace and guarded launch.
 
 #[cfg(target_os = "linux")]
+macro_rules! run_mounted {
+    ($mounted:ident, $payload:expr, $gate:ident, $socket:ident, $group:ident, $group_path:ident, $transaction:ident, $timeout:ident, $spawn:ident) => {{
+        if !matches!($socket.send(b"M"), Ok(1)) {
+            loop {
+                std::thread::park();
+                std::hint::black_box((&$mounted, &$group));
+            }
+        }
+        if let Some((fd, spec)) = $payload {
+            let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+            drop($gate);
+            let launch_group =
+                match unsafe { backwrap::process_lifecycle::Cgroup::open(&$group_path) } {
+                    Ok(group) => group,
+                    Err(_) => {
+                        let _ = $socket.send(b"U");
+                        loop {
+                            std::thread::park();
+                            std::hint::black_box((&$mounted, &$group));
+                        }
+                    }
+                };
+            let launch = (|| -> Result<_, Box<dyn std::error::Error>> {
+                let pidfd = backwrap::supervisor_transfer::receive(&$socket)?;
+                let guardian = unsafe {
+                    backwrap::execution_authorization::Guardian::from_authenticated_pidfd(pidfd)
+                }?;
+                let mut authorization =
+                    backwrap::execution_authorization::AuthorizationReceiver::new(stream);
+                Ok(unsafe {
+                    backwrap::offline_launch::OfflinePayloadLaunch::$spawn(
+                        &mut $mounted,
+                        spec,
+                        &launch_group,
+                        &$transaction,
+                        guardian,
+                        &mut authorization,
+                    )
+                }?)
+            })();
+            match launch {
+                Ok(mut launch) => {
+                    let observation = match launch.exchange($timeout) {
+                        Ok(()) => match launch.outcome() {
+                            Ok(outcome) if outcome.success() => b"S".as_slice(),
+                            Ok(_) => b"F".as_slice(),
+                            Err(_) => b"U".as_slice(),
+                        },
+                        Err(_) => b"U".as_slice(),
+                    };
+                    let _ = $socket.send(observation);
+                    loop {
+                        std::thread::park();
+                        std::hint::black_box((&launch, &$group));
+                    }
+                }
+                Err(_) => {
+                    let _ = $socket.send(b"U");
+                    loop {
+                        std::thread::park();
+                        std::hint::black_box((&$mounted, &$group));
+                    }
+                }
+            }
+        }
+        loop {
+            std::thread::park();
+            std::hint::black_box((&$mounted, &$group));
+        }
+    }};
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     if let Err(error) = run() {
         eprintln!("backwrap-transaction-owner: {error}");
@@ -23,7 +96,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::supervisor_recovery::{JournalHandoffError, receive_preparing_journal_and_ack};
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::net::{UnixDatagram, UnixStream};
+    use std::os::unix::net::UnixDatagram;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -62,7 +135,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some((source, parent, target))
         }
     };
-    let payload = match args.next() {
+    let mut next = args.next();
+    let descriptors = if next.as_deref() == Some(std::ffi::OsStr::new("--descriptor-workspace")) {
+        let source = parse_fd(args.next().ok_or("missing source descriptor")?)?;
+        let parent = parse_fd(args.next().ok_or("missing parent descriptor")?)?;
+        if workspace.is_none()
+            || source == parent
+            || [gate_fd, socket_fd].contains(&source)
+            || [gate_fd, socket_fd].contains(&parent)
+        {
+            return Err("invalid workspace descriptors".into());
+        }
+        next = args.next();
+        Some((source, parent))
+    } else {
+        None
+    };
+    let payload = match next {
         None => None,
         Some(marker) => {
             if marker != "--payload" || workspace.is_none() {
@@ -85,6 +174,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| "invalid payload nonce")?;
             if fd == gate_fd
                 || fd == socket_fd
+                || descriptors.is_some_and(|(source, parent)| fd == source || fd == parent)
                 || duration == 0
                 || nonce.len() != 32
                 || !nonce.is_ascii()
@@ -127,6 +217,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(gate.as_raw_fd()),
         Some(socket.as_raw_fd()),
         payload.as_ref().map(|(fd, _)| *fd),
+        descriptors.map(|(source, _)| source),
+        descriptors.map(|(_, parent)| parent),
     ]
     .into_iter()
     .flatten()
@@ -199,6 +291,102 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if let Some((source, parent, target)) = workspace {
+        if let Some((source_fd, parent_fd)) = descriptors {
+            // SAFETY: the launcher transfers distinct descriptors under its protected-path contract.
+            let (source_handle, parent_handle) = unsafe {
+                (
+                    std::fs::File::from_raw_fd(source_fd),
+                    std::fs::File::from_raw_fd(parent_fd),
+                )
+            };
+            let namespace = match backwrap::overlay_mount::PrivateMountNamespace::enter() {
+                Ok(namespace) => namespace,
+                Err(_) => {
+                    let _ = socket.send(b"F");
+                    loop {
+                        std::thread::park();
+                        std::hint::black_box((&journal, &group, &source_handle, &parent_handle));
+                    }
+                }
+            };
+            // Resolve caller-protected paths in this namespace and verify the
+            // same objects remain associated with the inherited descriptors.
+            let reopen = |path: &std::path::Path, old: &std::fs::File| {
+                use rustix::fs::{self, Mode, OFlags, ResolveFlags};
+                use std::os::unix::fs::MetadataExt;
+                let new = std::fs::File::from(fs::openat2(
+                    fs::CWD,
+                    path,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::NO_SYMLINKS,
+                )?);
+                let a = old.metadata()?;
+                let b = new.metadata()?;
+                if !b.is_dir() || (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                    return Err(std::io::Error::other("workspace path identity changed"));
+                }
+                Ok(new)
+            };
+            let (source_handle, parent_handle) = match (
+                reopen(&source, &source_handle),
+                reopen(&parent, &parent_handle),
+            ) {
+                (Ok(source), Ok(parent)) => (source, parent),
+                _ => {
+                    let _ = socket.send(b"F");
+                    loop {
+                        std::thread::park();
+                        std::hint::black_box((&journal, &group, &source_handle, &parent_handle));
+                    }
+                }
+            };
+            let mut storage = unsafe {
+                backwrap::storage::DescriptorStorageOwner::new(journal, transaction.clone())
+            };
+            let prepared = unsafe { storage.prepare(&parent_handle, "overlay") }
+                .and_then(|()| unsafe { storage.prepare_baseline(&source_handle, "baseline") });
+            if let Err(error) = prepared {
+                let result = match error {
+                    backwrap::transaction_record::PublishError::BeforePublication(_) => b"F",
+                    backwrap::transaction_record::PublishError::PublishedButNotDurable(_) => b"U",
+                };
+                let _ = socket.send(result);
+                loop {
+                    std::thread::park();
+                    std::hint::black_box((&storage, &group, &source_handle, &parent_handle));
+                }
+            }
+            let mounted = unsafe {
+                backwrap::storage_workspace::MountedDescriptorWorkspace::mount(
+                    &mut storage,
+                    &namespace,
+                    &target,
+                )
+            };
+            match mounted {
+                Ok(mut mounted) => {
+                    run_mounted!(
+                        mounted,
+                        payload,
+                        gate,
+                        socket,
+                        group,
+                        group_path,
+                        transaction,
+                        timeout,
+                        spawn_guarded_descriptor
+                    );
+                }
+                Err(_) => {
+                    let _ = socket.send(b"F");
+                    loop {
+                        std::thread::park();
+                        std::hint::black_box((&storage, &group, &source_handle, &parent_handle));
+                    }
+                }
+            }
+        }
         // SAFETY: the trusted launcher protects these paths and journal.
         let mut storage =
             unsafe { backwrap::storage::PreparingStorageOwner::new(journal, transaction.clone()) };
@@ -230,83 +418,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         match mounted {
             Ok(mut mounted) => {
-                if !matches!(socket.send(b"M"), Ok(1)) {
-                    loop {
-                        std::thread::park();
-                        std::hint::black_box((&mounted, &group));
-                    }
-                }
-                if let Some((fd, spec)) = payload {
-                    // SAFETY: the trusted launcher transfers this distinct stream descriptor.
-                    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-                    // This endpoint must already be owned before receiving a pidfd:
-                    // otherwise dropping the gate can recycle its numeric descriptor.
-                    drop(gate);
-                    // Entering the private mount namespace changes mount IDs for the
-                    // same cgroup path; reopen its descriptor in that namespace before
-                    // the guarded launcher compares the protected identity.
-                    let launch_group = match unsafe { Cgroup::open(&group_path) } {
-                        Ok(group) => group,
-                        Err(_) => {
-                            let _ = socket.send(b"U");
-                            loop {
-                                std::thread::park();
-                                std::hint::black_box((&mounted, &group));
-                            }
-                        }
-                    };
-                    let launch = (|| -> Result<_, Box<dyn std::error::Error>> {
-                        let pidfd = backwrap::supervisor_transfer::receive(&socket)?;
-                        // SAFETY: the private channel is held only by the trusted outer owner,
-                        // which sends the pidfd of its retained transaction guardian.
-                        let guardian = unsafe {
-                            backwrap::execution_authorization::Guardian::from_authenticated_pidfd(
-                                pidfd,
-                            )
-                        }?;
-                        let mut authorization =
-                            backwrap::execution_authorization::AuthorizationReceiver::new(stream);
-                        // SAFETY: the trusted outer owner retains recovery and protects all paths.
-                        Ok(unsafe {
-                            backwrap::offline_launch::OfflinePayloadLaunch::spawn_guarded(
-                                &mut mounted,
-                                spec,
-                                &launch_group,
-                                &transaction,
-                                guardian,
-                                &mut authorization,
-                            )
-                        }?)
-                    })();
-                    match launch {
-                        Ok(mut launch) => {
-                            let observation = match launch.exchange(timeout) {
-                                Ok(()) => match launch.outcome() {
-                                    Ok(outcome) if outcome.success() => b"S".as_slice(),
-                                    Ok(_) => b"F".as_slice(),
-                                    Err(_) => b"U".as_slice(),
-                                },
-                                Err(_) => b"U".as_slice(),
-                            };
-                            let _ = socket.send(observation);
-                            loop {
-                                std::thread::park();
-                                std::hint::black_box((&launch, &group));
-                            }
-                        }
-                        Err(_) => {
-                            let _ = socket.send(b"U");
-                            loop {
-                                std::thread::park();
-                                std::hint::black_box((&mounted, &group));
-                            }
-                        }
-                    }
-                }
-                loop {
-                    std::thread::park();
-                    std::hint::black_box((&mounted, &group));
-                }
+                run_mounted!(
+                    mounted,
+                    payload,
+                    gate,
+                    socket,
+                    group,
+                    group_path,
+                    transaction,
+                    timeout,
+                    spawn_guarded
+                );
             }
             Err(_) => {
                 let _ = socket.send(b"F");
