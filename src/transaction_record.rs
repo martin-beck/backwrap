@@ -458,7 +458,7 @@ impl ProtectedJournal {
     /// The caller must protect the root and ancestors against replacement or
     /// mutation by noncooperating actors throughout this handle lifetime. The
     /// lock file, entries and staging directories must be pre-existing,
-    /// stable and private; staging must not alias the entries directory.
+    /// stable and private; root, entries and staging must be distinct.
     pub unsafe fn open(root: &Path) -> io::Result<Self> {
         // SAFETY: this wrapper retains the path-protection requirements.
         unsafe { Self::open_with_lock(root, None) }
@@ -498,7 +498,7 @@ impl ProtectedJournal {
                 "journal root must be absolute",
             ));
         }
-        rustix::fs::openat2(
+        let opened_root = rustix::fs::openat2(
             rustix::fs::CWD,
             root,
             rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
@@ -546,6 +546,7 @@ impl ProtectedJournal {
         use std::os::unix::fs::MetadataExt;
         let stage_metadata = stage.metadata()?;
         let entries_metadata = opened.metadata()?;
+        let root_metadata = std::fs::File::from(opened_root).metadata()?;
         if stage_metadata.dev() != entries_metadata.dev() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -556,6 +557,16 @@ impl ProtectedJournal {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "journal staging must not alias entries",
+            ));
+        }
+        if (root_metadata.dev(), root_metadata.ino())
+            == (entries_metadata.dev(), entries_metadata.ino())
+            || (root_metadata.dev(), root_metadata.ino())
+                == (stage_metadata.dev(), stage_metadata.ino())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal root must not alias entries or staging",
             ));
         }
         Ok(Self {
@@ -2448,6 +2459,19 @@ mod tests {
         // SAFETY: this test owns the disposable namespace and root.
         assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
         rustix::mount::unmount(root.join("staging"), rustix::mount::UnmountFlags::empty())?;
+        for component in ["entries", "staging"] {
+            rustix::mount::mount_bind(&root, root.join(component))?;
+            // SAFETY: this test owns the disposable namespace and root.
+            let error = unsafe { ProtectedJournal::open(&root) }
+                .err()
+                .expect("root alias must be rejected");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("root must not alias"));
+            rustix::mount::unmount(root.join(component), rustix::mount::UnmountFlags::empty())?;
+        }
+        // SAFETY: all aliases are removed and this test owns the root.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert!(journal.head()?.is_none());
         Ok(())
     }
 
