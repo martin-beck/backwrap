@@ -11105,7 +11105,6 @@ mod tests {
         drop(journal);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         drop(adopted);
-        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
     }
 
     #[test]

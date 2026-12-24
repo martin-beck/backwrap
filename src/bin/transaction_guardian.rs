@@ -130,7 +130,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("journal reception failed: {error}; retaining recovery handles");
                 loop {
                     std::thread::park();
-                    std::hint::black_box((&group, &owner, &monitor));
+                    std::hint::black_box((&socket, &group, &owner, &monitor));
                 }
             }
             return Err(error.into());
@@ -142,14 +142,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             loop {
                 std::thread::park();
-                std::hint::black_box(&error.lock);
+                std::hint::black_box((&socket, &error.lock));
             }
         }
         Err(backwrap::supervisor_recovery::JournalHandoffError::Retained { error, journal }) => {
             eprintln!("journal acknowledgement failed; retaining adopted journal: {error}");
             loop {
                 std::thread::park();
-                std::hint::black_box(&journal);
+                std::hint::black_box((&socket, &journal));
             }
         }
     };
