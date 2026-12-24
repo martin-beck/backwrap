@@ -12033,15 +12033,25 @@ mod tests {
             },
             0
         );
-        let mut status = 0;
+        // The helper may already have exited when the owner closed its gate.
+        // Observe its exit without consuming the wait state needed by the reaper.
+        let mut helper_info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         assert_eq!(
-            unsafe { libc::waitpid(helper_pid, &mut status, libc::WNOHANG) },
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    helper_pid as libc::id_t,
+                    helper_info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
             0
         );
         // SAFETY: owner identity and child ownership are retained through cleanup.
         unsafe { reaper.monitor_owner_and_reap(&cgroup, &pidfd, Duration::from_secs(3)) }.unwrap();
         assert_eq!(owner.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
         assert!(!cgroup.populated().unwrap());
+        let mut status = 0;
         assert_eq!(
             unsafe { libc::waitpid(helper_pid, &mut status, libc::WNOHANG) },
             -1
