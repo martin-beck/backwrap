@@ -11884,8 +11884,10 @@ mod tests {
             std::fs::write(group_path.join("cgroup.procs"), payload.0.id().to_string()).unwrap();
             let pid = guardian.child_mut().id() as libc::pid_t;
             let socket_fd = guardian.child_socket_fd;
-            let deadline = Instant::now() + Duration::from_secs(8);
-            let wait_stop = || {
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(8);
+            let mut trace = std::collections::VecDeque::with_capacity(32);
+            let mut wait_stop = |trace: &std::collections::VecDeque<String>, lock_sent: bool| {
                 let mut status = 0;
                 loop {
                     let result =
@@ -11899,11 +11901,43 @@ mod tests {
                         assert!(libc::WIFSTOPPED(status));
                         return status;
                     }
-                    assert!(Instant::now() < deadline, "ptrace stop timed out");
+                    if Instant::now() >= deadline {
+                        let task_summary: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/task"))
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Result::ok)
+                            .take(16)
+                            .map(|task| {
+                                let read = |name| {
+                                    std::fs::read_to_string(task.path().join(name))
+                                        .map(|value| value.chars().take(512).collect::<String>())
+                                };
+                                (
+                                    task.file_name(),
+                                    read("comm"),
+                                    read("syscall"),
+                                    read("wchan"),
+                                )
+                            })
+                            .collect();
+                        let mut alive = libc::pollfd {
+                            fd: guardian_identity.as_fd().as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let guardian_poll = unsafe { libc::poll(&mut alive, 1, 0) };
+                        panic!(
+                            "ptrace stop timeout elapsed={:?} lock_sent={lock_sent} guardian_poll={guardian_poll} revents={} owner={:?} group={:?} trace={trace:?} tasks={task_summary:?}",
+                            started.elapsed(),
+                            alive.revents,
+                            owner.0.try_wait(),
+                            group.populated()
+                        );
+                    }
                     std::thread::sleep(Duration::from_millis(1));
                 }
             };
-            assert_eq!(libc::WSTOPSIG(wait_stop()), libc::SIGTRAP);
+            assert_eq!(libc::WSTOPSIG(wait_stop(&trace, false)), libc::SIGTRAP);
             assert_eq!(
                 unsafe {
                     libc::ptrace(
@@ -11918,7 +11952,7 @@ mod tests {
             let mut lock_sent = false;
             loop {
                 assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SYSCALL, pid, 0, 0) }, 0);
-                let status = wait_stop();
+                let status = wait_stop(&trace, lock_sent);
                 assert_eq!(libc::WSTOPSIG(status), libc::SIGTRAP | 0x80);
                 let mut info = std::mem::MaybeUninit::<libc::ptrace_syscall_info>::zeroed();
                 let size = unsafe {
@@ -11932,6 +11966,32 @@ mod tests {
                 assert!(size >= 0, "ptrace syscall inspection failed");
                 assert!(size as usize >= std::mem::offset_of!(libc::ptrace_syscall_info, u));
                 let info = unsafe { info.assume_init() };
+                if trace.len() == 32 {
+                    trace.pop_front();
+                }
+                let event = match info.op {
+                    libc::PTRACE_SYSCALL_INFO_ENTRY => {
+                        let entry = unsafe { info.u.entry };
+                        format!(
+                            "{:?} entry nr={} fd={} len={}",
+                            started.elapsed(),
+                            entry.nr,
+                            entry.args[0],
+                            entry.args[2]
+                        )
+                    }
+                    libc::PTRACE_SYSCALL_INFO_EXIT => {
+                        let exit = unsafe { info.u.exit };
+                        format!(
+                            "{:?} exit value={} error={}",
+                            started.elapsed(),
+                            exit.sval,
+                            exit.is_error
+                        )
+                    }
+                    other => format!("{:?} op={other}", started.elapsed()),
+                };
+                trace.push_back(event);
                 if info.op != libc::PTRACE_SYSCALL_INFO_ENTRY {
                     continue;
                 }
