@@ -1378,11 +1378,11 @@ mod tests {
             if scenario == "owner-death" {
                 launch.owner_mut().kill().unwrap();
                 launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
-                let deadline = std::time::Instant::now() + Duration::from_secs(8);
-                while launch.journal().head().unwrap().unwrap().state != State::ExecutionUnknown {
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                assert_eq!(
+                    launch.journal().head().unwrap().unwrap().state,
+                    State::Preparing
+                );
+                assert!(launch.guardian_alive().unwrap());
                 assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
                 assert!(storage.path().join("overlay/upper").is_dir());
             }
