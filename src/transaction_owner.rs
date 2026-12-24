@@ -1057,7 +1057,7 @@ impl GatedOwnerLaunch {
     /// A death racing after the poll can still make a result ambiguous.
     pub fn guarded_payload_result_with_manager(
         &mut self,
-        manager: std::os::fd::BorrowedFd<'_>,
+        manager: &crate::execution_authorization::Guardian,
         timeout: Duration,
     ) -> io::Result<ManagedGuardedPayloadObservation> {
         self.guarded_payload_result_inner(Some(manager), timeout)
@@ -1065,7 +1065,7 @@ impl GatedOwnerLaunch {
 
     fn guarded_payload_result_inner(
         &mut self,
-        manager: Option<std::os::fd::BorrowedFd<'_>>,
+        manager: Option<&crate::execution_authorization::Guardian>,
         timeout: Duration,
     ) -> io::Result<ManagedGuardedPayloadObservation> {
         use std::os::fd::AsFd;
@@ -1204,7 +1204,7 @@ fn observe_guarded_result(
     channel: &UnixDatagram,
     guardian: impl std::os::fd::AsFd,
     owner: impl std::os::fd::AsFd,
-    manager: Option<std::os::fd::BorrowedFd<'_>>,
+    manager: Option<&crate::execution_authorization::Guardian>,
     timeout: Duration,
 ) -> io::Result<ManagedGuardedPayloadObservation> {
     use std::time::Instant;
@@ -1226,7 +1226,7 @@ fn observe_guarded_result(
             revents: 0,
         },
         libc::pollfd {
-            fd: manager.map_or(-1, |fd| fd.as_raw_fd()),
+            fd: manager.map_or(-1, |identity| identity.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -1314,6 +1314,15 @@ fn observe_guarded_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn authenticated_test_manager(
+        child: &std::process::Child,
+    ) -> crate::execution_authorization::Guardian {
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(child) }.unwrap();
+        let pidfd = identity.as_fd().try_clone_to_owned().unwrap();
+        unsafe { crate::execution_authorization::Guardian::from_authenticated_pidfd(pidfd) }
+            .unwrap()
+    }
 
     #[test]
     fn guarded_result_prioritizes_death_and_bounds_waits() {
@@ -1406,8 +1415,7 @@ mod tests {
             let guard_id =
                 unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
             let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
-            let manager_id =
-                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+            let manager_id = authenticated_test_manager(&manager);
             peer.send(b"S").unwrap();
             if manager_exits {
                 manager.kill().unwrap();
@@ -1417,7 +1425,7 @@ mod tests {
                 &channel,
                 guard_id.as_fd(),
                 owner_id.as_fd(),
-                Some(manager_id.as_fd()),
+                Some(&manager_id),
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -1442,19 +1450,19 @@ mod tests {
 
     #[test]
     fn invalid_deadline_never_consumes_ready_result() {
-        use std::os::fd::AsFd;
         let (channel, peer) = UnixDatagram::pair().unwrap();
-        let (invalid_manager, _other) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut guardian = Command::new("sleep").arg("30").spawn().unwrap();
         let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut manager = Command::new("sleep").arg("30").spawn().unwrap();
         let guard_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
         let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let manager_id = authenticated_test_manager(&manager);
         peer.send(b"S").unwrap();
         let observed = observe_guarded_result(
             &channel,
             guard_id.as_fd(),
             owner_id.as_fd(),
-            Some(invalid_manager.as_fd()),
+            Some(&manager_id),
             Duration::ZERO,
         );
         assert_eq!(observed.unwrap_err().kind(), io::ErrorKind::InvalidInput);
@@ -1465,39 +1473,24 @@ mod tests {
         guardian.wait().unwrap();
         owner.kill().unwrap();
         owner.wait().unwrap();
+        manager.kill().unwrap();
+        manager.wait().unwrap();
     }
 
     #[test]
     fn invalid_manager_descriptor_fails_before_ready_result() {
-        use std::os::fd::AsFd;
         let (channel, peer) = UnixDatagram::pair().unwrap();
-        let (invalid_manager, manager_peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut guardian = Command::new("sleep").arg("30").spawn().unwrap();
-        let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
-        let guard_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
-        let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let (invalid_manager, _manager_peer) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.send(b"S").unwrap();
-        drop(manager_peer);
-        let observed = observe_guarded_result(
-            &channel,
-            guard_id.as_fd(),
-            owner_id.as_fd(),
-            Some(invalid_manager.as_fd()),
-            Duration::from_secs(2),
-        );
-        assert_ne!(
-            observed.unwrap(),
-            ManagedGuardedPayloadObservation::Existing(GuardedPayloadObservation::Completed(
-                PayloadResult::Succeeded
-            ))
-        );
+        let observed = unsafe {
+            crate::execution_authorization::Guardian::from_authenticated_pidfd(
+                invalid_manager.into(),
+            )
+        };
+        assert!(observed.is_err());
         let mut result = [0; 1];
         assert_eq!(channel.recv(&mut result).unwrap(), 1);
         assert_eq!(result, *b"S");
-        guardian.kill().unwrap();
-        guardian.wait().unwrap();
-        owner.kill().unwrap();
-        owner.wait().unwrap();
     }
 
     #[test]
@@ -1508,13 +1501,13 @@ mod tests {
         let mut manager = Command::new("sleep").arg("30").spawn().unwrap();
         let guard_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
         let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
-        let manager_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+        let manager_id = authenticated_test_manager(&manager);
         let thread = std::thread::spawn(move || {
             observe_guarded_result(
                 &channel,
                 guard_id.as_fd(),
                 owner_id.as_fd(),
-                Some(manager_id.as_fd()),
+                Some(&manager_id),
                 Duration::from_secs(2),
             )
         });
@@ -2308,6 +2301,169 @@ mod tests {
             assert_eq!(std::fs::read(source.join("file")).unwrap(), b"before");
             launch.cleanup().unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and dedicated guest executables"]
+    fn real_manager_death_is_observed_by_retained_owner_launch() {
+        let group_dir = tempfile::Builder::new()
+            .prefix("manager-observer-group-")
+            .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+            .unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("manager-observer-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())
+            .unwrap();
+        let owner_source = root.path().join("owner-source");
+        let manager_source = root.path().join("manager-source");
+        for source in [&owner_source, &manager_source] {
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(source)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::write(source.join("file"), b"baseline").unwrap();
+        }
+        std::fs::copy(
+            "/backwrap-restricted-payload",
+            owner_source.join("restricted-payload"),
+        )
+        .unwrap();
+        let owner_parent = root.path().join("owner");
+        let manager_parent = root.path().join("manager");
+        for parent in [&owner_parent, &manager_parent] {
+            std::fs::create_dir(parent).unwrap();
+            std::fs::create_dir(parent.join("target")).unwrap();
+            std::fs::create_dir(parent.join("journal")).unwrap();
+            std::fs::create_dir(parent.join("journal/entries")).unwrap();
+            std::fs::create_dir(parent.join("journal/staging")).unwrap();
+            std::fs::write(parent.join("journal/lock"), b"").unwrap();
+        }
+        let manager_journal = manager_parent.join("journal");
+        let manager_target = manager_parent.join("target");
+        let paths = crate::manager_process::ManagerPaths {
+            journal: &manager_journal,
+            source: &manager_source,
+            parent: &manager_parent,
+            target: &manager_target,
+            transaction: "manager-observer",
+        };
+        let mut manager = match unsafe {
+            crate::manager_process::ManagerProcess::spawn(
+                Path::new("/backwrap-storage-manager"),
+                &paths,
+                Duration::from_secs(20),
+            )
+        } {
+            Ok(manager) => manager,
+            Err(_) => panic!("manager spawn failed"),
+        };
+        manager.prepare_once().unwrap();
+        assert!(manager.root().is_some());
+        let manager_fd = manager
+            .child_mut()
+            .identity()
+            .as_fd()
+            .try_clone_to_owned()
+            .unwrap();
+        let manager_identity = unsafe {
+            crate::execution_authorization::Guardian::from_authenticated_pidfd(manager_fd)
+        }
+        .unwrap();
+        let owner_journal = owner_parent.join("journal");
+        let journal = unsafe { ProtectedJournal::open(&owner_journal) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "owner-observer".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("owner-observer", &group) }.unwrap();
+        let spec = crate::offline_launch::OfflineLaunchSpec {
+            supervisor: "/backwrap-offline-supervisor".into(),
+            cgroup_path: group_dir.path().to_owned(),
+            helper: "/backwrap-exec-helper".into(),
+            executable: "/work/restricted-payload".into(),
+            arguments: vec!["--probe".into(), "/work/file".into(), "--hold".into()],
+            timeout: Duration::from_secs(20),
+            nonce: [8; 16],
+            socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
+        };
+        let owner_target = owner_parent.join("target");
+        let source_fd = std::fs::File::open(&owner_source).unwrap();
+        let parent_fd = std::fs::File::open(&owner_parent).unwrap();
+        let start = unsafe {
+            GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
+                Path::new("/backwrap-transaction-owner"),
+                &owner_journal,
+                group_dir.path(),
+                "owner-observer",
+                Duration::from_secs(20),
+                journal,
+                group,
+                DescriptorWorkspaceSpec {
+                    source: &source_fd,
+                    source_path: &owner_source,
+                    parent: &parent_fd,
+                    parent_path: &owner_parent,
+                    target: &owner_target,
+                },
+                spec,
+            )
+        };
+        let mut launch = LaunchCleanup {
+            launch: Some(fixture_start(start)),
+            group: cleanup_group,
+            mount: None,
+            complete: false,
+        };
+        unsafe {
+            launch.handoff_once(
+                Path::new("/backwrap-transaction-guardian"),
+                &owner_parent,
+                Duration::from_secs(8),
+            )
+        }
+        .unwrap();
+        unsafe { launch.release_preparation() }.unwrap();
+        assert_eq!(
+            launch.workspace_preparation().unwrap(),
+            WorkspacePreparation::Mounted
+        );
+        unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
+        manager.child_mut().kill().unwrap();
+        assert!(
+            !manager
+                .child_mut()
+                .wait(Duration::from_secs(3))
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            launch
+                .guarded_payload_result_with_manager(&manager_identity, Duration::from_secs(8))
+                .unwrap(),
+            ManagedGuardedPayloadObservation::ManagerExited
+        );
+        assert!(
+            launch
+                .guarded_payload_result(Duration::from_secs(1))
+                .is_err()
+        );
+        assert!(launch.guardian_alive().unwrap());
+        assert!(unsafe { ProtectedJournal::open(&owner_journal) }.is_err());
+        assert!(manager_parent.join("baseline").exists());
+        assert!(manager_parent.join("overlay").exists());
+        launch.cleanup().unwrap();
+        eprintln!("MANAGER_OWNER_OBSERVATION_SCENARIO_PASSED=manager-death");
     }
 
     #[test]
