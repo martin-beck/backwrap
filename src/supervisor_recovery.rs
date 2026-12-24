@@ -9092,12 +9092,12 @@ mod tests {
                 // SAFETY: a successful exchange cannot be marked failed.
                 assert!(unsafe { launch.record_failed_exchange() }.is_err());
                 assert_eq!(launch.head().unwrap().unwrap().state, State::Active);
-                let active = launch.head().unwrap().unwrap();
+                let active = launch.head_position().unwrap().unwrap();
                 let mut mismatch = active.clone();
-                mismatch.state = State::Preparing;
-                assert!(launch.sync_expected_head(&mismatch).is_err());
-                launch.sync_expected_head(&active).unwrap();
-                assert_eq!(launch.head().unwrap(), Some(active));
+                mismatch.record.state = State::Preparing;
+                assert!(launch.sync_expected_position(&mismatch).is_err());
+                launch.sync_expected_position(&active).unwrap();
+                assert_eq!(launch.head_position().unwrap(), Some(active));
                 let expected = if case == "owned-real-supervisor-restricted-probe" {
                     &b"RESTRICTED_PAYLOAD_PASSED"[..]
                 } else {
