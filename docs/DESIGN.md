@@ -1352,6 +1352,16 @@ failure retains any received lock. This trusted primitive is not a complete
 runtime: the caller must authenticate and protect all endpoints, arrange
 independent guardian-death recovery, exclude concurrent writers, and establish
 mount quiescence. It does not implement a restart protocol or cleanup permit.
+The gated owner can prepare a mounted workspace and receive a separate,
+nonce-bound authorization for a fixed offline payload. Its trusted outer owner
+retains the direct guardian, transfers that guardian pidfd over the private
+channel and preserves the journal and cgroup for recovery. A preparation
+report is not authorization, and a lost authorization acknowledgment does not
+prove that execution did not start. The owner retains its mounted workspace
+and reports incomplete observations as unknown; the outer owner must fence
+the processes and reconcile uncertain journal state before any cleanup.
+This remains a caller-protected experimental composition, not a production
+runtime or a claim of mount quiescence or crash-safe restart recovery.
 An outer owner can retain a separate journal lock and cgroup handle while
 observing the guardian as its direct child. Once guardian death is observed,
 it can attempt cgroup cleanup and record ExecutionUnknown as separate results;

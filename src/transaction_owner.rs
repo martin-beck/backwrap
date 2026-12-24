@@ -5,7 +5,7 @@
 
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -52,6 +52,12 @@ pub struct GatedOwnerLaunch {
     workspace_parent: Option<std::path::PathBuf>,
     workspace_parent_handle: Option<std::fs::File>,
     preparation_result_attempted: bool,
+    workspace_mounted: bool,
+    guardian_pidfd: Option<std::os::fd::OwnedFd>,
+    payload_authorization: Option<crate::execution_authorization::AuthorizationSender>,
+    payload_nonce: Option<[u8; 16]>,
+    authorization_attempted: bool,
+    payload_result_attempted: bool,
 }
 
 /// Caller-protected paths for a transaction-owned Btrfs workspace.
@@ -61,10 +67,25 @@ pub struct WorkspaceSpec<'a> {
     pub target: &'a Path,
 }
 
+type StartedOwner = (
+    Child,
+    std::fs::File,
+    UnixDatagram,
+    Option<std::fs::File>,
+    Option<UnixStream>,
+);
+
 /// A report from the trusted owner, not proof of isolation or quiescence.
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkspacePreparation {
     Mounted,
+    Failed,
+}
+
+/// A completed owner observation; it is not a cleanup or rollback decision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PayloadResult {
+    Succeeded,
     Failed,
 }
 
@@ -98,6 +119,7 @@ impl GatedOwnerLaunch {
                 timeout,
                 journal,
                 cgroup,
+                None,
                 None,
             )
         }
@@ -134,6 +156,43 @@ impl GatedOwnerLaunch {
                 journal,
                 cgroup,
                 Some(workspace),
+                None,
+            )
+        }
+    }
+
+    /// Prepare a protected workspace and retain a separate one-shot payload gate.
+    /// Preparation alone does not authorize or start the requested payload.
+    ///
+    /// # Safety
+    /// The caller must satisfy guarded-launch and workspace preparation obligations,
+    /// authenticate binaries and paths, exclude competing waiters and journal
+    /// writers, and retain independent recovery across ambiguous outcomes.
+    /// An Err from authorization is not proof that execution was prevented.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn spawn_workspace_with_payload(
+        executable: &Path,
+        journal_root: &Path,
+        cgroup_path: &Path,
+        transaction_id: &str,
+        timeout: Duration,
+        journal: ProtectedJournal,
+        cgroup: Cgroup,
+        workspace: WorkspaceSpec<'_>,
+        payload: crate::offline_launch::OfflineLaunchSpec,
+    ) -> Result<Self, Box<StartError>> {
+        // SAFETY: the caller accepts workspace and guarded launch obligations.
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                journal_root,
+                cgroup_path,
+                transaction_id,
+                timeout,
+                journal,
+                cgroup,
+                Some(workspace),
+                Some(payload),
             )
         }
     }
@@ -148,102 +207,150 @@ impl GatedOwnerLaunch {
         journal: ProtectedJournal,
         cgroup: Cgroup,
         workspace: Option<WorkspaceSpec<'_>>,
+        payload: Option<crate::offline_launch::OfflineLaunchSpec>,
     ) -> Result<Self, Box<StartError>> {
-        let started =
-            (|| -> io::Result<(Child, std::fs::File, UnixDatagram, Option<std::fs::File>)> {
-                if !executable.is_absolute()
-                    || !journal_root.is_absolute()
-                    || !cgroup_path.is_absolute()
-                    || transaction_id.is_empty()
-                    || timeout.as_millis() == 0
-                    || timeout.as_millis() > u64::MAX as u128
-                    || workspace.as_ref().is_some_and(|paths| {
-                        !paths.source.is_absolute()
-                            || !paths.parent.is_absolute()
-                            || !paths.target.is_absolute()
-                    })
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "owner requires absolute paths and a positive millisecond timeout",
-                    ));
-                }
-                if !cgroup.matches_path(cgroup_path)? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "owner cgroup path does not match retained cgroup",
-                    ));
-                }
-                let parent_handle = workspace
+        let started = (|| -> io::Result<StartedOwner> {
+            if !executable.is_absolute()
+                || !journal_root.is_absolute()
+                || !cgroup_path.is_absolute()
+                || transaction_id.is_empty()
+                || timeout.as_millis() == 0
+                || timeout.as_millis() > u64::MAX as u128
+                || workspace.as_ref().is_some_and(|paths| {
+                    !paths.source.is_absolute()
+                        || !paths.parent.is_absolute()
+                        || !paths.target.is_absolute()
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "owner requires absolute paths and a positive millisecond timeout",
+                ));
+            }
+            if !cgroup.matches_path(cgroup_path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "owner cgroup path does not match retained cgroup",
+                ));
+            }
+            if let Some(spec) = &payload {
+                let paths = workspace
                     .as_ref()
-                    .map(|paths| std::fs::File::open(paths.parent))
-                    .transpose()?;
-                if parent_handle.as_ref().is_some_and(|handle| {
-                    !handle.metadata().is_ok_and(|metadata| metadata.is_dir())
-                }) {
+                    .ok_or_else(|| io::Error::other("payload requires a workspace"))?;
+                if spec.cgroup_path != cgroup_path {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "workspace parent must be an existing directory",
+                        "payload cgroup differs from owner cgroup",
                     ));
                 }
-                let (reader, writer) = crate::supervisor::create_gate()?;
-                let (parent, child_channel) = UnixDatagram::pair()?;
-                parent.set_read_timeout(Some(timeout))?;
-                parent.set_write_timeout(Some(timeout))?;
-                let gate_fd = reader.as_raw_fd();
-                let channel_fd = child_channel.as_raw_fd();
-                if [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd]
-                    .iter()
-                    .any(|fd| *fd < 3)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "standard descriptors must be open before owner launch",
-                    ));
-                }
-                let mut command = Command::new(executable);
+                spec.command(paths.target)?;
+            }
+            let parent_handle = workspace
+                .as_ref()
+                .map(|paths| std::fs::File::open(paths.parent))
+                .transpose()?;
+            if parent_handle
+                .as_ref()
+                .is_some_and(|handle| !handle.metadata().is_ok_and(|metadata| metadata.is_dir()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workspace parent must be an existing directory",
+                ));
+            }
+            let (reader, writer) = crate::supervisor::create_gate()?;
+            let (parent, child_channel) = UnixDatagram::pair()?;
+            let streams = if payload.is_some() {
+                Some(UnixStream::pair()?)
+            } else {
+                None
+            };
+            parent.set_read_timeout(Some(timeout))?;
+            parent.set_write_timeout(Some(timeout))?;
+            let gate_fd = reader.as_raw_fd();
+            let channel_fd = child_channel.as_raw_fd();
+            let payload_fd = streams.as_ref().map(|(_, child)| child.as_raw_fd());
+            if [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd]
+                .iter()
+                .any(|fd| *fd < 3)
+                || payload_fd.is_some_and(|fd| fd < 3)
+                || streams
+                    .as_ref()
+                    .is_some_and(|(parent, _)| parent.as_raw_fd() < 3)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "standard descriptors must be open before owner launch",
+                ));
+            }
+            let mut command = Command::new(executable);
+            command
+                .env_clear()
+                .arg(gate_fd.to_string())
+                .arg(channel_fd.to_string())
+                .arg(journal_root)
+                .arg(cgroup_path)
+                .arg(transaction_id)
+                .arg(timeout.as_millis().to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(paths) = &workspace {
                 command
-                    .env_clear()
-                    .arg(gate_fd.to_string())
-                    .arg(channel_fd.to_string())
-                    .arg(journal_root)
-                    .arg(cgroup_path)
-                    .arg(transaction_id)
-                    .arg(timeout.as_millis().to_string())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Some(paths) = &workspace {
-                    command
-                        .arg(paths.source)
-                        .arg(paths.parent)
-                        .arg(paths.target);
+                    .arg(paths.source)
+                    .arg(paths.parent)
+                    .arg(paths.target);
+            }
+            if let Some(spec) = &payload {
+                use std::fmt::Write as _;
+                let mut nonce = String::with_capacity(32);
+                for byte in spec.nonce {
+                    write!(&mut nonce, "{byte:02x}").expect("writing to String cannot fail");
                 }
-                // SAFETY: this dedicated command inherits only its two private descriptors.
-                unsafe {
-                    command.pre_exec(move || {
-                        if libc::syscall(
-                            libc::SYS_close_range,
-                            3u32,
-                            u32::MAX,
-                            libc::CLOSE_RANGE_CLOEXEC,
-                        ) < 0
-                        {
+                command
+                    .arg("--payload")
+                    .arg(payload_fd.expect("payload channel exists").to_string())
+                    .arg(&spec.supervisor)
+                    .arg(&spec.helper)
+                    .arg(&spec.executable)
+                    .arg(spec.timeout.as_millis().to_string())
+                    .arg(nonce)
+                    .args(&spec.arguments);
+            }
+            // SAFETY: this dedicated command inherits only its private descriptors.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    for fd in [gate_fd, channel_fd] {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                             return Err(io::Error::last_os_error());
                         }
-                        for fd in [gate_fd, channel_fd] {
-                            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                                return Err(io::Error::last_os_error());
-                            }
+                    }
+                    if let Some(fd) = payload_fd {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
                         }
-                        Ok(())
-                    });
-                }
-                let child = command.spawn()?;
-                drop((reader, child_channel));
-                Ok((child, writer, parent, parent_handle))
-            })();
-        let (child, writer, parent, parent_handle) = match started {
+                    }
+                    Ok(())
+                });
+            }
+            let child = command.spawn()?;
+            drop((reader, child_channel));
+            let parent_stream = streams.map(|(parent, child)| {
+                drop(child);
+                parent
+            });
+            Ok((child, writer, parent, parent_handle, parent_stream))
+        })();
+        let (child, writer, parent, parent_handle, parent_stream) = match started {
             Ok(started) => started,
             Err(error) => {
                 return Err(Box::new(StartError::BeforeSpawn {
@@ -283,6 +390,13 @@ impl GatedOwnerLaunch {
             workspace_parent: workspace.as_ref().map(|paths| paths.parent.to_owned()),
             workspace_parent_handle: parent_handle,
             preparation_result_attempted: false,
+            workspace_mounted: false,
+            guardian_pidfd: None,
+            payload_authorization: parent_stream
+                .map(crate::execution_authorization::AuthorizationSender::new),
+            payload_nonce: payload.map(|spec| spec.nonce),
+            authorization_attempted: false,
+            payload_result_attempted: false,
         })
     }
 
@@ -338,7 +452,18 @@ impl GatedOwnerLaunch {
                 &self.owner_channel,
                 timeout,
             )
+        }?;
+        if self.payload_nonce.is_some() {
+            let guardian = self
+                .authority
+                .guardian_mut()
+                .ok_or_else(|| io::Error::other("guardian unavailable"))?;
+            // SAFETY: this child has not been exposed for external reaping.
+            let identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(guardian.child_mut()) }?;
+            self.guardian_pidfd = Some(identity.as_fd().try_clone_to_owned()?);
         }
+        Ok(())
     }
 
     /// Observe whether both handoffs acknowledged without releasing the gate.
@@ -365,19 +490,31 @@ impl GatedOwnerLaunch {
 
     /// Check whether the direct guardian has exited without consuming its wait status.
     pub fn guardian_alive(&mut self) -> io::Result<bool> {
+        use std::os::fd::AsFd;
         let guardian = self
             .authority
             .guardian_mut()
             .ok_or_else(|| io::Error::other("guardian unavailable"))?;
-        // SAFETY: the owner retains exclusive wait ownership and the guardian is unreaped.
-        let identity =
-            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(guardian.child_mut()) }?;
+        // A reaped Child retains its numeric PID. Never reopen it: the PID may
+        // already identify another process. Opening is safe only while wait
+        // ownership proves this child has not been reaped.
+        if guardian.child_mut().try_wait()?.is_some() {
+            return Ok(false);
+        }
+        let opened;
+        let identity = if let Some(pidfd) = &self.guardian_pidfd {
+            pidfd.as_fd()
+        } else {
+            // SAFETY: the caller prevents auto-reaping and competing waiters.
+            opened = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(guardian.child_mut()) }?;
+            opened.as_fd()
+        };
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         // SAFETY: the pidfd refers to the retained direct child and WNOWAIT preserves wait ownership.
         if unsafe {
             libc::waitid(
                 libc::P_PIDFD,
-                identity.as_fd().as_raw_fd() as libc::id_t,
+                identity.as_raw_fd() as libc::id_t,
                 info.as_mut_ptr(),
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
@@ -407,6 +544,11 @@ impl GatedOwnerLaunch {
         if !self.authority.cgroup().matches_path(&self.cgroup_path)? {
             return Err(io::Error::other(
                 "owner cgroup path no longer matches retained cgroup",
+            ));
+        }
+        if self.payload_nonce.is_some() && self.guardian_pidfd.is_none() {
+            return Err(io::Error::other(
+                "guardian identity was not retained; owner remains gated",
             ));
         }
         if !self.guardian_alive()? {
@@ -461,7 +603,60 @@ impl GatedOwnerLaunch {
             ));
         }
         self.preparation_result_attempted = true;
-        receive_workspace_preparation(&self.owner_channel)
+        let result = receive_workspace_preparation(&self.owner_channel)?;
+        self.workspace_mounted = result == WorkspacePreparation::Mounted;
+        Ok(result)
+    }
+
+    /// Transfer the retained direct guardian identity and grant this payload once.
+    /// An error after attempting transfer is ambiguous and must be recovered;
+    /// a failed acknowledgment is not proof that the payload did not execute.
+    ///
+    /// # Safety
+    /// Maintain all workspace and launch protections and independent recovery,
+    /// including exclusive waits on the guardian child.
+    pub unsafe fn authorize_payload(&mut self, timeout: Duration) -> io::Result<()> {
+        if !self.workspace_mounted || self.authorization_attempted || self.payload_nonce.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "mounted workspace and unattempted payload are required",
+            ));
+        }
+        self.authorization_attempted = true;
+        if !self.authority.cgroup().matches_path(&self.cgroup_path)? {
+            return Err(io::Error::other(
+                "owner cgroup path changed; retain authority",
+            ));
+        }
+        use std::os::fd::AsFd;
+        let identity = self
+            .guardian_pidfd
+            .as_ref()
+            .ok_or_else(|| io::Error::other("guardian identity unavailable"))?;
+        let owned = identity.try_clone()?;
+        // SAFETY: this pidfd identifies the retained transaction guardian.
+        let guardian =
+            unsafe { crate::execution_authorization::Guardian::from_authenticated_pidfd(owned) }?;
+        crate::supervisor_transfer::send(&self.owner_channel, identity.as_fd())?;
+        self.payload_authorization
+            .as_mut()
+            .expect("payload channel retained")
+            .authorize(
+                &guardian,
+                self.payload_nonce.expect("payload nonce retained"),
+                timeout,
+            )
+    }
+
+    /// Receive the trusted owner result once. Failure or timeout is ambiguous.
+    pub fn payload_result(&mut self) -> io::Result<PayloadResult> {
+        if !self.authorization_attempted || self.payload_result_attempted {
+            return Err(io::Error::other(
+                "payload result unavailable or already consumed",
+            ));
+        }
+        self.payload_result_attempted = true;
+        receive_payload_result(&self.owner_channel)
     }
 
     /// Retain the owner while testing recovery without granting gate access.
@@ -513,10 +708,155 @@ fn receive_workspace_preparation(channel: &UnixDatagram) -> io::Result<Workspace
     }
 }
 
+fn receive_payload_result(channel: &UnixDatagram) -> io::Result<PayloadResult> {
+    let mut result = [0u8; 2];
+    let received = channel.recv(&mut result)?;
+    match (received, result[0]) {
+        (1, b'S') => Ok(PayloadResult::Succeeded),
+        (1, b'F') => Ok(PayloadResult::Failed),
+        _ => Err(io::Error::other(
+            "invalid or incomplete payload result; retain authority",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transaction_record::{Backend, Record, State};
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and dedicated guest executables"]
+    fn owner_prepares_and_authorizes_guarded_payload() {
+        for scenario in ["success", "guardian-dead"] {
+            let group_dir = tempfile::Builder::new()
+                .prefix("owner-payload-group-")
+                .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+                .unwrap();
+            let parent = tempfile::Builder::new()
+                .prefix("owner-payload-storage-")
+                .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())
+                .unwrap();
+            let source = parent.path().join("source");
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::write(source.join("file"), b"before").unwrap();
+            std::fs::copy(
+                "/backwrap-restricted-payload",
+                source.join("restricted-payload"),
+            )
+            .unwrap();
+            let target = parent.path().join("merged");
+            std::fs::create_dir(&target).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("entries")).unwrap();
+            std::fs::create_dir(root.path().join("staging")).unwrap();
+            std::fs::write(root.path().join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "owner-payload".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .unwrap();
+            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("owner-payload", &group) }.unwrap();
+            let spec = crate::offline_launch::OfflineLaunchSpec {
+                supervisor: "/backwrap-offline-supervisor".into(),
+                cgroup_path: group_dir.path().to_owned(),
+                helper: "/backwrap-exec-helper".into(),
+                executable: "/work/restricted-payload".into(),
+                arguments: vec!["--probe".into(), "/work/file".into()],
+                timeout: Duration::from_secs(12),
+                nonce: [9; 16],
+                socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
+            };
+            let mut launch = match unsafe {
+                GatedOwnerLaunch::spawn_workspace_with_payload(
+                    Path::new("/backwrap-transaction-owner"),
+                    root.path(),
+                    group_dir.path(),
+                    "owner-payload",
+                    Duration::from_secs(20),
+                    journal,
+                    group,
+                    WorkspaceSpec {
+                        source: &source,
+                        parent: parent.path(),
+                        target: &target,
+                    },
+                    spec,
+                )
+            } {
+                Ok(launch) => launch,
+                Err(_) => panic!("owner launch failed"),
+            };
+            assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
+            unsafe {
+                launch.handoff_once(
+                    Path::new("/backwrap-transaction-guardian"),
+                    parent.path(),
+                    Duration::from_secs(8),
+                )
+            }
+            .unwrap();
+            unsafe { launch.release_preparation() }.unwrap();
+            assert_eq!(
+                launch.workspace_preparation().unwrap(),
+                WorkspacePreparation::Mounted
+            );
+            assert_eq!(
+                launch.journal().head().unwrap().unwrap().state,
+                State::Preparing
+            );
+            assert_eq!(std::fs::read(source.join("file")).unwrap(), b"before");
+            if scenario == "success" {
+                unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
+                assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
+                assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
+                assert!(launch.payload_result().is_err());
+                assert_eq!(
+                    launch.journal().head().unwrap().unwrap().state,
+                    State::Active
+                );
+                assert_eq!(
+                    std::fs::read(parent.path().join("overlay/upper/file")).unwrap(),
+                    b"RESTRICTED_PAYLOAD_PASSED"
+                );
+            } else {
+                launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while launch.guardian_alive().unwrap() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!launch.guardian_alive().unwrap());
+                assert!(unsafe { launch.authorize_payload(Duration::from_secs(2)) }.is_err());
+                assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
+                assert_eq!(
+                    launch.journal().head().unwrap().unwrap().state,
+                    State::Preparing
+                );
+                assert!(!parent.path().join("overlay/upper/file").exists());
+            }
+            assert_eq!(std::fs::read(source.join("file")).unwrap(), b"before");
+            if scenario == "success" {
+                launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+            }
+            launch.guardian_mut().unwrap().child_mut().wait().unwrap();
+            launch.owner_mut().kill().unwrap();
+            launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
+        }
+    }
 
     #[test]
     fn workspace_response_rejects_malformed_and_times_out() {
@@ -539,6 +879,26 @@ mod tests {
             assert!(receive_workspace_preparation(&receiver).is_err());
         }
         assert!(receive_workspace_preparation(&receiver).is_err());
+    }
+
+    #[test]
+    fn payload_response_requires_exact_terminal_frame() {
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        for (frame, expected) in [
+            (b"S".as_slice(), Some(PayloadResult::Succeeded)),
+            (b"F".as_slice(), Some(PayloadResult::Failed)),
+            (b"U".as_slice(), None),
+            (b"".as_slice(), None),
+            (b"SS".as_slice(), None),
+            (b"Sextra".as_slice(), None),
+        ] {
+            sender.send(frame).unwrap();
+            assert_eq!(receive_payload_result(&receiver).ok(), expected);
+        }
+        assert!(receive_payload_result(&receiver).is_err());
     }
 
     #[test]
