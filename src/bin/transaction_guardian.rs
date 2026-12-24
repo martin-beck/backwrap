@@ -238,13 +238,24 @@ fn hold_after_fencing(
         }
     };
     loop {
-        match serve_status_once(listener, &response) {
-            Ok(()) => {}
-            Err(error) if transient_accept_error(&error) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(_) => guardian.hold_recovery_authority(),
+        if status_iteration(listener, &response).is_err() {
+            guardian.hold_recovery_authority();
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn status_iteration(
+    listener: &std::os::unix::net::UnixListener,
+    response: &serde_json::Value,
+) -> std::io::Result<()> {
+    match serve_status_once(listener, response) {
+        Ok(()) => Ok(()),
+        Err(error) if transient_accept_error(&error) => {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -315,13 +326,14 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let response = serde_json::json!({"version": 1, "recovery_authorized": false});
-        let error = super::serve_status_once(&listener, &response).unwrap_err();
-        assert!(super::transient_accept_error(&error));
+        let started = std::time::Instant::now();
+        super::status_iteration(&listener, &response).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(40));
         let mut client = UnixStream::connect(&path).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        super::serve_status_once(&listener, &response).unwrap();
+        super::status_iteration(&listener, &response).unwrap();
         let mut bytes = String::new();
         client.read_to_string(&mut bytes).unwrap();
         let actual: serde_json::Value = serde_json::from_str(&bytes).unwrap();
@@ -329,5 +341,41 @@ mod tests {
         assert!(!super::transient_accept_error(
             &std::io::Error::from_raw_os_error(libc::EBADF)
         ));
+    }
+
+    #[test]
+    fn stalled_observer_does_not_prevent_later_client() {
+        use std::os::fd::AsRawFd;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let size: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    listener.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&size) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        let response = serde_json::json!({"large_test_value": "x".repeat(1_000_000)});
+        let server = std::thread::spawn(move || {
+            super::status_iteration(&listener, &response).unwrap();
+            let normal = serde_json::json!({"recovery_authorized": false});
+            super::status_iteration(&listener, &normal).unwrap();
+        });
+        let stalled = UnixStream::connect(&path).unwrap();
+        let mut next = UnixStream::connect(&path).unwrap();
+        next.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut bytes = String::new();
+        next.read_to_string(&mut bytes).unwrap();
+        let actual: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(actual["recovery_authorized"], false);
+        drop(stalled);
+        server.join().unwrap();
     }
 }
