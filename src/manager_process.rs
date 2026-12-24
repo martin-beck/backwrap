@@ -39,6 +39,8 @@ pub struct ManagerProcess {
     channel: UnixDatagram,
     attempted: bool,
     root: Option<OwnedFd>,
+    namespace: Option<std::fs::File>,
+    target: PathBuf,
     pinned_source: std::fs::File,
     pinned_parent: std::fs::File,
 }
@@ -61,7 +63,10 @@ impl ManagerProcess {
     /// # Safety
     /// Authenticate the executable and all paths, protect all channel copies,
     /// exclude other journal writers and child waiters, and retain independent
-    /// recovery for every error and manager death. This is not a sandbox.
+    /// recovery for every error and manager death. Protect procfs and the
+    /// manager namespace and target against replacement, prevent SIGCHLD
+    /// auto-reaping and all external waiters throughout observation. This is
+    /// not a sandbox or proof of a constructed mount.
     pub unsafe fn spawn(
         executable: &Path,
         paths: &ManagerPaths<'_>,
@@ -72,6 +77,10 @@ impl ManagerProcess {
             || [paths.journal, paths.source, paths.parent, paths.target]
                 .iter()
                 .any(|path| !path.is_absolute())
+            || paths
+                .target
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
             || paths.transaction.is_empty()
         {
             return Err(StartError::BeforeSpawn(io::Error::new(
@@ -129,13 +138,16 @@ impl ManagerProcess {
             channel,
             attempted: false,
             root: None,
+            namespace: None,
+            target: paths.target.to_owned(),
             pinned_source,
             pinned_parent,
         })
     }
 
     /// Attempt preparation once. Any error is unresolved and the child stays
-    /// retained. A received root is an observation, never launch authority.
+    /// retained. Observations are sequential, not an atomic namespace snapshot
+    /// or proof of construction, and never confer launch or cleanup authority.
     pub fn prepare_once(&mut self) -> io::Result<()> {
         if self.attempted {
             return Err(io::Error::other("manager preparation already attempted"));
@@ -162,12 +174,54 @@ impl ManagerProcess {
         self.root = Some(crate::supervisor_transfer::receive_descriptor(
             &self.channel,
         )?);
+        self.observe_mount(Path::new("/proc"))
+    }
+
+    fn observe_mount(&mut self, proc_path: &Path) -> io::Result<()> {
+        if self.root.is_none() || self.namespace.is_some() {
+            return Err(io::Error::other("manager observation is not available"));
+        }
+        ensure_manager_live(&self.child)?;
+        let pid = self.child.unreaped_pid()?;
+        let proc = open_trusted_proc(proc_path)?;
+        ensure_manager_live(&self.child)?;
+        let process = PathBuf::from(pid.to_string());
+        self.namespace = Some(std::fs::File::from(rustix::fs::openat(
+            &proc,
+            process.join("ns/mnt"),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?));
+        ensure_manager_live(&self.child)?;
+        let relative = self.target.strip_prefix("/").map_err(io::Error::other)?;
+        let observed = rustix::fs::openat(
+            &proc,
+            process.join("root").join(relative),
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        ensure_manager_live(&self.child)?;
+        if !crate::overlay_mount::same_live_directory(
+            self.root.as_ref().expect("root retained"),
+            &observed,
+        )? {
+            return Err(io::Error::other(
+                "manager target does not match retained root",
+            ));
+        }
+        ensure_manager_live(&self.child)?;
         Ok(())
     }
 
     /// Borrow the observed root; it does not authenticate its origin.
     pub fn root(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.root.as_ref().map(AsFd::as_fd)
+    }
+
+    /// Borrow the observed namespace handle. It can outlive manager death but
+    /// does not establish a safe recovery, quiescence, or cleanup decision.
+    pub fn namespace(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.namespace.as_ref().map(AsFd::as_fd)
     }
 
     /// Retain the exact child and its pidfd for independent supervision.
@@ -178,6 +232,47 @@ impl ManagerProcess {
     /// Retained source and parent inputs do not authenticate their paths.
     pub fn inputs(&self) -> (&std::fs::File, &std::fs::File) {
         (&self.pinned_source, &self.pinned_parent)
+    }
+}
+
+fn open_trusted_proc(path: &Path) -> io::Result<OwnedFd> {
+    use rustix::fs::{self, Mode, OFlags};
+    let proc = fs::open(
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if fs::fstatfs(&proc)?.f_type as u64 != libc::PROC_SUPER_MAGIC as u64 {
+        return Err(io::Error::other(
+            "trusted procfs is required for manager observation",
+        ));
+    }
+    Ok(proc)
+}
+
+fn ensure_manager_live(child: &OwnedChild) -> io::Result<()> {
+    let mut descriptor = libc::pollfd {
+        fd: child.identity().as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        return if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "manager is not live",
+            ))
+        };
     }
 }
 
@@ -468,6 +563,18 @@ mod tests {
     }
 
     #[test]
+    fn parent_traversal_target_is_rejected_before_spawn() {
+        let mut valid = paths(Path::new("/"));
+        valid.target = Path::new("/tmp/../other");
+        assert!(matches!(
+            unsafe {
+                ManagerProcess::spawn(Path::new("/bin/true"), &valid, Duration::from_secs(1))
+            },
+            Err(StartError::BeforeSpawn(_))
+        ));
+    }
+
+    #[test]
     fn silent_child_times_out_without_losing_child_custody() {
         let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let child = match unsafe { OwnedChild::acquire(child) } {
@@ -486,6 +593,8 @@ mod tests {
             channel,
             attempted: false,
             root: None,
+            namespace: None,
+            target: PathBuf::from("/"),
             pinned_source: std::fs::File::open("/").unwrap(),
             pinned_parent: std::fs::File::open("/").unwrap(),
         });
@@ -501,6 +610,85 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    fn observation_manager(target: &Path) -> io::Result<KillOnDrop> {
+        let root = std::fs::File::open(target)?;
+        let pinned_source = std::fs::File::open("/")?;
+        let pinned_parent = std::fs::File::open("/")?;
+        let (channel, _peer) = UnixDatagram::pair()?;
+        let child = Command::new("/bin/sleep").arg("30").spawn()?;
+        let child = match unsafe { OwnedChild::acquire(child) } {
+            Ok(child) => child,
+            Err(mut failure) => {
+                let _ = failure.child.kill();
+                let _ = failure.child.wait();
+                return Err(failure.error);
+            }
+        };
+        Ok(KillOnDrop(ManagerProcess {
+            child,
+            channel,
+            attempted: true,
+            root: Some(root.into()),
+            namespace: None,
+            target: target.to_owned(),
+            pinned_source,
+            pinned_parent,
+        }))
+    }
+
+    #[test]
+    fn observation_rejects_untrusted_proc_and_retains_root() -> io::Result<()> {
+        let mut manager = observation_manager(Path::new("/"))?;
+        let fake = tempfile::tempdir()?;
+        assert!(manager.0.observe_mount(fake.path()).is_err());
+        assert!(manager.0.root().is_some());
+        assert!(manager.0.namespace().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn observation_rejects_missing_or_mismatched_target_and_retains_handles() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target)?;
+        let mut manager = observation_manager(&target)?;
+        std::fs::rename(&target, parent.path().join("original"))?;
+        assert!(manager.0.observe_mount(Path::new("/proc")).is_err());
+        assert!(manager.0.root().is_some());
+        assert!(manager.0.namespace().is_some());
+        let retained_namespace = manager.0.namespace().unwrap().as_raw_fd();
+        assert!(manager.0.observe_mount(Path::new("/proc")).is_err());
+        assert_eq!(
+            manager.0.namespace().unwrap().as_raw_fd(),
+            retained_namespace
+        );
+        drop(manager);
+        std::fs::create_dir(&target)?;
+        let mut manager = observation_manager(&target)?;
+        std::fs::rename(&target, parent.path().join("replacement"))?;
+        std::fs::create_dir(&target)?;
+        assert!(manager.0.observe_mount(Path::new("/proc")).is_err());
+        assert!(manager.0.root().is_some());
+        assert!(manager.0.namespace().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn observation_rejects_dead_unreaped_manager_and_retains_root() -> io::Result<()> {
+        let mut manager = observation_manager(Path::new("/"))?;
+        manager.0.child.kill()?;
+        let mut descriptor = libc::pollfd {
+            fd: manager.0.child.identity().as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 3000) }, 1);
+        assert!(manager.0.observe_mount(Path::new("/proc")).is_err());
+        assert!(manager.0.root().is_some());
+        assert!(manager.0.namespace().is_none());
+        Ok(())
     }
 
     #[test]
@@ -612,6 +800,27 @@ mod tests {
                 .wait(Duration::from_secs(3))?
                 .success()
         );
+        use std::os::unix::fs::MetadataExt;
+        let namespace = manager
+            .0
+            .namespace()
+            .ok_or_else(|| io::Error::other("missing retained namespace"))?;
+        let namespace_copy = namespace.try_clone_to_owned()?;
+        let namespace_metadata = std::fs::File::from(namespace_copy).metadata()?;
+        assert_ne!(namespace_metadata.ino(), 0);
+        let retained_root = manager
+            .0
+            .root()
+            .ok_or_else(|| io::Error::other("missing retained root"))?;
+        let file = rustix::fs::openat(
+            retained_root,
+            "file",
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let mut contents = String::new();
+        std::fs::File::from(file).read_to_string(&mut contents)?;
+        assert_eq!(contents, "baseline");
         assert!(journal.join("entries").read_dir()?.next().is_some());
         assert!(root.path().join("overlay").exists());
         assert!(root.path().join("baseline").exists());

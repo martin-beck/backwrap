@@ -1,5 +1,15 @@
 # Design
 
+The diagnostic storage-manager parent retains the transferred mounted root and
+observes the manager mount namespace through one verified procfs descriptor.
+It checks the unreaped child pidfd around each observation and compares the
+observed target with the transferred root, including mount identity. Received
+handles remain available on a later failure or after manager death. These are
+sequential observations, not an atomic snapshot, authenticated mount, launch
+authorization, or proof of quiescence. The caller must protect procfs, paths,
+namespace and exclusive wait ownership. The namespace handle does not retain
+the manager journal lock; independent recovery remains required after death.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,
