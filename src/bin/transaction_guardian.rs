@@ -29,6 +29,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    // Diagnostics are deliberately suppressed: a closed or full inherited
+    // stderr must never panic or block while recovery authority is retained.
+    macro_rules! report {
+        ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }};
+    }
+
     let mut args = std::env::args_os().skip(1);
     let parse_fd = |value: std::ffi::OsString| {
         value
@@ -94,7 +100,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
                             Ok(_) => {}
-                            Err(error) => eprintln!(
+                            Err(error) => report!(
                                 "guardian startup monitor failed: {error}; fencing conservatively"
                             ),
                         }
@@ -102,7 +108,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if let Err(error) =
                             unsafe { fence_guardian_owner(&monitor_group, &monitor_owner, timeout) }
                         {
-                            eprintln!(
+                            report!(
                                 "guardian startup fencing failed: {error}; retaining authority"
                             );
                         }
@@ -127,7 +133,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(journal) => journal,
         Err(backwrap::supervisor_recovery::JournalHandoffError::Receive(error)) => {
             if monitor.is_some() {
-                eprintln!("journal reception failed: {error}; retaining recovery handles");
+                report!("journal reception failed: {error}; retaining recovery handles");
                 loop {
                     std::thread::park();
                     std::hint::black_box((&socket, &group, &owner, &monitor));
@@ -136,7 +142,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(error.into());
         }
         Err(backwrap::supervisor_recovery::JournalHandoffError::Adopt(error)) => {
-            eprintln!(
+            report!(
                 "journal adoption failed; retaining received lock: {}",
                 error.error
             );
@@ -146,7 +152,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(backwrap::supervisor_recovery::JournalHandoffError::Retained { error, journal }) => {
-            eprintln!("journal acknowledgement failed; retaining adopted journal: {error}");
+            report!("journal acknowledgement failed; retaining adopted journal: {error}");
             loop {
                 std::thread::park();
                 std::hint::black_box((&socket, &journal));
@@ -169,7 +175,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // Fence the payload, but leave the journal for reconciliation.
                 // SAFETY: the trusted launcher establishes the owner/cgroup contract.
                 if let Err(error) = unsafe { guardian.fence_owner_after_monitored_exit(timeout) } {
-                    eprintln!("owner-death fencing failed: {error}; retaining recovery authority");
+                    report!("owner-death fencing failed: {error}; retaining recovery authority");
                 }
                 guardian.hold_recovery_authority();
             }
@@ -177,9 +183,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(GuardianLiveness::LauncherExited) => {
                 // SAFETY: the trusted launcher establishes the owner/cgroup contract.
                 if let Err(error) = unsafe { guardian.fence_owner_after_monitored_exit(timeout) } {
-                    eprintln!(
-                        "launcher-death fencing failed: {error}; retaining recovery authority"
-                    );
+                    report!("launcher-death fencing failed: {error}; retaining recovery authority");
                 }
                 // The owner could have died during publication. Never append
                 // before an independent reconciliation of the journal.
@@ -187,7 +191,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
             Err(error) => {
-                eprintln!("owner monitoring failed: {error}; retaining recovery authority");
+                report!("owner monitoring failed: {error}; retaining recovery authority");
                 guardian.hold_recovery_authority();
             }
         }
@@ -195,10 +199,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: owner exit prevents further owner publication; the launcher retains external recovery.
     let outcome = unsafe { guardian.recover_and_record_unknown(timeout) };
     if let Err(error) = outcome.recovery {
-        eprintln!("process cleanup failed: {error}; retaining recovery authority");
+        report!("process cleanup failed: {error}; retaining recovery authority");
     }
     if let Err(error) = outcome.publication {
-        eprintln!("unknown outcome publication failed: {error}; retaining recovery authority");
+        report!("unknown outcome publication failed: {error}; retaining recovery authority");
     }
     guardian.hold_recovery_authority();
 }

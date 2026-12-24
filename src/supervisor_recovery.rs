@@ -11425,6 +11425,43 @@ mod tests {
                 .spawn()
                 .unwrap();
             let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            // Arrange a broken or full inherited stderr before guardian exec.
+            let saved_stderr = unsafe { libc::dup(libc::STDERR_FILENO) };
+            assert!(saved_stderr >= 0);
+            let mut pipe = [-1; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            if mode != "full-stderr" {
+                assert_eq!(unsafe { libc::close(pipe[0]) }, 0);
+            } else {
+                let flags = unsafe { libc::fcntl(pipe[1], libc::F_GETFL) };
+                assert!(flags >= 0);
+                assert_eq!(
+                    unsafe { libc::fcntl(pipe[1], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                    0
+                );
+                let bytes = [120u8; 4096];
+                loop {
+                    let written =
+                        unsafe { libc::write(pipe[1], bytes.as_ptr().cast(), bytes.len()) };
+                    if written < 0 {
+                        assert_eq!(
+                            std::io::Error::last_os_error().kind(),
+                            std::io::ErrorKind::WouldBlock
+                        );
+                        break;
+                    }
+                    assert!(written > 0);
+                }
+                assert_eq!(unsafe { libc::fcntl(pipe[1], libc::F_SETFL, flags) }, 0);
+            }
+            assert_eq!(
+                unsafe { libc::dup2(pipe[1], libc::STDERR_FILENO) },
+                libc::STDERR_FILENO
+            );
+            assert_eq!(unsafe { libc::close(pipe[1]) }, 0);
             let mut guardian = unsafe {
                 TransactionGuardianProcess::spawn_watching_launcher(
                     std::path::Path::new("/backwrap-transaction-guardian"),
@@ -11437,13 +11474,18 @@ mod tests {
                 )
             }
             .unwrap();
+            assert_eq!(
+                unsafe { libc::dup2(saved_stderr, libc::STDERR_FILENO) },
+                libc::STDERR_FILENO
+            );
+            assert_eq!(unsafe { libc::close(saved_stderr) }, 0);
             let payload = Command::new("/bin/busybox")
                 .args(["sleep", "30"])
                 .spawn()
                 .unwrap();
             std::fs::write(group_path.join("cgroup.procs"), payload.id().to_string()).unwrap();
             if mode != "no-send" {
-                if mode == "adoption-error" {
+                if mode == "adoption-error" || mode == "closed-stderr" || mode == "full-stderr" {
                     std::fs::rename(root.join("staging"), root.join("staging-hidden")).unwrap();
                 }
                 if mode == "validation-error" {
@@ -11468,7 +11510,14 @@ mod tests {
                 std::hint::black_box((&mut owner, &payload, &guardian, &journal));
             }
         }
-        for mode in ["no-send", "adoption-error", "validation-error", "transfer"] {
+        for mode in [
+            "no-send",
+            "adoption-error",
+            "validation-error",
+            "transfer",
+            "closed-stderr",
+            "full-stderr",
+        ] {
             let group_dir = tempfile::Builder::new()
                 .prefix("backwrap-handoff-failure-")
                 .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
@@ -11495,28 +11544,11 @@ mod tests {
                 unsafe { libc::poll(&mut poll, 1, 8000) } > 0,
                 "{mode}: launcher timed out"
             );
-            let mut retained_reported = false;
-            let expected = if mode == "adoption-error" {
-                "journal adoption failed"
-            } else {
-                "journal acknowledgement failed"
-            };
-            loop {
-                line.clear();
-                assert_ne!(
-                    diagnostics.read_line(&mut line).unwrap(),
-                    0,
-                    "{mode}: launcher exited"
-                );
-                retained_reported |= line.contains(expected);
-                if line.split_whitespace().count() == 2
-                    && line
-                        .split_whitespace()
-                        .all(|word| word.parse::<i32>().is_ok())
-                {
-                    break;
-                }
-            }
+            assert_ne!(
+                diagnostics.read_line(&mut line).unwrap(),
+                0,
+                "{mode}: launcher exited"
+            );
             let ids: Vec<i32> = line
                 .split_whitespace()
                 .map(|value| value.parse().unwrap())
@@ -11526,28 +11558,6 @@ mod tests {
                 2,
                 "{mode}: launcher identities missing: {line:?}"
             );
-            if mode == "adoption-error" || mode == "validation-error" {
-                let mut diagnostic = String::new();
-                while !retained_reported {
-                    // Bound the diagnostic wait even if the guardian hangs.
-                    let mut poll = libc::pollfd {
-                        fd: diagnostics.get_ref().as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    assert!(
-                        unsafe { libc::poll(&mut poll, 1, 8000) } > 0,
-                        "{mode}: guardian diagnostic timed out"
-                    );
-                    diagnostic.clear();
-                    assert_ne!(
-                        diagnostics.read_line(&mut diagnostic).unwrap(),
-                        0,
-                        "{mode}: guardian diagnostic absent"
-                    );
-                    retained_reported = diagnostic.contains(expected);
-                }
-            }
             let open_pidfd = |pid: i32| {
                 let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
                 assert!(raw >= 0);
@@ -11556,6 +11566,30 @@ mod tests {
             let guardian = open_pidfd(ids[0]);
             let owner = open_pidfd(ids[1]);
             let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            if mode != "no-send" {
+                use std::os::unix::fs::MetadataExt;
+                let expected = std::fs::metadata(root.path().join("lock")).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    let found = std::fs::read_dir(format!("/proc/{}/fd", ids[0]))
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|entry| std::fs::metadata(entry.path()).ok())
+                        .any(|metadata| {
+                            metadata.dev() == expected.dev() && metadata.ino() == expected.ino()
+                        });
+                    if found {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{mode}: guardian never received lock"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             launcher.kill().unwrap();
             launcher.wait().unwrap();
             monitor_validated_owner_pidfd(&owner, Duration::from_secs(8)).unwrap();
@@ -11564,7 +11598,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "{mode}");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if mode == "adoption-error" {
+            if mode == "adoption-error" || mode == "closed-stderr" || mode == "full-stderr" {
                 std::fs::rename(
                     root.path().join("staging-hidden"),
                     root.path().join("staging"),
