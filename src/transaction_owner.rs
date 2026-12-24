@@ -520,6 +520,30 @@ impl GatedOwnerLaunch {
         storage_parent: &Path,
         timeout: Duration,
     ) -> io::Result<()> {
+        unsafe { self.handoff_inner(guardian, storage_parent, timeout, None) }
+    }
+
+    /// Handoff with an already bound, protected read-only guardian listener.
+    ///
+    /// # Safety
+    /// Satisfy `handoff_once` and protect the listener and its clients.
+    pub unsafe fn handoff_with_status_once(
+        &mut self,
+        guardian: &Path,
+        storage_parent: &Path,
+        timeout: Duration,
+        listener: &std::os::unix::net::UnixListener,
+    ) -> io::Result<()> {
+        unsafe { self.handoff_inner(guardian, storage_parent, timeout, Some(listener)) }
+    }
+
+    unsafe fn handoff_inner(
+        &mut self,
+        guardian: &Path,
+        storage_parent: &Path,
+        timeout: Duration,
+        listener: Option<&std::os::unix::net::UnixListener>,
+    ) -> io::Result<()> {
         if self.release_attempted || self.handoff_attempted {
             return Err(io::Error::other("owner gate already resolved"));
         }
@@ -551,15 +575,28 @@ impl GatedOwnerLaunch {
                 "owner cgroup path no longer matches retained cgroup",
             ));
         }
-        unsafe {
-            self.authority.handoff_once(
-                guardian,
-                &self.journal_root,
-                storage_parent,
-                &self.transaction_id,
-                &self.owner_channel,
-                timeout,
-            )
+        match listener {
+            Some(listener) => unsafe {
+                self.authority.handoff_with_status_once(
+                    guardian,
+                    &self.journal_root,
+                    storage_parent,
+                    &self.transaction_id,
+                    &self.owner_channel,
+                    timeout,
+                    listener,
+                )
+            },
+            None => unsafe {
+                self.authority.handoff_once(
+                    guardian,
+                    &self.journal_root,
+                    storage_parent,
+                    &self.transaction_id,
+                    &self.owner_channel,
+                    timeout,
+                )
+            },
         }?;
         if self.payload_nonce.is_some() {
             let guardian = self

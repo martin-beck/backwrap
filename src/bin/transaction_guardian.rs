@@ -25,7 +25,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         receive_preparing_journal_for_owner_and_ack, wait_for_owner_or_launcher,
     };
     use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::net::UnixDatagram;
+    use std::os::unix::net::{UnixDatagram, UnixListener};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -63,7 +63,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "invalid timeout")?
         .parse::<u64>()?;
     let launcher_fd = args.next().map(parse_fd).transpose()?;
+    let status_fd = args.next().map(parse_fd).transpose()?;
     if launcher_fd.is_some_and(|fd| [socket_fd, group_fd, owner_fd].contains(&fd))
+        || status_fd.is_some_and(|fd| {
+            [socket_fd, group_fd, owner_fd].contains(&fd) || Some(fd) == launcher_fd
+        })
+        || status_fd.is_some() && launcher_fd.is_none()
         || args.next().is_some()
         || !root.is_absolute()
         || !storage.is_absolute()
@@ -83,6 +88,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // SAFETY: the optional inherited descriptor belongs to this process.
     let launcher = launcher_fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    // SAFETY: the trusted launcher owns and passes this listener descriptor.
+    let status_listener = status_fd.map(|fd| unsafe { UnixListener::from_raw_fd(fd) });
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
     // SAFETY: the trusted launcher must protect and authenticate the retained cgroup.
@@ -174,20 +181,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // have died during publication even while the launcher lives.
                 // Fence the payload, but leave the journal for reconciliation.
                 // SAFETY: the trusted launcher establishes the owner/cgroup contract.
-                if let Err(error) = unsafe { guardian.fence_owner_after_monitored_exit(timeout) } {
+                let fenced = unsafe { guardian.fence_owner_after_monitored_exit(timeout) };
+                if let Err(error) = &fenced {
                     report!("owner-death fencing failed: {error}; retaining recovery authority");
                 }
-                guardian.hold_recovery_authority();
+                hold_after_fencing(&guardian, status_listener.as_ref(), fenced.is_ok());
             }
             Ok(GuardianLiveness::OwnerExited) => break,
             Ok(GuardianLiveness::LauncherExited) => {
                 // SAFETY: the trusted launcher establishes the owner/cgroup contract.
-                if let Err(error) = unsafe { guardian.fence_owner_after_monitored_exit(timeout) } {
+                let fenced = unsafe { guardian.fence_owner_after_monitored_exit(timeout) };
+                if let Err(error) = &fenced {
                     report!("launcher-death fencing failed: {error}; retaining recovery authority");
                 }
                 // The owner could have died during publication. Never append
                 // before an independent reconciliation of the journal.
-                guardian.hold_recovery_authority();
+                hold_after_fencing(&guardian, status_listener.as_ref(), fenced.is_ok());
             }
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
             Err(error) => {
@@ -205,4 +214,80 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         report!("unknown outcome publication failed: {error}; retaining recovery authority");
     }
     guardian.hold_recovery_authority();
+}
+
+#[cfg(target_os = "linux")]
+fn hold_after_fencing(
+    guardian: &backwrap::supervisor_recovery::GuardianTransaction,
+    listener: Option<&std::os::unix::net::UnixListener>,
+    fenced: bool,
+) -> ! {
+    let Some(listener) = listener else {
+        guardian.hold_recovery_authority();
+    };
+    let response = match (guardian.journal_head(), guardian.cgroup_populated()) {
+        (Ok(Some(head)), Ok(populated)) => serde_json::json!({
+            "version": 1,
+            "journal": head,
+                "cgroup_populated_at_fence": populated,
+            "fence_observed": fenced,
+            "recovery_authorized": false,
+        }),
+        _ => {
+            serde_json::json!({"version": 1, "status": "unavailable", "recovery_authorized": false})
+        }
+    };
+    loop {
+        if serve_status_once(listener, &response).is_err() {
+            guardian.hold_recovery_authority();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn serve_status_once(
+    listener: &std::os::unix::net::UnixListener,
+    response: &serde_json::Value,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let (mut stream, _) = listener.accept()?;
+    if stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(1)))
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _ = serde_json::to_writer(&mut stream, &response);
+    let _ = stream.write_all(b"\n");
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    #[test]
+    fn status_listener_survives_disconnect_and_never_grants_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let response = serde_json::json!({"version": 1, "recovery_authorized": false});
+        let server = std::thread::spawn(move || {
+            super::serve_status_once(&listener, &response).unwrap();
+            super::serve_status_once(&listener, &response).unwrap();
+        });
+        drop(UnixStream::connect(&path).unwrap());
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bytes = String::new();
+        client.read_to_string(&mut bytes).unwrap();
+        let actual: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(actual["version"], 1);
+        assert_eq!(actual["recovery_authorized"], false);
+        server.join().unwrap();
+    }
 }
