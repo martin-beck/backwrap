@@ -1,5 +1,14 @@
 # Design
 
+The internal owner launcher asks its guardian to retain a pidfd for the outer
+launcher as well as the owner, including while its journal handoff is pending.
+If either exits, the guardian attempts to kill
+the exact owner, terminate the protected payload cgroup and retain the journal
+without publishing a result. An interrupted owner may have left an
+ambiguous journal write; separate reconciliation, storage and mount quiescence,
+and recovery if the guardian dies are still required. This is not restart
+recovery, automatic rollback, or a production isolation guarantee.
+
 The internal transaction-owner launcher now retains a dedicated owner process,
 sole preparation gate, journal, cgroup and guardian handles. It permits its
 one-shot gate release only after both journal handoffs acknowledge and the
