@@ -28,6 +28,8 @@ pub mod lifecycle;
 #[cfg(all(test, target_os = "linux"))]
 mod manager_fixture;
 #[cfg(target_os = "linux")]
+pub mod manager_process;
+#[cfg(target_os = "linux")]
 pub mod offline_fixture;
 #[cfg(target_os = "linux")]
 pub mod offline_launch;

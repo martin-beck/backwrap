@@ -1,0 +1,778 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Non-executing storage-manager diagnostic. This is not recovery authority.
+
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use crate::pidfd_lifecycle::OwnedChild;
+use crate::storage_manager::StorageManager;
+
+/// Protected paths for a single diagnostic manager. The caller must prevent
+/// replacement and mutation throughout preparation and mount observation.
+pub struct ManagerPaths<'a> {
+    pub journal: &'a Path,
+    pub source: &'a Path,
+    pub parent: &'a Path,
+    pub target: &'a Path,
+    pub transaction: &'a str,
+}
+
+/// A failure either precedes spawning or returns the unreaped child.
+#[must_use = "retain any child and resolve the transaction independently"]
+pub enum StartError {
+    BeforeSpawn(io::Error),
+    Identity { error: io::Error, child: Child },
+}
+
+/// A retained diagnostic child and channel. Dropping this does not fence the
+/// child or provide independent recovery; no payload may use its workspace.
+#[must_use = "retain manager custody and independently resolve failures"]
+pub struct ManagerProcess {
+    child: OwnedChild,
+    channel: UnixDatagram,
+    attempted: bool,
+    root: Option<OwnedFd>,
+    pinned_source: std::fs::File,
+    pinned_parent: std::fs::File,
+}
+
+fn send_status(channel: &UnixDatagram) -> io::Result<()> {
+    if channel.send(b"M")? != 1 {
+        return Err(io::Error::other("incomplete manager status"));
+    }
+    Ok(())
+}
+
+fn send_root(channel: &UnixDatagram, root: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    crate::supervisor_transfer::send_descriptor(channel, root)
+}
+
+impl ManagerProcess {
+    /// Spawn a manager waiting on a private preconnected gate. No journal lock
+    /// or payload authority is transferred to it.
+    ///
+    /// # Safety
+    /// Authenticate the executable and all paths, protect all channel copies,
+    /// exclude other journal writers and child waiters, and retain independent
+    /// recovery for every error and manager death. This is not a sandbox.
+    pub unsafe fn spawn(
+        executable: &Path,
+        paths: &ManagerPaths<'_>,
+        timeout: Duration,
+    ) -> Result<Self, StartError> {
+        if timeout.is_zero()
+            || !executable.is_absolute()
+            || [paths.journal, paths.source, paths.parent, paths.target]
+                .iter()
+                .any(|path| !path.is_absolute())
+            || paths.transaction.is_empty()
+        {
+            return Err(StartError::BeforeSpawn(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute paths, transaction and positive deadline required",
+            )));
+        }
+        let pinned_source = open_directory(paths.source).map_err(StartError::BeforeSpawn)?;
+        let pinned_parent = open_directory(paths.parent).map_err(StartError::BeforeSpawn)?;
+        let (channel, peer) = UnixDatagram::pair().map_err(StartError::BeforeSpawn)?;
+        channel
+            .set_read_timeout(Some(timeout))
+            .map_err(StartError::BeforeSpawn)?;
+        channel
+            .set_write_timeout(Some(timeout))
+            .map_err(StartError::BeforeSpawn)?;
+        let fd = peer.as_raw_fd();
+        let source_fd = pinned_source.as_raw_fd();
+        let parent_fd = pinned_parent.as_raw_fd();
+        let mut command = Command::new(executable);
+        command
+            .arg(fd.to_string())
+            .arg(source_fd.to_string())
+            .arg(parent_fd.to_string())
+            .arg(paths.journal)
+            .arg(paths.source)
+            .arg(paths.parent)
+            .arg(paths.target)
+            .arg(paths.transaction)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: the private socket and the two pinned inputs are inherited.
+        unsafe {
+            command.pre_exec(move || {
+                for inherited in [fd, source_fd, parent_fd] {
+                    if libc::fcntl(inherited, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().map_err(StartError::BeforeSpawn)?;
+        drop(peer);
+        // SAFETY: the caller accepts exclusive child and wait ownership.
+        let child =
+            unsafe { OwnedChild::acquire(child) }.map_err(|error| StartError::Identity {
+                error: error.error,
+                child: error.child,
+            })?;
+        Ok(Self {
+            child,
+            channel,
+            attempted: false,
+            root: None,
+            pinned_source,
+            pinned_parent,
+        })
+    }
+
+    /// Attempt preparation once. Any error is unresolved and the child stays
+    /// retained. A received root is an observation, never launch authority.
+    pub fn prepare_once(&mut self) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other("manager preparation already attempted"));
+        }
+        self.attempted = true;
+        if self.channel.send(b"G")? != 1 {
+            return Err(io::Error::other("incomplete manager gate"));
+        }
+        let mut status = [0u8; 1];
+        let count = unsafe {
+            libc::recv(
+                self.channel.as_raw_fd(),
+                status.as_mut_ptr().cast(),
+                1,
+                libc::MSG_TRUNC,
+            )
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count != 1 || status != *b"M" {
+            return Err(io::Error::other("manager preparation unresolved"));
+        }
+        self.root = Some(crate::supervisor_transfer::receive_descriptor(
+            &self.channel,
+        )?);
+        Ok(())
+    }
+
+    /// Borrow the observed root; it does not authenticate its origin.
+    pub fn root(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.root.as_ref().map(AsFd::as_fd)
+    }
+
+    /// Retain the exact child and its pidfd for independent supervision.
+    pub fn child_mut(&mut self) -> &mut OwnedChild {
+        &mut self.child
+    }
+
+    /// Retained source and parent inputs do not authenticate their paths.
+    pub fn inputs(&self) -> (&std::fs::File, &std::fs::File) {
+        (&self.pinned_source, &self.pinned_parent)
+    }
+}
+
+fn hold<T>(value: &T) -> ! {
+    loop {
+        std::thread::park();
+        std::hint::black_box(value);
+    }
+}
+
+fn open_directory(path: &Path) -> io::Result<std::fs::File> {
+    use rustix::fs::{self, Mode, OFlags, ResolveFlags};
+    Ok(std::fs::File::from(fs::openat2(
+        fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?))
+}
+
+fn duplicate_input(fd: i32, expected_type: libc::mode_t) -> io::Result<OwnedFd> {
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a fresh descriptor owned by this process.
+    let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(duplicate.as_raw_fd(), metadata.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful fstat initialized the metadata.
+    let metadata = unsafe { metadata.assume_init() };
+    if metadata.st_mode & libc::S_IFMT != expected_type {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "manager descriptor has wrong type",
+        ));
+    }
+    Ok(duplicate)
+}
+
+fn duplicate_channel(fd: i32) -> io::Result<UnixDatagram> {
+    let descriptor = duplicate_input(fd, libc::S_IFSOCK)?;
+    let mut socket_type: libc::c_int = 0;
+    let mut length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            descriptor.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut socket_type as *mut libc::c_int).cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of_val(&socket_type) || socket_type != libc::SOCK_DGRAM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "manager channel is not a datagram",
+        ));
+    }
+    // SAFETY: zero is a valid initial sockaddr storage buffer.
+    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe {
+        libc::getpeername(
+            descriptor.as_raw_fd(),
+            (&mut peer as *mut libc::sockaddr_storage).cast(),
+            &mut peer_len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if (peer_len as usize) < std::mem::size_of::<libc::sa_family_t>()
+        || peer.ss_family as libc::c_int != libc::AF_UNIX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "manager channel is not local",
+        ));
+    }
+    Ok(UnixDatagram::from(descriptor))
+}
+
+/// Entry point for the internal helper. It never launches a payload.
+///
+/// Input descriptors are duplicated before being converted to owned handles.
+/// Correct operation still depends on a trusted launcher and protected paths.
+pub fn child_main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let mut parse_fd = || {
+        args.next()
+            .and_then(|v| v.into_string().ok())
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|v| *v >= 3)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid manager descriptor")
+            })
+    };
+    let fd = parse_fd()?;
+    let source_fd = parse_fd()?;
+    let parent_fd = parse_fd()?;
+    if fd == source_fd || fd == parent_fd || source_fd == parent_fd {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "duplicate manager descriptors",
+        ));
+    }
+    let mut path = || {
+        args.next()
+            .map(PathBuf::from)
+            .filter(|value| value.is_absolute())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid manager path"))
+    };
+    let journal = path()?;
+    let source = path()?;
+    let parent = path()?;
+    let target = path()?;
+    let transaction = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid transaction"))?;
+    if args.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unexpected manager arguments",
+        ));
+    }
+    let channel = duplicate_channel(fd)?;
+    let pinned_source = std::fs::File::from(duplicate_input(source_fd, libc::S_IFDIR)?);
+    let pinned_parent = std::fs::File::from(duplicate_input(parent_fd, libc::S_IFDIR)?);
+    for inherited in [fd, source_fd, parent_fd] {
+        if unsafe { libc::fcntl(inherited, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut gate = [0u8; 1];
+    let count = unsafe {
+        libc::recv(
+            channel.as_raw_fd(),
+            gate.as_mut_ptr().cast(),
+            1,
+            libc::MSG_TRUNC,
+        )
+    };
+    if count != 1 || gate != *b"G" {
+        return Err(io::Error::other("invalid manager gate"));
+    }
+    let namespace = match crate::overlay_mount::PrivateMountNamespace::enter() {
+        Ok(namespace) => namespace,
+        Err(_) => {
+            let _ = channel.send(b"U");
+            return Ok(());
+        }
+    };
+    let source = match open_directory(&source) {
+        Ok(source) => source,
+        Err(_) => {
+            let _ = channel.send(b"U");
+            return Ok(());
+        }
+    };
+    let parent = match open_directory(&parent) {
+        Ok(parent) => parent,
+        Err(_) => {
+            let _ = channel.send(b"U");
+            return Ok(());
+        }
+    };
+    use std::os::unix::fs::MetadataExt;
+    let same_input = |old: &std::fs::File, new: &std::fs::File| -> io::Result<bool> {
+        let old = old.metadata()?;
+        let new = new.metadata()?;
+        Ok(old.is_dir() && new.is_dir() && (old.dev(), old.ino()) == (new.dev(), new.ino()))
+    };
+    if !same_input(&pinned_source, &source)? || !same_input(&pinned_parent, &parent)? {
+        let _ = channel.send(b"U");
+        return Ok(());
+    }
+    // SAFETY: this helper relies on the trusted caller path and recovery contract.
+    let mut manager = match unsafe { StorageManager::open(&journal, transaction) } {
+        Ok(manager) => manager,
+        Err(_) => {
+            let _ = channel.send(b"U");
+            return Ok(());
+        }
+    };
+    if manager.initialize().is_err()
+        || unsafe { manager.prepare_layer(&parent, "overlay") }.is_err()
+        || unsafe { manager.prepare_baseline(&source, "baseline") }.is_err()
+    {
+        let _ = channel.send(b"U");
+        hold(&manager);
+    }
+    let mounted = match unsafe { manager.mount(&namespace, &target) } {
+        Ok(mounted) => mounted,
+        Err(_) => {
+            let _ = channel.send(b"U");
+            hold(&manager);
+        }
+    };
+    if mounted.verify_active_root().is_err() || send_status(&channel).is_err() {
+        hold(&mounted);
+    }
+    if mounted
+        .mounted_root()
+        .and_then(|root| send_root(&channel, root))
+        .is_err()
+    {
+        hold(&mounted);
+    }
+    hold(&mounted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct KillOnDrop(ManagerProcess);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.child_mut().kill();
+            let _ = self.0.child_mut().wait(Duration::from_secs(3));
+        }
+    }
+
+    fn new_journal(parent: &Path, name: &str) -> io::Result<PathBuf> {
+        let root = parent.join(name);
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        Ok(root)
+    }
+
+    fn paths(root: &Path) -> ManagerPaths<'_> {
+        ManagerPaths {
+            journal: root,
+            source: root,
+            parent: root,
+            target: root,
+            transaction: "diagnostic",
+        }
+    }
+
+    #[test]
+    fn invalid_paths_and_zero_deadline_fail_before_spawn() {
+        let invalid = paths(Path::new("relative"));
+        assert!(matches!(
+            unsafe {
+                ManagerProcess::spawn(Path::new("/bin/true"), &invalid, Duration::from_secs(1))
+            },
+            Err(StartError::BeforeSpawn(_))
+        ));
+        let valid = paths(Path::new("/"));
+        assert!(matches!(
+            unsafe { ManagerProcess::spawn(Path::new("/bin/true"), &valid, Duration::ZERO) },
+            Err(StartError::BeforeSpawn(_))
+        ));
+    }
+
+    #[test]
+    fn early_child_exit_is_unresolved_and_attempt_is_not_retried() {
+        let valid = paths(Path::new("/"));
+        let mut manager = match unsafe {
+            ManagerProcess::spawn(Path::new("/bin/true"), &valid, Duration::from_millis(100))
+        } {
+            Ok(manager) => manager,
+            Err(_) => panic!("manager child could not be started"),
+        };
+        assert!(manager.prepare_once().is_err());
+        assert!(manager.root().is_none());
+        assert!(manager.prepare_once().is_err());
+        assert!(
+            manager
+                .child_mut()
+                .wait(Duration::from_secs(3))
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn silent_child_times_out_without_losing_child_custody() {
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let child = match unsafe { OwnedChild::acquire(child) } {
+            Ok(child) => child,
+            Err(_) => panic!("child identity unavailable"),
+        };
+        let (channel, _peer) = UnixDatagram::pair().unwrap();
+        channel
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        channel
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut manager = KillOnDrop(ManagerProcess {
+            child,
+            channel,
+            attempted: false,
+            root: None,
+            pinned_source: std::fs::File::open("/").unwrap(),
+            pinned_parent: std::fs::File::open("/").unwrap(),
+        });
+        assert!(manager.0.prepare_once().is_err());
+        assert!(manager.0.root().is_none());
+        assert!(manager.0.prepare_once().is_err());
+        assert_eq!(
+            manager
+                .0
+                .child_mut()
+                .wait(Duration::from_millis(10))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn descriptor_validation_rejects_invalid_types_and_unconnected_sockets() -> io::Result<()> {
+        assert!(duplicate_input(-1, libc::S_IFDIR).is_err());
+        let file = tempfile::tempfile()?;
+        assert!(duplicate_input(file.as_raw_fd(), libc::S_IFDIR).is_err());
+        assert!(duplicate_channel(file.as_raw_fd()).is_err());
+        let unconnected = UnixDatagram::unbound()?;
+        assert!(duplicate_channel(unconnected.as_raw_fd()).is_err());
+        let (connected, _peer) = UnixDatagram::pair()?;
+        let duplicate = duplicate_channel(connected.as_raw_fd())?;
+        assert_ne!(connected.as_raw_fd(), duplicate.as_raw_fd());
+        assert!(
+            unsafe { libc::fcntl(duplicate.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_and_root_transfer_report_disconnected_peer() -> io::Result<()> {
+        let (sender, peer) = UnixDatagram::pair()?;
+        drop(peer);
+        assert!(send_status(&sender).is_err());
+        let (sender, peer) = UnixDatagram::pair()?;
+        send_status(&sender)?;
+        let mut status = [0];
+        assert_eq!(peer.recv(&mut status)?, 1);
+        assert_eq!(status, *b"M");
+        drop(peer);
+        let root = std::fs::File::open("/")?;
+        assert!(send_root(&sender, root.as_fd()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper and disposable Btrfs guest"]
+    fn execed_manager_keeps_lock_and_real_mount_until_death() -> io::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("manager-process-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let source = root.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"baseline")?;
+        let target = root.path().join("target");
+        std::fs::create_dir(&target)?;
+        let journal = new_journal(root.path(), "journal")?;
+        let paths = ManagerPaths {
+            journal: &journal,
+            source: &source,
+            parent: root.path(),
+            target: &target,
+            transaction: "manager-process",
+        };
+        let mut manager = KillOnDrop(
+            match unsafe {
+                ManagerProcess::spawn(
+                    Path::new("/backwrap-storage-manager"),
+                    &paths,
+                    Duration::from_secs(20),
+                )
+            } {
+                Ok(manager) => manager,
+                Err(_) => return Err(io::Error::other("manager spawn failed")),
+            },
+        );
+        let pid = manager.0.child_mut().identity().pid();
+        assert_ne!(pid, std::process::id());
+        manager.0.prepare_once()?;
+        let root_fd = manager
+            .0
+            .root()
+            .ok_or_else(|| io::Error::other("missing root"))?;
+        let file = rustix::fs::openat(
+            root_fd,
+            "file",
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let mut contents = String::new();
+        use std::io::Read;
+        std::fs::File::from(file).read_to_string(&mut contents)?;
+        assert_eq!(contents, "baseline");
+        let peer_path = Path::new("/proc")
+            .join(pid.to_string())
+            .join("root")
+            .join(target.strip_prefix("/").unwrap());
+        let peer_root = std::fs::File::open(peer_path)?;
+        assert!(crate::overlay_mount::same_live_directory(
+            &root_fd, &peer_root
+        )?);
+        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&journal) }.is_err());
+        assert!(manager.0.prepare_once().is_err());
+        manager.0.child_mut().kill()?;
+        assert!(
+            !manager
+                .0
+                .child_mut()
+                .wait(Duration::from_secs(3))?
+                .success()
+        );
+        assert!(journal.join("entries").read_dir()?.next().is_some());
+        assert!(root.path().join("overlay").exists());
+        assert!(root.path().join("baseline").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper and disposable Btrfs guest"]
+    fn execed_manager_retains_uncertain_preparation_and_lock() -> io::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("manager-failure-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let source = root.path().join("source");
+        std::fs::create_dir(&source)?;
+        let target = root.path().join("target");
+        std::fs::create_dir(&target)?;
+        let journal = new_journal(root.path(), "journal")?;
+        std::fs::write(
+            journal.join("entries/00000000000000000000.json"),
+            b"malformed",
+        )?;
+        let paths = ManagerPaths {
+            journal: &journal,
+            source: &source,
+            parent: root.path(),
+            target: &target,
+            transaction: "manager-failure",
+        };
+        let mut manager = KillOnDrop(
+            match unsafe {
+                ManagerProcess::spawn(
+                    Path::new("/backwrap-storage-manager"),
+                    &paths,
+                    Duration::from_secs(10),
+                )
+            } {
+                Ok(manager) => manager,
+                Err(_) => return Err(io::Error::other("manager spawn failed")),
+            },
+        );
+        assert!(manager.0.prepare_once().is_err());
+        assert!(manager.0.prepare_once().is_err());
+        assert!(manager.0.root().is_none());
+        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&journal) }.is_err());
+        assert_eq!(
+            std::fs::read(journal.join("entries/00000000000000000000.json"))?,
+            b"malformed"
+        );
+        assert_eq!(
+            manager
+                .0
+                .child_mut()
+                .wait(Duration::from_millis(50))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper and disposable Btrfs guest"]
+    fn execed_manager_retains_lock_when_observer_disconnects() -> io::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("manager-disconnect-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let source = root.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        let target = root.path().join("target");
+        std::fs::create_dir(&target)?;
+        let journal = new_journal(root.path(), "journal")?;
+        let paths = ManagerPaths {
+            journal: &journal,
+            source: &source,
+            parent: root.path(),
+            target: &target,
+            transaction: "manager-disconnect",
+        };
+        let mut manager = KillOnDrop(
+            match unsafe {
+                ManagerProcess::spawn(
+                    Path::new("/backwrap-storage-manager"),
+                    &paths,
+                    Duration::from_secs(20),
+                )
+            } {
+                Ok(manager) => manager,
+                Err(_) => return Err(io::Error::other("manager spawn failed")),
+            },
+        );
+        manager.0.prepare_once()?;
+        assert!(manager.0.root().is_some());
+        let (replacement, _replacement_peer) = UnixDatagram::pair()?;
+        drop(std::mem::replace(&mut manager.0.channel, replacement));
+        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&journal) }.is_err());
+        assert_eq!(
+            manager
+                .0
+                .child_mut()
+                .wait(Duration::from_millis(50))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs guest"]
+    fn mounted_manager_retains_lock_after_each_failed_transfer() -> io::Result<()> {
+        let parent = tempfile::Builder::new()
+            .prefix("manager-transfer-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        let namespace = crate::overlay_mount::PrivateMountNamespace::enter()?;
+        let journal = new_journal(parent.path(), "journal")?;
+        let mut manager = unsafe { StorageManager::open(&journal, "transfer-failure".into()) }?;
+        manager.initialize()?;
+        let parent_fd = std::fs::File::open(parent.path())?;
+        let source_fd = std::fs::File::open(&source)?;
+        unsafe { manager.prepare_layer(&parent_fd, "overlay") }?;
+        unsafe { manager.prepare_baseline(&source_fd, "baseline") }?;
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target)?;
+        let mut mounted = unsafe { manager.mount(&namespace, &target) }?;
+        mounted.verify_active_root()?;
+        let (sender, peer) = UnixDatagram::pair()?;
+        drop(peer);
+        assert!(send_status(&sender).is_err());
+        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&journal) }.is_err());
+        mounted.verify_active_root()?;
+        let (sender, peer) = UnixDatagram::pair()?;
+        send_status(&sender)?;
+        let mut status = [0];
+        assert_eq!(peer.recv(&mut status)?, 1);
+        drop(peer);
+        assert!(send_root(&sender, mounted.mounted_root()?).is_err());
+        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&journal) }.is_err());
+        mounted.verify_active_root()?;
+        unsafe { mounted.unmount() }?;
+        Ok(())
+    }
+}

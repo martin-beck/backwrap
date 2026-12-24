@@ -142,6 +142,12 @@ pub struct ManagedWorkspace<'a> {
 }
 
 impl ManagedWorkspace<'_> {
+    /// Borrow the active root for a caller-protected transfer. A duplicate may
+    /// outlive the borrow and does not prove custody or authorize execution.
+    pub fn mounted_root(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
+        self.mounted.mounted_root()
+    }
+
     /// Observe the retained overlay root, without authorizing execution.
     pub fn verify_active_root(&self) -> io::Result<()> {
         self.mounted.verify_active_root()
