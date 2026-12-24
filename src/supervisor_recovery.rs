@@ -11888,8 +11888,13 @@ mod tests {
             let deadline = started + Duration::from_secs(8);
             let mut trace = std::collections::VecDeque::with_capacity(32);
             let mut early_trace = Vec::with_capacity(128);
+            let mut channel_trace = Vec::with_capacity(32);
+            let mut pending_channel = false;
+            let mut channel_events = 0usize;
             let mut wait_stop = |trace: &std::collections::VecDeque<String>,
                                  early_trace: &[String],
+                                 channel_trace: &[String],
+                                 channel_events: usize,
                                  lock_sent: bool| {
                 let mut status = 0;
                 loop {
@@ -11933,7 +11938,7 @@ mod tests {
                         };
                         let guardian_poll = unsafe { libc::poll(&mut alive, 1, 0) };
                         panic!(
-                            "ptrace stop timeout elapsed={:?} lock_sent={lock_sent} guardian_poll={guardian_poll} revents={} owner={:?} group={:?} early_trace={early_trace:?} trace={trace:?} tasks={task_summary:?}",
+                            "ptrace stop timeout elapsed={:?} lock_sent={lock_sent} guardian_poll={guardian_poll} revents={} owner={:?} group={:?} channel_events={channel_events} channel_trace={channel_trace:?} early_trace={early_trace:?} trace={trace:?} tasks={task_summary:?}",
                             started.elapsed(),
                             alive.revents,
                             owner.0.try_wait(),
@@ -11944,7 +11949,13 @@ mod tests {
                 }
             };
             assert_eq!(
-                libc::WSTOPSIG(wait_stop(&trace, &early_trace, false)),
+                libc::WSTOPSIG(wait_stop(
+                    &trace,
+                    &early_trace,
+                    &channel_trace,
+                    channel_events,
+                    false
+                )),
                 libc::SIGTRAP
             );
             assert_eq!(
@@ -11961,7 +11972,13 @@ mod tests {
             let mut lock_sent = false;
             loop {
                 assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SYSCALL, pid, 0, 0) }, 0);
-                let status = wait_stop(&trace, &early_trace, lock_sent);
+                let status = wait_stop(
+                    &trace,
+                    &early_trace,
+                    &channel_trace,
+                    channel_events,
+                    lock_sent,
+                );
                 assert_eq!(libc::WSTOPSIG(status), libc::SIGTRAP | 0x80);
                 let mut info = std::mem::MaybeUninit::<libc::ptrace_syscall_info>::zeroed();
                 let size = unsafe {
@@ -12018,6 +12035,32 @@ mod tests {
                     }
                     other => format!("{:?} op={other}", started.elapsed()),
                 };
+                let channel_event = match info.op {
+                    libc::PTRACE_SYSCALL_INFO_ENTRY => {
+                        let entry = unsafe { info.u.entry };
+                        pending_channel = entry.args[0] == socket_fd as u64
+                            && [
+                                libc::SYS_recvmsg,
+                                libc::SYS_sendto,
+                                libc::SYS_sendmsg,
+                                libc::SYS_write,
+                            ]
+                            .contains(&(entry.nr as i64));
+                        pending_channel
+                    }
+                    libc::PTRACE_SYSCALL_INFO_EXIT => {
+                        let matched = pending_channel;
+                        pending_channel = false;
+                        matched
+                    }
+                    _ => false,
+                };
+                if channel_event {
+                    channel_events += 1;
+                    if channel_trace.len() < 32 {
+                        channel_trace.push(event.clone());
+                    }
+                }
                 if lock_sent && early_trace.len() < 128 {
                     early_trace.push(event.clone());
                 }
