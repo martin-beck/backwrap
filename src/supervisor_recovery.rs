@@ -3436,6 +3436,8 @@ impl TransactionGuardianProcess {
         if let Some(launcher) = &launcher {
             command.arg(launcher.as_raw_fd().to_string());
         }
+        #[cfg(test)]
+        let trace_parent = unsafe { libc::getpid() };
         // SAFETY: this dedicated command owns the inherited descriptors until spawn.
         unsafe {
             command.pre_exec(move || {
@@ -3454,8 +3456,16 @@ impl TransactionGuardianProcess {
                     }
                 }
                 #[cfg(test)]
-                if trace_exec && libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) < 0 {
-                    return Err(io::Error::last_os_error());
+                if trace_exec {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != trace_parent {
+                        return Err(io::Error::from_raw_os_error(libc::ECHILD));
+                    }
+                    if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
@@ -11763,14 +11773,44 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::fd::{AsFd, FromRawFd, OwnedFd};
         use std::os::unix::net::UnixDatagram;
+        use std::os::unix::process::CommandExt;
         struct ChildCleanup(Child);
         impl Drop for ChildCleanup {
             fn drop(&mut self) {
                 if self.0.try_wait().ok().flatten().is_none() {
                     let _ = self.0.kill();
-                    let _ = self.0.wait();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if self.0.try_wait().ok().flatten().is_some() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
+        }
+        struct GroupCleanup(Cgroup);
+        impl Drop for GroupCleanup {
+            fn drop(&mut self) {
+                let _ = self.0.terminate_and_wait(Duration::from_secs(2));
+            }
+        }
+        fn fixture_sleep() -> io::Result<Child> {
+            let parent = unsafe { libc::getpid() };
+            let mut command = Command::new("/bin/busybox");
+            command.args(["sleep", "30"]);
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(io::Error::from_raw_os_error(libc::ECHILD));
+                    }
+                    Ok(())
+                });
+            }
+            command.spawn()
         }
         struct PidfdCleanup(OwnedFd);
         impl Drop for PidfdCleanup {
@@ -11810,16 +11850,16 @@ mod tests {
             .unwrap();
             let group = unsafe { Cgroup::open(&group_path) }.unwrap();
             unsafe { journal.publish_cgroup_identity("boundary", &group) }.unwrap();
-            let mut owner = Command::new("/bin/busybox")
-                .args(["sleep", "30"])
-                .spawn()
-                .unwrap();
-            let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            let mut owner = ChildCleanup(fixture_sleep().unwrap());
+            let owner_id =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner.0) }.unwrap();
             let control = UnixDatagram::bind(root.join("tracer.sock")).unwrap();
             control
                 .connect(std::env::var_os("BACKWRAP_HANDOFF_TEST_SOCKET").unwrap())
                 .unwrap();
             assert_eq!(control.send(b"R").unwrap(), 1);
+            let launcher = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
+            crate::supervisor_transfer::send_descriptor(&control, owner_id.as_fd()).unwrap();
             let mut guardian = unsafe {
                 TransactionGuardianProcess::spawn_inner_with_trace(
                     std::path::Path::new("/backwrap-transaction-guardian"),
@@ -11831,7 +11871,7 @@ mod tests {
                     Duration::from_secs(8),
                     true,
                     true,
-                    Some(crate::supervisor_transfer::receive_descriptor(&control).unwrap()),
+                    Some(launcher),
                 )
             }
             .unwrap();
@@ -11840,12 +11880,8 @@ mod tests {
                     .unwrap();
             crate::supervisor_transfer::send_descriptor(&control, guardian_identity.as_fd())
                 .unwrap();
-            crate::supervisor_transfer::send_descriptor(&control, owner_id.as_fd()).unwrap();
-            let payload = Command::new("/bin/busybox")
-                .args(["sleep", "30"])
-                .spawn()
-                .unwrap();
-            std::fs::write(group_path.join("cgroup.procs"), payload.id().to_string()).unwrap();
+            let payload = ChildCleanup(fixture_sleep().unwrap());
+            std::fs::write(group_path.join("cgroup.procs"), payload.0.id().to_string()).unwrap();
             let pid = guardian.child_mut().id() as libc::pid_t;
             let socket_fd = guardian.child_socket_fd;
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -11870,7 +11906,12 @@ mod tests {
             assert_eq!(libc::WSTOPSIG(wait_stop()), libc::SIGTRAP);
             assert_eq!(
                 unsafe {
-                    libc::ptrace(libc::PTRACE_SETOPTIONS, pid, 0, libc::PTRACE_O_TRACESYSGOOD)
+                    libc::ptrace(
+                        libc::PTRACE_SETOPTIONS,
+                        pid,
+                        0,
+                        libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL,
+                    )
                 },
                 0
             );
@@ -12002,7 +12043,37 @@ mod tests {
                 .unwrap();
             let mut release = [0; 1];
             assert_eq!(control.recv(&mut release).unwrap(), 1);
-            assert_eq!(release, [b'R']);
+            assert_eq!(release, *b"V");
+            let mut info = std::mem::MaybeUninit::<libc::ptrace_syscall_info>::zeroed();
+            let size = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GET_SYSCALL_INFO,
+                    pid,
+                    std::mem::size_of::<libc::ptrace_syscall_info>(),
+                    info.as_mut_ptr(),
+                )
+            };
+            assert!(size >= 0);
+            assert!(
+                size as usize
+                    >= std::mem::offset_of!(libc::ptrace_syscall_info, u)
+                        + std::mem::size_of::<libc::__c_anonymous_ptrace_syscall_info_entry>()
+            );
+            let info = unsafe { info.assume_init() };
+            assert_eq!(info.op, libc::PTRACE_SYSCALL_INFO_ENTRY);
+            let entry = unsafe { info.u.entry };
+            assert_eq!(entry.args[0], socket_fd as u64);
+            assert_eq!(
+                entry.nr,
+                if mode == "pre-receive" {
+                    libc::SYS_recvmsg as u64
+                } else {
+                    libc::SYS_sendto as u64
+                }
+            );
+            assert_eq!(control.send(b"V").unwrap(), 1);
+            assert_eq!(control.recv(&mut release).unwrap(), 1);
+            assert_eq!(release, *b"R");
             assert_eq!(unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) }, 0);
             loop {
                 std::thread::park();
@@ -12014,6 +12085,8 @@ mod tests {
                 .prefix("backwrap-boundary-")
                 .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
                 .unwrap();
+            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            let _group_cleanup = GroupCleanup(group);
             let root = tempfile::tempdir().unwrap();
             let control = UnixDatagram::bind(root.path().join("fixture.sock")).unwrap();
             control
@@ -12035,7 +12108,7 @@ mod tests {
             let mut launcher = ChildCleanup(launcher);
             let mut hello = [0u8; 1];
             let (count, sender) = control.recv_from(&mut hello).unwrap();
-            assert_eq!((count, hello), (1, [b'R']));
+            assert_eq!((count, hello), (1, *b"R"));
             control.connect(sender.as_pathname().unwrap()).unwrap();
             let controller = Command::new("/bin/busybox")
                 .args(["sleep", "30"])
@@ -12046,15 +12119,14 @@ mod tests {
                 unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&controller.0) }.unwrap();
             crate::supervisor_transfer::send_descriptor(&control, controller_identity.as_fd())
                 .unwrap();
-            let guardian = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
-            let _guardian_cleanup = PidfdCleanup(guardian.as_fd().try_clone_to_owned().unwrap());
             let owner = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
             let _owner_cleanup = PidfdCleanup(owner.as_fd().try_clone_to_owned().unwrap());
+            let guardian = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
+            let _guardian_cleanup = PidfdCleanup(guardian.as_fd().try_clone_to_owned().unwrap());
             let retained_lock = match crate::supervisor_transfer::receive_descriptor(&control) {
                 Ok(lock) => lock,
                 Err(error) => {
                     let _ = launcher.0.kill();
-                    let _ = launcher.0.wait();
                     let mut details = String::new();
                     let mut stderr = launcher.0.stderr.take().unwrap();
                     let flags = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_GETFL) };
@@ -12108,13 +12180,12 @@ mod tests {
             }
             let line = std::str::from_utf8(&bytes).unwrap();
             assert_eq!(line.trim(), "READY");
-            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
             // The separate tracer remains alive and holds the handoff stop.
             controller.0.kill().unwrap();
             controller.0.wait().unwrap();
             monitor_validated_owner_pidfd(&owner, Duration::from_secs(8)).unwrap();
             let deadline = Instant::now() + Duration::from_secs(8);
-            while group.populated().unwrap() {
+            while _group_cleanup.0.populated().unwrap() {
                 assert!(Instant::now() < deadline, "{mode}: payload not fenced");
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -12133,6 +12204,10 @@ mod tests {
                 0,
                 "{mode}: guardian exited during fencing"
             );
+            assert_eq!(control.send(b"V").unwrap(), 1);
+            let mut verified = [0; 1];
+            assert_eq!(control.recv(&mut verified).unwrap(), 1);
+            assert_eq!(verified, *b"V", "{mode}: guardian stop changed");
             assert_eq!(control.send(b"R").unwrap(), 1);
             assert_eq!(
                 unsafe {
