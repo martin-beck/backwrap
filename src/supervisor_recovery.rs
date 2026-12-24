@@ -11887,7 +11887,10 @@ mod tests {
             let started = Instant::now();
             let deadline = started + Duration::from_secs(8);
             let mut trace = std::collections::VecDeque::with_capacity(32);
-            let mut wait_stop = |trace: &std::collections::VecDeque<String>, lock_sent: bool| {
+            let mut early_trace = Vec::with_capacity(128);
+            let mut wait_stop = |trace: &std::collections::VecDeque<String>,
+                                 early_trace: &[String],
+                                 lock_sent: bool| {
                 let mut status = 0;
                 loop {
                     let result =
@@ -11930,7 +11933,7 @@ mod tests {
                         };
                         let guardian_poll = unsafe { libc::poll(&mut alive, 1, 0) };
                         panic!(
-                            "ptrace stop timeout elapsed={:?} lock_sent={lock_sent} guardian_poll={guardian_poll} revents={} owner={:?} group={:?} trace={trace:?} tasks={task_summary:?}",
+                            "ptrace stop timeout elapsed={:?} lock_sent={lock_sent} guardian_poll={guardian_poll} revents={} owner={:?} group={:?} early_trace={early_trace:?} trace={trace:?} tasks={task_summary:?}",
                             started.elapsed(),
                             alive.revents,
                             owner.0.try_wait(),
@@ -11940,7 +11943,10 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             };
-            assert_eq!(libc::WSTOPSIG(wait_stop(&trace, false)), libc::SIGTRAP);
+            assert_eq!(
+                libc::WSTOPSIG(wait_stop(&trace, &early_trace, false)),
+                libc::SIGTRAP
+            );
             assert_eq!(
                 unsafe {
                     libc::ptrace(
@@ -11955,7 +11961,7 @@ mod tests {
             let mut lock_sent = false;
             loop {
                 assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SYSCALL, pid, 0, 0) }, 0);
-                let status = wait_stop(&trace, lock_sent);
+                let status = wait_stop(&trace, &early_trace, lock_sent);
                 assert_eq!(libc::WSTOPSIG(status), libc::SIGTRAP | 0x80);
                 let mut info = std::mem::MaybeUninit::<libc::ptrace_syscall_info>::zeroed();
                 let size = unsafe {
@@ -12012,6 +12018,9 @@ mod tests {
                     }
                     other => format!("{:?} op={other}", started.elapsed()),
                 };
+                if lock_sent && early_trace.len() < 128 {
+                    early_trace.push(event.clone());
+                }
                 trace.push_back(event);
                 if info.op != libc::PTRACE_SYSCALL_INFO_ENTRY {
                     continue;
