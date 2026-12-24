@@ -1140,6 +1140,9 @@ mod tests {
             "guardian",
             "owner",
             "both",
+            "both-dead",
+            "empty",
+            "oversized",
             "timeout",
         ] {
             let (channel, peer) = UnixDatagram::pair().unwrap();
@@ -1154,11 +1157,17 @@ mod tests {
             if scenario == "malformed" {
                 peer.send(b"SS").unwrap();
             }
-            if matches!(scenario, "guardian" | "both") {
+            if scenario == "empty" {
+                peer.send(b"").unwrap();
+            }
+            if scenario == "oversized" {
+                peer.send(b"SSS").unwrap();
+            }
+            if matches!(scenario, "guardian" | "both" | "both-dead") {
                 guardian.kill().unwrap();
                 guardian.wait().unwrap();
             }
-            if scenario == "owner" {
+            if matches!(scenario, "owner" | "both-dead") {
                 owner.kill().unwrap();
                 owner.wait().unwrap();
             }
@@ -1173,7 +1182,7 @@ mod tests {
                     result.unwrap(),
                     GuardedPayloadObservation::Completed(PayloadResult::Succeeded)
                 ),
-                "guardian" | "both" => {
+                "guardian" | "both" | "both-dead" => {
                     assert_eq!(result.unwrap(), GuardedPayloadObservation::GuardianExited)
                 }
                 "owner" => assert_eq!(result.unwrap(), GuardedPayloadObservation::OwnerExited),
