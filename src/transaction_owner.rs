@@ -98,7 +98,81 @@ pub enum PayloadResult {
     Failed,
 }
 
+/// Stage at which a retained launch could not be completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStage {
+    Handoff,
+    PreparationRelease,
+    PreparationResult,
+    Authorization,
+}
+
+/// An incomplete launch retains its owner, guardian and journal authority.
+#[must_use = "retain the launch and resolve its recovery obligations"]
+pub struct RetainedLaunchError {
+    pub stage: LaunchStage,
+    pub error: io::Error,
+    pub launch: Box<GatedOwnerLaunch>,
+}
+
 impl GatedOwnerLaunch {
+    /// Drive an already-created descriptor-backed launch through authorization.
+    ///
+    /// Each operation is attempted once. Every error returns the complete
+    /// launch for independent reconciliation; an authorization error does not
+    /// prove that the payload did not execute.
+    ///
+    /// # Safety
+    /// The caller must satisfy all obligations of `handoff_once`,
+    /// `release_preparation`, and `authorize_payload`, including authenticated
+    /// processes and paths, exclusive waiters, and independent recovery.
+    /// This does not establish a production sandbox or crash recovery.
+    pub unsafe fn prepare_and_authorize(
+        mut self,
+        guardian: &Path,
+        storage_parent: &Path,
+        timeout: Duration,
+    ) -> Result<Self, Box<RetainedLaunchError>> {
+        macro_rules! attempt {
+            ($stage:expr, $operation:expr) => {
+                if let Err(error) = $operation {
+                    return Err(Box::new(RetainedLaunchError {
+                        stage: $stage,
+                        error,
+                        launch: Box::new(self),
+                    }));
+                }
+            };
+        }
+        attempt!(LaunchStage::Handoff, unsafe {
+            self.handoff_once(guardian, storage_parent, timeout)
+        });
+        attempt!(LaunchStage::PreparationRelease, unsafe {
+            self.release_preparation()
+        });
+        let preparation = match self.workspace_preparation() {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(Box::new(RetainedLaunchError {
+                    stage: LaunchStage::PreparationResult,
+                    error,
+                    launch: Box::new(self),
+                }));
+            }
+        };
+        if preparation != WorkspacePreparation::Mounted {
+            return Err(Box::new(RetainedLaunchError {
+                stage: LaunchStage::PreparationResult,
+                error: io::Error::other("workspace preparation failed; retain authority"),
+                launch: Box::new(self),
+            }));
+        }
+        attempt!(LaunchStage::Authorization, unsafe {
+            self.authorize_payload(timeout)
+        });
+        Ok(self)
+    }
+
     /// Spawn the trusted owner with private journal and gate descriptors.
     /// The owner executable must implement the documented protocol and must
     /// not create payloads or mutate storage before its gate receives `G`.
@@ -995,6 +1069,8 @@ mod tests {
             "guardian-dead",
             "descriptor-success",
             "descriptor-guardian-dead",
+            "composed-success",
+            "composed-handoff-failure",
         ] {
             let group_dir = tempfile::Builder::new()
                 .prefix("owner-payload-group-")
@@ -1095,6 +1171,37 @@ mod tests {
                 mount: None,
                 complete: false,
             };
+            if scenario.starts_with("composed-") {
+                let owner = launch.launch.take().unwrap();
+                let guardian = if scenario.ends_with("handoff-failure") {
+                    Path::new("/no-such-backwrap-guardian")
+                } else {
+                    Path::new("/backwrap-transaction-guardian")
+                };
+                match unsafe {
+                    owner.prepare_and_authorize(guardian, parent.path(), Duration::from_secs(12))
+                } {
+                    Ok(owner) => {
+                        assert_eq!(scenario, "composed-success");
+                        launch.launch = Some(owner);
+                        assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
+                        assert_eq!(
+                            std::fs::read(parent.path().join("overlay/upper/file")).unwrap(),
+                            b"RESTRICTED_PAYLOAD_PASSED"
+                        );
+                    }
+                    Err(error) => {
+                        assert_eq!(scenario, "composed-handoff-failure");
+                        assert_eq!(error.stage, LaunchStage::Handoff);
+                        assert!(!error.launch.handed_off());
+                        assert!(!parent.path().join("overlay/upper/file").exists());
+                        launch.launch = Some(*error.launch);
+                    }
+                }
+                assert_eq!(std::fs::read(source.join("file")).unwrap(), b"before");
+                launch.cleanup().unwrap();
+                continue;
+            }
             assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
             unsafe {
                 launch.handoff_once(
