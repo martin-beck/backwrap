@@ -1162,6 +1162,12 @@ The mounted and launch-bound owners also expose checked journal-head resync
 without releasing their borrows. This checks only the caller-identified visible
 record and directory syncs; it does not establish operation completion or
 authorize another lifecycle operation.
+The protected journal also exposes a sequence-aware position and resync: both
+the full record and its zero-based history position must match independently
+retained evidence before directory sync. Identical records can recur after a
+failure and recovery, so comparing record contents alone cannot distinguish
+those occurrences. Neither comparison authenticates authority or resolves an
+unknown operation by itself; failures retain the journal lock.
 An optional controlled-fixture watchdog specification builds the trusted
 watchdog arguments and compares its cgroup path with the retained recovery
 handle before spawn. The caller must protect every path and the hierarchy
