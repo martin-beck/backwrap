@@ -109,6 +109,15 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_fixture::tests::real_owner_proposal_is_recorded_but_denied --nocapture > /tmp/manager-owner-receipt.log 2>&1 || result=$?
+        cat /tmp/manager-owner-receipt.log
+        grep -q "^test manager_fixture::tests::real_owner_proposal_is_recorded_but_denied ... ok$" /tmp/manager-owner-receipt.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-owner-receipt.log || result=1
+        for scenario in None "Some(Write)" "Some(FileSync)" "Some(Publish)" "Some(ReceiptSync)" "Some(StagingSync)"; do
+            grep -q "^MANAGER_OWNER_RECEIPT_SCENARIO_PASSED=$scenario$" /tmp/manager-owner-receipt.log || result=1
+        done
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_stops_payload_after_owner_death --nocapture > /tmp/offline-owner-death.log 2>&1 || result=$?
         cat /tmp/offline-owner-death.log
         grep -q "^test offline_launch::tests::offline_watchdog_stops_payload_after_owner_death ... ok$" /tmp/offline-owner-death.log || result=1

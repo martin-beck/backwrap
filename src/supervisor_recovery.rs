@@ -10895,6 +10895,9 @@ mod tests {
         assert!(unsafe { wrong.send_once(&sender) }.is_err());
         assert!(unsafe { wrong.send_once(&sender) }.is_err());
         assert!(crate::supervisor_transfer::receive_descriptor(&receiver).is_err());
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let thread = std::thread::spawn(move || {
             let _retained = crate::supervisor_transfer::receive_descriptor(&receiver).unwrap();
             receiver.send(b"Aextra").unwrap();
