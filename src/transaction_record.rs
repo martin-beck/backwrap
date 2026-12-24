@@ -794,9 +794,9 @@ impl ProtectedJournal {
     ///
     /// # Safety
     /// The caller must resolve prior ambiguous syncs and verify that the
-    /// operation represented by the transition has completed. BeforePublication
-    /// may still leave an existing intent from another writer; any failure
-    /// requires retained authority and reconciliation before further work.
+    /// operation represented by the transition has completed. Any failure
+    /// requires retained authority and reconciliation before further work;
+    /// failure to create an intent is conservatively reported as ambiguous.
     pub unsafe fn append(&self, next: State) -> Result<Record, PublishError> {
         // SAFETY: this wrapper retains the caller's transition obligations.
         unsafe { self.append_with(next, &mut |_| Ok(())) }
@@ -914,6 +914,7 @@ impl ProtectedJournal {
             intent,
             &mut |_| Ok(()),
         )
+        .map_err(|error| PublishError::PublishedButNotDurable(io::Error::other(error)))
     }
 
     fn finish_transition_intent(&self) -> Result<(), PublishError> {
@@ -1551,7 +1552,10 @@ mod tests {
         unsafe { journal.initialize(&record()) }?;
         std::fs::write(root.join("transition-intent.json"), b"malformed")?;
         assert!(journal.pending_transition().is_err());
-        assert!(unsafe { journal.append(State::Active) }.is_err());
+        assert!(matches!(
+            unsafe { journal.append(State::Active) },
+            Err(PublishError::PublishedButNotDurable(_))
+        ));
         assert_eq!(
             std::fs::read(root.join("transition-intent.json"))?,
             b"malformed"
@@ -1639,7 +1643,10 @@ mod tests {
                 })
             });
             entered.wait();
-            assert!(unsafe { other.append(State::PreparingFailed) }.is_err());
+            assert!(matches!(
+                unsafe { other.append(State::PreparingFailed) },
+                Err(PublishError::PublishedButNotDurable(_))
+            ));
             assert_eq!(
                 other.inspect_pending_transition().unwrap(),
                 Some(InterruptedTransition::Previous)

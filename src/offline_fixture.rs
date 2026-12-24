@@ -2408,6 +2408,77 @@ mod tests {
 
         // A failed retained-record publication must not hide an already
         // completed unmount or allow the unmount retry to guess at durability.
+        // A pre-existing intent must not enable an owner-local retry either.
+        for failed in [false, true] {
+            let journal_path = root.join(format!("preexisting-intent-{failed}"));
+            std::fs::create_dir(&journal_path)?;
+            std::fs::create_dir(journal_path.join("entries"))?;
+            std::fs::create_dir(journal_path.join("staging"))?;
+            std::fs::write(journal_path.join("lock"), b"")?;
+            let mut journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            unsafe { journal.initialize(&initial) }?;
+            let inherited = journal.duplicate_lock_for_guardian()?;
+            let other = unsafe { ProtectedJournal::adopt_lock(&journal_path, inherited) }
+                .map_err(|error| error.error)?;
+            let target = root.join(format!("preexisting-intent-target-{failed}"));
+            std::fs::create_dir(&target)?;
+            let mut layer = OverlayStorage.prepare(root)?;
+            let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
+            let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
+            if failed {
+                unsafe { owner.record_preparing_failed("task") }?;
+            } else {
+                unsafe { owner.record_exec_observed("task") }?;
+            }
+            let result = if failed {
+                unsafe {
+                    owner.finalize_failed_retained_with("task", &mut |stage| {
+                        if stage == crate::transaction_record::Stage::Write {
+                            assert!(matches!(
+                                other.append(State::FailedRetained),
+                                Err(
+                                    crate::transaction_record::PublishError::PublishedButNotDurable(
+                                        _
+                                    )
+                                )
+                            ));
+                            return Err(io::Error::other("held intent"));
+                        }
+                        Ok(())
+                    })
+                }
+            } else {
+                unsafe {
+                    owner.finalize_retained_with("task", &mut |stage| {
+                        if stage == crate::transaction_record::Stage::Write {
+                            assert!(matches!(
+                                other.append(State::Retained),
+                                Err(
+                                    crate::transaction_record::PublishError::PublishedButNotDurable(
+                                        _
+                                    )
+                                )
+                            ));
+                            return Err(io::Error::other("held intent"));
+                        }
+                        Ok(())
+                    })
+                }
+            };
+            assert!(matches!(
+                result,
+                Err(crate::transaction_record::PublishError::PublishedButNotDurable(_))
+            ));
+            assert!(!owner.retained_before_publication);
+            assert!(!owner.failed_retained_before_publication);
+            assert!(unsafe { owner.retry_retained_after_unpublished_record("task") }.is_err());
+            assert!(
+                unsafe { owner.retry_failed_retained_after_unpublished_record("task") }.is_err()
+            );
+            drop(owner);
+            assert!(journal.pending_transition()?.is_some());
+            layer.discard()?;
+        }
         for (index, failure) in [
             crate::transaction_record::Stage::Write,
             crate::transaction_record::Stage::DirectorySync,
@@ -2441,16 +2512,10 @@ mod tests {
                 })
             }
             .expect_err("retained publication must fail");
-            assert!(match failure {
-                crate::transaction_record::Stage::Write => matches!(
-                    error,
-                    crate::transaction_record::PublishError::BeforePublication(_)
-                ),
-                _ => matches!(
-                    error,
-                    crate::transaction_record::PublishError::PublishedButNotDurable(_)
-                ),
-            });
+            assert!(matches!(
+                error,
+                crate::transaction_record::PublishError::PublishedButNotDurable(_)
+            ));
             assert_eq!(
                 owner.head()?.unwrap().state,
                 if index == 0 {
@@ -2481,17 +2546,10 @@ mod tests {
             assert!(!owner.mount.observed_unmount_failure());
             assert!(unsafe { owner.retry_retained_after_unmount_error("task") }.is_err());
             assert!(unsafe { owner.retry_retained_after_unpublished_record("other") }.is_err());
-            if index == 0 {
-                // SAFETY: this live owner observed unmount and a definite
-                // pre-publication failure; no writers or mount users remain.
-                unsafe { owner.retry_retained_after_unpublished_record("task") }?;
-                assert_eq!(owner.head()?.unwrap().state, State::Retained);
-            } else {
-                // SAFETY: an ambiguous publication must never be retried.
-                assert!(unsafe { owner.retry_retained_after_unpublished_record("task") }.is_err());
-            }
+            // Both cases retained an intent, so neither is retryable here.
             assert!(unsafe { owner.retry_retained_after_unpublished_record("task") }.is_err());
             drop(owner);
+            assert!(journal.pending_transition()?.is_some());
             assert_eq!(std::fs::read(layer.upper().join("evidence"))?, b"preserve");
             layer.discard()?;
         }
@@ -2532,16 +2590,10 @@ mod tests {
                 })
             }
             .expect_err("failed-retained publication must fail");
-            assert!(match failure {
-                crate::transaction_record::Stage::Write => matches!(
-                    error,
-                    crate::transaction_record::PublishError::BeforePublication(_)
-                ),
-                _ => matches!(
-                    error,
-                    crate::transaction_record::PublishError::PublishedButNotDurable(_)
-                ),
-            });
+            assert!(matches!(
+                error,
+                crate::transaction_record::PublishError::PublishedButNotDurable(_)
+            ));
             assert_eq!(
                 owner.head()?.unwrap().state,
                 if index == 0 {
@@ -2554,22 +2606,11 @@ mod tests {
             assert!(
                 unsafe { owner.retry_failed_retained_after_unpublished_record("other") }.is_err()
             );
-            if index == 0 {
-                // SAFETY: unmount succeeded, publication failed before visibility,
-                // and this test prevents intervening users or changes.
-                unsafe { owner.retry_failed_retained_after_unpublished_record("task") }?;
-            } else {
-                // SAFETY: an ambiguous publication must never be retried.
-                assert!(
-                    unsafe { owner.retry_failed_retained_after_unpublished_record("task") }
-                        .is_err()
-                );
-            }
-            assert_eq!(owner.head()?.unwrap().state, State::FailedRetained);
             assert!(
                 unsafe { owner.retry_failed_retained_after_unpublished_record("task") }.is_err()
             );
             drop(owner);
+            assert!(journal.pending_transition()?.is_some());
             assert_eq!(
                 std::fs::read(layer.upper().join("evidence"))?,
                 b"failed output"
