@@ -2,6 +2,27 @@
 # Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # SPDX-License-Identifier: MIT
 set -eu
+
+verify_retained() {
+    root=$1
+    subvolume=$2
+    overlay=$3
+    test "$(cat "$root/persistence-control")" = retained
+    if [ "$subvolume" = 1 ]; then
+        test "$(cat "$root/source/file")" = baseline
+        test "$(cat "$root/lower/file")" = baseline
+        if [ "$overlay" = 1 ]; then
+            test "$(cat "$root/layers/upper/file")" = changed
+        fi
+    fi
+}
+
+if [ "${1:-}" = --verify-retained ]; then
+    [ "$#" -eq 4 ] || exit 2
+    verify_retained "$2" "$3" "$4"
+    exit
+fi
+
 mkdir -p /proc /sys /dev /tmp
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -30,6 +51,7 @@ elif grep -q control_automount=2 /proc/cmdline; then
     loop_options=defaults
 fi
 mount -t btrfs -o "$loop_options" "$device" /scratch/mnt
+echo retained > /scratch/mnt/persistence-control
 if grep -q control_subvolume=1 /proc/cmdline; then
     /usr/bin/btrfs subvolume create /scratch/mnt/source
     echo baseline > /scratch/mnt/source/file
@@ -52,6 +74,16 @@ cat /proc/self/mountinfo
 echo CONTROL_REOPEN
 mount -t btrfs -o "$loop_options,ro" "$device" /scratch/mnt
 echo CONTROL_REOPENED
+subvolume=0
+overlay=0
+if grep -q control_subvolume=1 /proc/cmdline; then
+    subvolume=1
+    if grep -q control_overlay=1 /proc/cmdline; then
+        overlay=1
+    fi
+fi
+verify_retained /scratch/mnt "$subvolume" "$overlay"
+echo CONTROL_PERSISTENCE_VERIFIED
 umount /scratch/mnt
 echo CONTROL_REOPEN_CLOSED
 if grep -q control_automount=0 /proc/cmdline; then
