@@ -4,6 +4,7 @@
 
 # Run the controlled fixture in a disposable x86_64 guest, not on the host.
 set -eu
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 test_binary=${1:?provide absolute path to the offline fixture test}
 fixture_child=${2:?provide absolute path to the fixture child}
 helper=${3:?provide absolute path to the execution helper}
@@ -57,7 +58,7 @@ cp "$guardian" "$root/backwrap-transaction-guardian"
 cp "$owner" "$root/backwrap-transaction-owner"
 cp "$offline_supervisor" "$root/backwrap-offline-supervisor"
 cp "$storage_manager" "$root/backwrap-storage-manager"
-cp scripts/offline-guest-init.sh "$root/init"
+cp "$script_dir/offline-guest-init.sh" "$root/init"
 chmod +x "$root/init"
 cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \
     /lib/x86_64-linux-gnu/libselinux.so.1 /lib/x86_64-linux-gnu/libcap.so.2 \
