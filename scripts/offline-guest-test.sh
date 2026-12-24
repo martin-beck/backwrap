@@ -16,6 +16,7 @@ restricted_payload=${9:?provide absolute path to the restricted syscall probe}
 guardian=${10:?provide absolute path to the transaction guardian}
 owner=${11:?provide absolute path to the transaction owner}
 offline_supervisor=${12:?provide absolute path to the offline supervisor}
+storage_manager=${13:?provide absolute path to the storage manager}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-offline-guest.XXXXXX")
 root=$work_dir/root
 mkdir -p "$root/bin" "$root/usr/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
@@ -55,6 +56,7 @@ cp "$restricted_payload" "$root/backwrap-restricted-payload"
 cp "$guardian" "$root/backwrap-transaction-guardian"
 cp "$owner" "$root/backwrap-transaction-owner"
 cp "$offline_supervisor" "$root/backwrap-offline-supervisor"
+cp "$storage_manager" "$root/backwrap-storage-manager"
 cp scripts/offline-guest-init.sh "$root/init"
 chmod +x "$root/init"
 cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \
