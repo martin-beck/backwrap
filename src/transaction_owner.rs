@@ -1528,7 +1528,7 @@ mod tests {
             cgroup_path: group_dir.path().to_owned(),
             helper: "/backwrap-exec-helper".into(),
             executable: "/work/restricted-payload".into(),
-            arguments: vec!["--probe".into(), "/work/file".into()],
+            arguments: vec!["--probe".into(), "/work/file".into(), "--hold".into()],
             timeout: Duration::from_secs(12),
             nonce: [9; 16],
             socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
@@ -1572,12 +1572,19 @@ mod tests {
             WorkspacePreparation::Mounted
         );
         unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
-        assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !parent.path().join("overlay/upper/file").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "payload did not write marker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let journal_before_fencing = launch.journal().head().unwrap().unwrap();
         assert_eq!(journal_before_fencing.state, State::Active);
         launch.guardian_mut().unwrap().child_mut().kill().unwrap();
-        // The payload outcome is known; this fixture tests fencing and
-        // inspection, not recovery of an unresolved execution.
+        // The held payload has written its marker but has not exited; fence it
+        // before any finalization and inspect the interrupted active layers.
         let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
         let raw_launch = launch.launch.take().unwrap();
         let recovery = match unsafe { raw_launch.into_recovery() } {
