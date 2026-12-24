@@ -279,6 +279,15 @@ impl DescriptorStorageOwner {
             None
         }
     }
+
+    pub(crate) fn ready_parts(
+        &mut self,
+    ) -> Option<(&mut ProtectedJournal, &mut DescriptorBtrfsLayer)> {
+        if !self.ready || !self.baseline_ready {
+            return None;
+        }
+        Some((&mut self.journal, self.layer.as_mut()?))
+    }
 }
 
 impl DescriptorBtrfsLayer {

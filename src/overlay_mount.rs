@@ -136,6 +136,15 @@ impl PrivateMountNamespace {
         self.mount_with_layer(lower, MountLayer::Descriptor(layer), target)
     }
 
+    pub(crate) fn mount_descriptor_fd<'a>(
+        &'a self,
+        lower: &impl AsFd,
+        layer: &'a mut DescriptorBtrfsLayer,
+        target: &Path,
+    ) -> io::Result<OverlayMount<'a>> {
+        self.mount_with_layer(lower, MountLayer::Descriptor(layer), target)
+    }
+
     fn mount_with_layer<'a>(
         &'a self,
         lower: &impl AsFd,
