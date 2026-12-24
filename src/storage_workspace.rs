@@ -82,6 +82,24 @@ impl<'a> MountedDescriptorWorkspace<'a> {
         self.journal
     }
 
+    /// Borrow the root descriptor retained by this mount operation.
+    ///
+    /// A borrow prevents safe mutable access to this workspace until it ends,
+    /// but duplicated or transferred descriptors may outlive that borrow.
+    /// This does not authenticate the mount, establish quiescence, or grant
+    /// launch, publication, unmount, or recovery authority.
+    ///
+    /// ```compile_fail
+    /// # fn example(mounted: &mut backwrap::storage_workspace::MountedDescriptorWorkspace<'_>) {
+    /// let root = mounted.mounted_root().unwrap();
+    /// unsafe { mounted.unmount() }.unwrap();
+    /// let _ = root;
+    /// # }
+    /// ```
+    pub fn mounted_root(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
+        self.mount.root()
+    }
+
     /// Observe that the protected path still denotes this active overlay root.
     /// This point-in-time check does not establish ownership or quiescence.
     pub fn verify_active_root(&self) -> io::Result<()> {
@@ -362,6 +380,13 @@ mod tests {
         let mut mount =
             unsafe { MountedDescriptorWorkspace::mount(&mut owner, &namespace, target.path()) }?;
         mount.verify_active_root()?;
+        let (sender, receiver) = std::os::unix::net::UnixDatagram::pair()?;
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        crate::supervisor_transfer::send_descriptor(&sender, mount.mounted_root()?)?;
+        let transferred = crate::supervisor_transfer::receive_descriptor(&receiver)?;
+        assert!(mount.mount.matches_root(&transferred)?);
+        assert!(!mount.mount.matches_root(&parent_fd)?);
+        drop(transferred);
         assert_eq!(mount.journal().head()?.unwrap().state, State::Preparing);
         assert_eq!(std::fs::read(mount.path().join("file"))?, b"before");
         std::fs::write(mount.path().join("file"), b"changed")?;
@@ -377,9 +402,11 @@ mod tests {
         )?;
         assert!(unsafe { mount.unmount() }.is_err());
         assert!(mount.verify_active_root().is_err());
+        assert!(mount.mounted_root().is_err());
         assert_eq!(mount.journal().head()?.unwrap().state, State::Preparing);
         rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
         unsafe { mount.unmount() }?;
+        assert!(mount.mounted_root().is_err());
         drop(mount);
         assert_eq!(std::fs::read(moved.join("overlay/upper/file"))?, b"changed");
         Ok(())
