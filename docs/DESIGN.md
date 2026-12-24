@@ -1183,6 +1183,23 @@ retained evidence before directory sync. Identical records can recur after a
 failure and recovery, so comparing record contents alone cannot distinguish
 those occurrences. Neither comparison authenticates authority or resolves an
 unknown operation by itself; failures retain the journal lock.
+
+Protected-journal normal and recovery appends first publish a no-clobber,
+synced transition intent recording the exact predecessor and target positions.
+Only after the record is published and synced do they remove and sync the
+intent. A retained or malformed intent prevents subsequent protected appends.
+Competing holders of the inherited lock description must all use these append
+methods; path-based journal writers are not fenced. A fenced recovery owner may
+compare a retained intent with either exact position and re-sync that position
+before removing the intent. The intent does not authenticate any participant,
+prove that a filesystem operation happened, or provide quiescence. Error after
+intent removal leaves deletion durability unresolved and requires separately
+establishing durable absence before resuming. Initialization, sidecar writes,
+manager loss and complete crash recovery remain separate unresolved paths.
+The existing outer guardian/owner recovery object can reconcile this intent
+only after it observes both tracked processes fenced. Its unsafe caller must
+still authenticate the intent and journal, fence all other writers, and
+independently resolve the represented operation and earlier publications.
 An optional controlled-fixture watchdog specification builds the trusted
 watchdog arguments and compares its cgroup path with the retained recovery
 handle before spawn. The caller must protect every path and the hierarchy

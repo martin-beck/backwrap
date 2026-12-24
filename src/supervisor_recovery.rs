@@ -3394,6 +3394,26 @@ impl GuardianOwnerRecovery {
             })
         }
     }
+
+    /// Resolve a retained journal transition after both processes are fenced,
+    /// then record unresolved execution. All authority remains retained.
+    ///
+    /// # Safety
+    /// The caller must independently authenticate the expected intent and
+    /// journal, fence every possible writer, resolve the represented operation
+    /// and any earlier ambiguous writes, and meet every obligation of
+    /// `recover_after_reconciliation`. A visible intent or head is not proof.
+    pub unsafe fn recover_after_pending_transition(
+        &mut self,
+        expected: &crate::transaction_record::TransitionIntent,
+        timeout: Duration,
+    ) -> io::Result<GuardianDeathEvidence> {
+        unsafe {
+            self.recover_after_reconciliation(timeout, |journal| {
+                journal.resolve_pending_transition(expected).map(|_| ())
+            })
+        }
+    }
 }
 
 impl TransactionGuardianProcess {
@@ -11183,11 +11203,7 @@ mod tests {
                 })
             }
             .unwrap_err();
-            if stage == Stage::FileSync {
-                assert!(!matches!(failure, PublishError::PublishedButNotDurable(_)));
-            } else {
-                assert!(matches!(failure, PublishError::PublishedButNotDurable(_)));
-            }
+            assert!(matches!(failure, PublishError::PublishedButNotDurable(_)));
             let expected = journal.head().unwrap().unwrap().state;
             let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
             let mut child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -11205,6 +11221,22 @@ mod tests {
             .unwrap_or_else(|_| panic!("pidfd unavailable"));
             let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
             let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+            let intent = monitor
+                .recovery
+                .journal
+                .pending_transition()
+                .unwrap()
+                .unwrap();
+            assert!(
+                unsafe {
+                    monitor.recover_after_pending_transition(&intent, Duration::from_secs(2))
+                }
+                .is_err()
+            );
+            assert_eq!(
+                monitor.recovery.journal.pending_transition().unwrap(),
+                Some(intent.clone())
+            );
             let fence = unsafe { monitor.fence_owner(Duration::from_secs(2)) };
             assert!(fence.guardian.is_ok() && fence.owner.is_ok());
             assert!(
@@ -11445,8 +11477,40 @@ mod tests {
                 );
                 assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
             }
+            let intent = monitor
+                .recovery
+                .journal
+                .pending_transition()
+                .unwrap()
+                .unwrap();
+            let observed = monitor
+                .recovery
+                .journal
+                .inspect_pending_transition()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observed,
+                if stage == "file" {
+                    crate::transaction_record::InterruptedTransition::Previous
+                } else {
+                    crate::transaction_record::InterruptedTransition::Target
+                }
+            );
+            let mut wrong_intent = intent.clone();
+            wrong_intent.target.sequence += 1;
+            assert!(
+                unsafe {
+                    monitor.recover_after_pending_transition(&wrong_intent, Duration::from_secs(3))
+                }
+                .is_err()
+            );
+            assert_eq!(
+                monitor.recovery.journal.pending_transition().unwrap(),
+                Some(intent.clone())
+            );
             let evidence = unsafe {
-                monitor.recover_after_expected_position_sync(&expected, Duration::from_secs(3))
+                monitor.recover_after_pending_transition(&intent, Duration::from_secs(3))
             }
             .unwrap();
             evidence.cleanup.unwrap();

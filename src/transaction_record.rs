@@ -30,6 +30,26 @@ pub struct ProtectedJournal {
     staging: std::path::PathBuf,
 }
 
+/// A durable description of a journal publication, not evidence that the
+/// operation represented by either record occurred.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransitionIntent {
+    pub version: u32,
+    pub previous: JournalPosition,
+    pub target: JournalPosition,
+    pub recovery: bool,
+}
+
+/// The exact visible position while an intent remains unresolved.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptedTransition {
+    Previous,
+    Target,
+}
+
 /// A failed lock adoption and the still-owned descriptor.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
@@ -589,6 +609,94 @@ impl ProtectedJournal {
             .map(|(sequence, record)| JournalPosition { sequence, record }))
     }
 
+    /// Read a bounded pending transition. Its contents are not authority.
+    pub fn pending_transition(&self) -> io::Result<Option<TransitionIntent>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.root.join("transition-intent.json");
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "intent is not a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "intent exceeds size limit",
+            ));
+        }
+        let intent: TransitionIntent = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid transition intent"))?;
+        intent.validate()?;
+        Ok(Some(intent))
+    }
+
+    /// Compare a pending transition with the current exact journal position.
+    /// Neither outcome establishes completion or authorizes cleanup.
+    pub fn inspect_pending_transition(&self) -> io::Result<Option<InterruptedTransition>> {
+        let Some(intent) = self.pending_transition()? else {
+            return Ok(None);
+        };
+        let head = self
+            .head_position()?
+            .ok_or_else(|| io::Error::other("journal is empty"))?;
+        if head == intent.previous {
+            Ok(Some(InterruptedTransition::Previous))
+        } else if head == intent.target {
+            Ok(Some(InterruptedTransition::Target))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal position conflicts with intent",
+            ))
+        }
+    }
+
+    /// Resolve a pending intent after independently fencing every writer.
+    /// The observed position is re-synced before removing the intent.
+    ///
+    /// An error after removal can leave deletion durability unresolved; keep
+    /// all writers fenced and independently re-establish durable absence before
+    /// using this journal again.
+    ///
+    /// # Safety
+    /// The caller must authenticate this journal and recovery authority, fence
+    /// all writers and separately resolve the represented operation and any
+    /// earlier ambiguous publications. This does not authorize cleanup.
+    pub unsafe fn resolve_pending_transition(
+        &self,
+        expected: &TransitionIntent,
+    ) -> io::Result<InterruptedTransition> {
+        if self.pending_transition()?.as_ref() != Some(expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pending intent differs from expected",
+            ));
+        }
+        let observed = self
+            .inspect_pending_transition()?
+            .ok_or_else(|| io::Error::other("pending intent disappeared"))?;
+        let position = match observed {
+            InterruptedTransition::Previous => &expected.previous,
+            InterruptedTransition::Target => &expected.target,
+        };
+        self.sync_expected_position(position)?;
+        std::fs::remove_file(self.root.join("transition-intent.json"))?;
+        std::fs::File::open(&self.root)?.sync_all()?;
+        Ok(observed)
+    }
+
     /// Re-sync an independently identified exact journal position.
     ///
     /// The caller must protect the journal paths, exclude non-cooperating
@@ -709,12 +817,37 @@ impl ProtectedJournal {
             );
         }
         let updated = previous.transition(next)?;
+        let intent = TransitionIntent {
+            version: 1,
+            previous: JournalPosition {
+                sequence: index - 1,
+                record: previous,
+            },
+            target: JournalPosition {
+                sequence: index,
+                record: updated.clone(),
+            },
+            recovery: false,
+        };
+        self.publish_transition_intent(&intent)?;
+        if self
+            .head_position()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .as_ref()
+            != Some(&intent.previous)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "journal changed before intent publication; retain intent",
+            )));
+        }
         publish_record_staged(
             &self.directory.join(format!("{index:020}.json")),
             &self.staging,
             &updated,
             inject,
-        )?;
+        )
+        .map_err(|error| PublishError::PublishedButNotDurable(io::Error::other(error)))?;
+        self.finish_transition_intent()?;
         Ok(updated)
     }
 
@@ -734,13 +867,54 @@ impl ProtectedJournal {
         }
         // SAFETY: the caller accepts the recovery prerequisites.
         let updated = unsafe { previous.recover(next) }?;
+        let intent = TransitionIntent {
+            version: 1,
+            previous: JournalPosition {
+                sequence: index - 1,
+                record: previous,
+            },
+            target: JournalPosition {
+                sequence: index,
+                record: updated.clone(),
+            },
+            recovery: true,
+        };
+        self.publish_transition_intent(&intent)?;
+        if self
+            .head_position()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .as_ref()
+            != Some(&intent.previous)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "journal changed before intent publication; retain intent",
+            )));
+        }
         publish_record_staged(
             &self.directory.join(format!("{index:020}.json")),
             &self.staging,
             &updated,
             &mut |_| Ok(()),
-        )?;
+        )
+        .map_err(|error| PublishError::PublishedButNotDurable(io::Error::other(error)))?;
+        self.finish_transition_intent()?;
         Ok(updated)
+    }
+
+    fn publish_transition_intent(&self, intent: &TransitionIntent) -> Result<(), PublishError> {
+        intent.validate()?;
+        publish_staged(
+            &self.root.join("transition-intent.json"),
+            &self.staging,
+            intent,
+            &mut |_| Ok(()),
+        )
+    }
+
+    fn finish_transition_intent(&self) -> Result<(), PublishError> {
+        std::fs::remove_file(self.root.join("transition-intent.json"))
+            .and_then(|()| std::fs::File::open(&self.root)?.sync_all())
+            .map_err(PublishError::PublishedButNotDurable)
     }
 }
 
@@ -876,10 +1050,41 @@ pub struct Record {
 }
 
 /// A journal record together with its zero-based position in the history.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JournalPosition {
     pub sequence: usize,
     pub record: Record,
+}
+
+#[cfg(target_os = "linux")]
+impl TransitionIntent {
+    fn validate(&self) -> io::Result<()> {
+        self.previous.record.validate()?;
+        self.target.record.validate()?;
+        if self.version != 1
+            || self.previous.sequence.checked_add(1) != Some(self.target.sequence)
+            || self.target.sequence >= MAX_JOURNAL_ENTRIES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid intent sequence",
+            ));
+        }
+        let next = if self.recovery {
+            // This validates a recorded edge, not its recovery prerequisites.
+            unsafe { self.previous.record.recover(self.target.record.state) }
+        } else {
+            self.previous.record.transition(self.target.record.state)
+        }?;
+        if next != self.target.record {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "intent records differ",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The storage provider responsible for the transaction.
@@ -1281,6 +1486,166 @@ fn publish_staged<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_transition_intent_retains_both_possible_positions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (stage, expected) in [
+            (Stage::Write, InterruptedTransition::Previous),
+            (Stage::FileSync, InterruptedTransition::Previous),
+            (Stage::Publish, InterruptedTransition::Previous),
+            (Stage::DirectorySync, InterruptedTransition::Target),
+            (Stage::StagingSync, InterruptedTransition::Target),
+        ] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }?;
+            let error = unsafe {
+                journal.append_with(State::Active, &mut |at| {
+                    if at == stage {
+                        Err(io::Error::other("injected"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            assert!(error.is_err());
+            let intent = journal.pending_transition()?.expect("intent retained");
+            assert_eq!(journal.inspect_pending_transition()?, Some(expected));
+            assert!(unsafe { journal.append(State::Active) }.is_err());
+            let mut mismatch = intent.clone();
+            mismatch.target.sequence += 1;
+            assert!(unsafe { journal.resolve_pending_transition(&mismatch) }.is_err());
+            assert_eq!(journal.pending_transition()?, Some(intent.clone()));
+            assert_eq!(
+                unsafe { journal.resolve_pending_transition(&intent) }?,
+                expected
+            );
+            assert_eq!(journal.pending_transition()?, None);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn malformed_transition_intent_blocks_writes_without_being_removed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }?;
+        std::fs::write(root.join("transition-intent.json"), b"malformed")?;
+        assert!(journal.pending_transition().is_err());
+        assert!(unsafe { journal.append(State::Active) }.is_err());
+        assert_eq!(
+            std::fs::read(root.join("transition-intent.json"))?,
+            b"malformed"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_transition_rejects_malformed_and_conflicting_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }?;
+        let path = root.join("transition-intent.json");
+        symlink(root.join("lock"), &path)?;
+        assert!(journal.pending_transition().is_err());
+        assert!(unsafe { journal.append(State::Active) }.is_err());
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, vec![120; MAX_RECORD_SIZE as usize + 1])?;
+        assert!(journal.pending_transition().is_err());
+        std::fs::remove_file(&path)?;
+        let previous = journal.head_position()?.unwrap();
+        let mut target = previous.clone();
+        target.sequence += 1;
+        target.record.state = State::Active;
+        let intent = TransitionIntent {
+            version: 1,
+            previous,
+            target,
+            recovery: false,
+        };
+        let mut value = serde_json::to_value(&intent)?;
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown".into(), true.into());
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        assert!(journal.pending_transition().is_err());
+        std::fs::write(&path, serde_json::to_vec(&intent)?)?;
+        std::fs::write(
+            root.join("entries/00000000000000000001.json"),
+            serde_json::to_vec(&record().transition(State::PreparingFailed)?)?,
+        )?;
+        assert!(journal.inspect_pending_transition().is_err());
+        assert!(unsafe { journal.resolve_pending_transition(&intent) }.is_err());
+        assert!(path.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_inherited_journal_writers_cannot_publish_past_an_intent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Barrier};
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }?;
+        let inherited = journal.lock.duplicate_for_guardian()?;
+        let other = unsafe { ProtectedJournal::adopt_lock(&root, inherited) }
+            .map_err(|error| error.error)?;
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            let entered_writer = entered.clone();
+            let resume_writer = resume.clone();
+            let writer = scope.spawn(move || unsafe {
+                journal.append_with(State::Active, &mut |stage| {
+                    if stage == Stage::Write {
+                        entered_writer.wait();
+                        resume_writer.wait();
+                    }
+                    Ok(())
+                })
+            });
+            entered.wait();
+            assert!(unsafe { other.append(State::PreparingFailed) }.is_err());
+            assert_eq!(
+                other.inspect_pending_transition().unwrap(),
+                Some(InterruptedTransition::Previous)
+            );
+            resume.wait();
+            assert!(writer.join().unwrap().is_ok());
+        });
+        assert_eq!(other.pending_transition()?, None);
+        assert_eq!(other.head()?.unwrap().state, State::Active);
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -2913,7 +2913,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            crate::transaction_record::PublishError::BeforePublication(_)
+            crate::transaction_record::PublishError::PublishedButNotDurable(_)
         ));
         assert!(fixture.finish(true, true).is_err());
         let finalizing: Record = serde_json::from_slice(&std::fs::read(
