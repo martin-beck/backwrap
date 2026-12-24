@@ -87,6 +87,112 @@ pub struct DescriptorLayerPartial {
     pub handle: Option<OwnedFd>,
 }
 
+/// A preparing journal retained with a descriptor-relative layer.
+/// This does not establish process quiescence or authorize cleanup.
+#[must_use = "retain journal and storage after publication errors"]
+pub struct DescriptorStorageOwner {
+    journal: ProtectedJournal,
+    transaction_id: String,
+    layer: Option<DescriptorBtrfsLayer>,
+    partial: Option<DescriptorLayerPartial>,
+    attempted: bool,
+    ready: bool,
+}
+
+impl DescriptorStorageOwner {
+    /// Retain the journal before creating the descriptor-relative layer.
+    ///
+    /// # Safety
+    /// The caller must authenticate and protect the journal, exclude other
+    /// writers, and retain independent recovery authority for partial state.
+    pub unsafe fn new(journal: ProtectedJournal, transaction_id: String) -> Self {
+        Self {
+            journal,
+            transaction_id,
+            layer: None,
+            partial: None,
+            attempted: false,
+            ready: false,
+        }
+    }
+
+    /// Create a layer and publish its identity once, retaining it on failure.
+    ///
+    /// # Safety
+    /// The caller must protect the parent, children, mounts and journal,
+    /// authenticate their association, preserve failures and resolve any
+    /// ambiguous publication independently. This is not launch authorization.
+    pub unsafe fn prepare(&mut self, parent: &impl AsFd, name: &str) -> Result<(), PublishError> {
+        // SAFETY: the caller accepts the same protected-storage obligations.
+        unsafe { self.prepare_with(parent, name, &mut |_| Ok(()), &mut |_| Ok(())) }
+    }
+
+    unsafe fn prepare_with(
+        &mut self,
+        parent: &impl AsFd,
+        name: &str,
+        create: &mut impl FnMut(&str) -> io::Result<()>,
+        publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "preparation already attempted; retain and inspect partial state",
+            )
+            .into());
+        }
+        self.attempted = true;
+        let head = self
+            .journal
+            .head()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if head.transaction_id != self.transaction_id
+            || head.backend != Backend::BtrfsOverlay
+            || head.state != State::Preparing
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal does not identify a preparing Btrfs overlay",
+            )
+            .into());
+        }
+        // SAFETY: the caller protects the parent and preserves all partial state.
+        let layer = match unsafe { BtrfsOverlayStorage.prepare_at_with(parent, name, create) } {
+            Ok(layer) => layer,
+            Err(error) => {
+                self.partial = error.partial;
+                return Err(error.error.into());
+            }
+        };
+        self.layer = Some(layer);
+        let layer = self.layer.as_ref().expect("created layer retained");
+        let identity = layer.identity()?;
+        let record = BtrfsIdentityRecord {
+            version: 1,
+            transaction_id: self.transaction_id.clone(),
+            name: layer.name.clone(),
+            filesystem_id: identity.filesystem_id,
+            tree_id: identity.tree_id,
+            uuid: identity.uuid,
+        };
+        self.journal.publish_btrfs_identity_with(&record, publish)?;
+        self.ready = true;
+        Ok(())
+    }
+
+    pub fn journal(&self) -> &ProtectedJournal {
+        &self.journal
+    }
+    pub fn layer(&self) -> Option<&DescriptorBtrfsLayer> {
+        self.layer.as_ref()
+    }
+    pub fn partial_layer(&self) -> Option<&DescriptorLayerPartial> {
+        self.partial.as_ref()
+    }
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+}
+
 impl DescriptorBtrfsLayer {
     /// Observe the retained layer after verifying its name still denotes its handle.
     /// The caller must protect the parent, children and mount namespace.
@@ -1126,6 +1232,73 @@ mod tests {
             assert_eq!(error.error.kind(), io::ErrorKind::InvalidInput);
             assert!(error.partial.is_none());
         }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable mounted Btrfs filesystem"]
+    fn descriptor_owner_retains_layer_across_publication_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transaction_record::{Record, Stage};
+        let parent = tempfile::Builder::new()
+            .prefix("descriptor-owner-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        for (index, failure) in [None, Some(Stage::Write), Some(Stage::DirectorySync)]
+            .into_iter()
+            .enumerate()
+        {
+            let root = parent.path().join(format!("case-{index}"));
+            std::fs::create_dir(&root)?;
+            let journal_path = root.join("journal");
+            std::fs::create_dir(&journal_path)?;
+            std::fs::create_dir(journal_path.join("entries"))?;
+            std::fs::create_dir(journal_path.join("staging"))?;
+            std::fs::write(journal_path.join("lock"), b"")?;
+            // SAFETY: this test owns and protects the journal and storage.
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            // SAFETY: this isolated test owns the journal.
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "task".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }?;
+            let layer_parent = root.join("layers");
+            std::fs::create_dir(&layer_parent)?;
+            let directory = std::fs::File::open(&layer_parent)?;
+            let renamed = root.join("renamed-layers");
+            std::fs::rename(&layer_parent, &renamed)?;
+            std::fs::create_dir(&layer_parent)?;
+            // SAFETY: journal, parent and mount namespace are test-owned.
+            let mut owner = unsafe { DescriptorStorageOwner::new(journal, "task".into()) };
+            // SAFETY: this test protects the descriptor and retains all failures.
+            let result = unsafe {
+                owner.prepare_with(&directory, "overlay", &mut |_| Ok(()), &mut |stage| {
+                    if Some(stage) == failure {
+                        Err(io::Error::other("injected publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            assert_eq!(result.is_ok(), failure.is_none());
+            assert_eq!(owner.is_ready(), failure.is_none());
+            let identity = owner
+                .layer()
+                .expect("created layer remains retained")
+                .identity()?;
+            assert!(renamed.join("overlay/upper").is_dir());
+            assert!(!layer_parent.join("overlay").exists());
+            if failure != Some(Stage::Write) {
+                let record = owner.journal().btrfs_identity()?;
+                assert_eq!(record.uuid, identity.uuid);
+            }
+            // SAFETY: retry is rejected without modifying the retained layer.
+            assert!(unsafe { owner.prepare(&directory, "another") }.is_err());
+            assert!(!renamed.join("another").exists());
+        }
+        Ok(())
     }
 
     #[test]
