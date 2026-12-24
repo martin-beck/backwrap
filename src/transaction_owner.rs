@@ -940,18 +940,6 @@ impl GatedOwnerLaunch {
             )
     }
 
-    /// Receive the trusted owner result once after retained-output finalization.
-    /// Failure or timeout is ambiguous and does not authorize cleanup.
-    pub fn payload_result(&mut self) -> io::Result<PayloadResult> {
-        if !self.authorization_attempted || self.payload_result_attempted {
-            return Err(io::Error::other(
-                "payload result unavailable or already consumed",
-            ));
-        }
-        self.payload_result_attempted = true;
-        receive_payload_result(&self.owner_channel)
-    }
-
     /// Observe the real owner result and both retained process identities together.
     ///
     /// Death takes precedence when observed in the same poll as a result;
@@ -1031,6 +1019,7 @@ fn receive_workspace_preparation(channel: &UnixDatagram) -> io::Result<Workspace
     }
 }
 
+#[cfg(test)]
 fn receive_payload_result(channel: &UnixDatagram) -> io::Result<PayloadResult> {
     let mut result = [0u8; 2];
     let received = channel.recv(&mut result)?;
@@ -1650,8 +1639,17 @@ mod tests {
             if scenario.ends_with("success") {
                 unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
                 assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
-                assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
-                assert!(launch.payload_result().is_err());
+                assert_eq!(
+                    launch
+                        .guarded_payload_result(Duration::from_secs(12))
+                        .unwrap(),
+                    GuardedPayloadObservation::Completed(PayloadResult::Succeeded)
+                );
+                assert!(
+                    launch
+                        .guarded_payload_result(Duration::from_secs(1))
+                        .is_err()
+                );
                 assert_eq!(
                     launch.journal().head().unwrap().unwrap().state,
                     State::Retained
