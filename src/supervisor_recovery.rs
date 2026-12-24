@@ -3231,13 +3231,55 @@ impl GuardianOwnerRecovery {
         }
     }
 
+    /// Inspect interrupted layers without relinquishing retained authority.
+    /// Both direct children must first have been fenced; that observation is
+    /// not sufficient to establish process or mount quiescence.
+    ///
+    /// # Safety
+    /// The caller must independently satisfy every obligation of
+    /// `inspect_interrupted_btrfs_pair`, authenticate the protected parent and
+    /// its namespace, exclude all remaining users and writers, and resolve
+    /// ambiguous publications. This does not authorize recovery or rollback.
+    pub unsafe fn inspect_interrupted(
+        &mut self,
+        parent: &std::path::Path,
+    ) -> io::Result<crate::storage::PairedInspection<'_>> {
+        if self.guardian_status.is_none() || self.owner_status.is_none() {
+            return Err(io::Error::other(
+                "guardian and owner have not both been fenced",
+            ));
+        }
+        self.recovery
+            .journal
+            .verify_cgroup_identity(&self.recovery.cgroup)?;
+        // SAFETY: the caller independently establishes the inspection obligations.
+        unsafe {
+            crate::storage::inspect_interrupted_btrfs_pair(parent, &mut self.recovery.journal)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn inspect_interrupted_with_other_cgroup(
+        &mut self,
+        parent: &std::path::Path,
+        other: Cgroup,
+    ) -> io::Result<()> {
+        let original = std::mem::replace(&mut self.recovery.cgroup, other);
+        let result = unsafe { self.inspect_interrupted(parent) }.map(drop);
+        self.recovery.cgroup = original;
+        result
+    }
+
     /// Observe guardian death, then kill and reap the exact owner.
     /// Each timeout is a separate best-effort budget; all handles are retained.
     ///
     /// # Safety
-    /// The constructor obligations must remain true; execution must be
-    /// unresolved and cgroup migration excluded. This does not resolve any
-    /// interrupted journal write or authorize recovery.
+    /// The constructor obligations must remain true, cgroup migration must be
+    /// excluded, and the caller must authorize stopping the exact owner even if
+    /// its payload outcome is already known. Retain transaction authority and
+    /// independently resolve interrupted writes. Fencing does not publish an
+    /// outcome, authorize cleanup, or establish that execution is unresolved;
+    /// recovery that publishes `ExecutionUnknown` has separate obligations.
     pub unsafe fn fence_owner(&mut self, timeout: Duration) -> GuardianOwnerEvidence {
         if self.recovery.unknown_attempted {
             let error =
@@ -3299,6 +3341,15 @@ impl GuardianOwnerRecovery {
             guardian: Ok(status),
             owner: Ok(owner_status),
         }
+    }
+
+    /// Observe the journal while retaining the fenced transaction authority.
+    /// This does not resolve an interrupted write or authorize recovery.
+    #[cfg(test)]
+    pub(crate) fn fenced_journal_head(
+        &self,
+    ) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.recovery.journal_head()
     }
 
     /// Recover only after a separate reconciliation of the fenced writer.
@@ -11009,6 +11060,8 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         assert!(evidence.owner.is_err());
+        assert!(unsafe { monitor.inspect_interrupted(root.path()) }.is_err());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         assert_eq!(
             monitor.recovery.journal_head().unwrap().unwrap().state,
             State::Preparing
@@ -11018,6 +11071,81 @@ mod tests {
         monitor.owner.wait(Duration::from_secs(2)).unwrap();
         monitor.recovery.guardian.child.kill().unwrap();
         monitor.recovery.guardian.child.wait().unwrap();
+    }
+
+    #[test]
+    fn interrupted_inspection_rejects_partial_fence_and_unassociated_cgroup() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "inspection".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        // No cgroup association is published, so verification must fail.
+        let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        let status = child.wait().unwrap();
+        let guardian = TransactionGuardianProcess {
+            child,
+            channel,
+            child_socket_fd: -1,
+        };
+        let owner = unsafe {
+            crate::pidfd_lifecycle::OwnedChild::acquire(
+                Command::new("sleep").arg("30").spawn().unwrap(),
+            )
+        }
+        .unwrap_or_else(|_| panic!("pidfd unavailable"));
+        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        monitor.guardian_status = Some(status);
+        assert!(unsafe { monitor.inspect_interrupted(root.path()) }.is_err());
+        monitor.owner.kill().unwrap();
+        monitor.owner_status = Some(monitor.owner.wait(Duration::from_secs(2)).unwrap());
+        let error = unsafe { monitor.inspect_interrupted(root.path()) }
+            .err()
+            .expect("missing cgroup association must fail");
+        assert_ne!(
+            error.to_string(),
+            "guardian and owner have not both been fenced"
+        );
+        // Publish an actual association, then alter its observed inode to model
+        // a different cgroup without requiring a writable host cgroup hierarchy.
+        unsafe {
+            monitor
+                .recovery
+                .journal
+                .publish_cgroup_identity("inspection", &monitor.recovery.cgroup)
+        }
+        .unwrap();
+        let association = root.path().join("cgroup-identity.json");
+        let mut recorded: crate::transaction_record::CgroupIdentityRecord =
+            serde_json::from_slice(&std::fs::read(&association).unwrap()).unwrap();
+        recorded.observation.inode = if recorded.observation.inode == u64::MAX {
+            1
+        } else {
+            recorded.observation.inode + 1
+        };
+        std::fs::write(&association, serde_json::to_vec(&recorded).unwrap()).unwrap();
+        let error = unsafe { monitor.inspect_interrupted(root.path()) }
+            .err()
+            .expect("mismatched cgroup association must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "cgroup identity does not match journal and retained cgroup"
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
     }
 
     #[test]

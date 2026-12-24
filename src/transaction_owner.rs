@@ -871,7 +871,7 @@ mod tests {
     use crate::transaction_record::{Backend, Record, State};
 
     struct LaunchCleanup {
-        launch: GatedOwnerLaunch,
+        launch: Option<GatedOwnerLaunch>,
         group: Cgroup,
         mount: Option<std::path::PathBuf>,
         complete: bool,
@@ -915,12 +915,12 @@ mod tests {
     impl std::ops::Deref for LaunchCleanup {
         type Target = GatedOwnerLaunch;
         fn deref(&self) -> &Self::Target {
-            &self.launch
+            self.launch.as_ref().unwrap()
         }
     }
     impl std::ops::DerefMut for LaunchCleanup {
         fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.launch
+            self.launch.as_mut().unwrap()
         }
     }
     impl LaunchCleanup {
@@ -928,12 +928,12 @@ mod tests {
             if self.complete {
                 return Ok(());
             }
-            let guardian = self
-                .launch
+            let launch = self.launch.as_mut().expect("launch retained");
+            let guardian = launch
                 .guardian_mut()
                 .map(|guardian| stop_child(guardian.child_mut()))
                 .unwrap_or(Ok(()));
-            let owner = self.launch.owner_mut();
+            let owner = launch.owner_mut();
             let killed = match owner.kill() {
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
                 other => other,
@@ -959,6 +959,29 @@ mod tests {
                 eprintln!("fixture cleanup failed: {error}");
                 if !std::thread::panicking() {
                     panic!("fixture cleanup failed");
+                }
+            }
+        }
+    }
+
+    struct RecoveryCleanup {
+        recovery: crate::supervisor_recovery::GuardianOwnerRecovery,
+        group: Cgroup,
+        complete: bool,
+    }
+    impl Drop for RecoveryCleanup {
+        fn drop(&mut self) {
+            if !self.complete {
+                let evidence = unsafe { self.recovery.fence_owner(Duration::from_secs(3)) };
+                let emptied = self.group.terminate_and_wait(Duration::from_secs(3));
+                if evidence.guardian.is_err() || evidence.owner.is_err() || emptied.is_err() {
+                    eprintln!(
+                        "recovery fixture cleanup failed: guardian={:?}, owner={:?}, cgroup={emptied:?}",
+                        evidence.guardian, evidence.owner
+                    );
+                    if !std::thread::panicking() {
+                        panic!("recovery fixture cleanup failed");
+                    }
                 }
             }
         }
@@ -1067,7 +1090,7 @@ mod tests {
                 }
             };
             let mut launch = LaunchCleanup {
-                launch: fixture_start(start),
+                launch: Some(fixture_start(start)),
                 group: cleanup_group,
                 mount: None,
                 complete: false,
@@ -1123,6 +1146,185 @@ mod tests {
             assert_eq!(std::fs::read(source.join("file")).unwrap(), b"before");
             launch.cleanup().unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and dedicated guest executables"]
+    fn descriptor_owner_loss_retains_inspectable_layers() {
+        let group_dir = tempfile::Builder::new()
+            .prefix("owner-loss-group-")
+            .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+            .unwrap();
+        let parent =
+            tempfile::tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap()).unwrap();
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(source.join("file"), b"baseline").unwrap();
+        std::fs::copy(
+            "/backwrap-restricted-payload",
+            source.join("restricted-payload"),
+        )
+        .unwrap();
+        let target = parent.path().join("merged");
+        std::fs::create_dir(&target).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "owner-loss".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("owner-loss", &group) }.unwrap();
+        let source_fd = std::fs::File::open(&source).unwrap();
+        let parent_fd = std::fs::File::open(parent.path()).unwrap();
+        let spec = crate::offline_launch::OfflineLaunchSpec {
+            supervisor: "/backwrap-offline-supervisor".into(),
+            cgroup_path: group_dir.path().to_owned(),
+            helper: "/backwrap-exec-helper".into(),
+            executable: "/work/restricted-payload".into(),
+            arguments: vec!["--probe".into(), "/work/file".into()],
+            timeout: Duration::from_secs(12),
+            nonce: [9; 16],
+            socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
+        };
+        let launch = fixture_start(unsafe {
+            GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
+                Path::new("/backwrap-transaction-owner"),
+                root.path(),
+                group_dir.path(),
+                "owner-loss",
+                Duration::from_secs(20),
+                journal,
+                group,
+                DescriptorWorkspaceSpec {
+                    source: &source_fd,
+                    source_path: &source,
+                    parent: &parent_fd,
+                    parent_path: parent.path(),
+                    target: &target,
+                },
+                spec,
+            )
+        });
+        let mut launch = LaunchCleanup {
+            launch: Some(launch),
+            group: cleanup_group,
+            mount: None,
+            complete: false,
+        };
+        unsafe {
+            launch.handoff_once(
+                Path::new("/backwrap-transaction-guardian"),
+                parent.path(),
+                Duration::from_secs(8),
+            )
+        }
+        .unwrap();
+        unsafe { launch.release_preparation() }.unwrap();
+        assert_eq!(
+            launch.workspace_preparation().unwrap(),
+            WorkspacePreparation::Mounted
+        );
+        unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
+        assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
+        let journal_before_fencing = launch.journal().head().unwrap().unwrap();
+        assert_eq!(journal_before_fencing.state, State::Active);
+        launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+        // The payload outcome is known; this fixture tests fencing and
+        // inspection, not recovery of an unresolved execution.
+        let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let raw_launch = launch.launch.take().unwrap();
+        let recovery = match unsafe { raw_launch.into_recovery() } {
+            Ok(recovery) => recovery,
+            Err(retained) => {
+                launch.launch = Some(*retained);
+                panic!("handoff lost");
+            }
+        };
+        launch.complete = true;
+        let mut recovery = RecoveryCleanup {
+            recovery,
+            group: cleanup_group,
+            complete: false,
+        };
+        assert!(unsafe { recovery.recovery.inspect_interrupted(parent.path()) }.is_err());
+        let evidence = unsafe { recovery.recovery.fence_owner(Duration::from_secs(8)) };
+        assert!(evidence.guardian.is_ok());
+        assert!(evidence.owner.is_ok());
+        assert_eq!(
+            recovery.recovery.fenced_journal_head().unwrap().unwrap(),
+            journal_before_fencing
+        );
+        recovery
+            .group
+            .terminate_and_wait(Duration::from_secs(3))
+            .unwrap();
+        assert!(!recovery.group.populated().unwrap());
+        recovery.complete = true;
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        let other_dir = tempfile::Builder::new()
+            .prefix("owner-loss-other-group-")
+            .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+            .unwrap();
+        let other_group = unsafe { Cgroup::open(other_dir.path()) }.unwrap();
+        assert_ne!(
+            recovery.group.observe_identity().unwrap(),
+            other_group.observe_identity().unwrap()
+        );
+        let error = unsafe {
+            recovery
+                .recovery
+                .inspect_interrupted_with_other_cgroup(parent.path(), other_group)
+        }
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "cgroup identity does not match journal and retained cgroup"
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        let wrong_parent = tempfile::tempdir().unwrap();
+        assert!(unsafe { recovery.recovery.inspect_interrupted(wrong_parent.path()) }.is_err());
+        let view = unsafe { recovery.recovery.inspect_interrupted(parent.path()) }.unwrap();
+        assert_eq!(
+            view.read_baseline(Path::new("file"), 64).unwrap(),
+            b"baseline"
+        );
+        assert_eq!(
+            view.read_upper(Path::new("file"), 64).unwrap(),
+            b"RESTRICTED_PAYLOAD_PASSED"
+        );
+        drop(view);
+        let baseline = parent.path().join("baseline");
+        let preserved = parent.path().join("baseline-preserved");
+        std::fs::rename(&baseline, &preserved).unwrap();
+        std::fs::create_dir(&baseline).unwrap();
+        assert!(unsafe { recovery.recovery.inspect_interrupted(parent.path()) }.is_err());
+        std::fs::remove_dir(&baseline).unwrap();
+        std::fs::rename(&preserved, &baseline).unwrap();
+        let view = unsafe { recovery.recovery.inspect_interrupted(parent.path()) }.unwrap();
+        assert_eq!(
+            view.read_baseline(Path::new("file"), 64).unwrap(),
+            b"baseline"
+        );
+        drop(view);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
     }
 
     #[test]
@@ -1222,7 +1424,7 @@ mod tests {
                 socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
             };
             let mut launch = LaunchCleanup {
-                launch: fixture_start(unsafe {
+                launch: Some(fixture_start(unsafe {
                     GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
                         Path::new("/backwrap-transaction-owner"),
                         root.path(),
@@ -1240,7 +1442,7 @@ mod tests {
                         },
                         payload,
                     )
-                }),
+                })),
                 group: cleanup_group,
                 mount: None,
                 complete: false,

@@ -1174,6 +1174,12 @@ The mounted and launch-bound owners also expose checked journal-head resync
 without releasing their borrows. This checks only the caller-identified visible
 record and directory syncs; it does not establish operation completion or
 authorize another lifecycle operation.
+The protected journal also exposes a sequence-aware position and resync: both
+the full record and its zero-based history position must match independently
+retained evidence before directory sync. Identical records can recur after a
+failure and recovery, so comparing record contents alone cannot distinguish
+those occurrences. Neither comparison authenticates authority or resolves an
+unknown operation by itself; failures retain the journal lock.
 An optional controlled-fixture watchdog specification builds the trusted
 watchdog arguments and compares its cgroup path with the retained recovery
 handle before spawn. The caller must protect every path and the hierarchy
@@ -1412,7 +1418,10 @@ or a supported production launch path.
 An experimental outer owner monitor may retain the guardian recovery handle
 and an exclusively owned direct owner child. It observes guardian death before
 signalling and reaping that owner. Recovery is a separate explicit call after
-the caller resolves interrupted journal writes. Timeouts
+the caller resolves interrupted journal writes. Fencing requires authorization
+to stop the owner whether or not its payload outcome is known; it neither
+publishes an outcome nor authorizes cleanup. Publishing ExecutionUnknown still
+requires an independently established unresolved execution. Timeouts
 and errors retain the handles; each wait has its own best-effort deadline.
 This requires caller-authenticated identities, exclusive journal writers and
 waiters, protected paths, and independent recovery if the monitor dies. It
