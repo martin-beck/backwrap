@@ -1243,6 +1243,27 @@ mod tests {
         assert!(!recovery.group.populated().unwrap());
         recovery.complete = true;
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        let other_dir = tempfile::Builder::new()
+            .prefix("owner-loss-other-group-")
+            .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+            .unwrap();
+        let other_group = unsafe { Cgroup::open(other_dir.path()) }.unwrap();
+        assert_ne!(
+            recovery.group.observe_identity().unwrap(),
+            other_group.observe_identity().unwrap()
+        );
+        let error = unsafe {
+            recovery
+                .recovery
+                .inspect_interrupted_with_other_cgroup(parent.path(), other_group)
+        }
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "cgroup identity does not match journal and retained cgroup"
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         let wrong_parent = tempfile::tempdir().unwrap();
         assert!(unsafe { recovery.recovery.inspect_interrupted(wrong_parent.path()) }.is_err());
         let view = unsafe { recovery.recovery.inspect_interrupted(parent.path()) }.unwrap();

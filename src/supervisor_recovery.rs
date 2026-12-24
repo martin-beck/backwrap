@@ -3193,6 +3193,18 @@ impl GuardianOwnerRecovery {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) unsafe fn inspect_interrupted_with_other_cgroup(
+        &mut self,
+        parent: &std::path::Path,
+        other: Cgroup,
+    ) -> io::Result<()> {
+        let original = std::mem::replace(&mut self.recovery.cgroup, other);
+        let result = unsafe { self.inspect_interrupted(parent) }.map(drop);
+        self.recovery.cgroup = original;
+        result
+    }
+
     /// Observe guardian death, then kill and reap the exact owner.
     /// Each timeout is a separate best-effort budget; all handles are retained.
     ///
