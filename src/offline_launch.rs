@@ -32,7 +32,7 @@ pub struct OfflineLaunchSpec {
 }
 
 impl OfflineLaunchSpec {
-    fn command(&self, workspace: &Path) -> io::Result<Command> {
+    pub(crate) fn command(&self, workspace: &Path) -> io::Result<Command> {
         use std::fmt::Write as _;
         if self.socket_policy != SocketPolicy::SeccompOffline {
             return Err(io::Error::new(
