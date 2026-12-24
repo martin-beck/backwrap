@@ -47,9 +47,11 @@ macro_rules! run_mounted {
             match launch {
                 Ok(mut launch) => {
                     let observation = match launch.exchange($timeout) {
-                        Ok(()) => match launch.outcome() {
-                            Ok(outcome) if outcome.success() => b"S".as_slice(),
-                            Ok(_) => b"F".as_slice(),
+                        // SAFETY: this internal owner relies on its trusted
+                        // launcher to protect paths, cgroup and mount users.
+                        Ok(()) => match unsafe { launch.finalize_retained(&launch_group) } {
+                            Ok(true) => b"S".as_slice(),
+                            Ok(false) => b"F".as_slice(),
                             Err(_) => b"U".as_slice(),
                         },
                         Err(_) => b"U".as_slice(),

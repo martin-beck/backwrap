@@ -17,7 +17,7 @@ use crate::isolation_plan::SocketPolicy;
 use crate::process_lifecycle::Cgroup;
 use crate::storage_workspace::{MountedDescriptorWorkspace, MountedWorkspace};
 use crate::supervisor_recovery::{WatchdogExchangeEvidence, WatchdogProcess};
-use crate::transaction_record::{Backend, State};
+use crate::transaction_record::{Backend, PublishError, State};
 
 /// A fixed offline seccomp launch profile. Other socket policies are rejected.
 pub struct OfflineLaunchSpec {
@@ -91,6 +91,7 @@ pub struct OfflinePayloadLaunch<'a, 'mount> {
     active_record: crate::transaction_record::Record,
     evidence: Option<WatchdogExchangeEvidence>,
     attempted: bool,
+    finalization_attempted: bool,
 }
 
 enum LaunchWorkspace<'a, 'mount> {
@@ -117,6 +118,14 @@ impl LaunchWorkspace<'_, '_> {
         match self {
             Self::Path(workspace) => workspace.journal(),
             Self::Descriptor(workspace) => workspace.journal(),
+        }
+    }
+
+    unsafe fn unmount(&mut self) -> io::Result<()> {
+        match self {
+            // SAFETY: the caller accepts the underlying unmount obligations.
+            Self::Path(workspace) => unsafe { workspace.unmount() },
+            Self::Descriptor(workspace) => unsafe { workspace.unmount() },
         }
     }
 
@@ -205,6 +214,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             active_record,
             evidence: None,
             attempted: false,
+            finalization_attempted: false,
         })
     }
 
@@ -318,6 +328,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             active_record,
             evidence: None,
             attempted: false,
+            finalization_attempted: false,
         })
     }
 
@@ -388,6 +399,76 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             Some(Err(error)) => Err(io::Error::other(error.to_string())),
             None => Err(io::Error::other("no complete payload outcome is available")),
         }
+    }
+
+    /// Retain the completed payload changes after an independently checked unmount.
+    /// This operation is attempted at most once, even when publication fails.
+    ///
+    /// # Safety
+    /// The caller must protect the transaction, paths and namespace, exclude
+    /// all other journal writers and mount users, ensure no process can join
+    /// the cgroup or access the mount, and retain independent recovery. The
+    /// observations below do not establish these conditions or crash recovery.
+    pub unsafe fn finalize_retained(&mut self, cgroup: &Cgroup) -> Result<bool, PublishError> {
+        if self.finalization_attempted {
+            return Err(
+                io::Error::other("finalization already attempted; retain authority").into(),
+            );
+        }
+        self.finalization_attempted = true;
+        let evidence = self.evidence.as_ref().ok_or_else(|| {
+            io::Error::other("launch observations are unavailable; retain authority")
+        })?;
+        let recovery = &evidence.recovery;
+        if evidence.exchange.is_err()
+            || !matches!((&recovery.wait, &recovery.reaped_status),
+                (Ok(wait), Some(reaped)) if wait.success() && wait == reaped)
+            || recovery.termination_error.is_some()
+            || recovery.cgroup_cleanup.is_err()
+        {
+            return Err(
+                io::Error::other("launch observations are incomplete; retain authority").into(),
+            );
+        }
+        let succeeded = match &evidence.watchdog_result {
+            Some(Ok(outcome)) => outcome.success(),
+            _ => {
+                return Err(io::Error::other("payload outcome is unknown; retain authority").into());
+            }
+        };
+        if self.workspace.journal().head()?.as_ref() != Some(&self.active_record) {
+            return Err(io::Error::other("active journal changed; retain authority").into());
+        }
+        self.workspace.journal().verify_cgroup_identity(cgroup)?;
+        if cgroup.populated()? {
+            return Err(
+                io::Error::other("payload cgroup remains populated; retain authority").into(),
+            );
+        }
+        self.workspace.verify_active_root()?;
+        if !succeeded {
+            // SAFETY: the caller establishes exclusive journal ownership.
+            unsafe { self.workspace.journal_mut().append(State::ActiveFailed) }?;
+        }
+        // SAFETY: the caller establishes exclusive journal ownership.
+        unsafe {
+            self.workspace.journal_mut().append(if succeeded {
+                State::Finalizing
+            } else {
+                State::FailedFinalizing
+            })
+        }?;
+        // SAFETY: the caller independently excludes all mount users.
+        unsafe { self.workspace.unmount() }?;
+        // SAFETY: the caller keeps the unmounted layer and journal protected.
+        unsafe {
+            self.workspace.journal_mut().append(if succeeded {
+                State::Retained
+            } else {
+                State::FailedRetained
+            })
+        }?;
+        Ok(succeeded)
     }
 
     /// Retry process recovery without retrying an ambiguous launch exchange.

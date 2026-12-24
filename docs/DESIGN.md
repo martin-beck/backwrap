@@ -1064,6 +1064,15 @@ transaction state; never discard while processes or mounts may still use it.
 Crash and host-reboot recovery require a separate durable ownership and cleanup
 protocol and are not solved by this proposal. Partial cleanup must be reported.
 
+The guarded internal transaction owner now attempts retained-output
+finalization only after complete watchdog, payload and cgroup observations.
+It checks the protected journal and mount association, records finalization,
+unmounts, and records retained or failed-retained output. An unknown outcome
+or error retains authority without retrying the transition. These observations
+do not establish exclusive mount use, authenticated recovery, crash safety,
+durability of all filesystem contents, or a runnable rollback guarantee; the
+trusted caller must independently establish and maintain those prerequisites.
+
 The standalone cgroup-v2 termination primitive writes `cgroup.kill` and waits
 for `cgroup.events` to report `populated 0`. It requires an exclusively owned,
 properly delegated cgroup established by a trusted caller before any payload
