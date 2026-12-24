@@ -324,7 +324,49 @@ mod tests {
     use super::*;
     use crate::transaction_record::{Backend, Record, State};
     use rustix::fs::{self, Mode, OFlags};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
     use std::process::Command;
+
+    #[test]
+    #[ignore = "helper for the disposable mount descriptor guest"]
+    fn mount_descriptor_peer() -> Result<(), Box<dyn std::error::Error>> {
+        let fd: i32 = std::env::var("BACKWRAP_MOUNT_PEER_FD")?.parse()?;
+        // SAFETY: the isolated test launcher passes this private socket fd.
+        let channel = unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(fd) };
+        channel.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        let descriptor = crate::supervisor_transfer::receive_descriptor(&channel)?;
+        let expected = std::fs::File::open(std::env::var_os("BACKWRAP_MOUNT_PEER_PATH").unwrap())?;
+        let matches = crate::overlay_mount::same_live_directory(&descriptor, &expected)?;
+        channel.send(if matches { b"M" } else { b"X" })?;
+        Ok(())
+    }
+
+    fn launch_mount_peer(
+        channel: &std::os::unix::net::UnixDatagram,
+        expected: &Path,
+    ) -> io::Result<std::process::Child> {
+        let fd = channel.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "storage_workspace::tests::mount_descriptor_peer",
+            ])
+            .env("BACKWRAP_MOUNT_PEER_FD", fd.to_string())
+            .env("BACKWRAP_MOUNT_PEER_PATH", expected);
+        // SAFETY: only this test socket is inherited by the isolated helper.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn()
+    }
 
     #[test]
     #[ignore = "requires a disposable Btrfs filesystem and mount namespace"]
@@ -380,13 +422,24 @@ mod tests {
         let mut mount =
             unsafe { MountedDescriptorWorkspace::mount(&mut owner, &namespace, target.path()) }?;
         mount.verify_active_root()?;
-        let (sender, receiver) = std::os::unix::net::UnixDatagram::pair()?;
-        receiver.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
-        crate::supervisor_transfer::send_descriptor(&sender, mount.mounted_root()?)?;
-        let transferred = crate::supervisor_transfer::receive_descriptor(&receiver)?;
-        assert!(mount.mount.matches_root(&transferred)?);
-        assert!(!mount.mount.matches_root(&parent_fd)?);
-        drop(transferred);
+        for (expected, answer) in [(target.path(), b"M"), (moved.as_path(), b"X")] {
+            let (manager, peer) = std::os::unix::net::UnixDatagram::pair()?;
+            manager.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+            let mut child = launch_mount_peer(&peer, expected)?;
+            drop(peer);
+            crate::supervisor_transfer::send_descriptor(&manager, mount.mounted_root()?)?;
+            let mut reply = [0; 1];
+            assert_eq!(manager.recv(&mut reply)?, 1);
+            assert_eq!(&reply, answer);
+            assert!(child.wait()?.success());
+            mount.verify_active_root()?;
+        }
+        let (manager, peer) = std::os::unix::net::UnixDatagram::pair()?;
+        drop(peer);
+        assert!(
+            crate::supervisor_transfer::send_descriptor(&manager, mount.mounted_root()?).is_err()
+        );
+        mount.verify_active_root()?;
         assert_eq!(mount.journal().head()?.unwrap().state, State::Preparing);
         assert_eq!(std::fs::read(mount.path().join("file"))?, b"before");
         std::fs::write(mount.path().join("file"), b"changed")?;
