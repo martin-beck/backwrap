@@ -368,6 +368,17 @@ mod tests {
         command.spawn()
     }
 
+    struct PeerCleanup(std::process::Child);
+
+    impl Drop for PeerCleanup {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires a disposable Btrfs filesystem and mount namespace"]
     fn descriptor_workspace_retains_associated_baseline() -> Result<(), Box<dyn std::error::Error>>
@@ -425,13 +436,13 @@ mod tests {
         for (expected, answer) in [(target.path(), b"M"), (moved.as_path(), b"X")] {
             let (manager, peer) = std::os::unix::net::UnixDatagram::pair()?;
             manager.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
-            let mut child = launch_mount_peer(&peer, expected)?;
+            let mut child = PeerCleanup(launch_mount_peer(&peer, expected)?);
             drop(peer);
             crate::supervisor_transfer::send_descriptor(&manager, mount.mounted_root()?)?;
             let mut reply = [0; 1];
             assert_eq!(manager.recv(&mut reply)?, 1);
             assert_eq!(&reply, answer);
-            assert!(child.wait()?.success());
+            assert!(child.0.wait()?.success());
             mount.verify_active_root()?;
         }
         let (manager, peer) = std::os::unix::net::UnixDatagram::pair()?;
