@@ -3367,6 +3367,8 @@ impl TransactionGuardianProcess {
                 watch_launcher,
                 #[cfg(test)]
                 false,
+                #[cfg(test)]
+                None,
             )
         }
     }
@@ -3382,6 +3384,7 @@ impl TransactionGuardianProcess {
         timeout: Duration,
         watch_launcher: bool,
         #[cfg(test)] trace_exec: bool,
+        #[cfg(test)] launcher_override: Option<std::os::fd::OwnedFd>,
     ) -> io::Result<Self> {
         use std::os::fd::FromRawFd;
         use std::os::unix::process::CommandExt;
@@ -3413,6 +3416,8 @@ impl TransactionGuardianProcess {
         } else {
             None
         };
+        #[cfg(test)]
+        let launcher = launcher_override.or(launcher);
         let (parent, child) = std::os::unix::net::UnixDatagram::pair()?;
         parent.set_read_timeout(Some(timeout))?;
         parent.set_write_timeout(Some(timeout))?;
@@ -11810,10 +11815,11 @@ mod tests {
                 .spawn()
                 .unwrap();
             let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
-            let control = UnixDatagram::unbound().unwrap();
+            let control = UnixDatagram::bind(root.join("tracer.sock")).unwrap();
             control
                 .connect(std::env::var_os("BACKWRAP_HANDOFF_TEST_SOCKET").unwrap())
                 .unwrap();
+            assert_eq!(control.send(b"R").unwrap(), 1);
             let mut guardian = unsafe {
                 TransactionGuardianProcess::spawn_inner_with_trace(
                     std::path::Path::new("/backwrap-transaction-guardian"),
@@ -11825,9 +11831,16 @@ mod tests {
                     Duration::from_secs(8),
                     true,
                     true,
+                    Some(crate::supervisor_transfer::receive_descriptor(&control).unwrap()),
                 )
             }
             .unwrap();
+            let guardian_identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(guardian.child_mut()) }
+                    .unwrap();
+            crate::supervisor_transfer::send_descriptor(&control, guardian_identity.as_fd())
+                .unwrap();
+            crate::supervisor_transfer::send_descriptor(&control, owner_id.as_fd()).unwrap();
             let payload = Command::new("/bin/busybox")
                 .args(["sleep", "30"])
                 .spawn()
@@ -11895,6 +11908,61 @@ mod tests {
                     && entry.args[0] == socket_fd as u64
                     && !lock_sent
                 {
+                    // This is a sampled observation on the qualified kernel,
+                    // not authentication of the monitor poll descriptors.
+                    let monitor_deadline = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        let guardian_fd =
+                            unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+                        assert!(guardian_fd >= 0, "guardian vanished before monitor sample");
+                        let guardian_fd = unsafe { OwnedFd::from_raw_fd(guardian_fd) };
+                        let mut alive = libc::pollfd {
+                            fd: guardian_fd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        assert_eq!(
+                            unsafe { libc::poll(&mut alive, 1, 0) },
+                            0,
+                            "guardian exited before monitor sample"
+                        );
+                        let sampled = std::fs::read_dir(format!("/proc/{pid}/task"))
+                            .unwrap()
+                            .filter_map(Result::ok)
+                            .filter(|task| {
+                                std::fs::read_to_string(task.path().join("comm"))
+                                    .is_ok_and(|name| name.trim() == "guardian-startu")
+                            })
+                            .any(|task| {
+                                std::fs::read_to_string(task.path().join("syscall"))
+                                    .ok()
+                                    .is_some_and(|line| {
+                                        let fields: Vec<_> = line.split_whitespace().collect();
+                                        fields.first().and_then(|value| value.parse::<i64>().ok())
+                                            == Some(libc::SYS_poll)
+                                            && fields
+                                                .get(2)
+                                                .and_then(|value| value.strip_prefix("0x"))
+                                                .and_then(|value| {
+                                                    u64::from_str_radix(value, 16).ok()
+                                                })
+                                                == Some(2)
+                                    })
+                            });
+                        assert_eq!(
+                            unsafe { libc::poll(&mut alive, 1, 0) },
+                            0,
+                            "guardian exited during monitor sample"
+                        );
+                        if sampled {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < monitor_deadline,
+                            "guardian monitor poll not observed"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     let lock = journal.duplicate_lock_for_guardian().unwrap();
                     crate::supervisor_transfer::send_descriptor(&guardian.channel, lock.as_fd())
                         .unwrap();
@@ -11927,8 +11995,15 @@ mod tests {
                 journal.duplicate_lock_for_guardian().unwrap().as_fd(),
             )
             .unwrap();
-            writeln!(std::io::stderr(), "{} {}", pid, owner.id()).unwrap();
+            writeln!(std::io::stderr(), "READY").unwrap();
             std::io::stderr().flush().unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut release = [0; 1];
+            assert_eq!(control.recv(&mut release).unwrap(), 1);
+            assert_eq!(release, [b'R']);
+            assert_eq!(unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) }, 0);
             loop {
                 std::thread::park();
                 std::hint::black_box((&mut owner, &payload, &guardian, &journal));
@@ -11958,6 +12033,23 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut launcher = ChildCleanup(launcher);
+            let mut hello = [0u8; 1];
+            let (count, sender) = control.recv_from(&mut hello).unwrap();
+            assert_eq!((count, hello), (1, [b'R']));
+            control.connect(sender.as_pathname().unwrap()).unwrap();
+            let controller = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            let mut controller = ChildCleanup(controller);
+            let controller_identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&controller.0) }.unwrap();
+            crate::supervisor_transfer::send_descriptor(&control, controller_identity.as_fd())
+                .unwrap();
+            let guardian = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
+            let _guardian_cleanup = PidfdCleanup(guardian.as_fd().try_clone_to_owned().unwrap());
+            let owner = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
+            let _owner_cleanup = PidfdCleanup(owner.as_fd().try_clone_to_owned().unwrap());
             let retained_lock = match crate::supervisor_transfer::receive_descriptor(&control) {
                 Ok(lock) => lock,
                 Err(error) => {
@@ -12015,23 +12107,11 @@ mod tests {
                 assert!(bytes.len() <= 1024, "{mode}: oversized identity");
             }
             let line = std::str::from_utf8(&bytes).unwrap();
-            let ids: Vec<i32> = line
-                .split_whitespace()
-                .map(|value| value.parse().unwrap())
-                .collect();
-            assert_eq!(ids.len(), 2);
-            let pidfd = |pid: i32| {
-                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
-                assert!(fd >= 0);
-                unsafe { OwnedFd::from_raw_fd(fd) }
-            };
-            let guardian = pidfd(ids[0]);
-            let owner = pidfd(ids[1]);
-            let _guardian_cleanup = PidfdCleanup(guardian.as_fd().try_clone_to_owned().unwrap());
-            let _owner_cleanup = PidfdCleanup(owner.as_fd().try_clone_to_owned().unwrap());
+            assert_eq!(line.trim(), "READY");
             let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
-            launcher.0.kill().unwrap();
-            launcher.0.wait().unwrap();
+            // The separate tracer remains alive and holds the handoff stop.
+            controller.0.kill().unwrap();
+            controller.0.wait().unwrap();
             monitor_validated_owner_pidfd(&owner, Duration::from_secs(8)).unwrap();
             let deadline = Instant::now() + Duration::from_secs(8);
             while group.populated().unwrap() {
@@ -12043,6 +12123,17 @@ mod tests {
                 "{mode}: retained external lock lost"
             );
             drop(retained_lock);
+            let mut guardian_alive = libc::pollfd {
+                fd: guardian.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(
+                unsafe { libc::poll(&mut guardian_alive, 1, 0) },
+                0,
+                "{mode}: guardian exited during fencing"
+            );
+            assert_eq!(control.send(b"R").unwrap(), 1);
             assert_eq!(
                 unsafe {
                     libc::syscall(
