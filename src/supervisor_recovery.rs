@@ -2938,6 +2938,58 @@ impl TransactionOwnerLaunch {
         owner_channel: &std::os::unix::net::UnixDatagram,
         timeout: Duration,
     ) -> io::Result<()> {
+        unsafe {
+            self.handoff_inner(
+                executable,
+                journal_root,
+                storage_parent,
+                transaction_id,
+                owner_channel,
+                timeout,
+                None,
+            )
+        }
+    }
+
+    /// Handoff with an already bound, protected read-only guardian listener.
+    ///
+    /// # Safety
+    /// Satisfy `handoff_once` and protect the listener and its clients.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn handoff_with_status_once(
+        &mut self,
+        executable: &std::path::Path,
+        journal_root: &std::path::Path,
+        storage_parent: &std::path::Path,
+        transaction_id: &str,
+        owner_channel: &std::os::unix::net::UnixDatagram,
+        timeout: Duration,
+        listener: &std::os::unix::net::UnixListener,
+    ) -> io::Result<()> {
+        unsafe {
+            self.handoff_inner(
+                executable,
+                journal_root,
+                storage_parent,
+                transaction_id,
+                owner_channel,
+                timeout,
+                Some(listener),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn handoff_inner(
+        &mut self,
+        executable: &std::path::Path,
+        journal_root: &std::path::Path,
+        storage_parent: &std::path::Path,
+        transaction_id: &str,
+        owner_channel: &std::os::unix::net::UnixDatagram,
+        timeout: Duration,
+        listener: Option<&std::os::unix::net::UnixListener>,
+    ) -> io::Result<()> {
         if self.attempted {
             return Err(io::Error::other(
                 "transaction owner handoff already attempted",
@@ -2945,7 +2997,7 @@ impl TransactionOwnerLaunch {
         }
         self.attempted = true;
         let guardian = unsafe {
-            TransactionGuardianProcess::spawn_watching_launcher(
+            TransactionGuardianProcess::spawn_inner(
                 executable,
                 &self.cgroup,
                 self.owner.identity().as_fd(),
@@ -2953,6 +3005,8 @@ impl TransactionOwnerLaunch {
                 storage_parent,
                 transaction_id,
                 timeout,
+                true,
+                listener.map(AsFd::as_fd),
             )
         }?;
         self.guardian = Some(guardian);
@@ -3370,6 +3424,7 @@ impl TransactionGuardianProcess {
                 transaction_id,
                 timeout,
                 false,
+                None,
             )
         }
     }
@@ -3402,6 +3457,39 @@ impl TransactionGuardianProcess {
                 transaction_id,
                 timeout,
                 true,
+                None,
+            )
+        }
+    }
+
+    /// Spawn the launcher-watching guardian with a protected status listener.
+    /// The listener is observational only and grants no recovery authority.
+    ///
+    /// # Safety
+    /// The caller must satisfy `spawn_watching_launcher`, bind and protect the
+    /// listener before launch, and restrict access to trusted observers.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn spawn_watching_launcher_with_status(
+        executable: &std::path::Path,
+        cgroup: &Cgroup,
+        owner_pidfd: std::os::fd::BorrowedFd<'_>,
+        journal_root: &std::path::Path,
+        storage_parent: &std::path::Path,
+        transaction_id: &str,
+        timeout: Duration,
+        listener: &std::os::unix::net::UnixListener,
+    ) -> io::Result<Self> {
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                cgroup,
+                owner_pidfd,
+                journal_root,
+                storage_parent,
+                transaction_id,
+                timeout,
+                true,
+                Some(listener.as_fd()),
             )
         }
     }
@@ -3416,6 +3504,7 @@ impl TransactionGuardianProcess {
         transaction_id: &str,
         timeout: Duration,
         watch_launcher: bool,
+        status_listener: Option<std::os::fd::BorrowedFd<'_>>,
     ) -> io::Result<Self> {
         unsafe {
             Self::spawn_inner_with_trace(
@@ -3427,6 +3516,7 @@ impl TransactionGuardianProcess {
                 transaction_id,
                 timeout,
                 watch_launcher,
+                status_listener,
                 #[cfg(test)]
                 false,
                 #[cfg(test)]
@@ -3445,6 +3535,7 @@ impl TransactionGuardianProcess {
         transaction_id: &str,
         timeout: Duration,
         watch_launcher: bool,
+        status_listener: Option<std::os::fd::BorrowedFd<'_>>,
         #[cfg(test)] trace_exec: bool,
         #[cfg(test)] launcher_override: Option<std::os::fd::OwnedFd>,
     ) -> io::Result<Self> {
@@ -3477,6 +3568,15 @@ impl TransactionGuardianProcess {
         };
         #[cfg(test)]
         let launcher = launcher_override.or(launcher);
+        if status_listener.is_some() && launcher.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "status listener requires launcher monitoring",
+            ));
+        }
+        let status_listener = status_listener
+            .map(|listener| listener.try_clone_to_owned())
+            .transpose()?;
         let (parent, child) = std::os::unix::net::UnixDatagram::pair()?;
         parent.set_read_timeout(Some(timeout))?;
         parent.set_write_timeout(Some(timeout))?;
@@ -3486,6 +3586,9 @@ impl TransactionGuardianProcess {
         if let Some(launcher) = &launcher {
             fds.push(launcher.as_raw_fd());
         }
+        if let Some(listener) = &status_listener {
+            fds.push(listener.as_raw_fd());
+        }
         command.args([fds[0].to_string(), fds[1].to_string(), fds[2].to_string()]);
         command
             .arg(journal_root)
@@ -3494,6 +3597,9 @@ impl TransactionGuardianProcess {
             .arg(timeout.as_millis().to_string());
         if let Some(launcher) = &launcher {
             command.arg(launcher.as_raw_fd().to_string());
+        }
+        if let Some(listener) = &status_listener {
+            command.arg(listener.as_raw_fd().to_string());
         }
         #[cfg(test)]
         let trace_parent = unsafe { libc::getpid() };
@@ -3530,7 +3636,7 @@ impl TransactionGuardianProcess {
             });
         }
         let child_process = command.spawn()?;
-        drop((child, group, owner, launcher));
+        drop((child, group, owner, launcher, status_listener));
         Ok(Self {
             child: child_process,
             channel: parent,
@@ -11503,7 +11609,7 @@ mod tests {
     #[allow(clippy::zombie_processes)] // The disposable guest deliberately kills this launcher.
     fn guardian_fences_owner_when_launcher_dies_and_retains_journal() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         use std::os::fd::{AsFd, FromRawFd, OwnedFd};
         const MODE: &str = "BACKWRAP_LAUNCHER_DEATH_CHILD";
         const TEST: &str = "supervisor_recovery::tests::guardian_fences_owner_when_launcher_dies_and_retains_journal";
@@ -11533,8 +11639,10 @@ mod tests {
                 .spawn()
                 .unwrap();
             let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            let listener =
+                std::os::unix::net::UnixListener::bind(root.join("status.sock")).unwrap();
             let mut guardian = unsafe {
-                TransactionGuardianProcess::spawn_watching_launcher(
+                TransactionGuardianProcess::spawn_watching_launcher_with_status(
                     std::path::Path::new("/backwrap-transaction-guardian"),
                     &group,
                     owner_id.as_fd(),
@@ -11542,6 +11650,7 @@ mod tests {
                     &root,
                     "launcher-death",
                     Duration::from_secs(3),
+                    &listener,
                 )
             }
             .unwrap();
@@ -11612,6 +11721,21 @@ mod tests {
             unsafe { ProtectedJournal::open(root.path()) }.is_err(),
             "guardian must retain the journal"
         );
+        for _ in 0..2 {
+            let mut status =
+                std::os::unix::net::UnixStream::connect(root.path().join("status.sock")).unwrap();
+            status
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut response = String::new();
+            status.read_to_string(&mut response).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["journal"]["transaction_id"], "launcher-death");
+            assert_eq!(response["journal"]["state"], "preparing");
+            assert_eq!(response["cgroup_populated_at_fence"], false);
+            assert_eq!(response["fence_observed"], true);
+            assert_eq!(response["recovery_authorized"], false);
+        }
         assert_eq!(
             unsafe {
                 libc::syscall(
@@ -12046,6 +12170,7 @@ mod tests {
                     "boundary",
                     Duration::from_secs(8),
                     true,
+                    None,
                     true,
                     Some(launcher),
                 )
