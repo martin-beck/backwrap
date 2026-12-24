@@ -146,7 +146,7 @@ pub unsafe fn prepare_baseline_at(
     }
 }
 
-unsafe fn prepare_baseline_at_with(
+pub(crate) unsafe fn prepare_baseline_at_with(
     source: &impl AsFd,
     parent: &impl AsFd,
     name: &str,
@@ -364,6 +364,27 @@ pub(crate) unsafe fn open_baseline_at_states(
             "Btrfs parent must be absolute",
         ));
     }
+    let root = fs::openat2(
+        fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    // SAFETY: the caller accepts the same protected-baseline obligations.
+    unsafe { open_baseline_fd_at_states(&root, journal, expected) }
+}
+
+/// Observe a journal-associated baseline relative to a retained parent.
+///
+/// # Safety
+/// The caller must authenticate and protect the parent, journal, baseline and
+/// namespace, prevent mount changes and writers, and resolve ambiguous state.
+pub(crate) unsafe fn open_baseline_fd_at_states(
+    parent: &impl AsFd,
+    journal: &ProtectedJournal,
+    expected: &[State],
+) -> io::Result<std::os::fd::OwnedFd> {
     let head = journal
         .head()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
@@ -374,15 +395,8 @@ pub(crate) unsafe fn open_baseline_at_states(
         ));
     }
     let recorded = journal.baseline_identity()?;
-    let root = fs::openat2(
-        fs::CWD,
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )?;
     let directory = fs::openat2(
-        &root,
+        parent,
         &recorded.name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),

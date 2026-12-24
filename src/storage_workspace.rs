@@ -9,7 +9,7 @@ use std::io;
 use std::path::Path;
 
 use crate::overlay_mount::{OverlayMount, PrivateMountNamespace};
-use crate::storage::PreparingStorageOwner;
+use crate::storage::{DescriptorStorageOwner, PreparingStorageOwner};
 use crate::transaction_record::ProtectedJournal;
 
 /// A checked mount borrowing the preparing owner and its journal exclusively.
@@ -29,6 +29,58 @@ pub struct MountedWorkspace<'a> {
     journal: &'a mut ProtectedJournal,
     mount: OverlayMount<'a>,
     target: std::path::PathBuf,
+}
+
+/// A checked baseline and descriptor-owned writable layer held together.
+/// This retains neither independent recovery nor process quiescence authority.
+///
+/// ```compile_fail
+/// # fn example<'a>(owner: &'a mut backwrap::storage::DescriptorStorageOwner, ns: &'a backwrap::overlay_mount::PrivateMountNamespace, target: &std::path::Path) {
+/// let mounted = unsafe { backwrap::storage_workspace::MountedDescriptorWorkspace::mount(owner, ns, target) }.unwrap();
+/// let _ = owner.journal();
+/// drop(mounted);
+/// # }
+/// ```
+#[must_use = "retain the mount until its users have stopped and unmount succeeds"]
+pub struct MountedDescriptorWorkspace<'a> {
+    mount: OverlayMount<'a>,
+    target: std::path::PathBuf,
+}
+
+impl<'a> MountedDescriptorWorkspace<'a> {
+    /// Mount the journal-associated baseline against its retained layer.
+    ///
+    /// # Safety
+    /// Authenticate and protect the source, parent, journal, target and private
+    /// namespace; resolve partial publications and stop users before unmount.
+    /// Prepare all descriptors in this mount namespace. No launch, cleanup,
+    /// quiescence or crash-recovery authorization follows from this operation.
+    pub unsafe fn mount(
+        owner: &'a mut DescriptorStorageOwner,
+        namespace: &'a PrivateMountNamespace,
+        target: &Path,
+    ) -> io::Result<Self> {
+        // SAFETY: the caller accepts the protected-baseline obligations.
+        let baseline = unsafe { owner.baseline_fd() }?;
+        // SAFETY: the caller accepts the protected-mount obligations.
+        let mount = unsafe { namespace.mount_descriptor_layer(&baseline, owner, target) }?;
+        Ok(Self {
+            mount,
+            target: target.to_owned(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.target
+    }
+
+    /// Unmount only after independently stopping all mount users.
+    ///
+    /// # Safety
+    /// The caller must protect the namespace and target, and stop all users.
+    pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        self.mount.unmount()
+    }
 }
 
 impl<'a> MountedWorkspace<'a> {
@@ -119,7 +171,70 @@ impl<'a> MountedWorkspace<'a> {
 mod tests {
     use super::*;
     use crate::transaction_record::{Backend, Record, State};
+    use rustix::fs::{self, Mode, OFlags};
     use std::process::Command;
+
+    #[test]
+    #[ignore = "requires a disposable Btrfs filesystem and mount namespace"]
+    fn descriptor_workspace_retains_associated_baseline() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let parent = tempfile::Builder::new()
+            .prefix("descriptor-workspace-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"before")?;
+        let journal_root = tempfile::tempdir()?;
+        std::fs::create_dir(journal_root.path().join("entries"))?;
+        std::fs::create_dir(journal_root.path().join("staging"))?;
+        std::fs::write(journal_root.path().join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(journal_root.path()) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "descriptor-workspace".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let namespace = PrivateMountNamespace::enter()?;
+        let open = |path: &Path| {
+            fs::open(
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        };
+        let parent_fd = open(parent.path())?;
+        let source_fd = open(&source)?;
+        let mut owner =
+            unsafe { DescriptorStorageOwner::new(journal, "descriptor-workspace".into()) };
+        unsafe { owner.prepare(&parent_fd, "overlay") }?;
+        let target = tempfile::tempdir()?;
+        assert!(
+            unsafe { MountedDescriptorWorkspace::mount(&mut owner, &namespace, target.path()) }
+                .is_err()
+        );
+        unsafe { owner.prepare_baseline(&source_fd, "baseline") }?;
+        assert!(unsafe { owner.prepare_baseline(&source_fd, "other") }.is_err());
+        let moved = parent.path().with_extension("moved");
+        std::fs::rename(parent.path(), &moved)?;
+        let mut mount =
+            unsafe { MountedDescriptorWorkspace::mount(&mut owner, &namespace, target.path()) }?;
+        assert_eq!(std::fs::read(mount.path().join("file"))?, b"before");
+        std::fs::write(mount.path().join("file"), b"changed")?;
+        assert_eq!(std::fs::read(moved.join("source/file"))?, b"before");
+        unsafe { mount.unmount() }?;
+        drop(mount);
+        assert_eq!(std::fs::read(moved.join("overlay/upper/file"))?, b"changed");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a disposable Btrfs filesystem and mount namespace"]

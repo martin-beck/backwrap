@@ -235,6 +235,18 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/descriptor-owner-test.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact storage::tests::descriptor_owner_rejects_ambiguous_baseline_publication --nocapture > /tmp/descriptor-baseline-owner-test.log 2>&1 || result=$?
+    cat /tmp/descriptor-baseline-owner-test.log
+    grep -q "^test storage::tests::descriptor_owner_rejects_ambiguous_baseline_publication ... ok$" /tmp/descriptor-baseline-owner-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/descriptor-baseline-owner-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact storage_workspace::tests::descriptor_workspace_retains_associated_baseline --nocapture > /tmp/descriptor-workspace-test.log 2>&1 || result=$?
+    cat /tmp/descriptor-workspace-test.log
+    grep -q "^test storage_workspace::tests::descriptor_workspace_retains_associated_baseline ... ok$" /tmp/descriptor-workspace-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/descriptor-workspace-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact overlay_mount::tests::descriptor_owner_mount_retains_layer_and_rejects_reuse --nocapture > /tmp/descriptor-mount-test.log 2>&1 || result=$?
     cat /tmp/descriptor-mount-test.log
     grep -q "^test overlay_mount::tests::descriptor_owner_mount_retains_layer_and_rejects_reuse ... ok$" /tmp/descriptor-mount-test.log || result=1
