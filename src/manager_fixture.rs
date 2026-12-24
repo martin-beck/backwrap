@@ -228,6 +228,79 @@ mod tests {
     }
 
     #[test]
+    fn oversized_observation_is_rejected_without_writing() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let receipt = parent.path().join("receipt");
+        let staging = parent.path().join("staging");
+        std::fs::create_dir(&receipt)?;
+        std::fs::create_dir(&staging)?;
+        let mut oversized = intent();
+        oversized.previous.record.transaction_id = "x".repeat(MAX_OBSERVATION);
+        oversized.target.record.transaction_id = oversized.previous.record.transaction_id.clone();
+        let mut fixture = unsafe {
+            FixtureObservation::new(
+                std::fs::File::open(&receipt)?.into(),
+                std::fs::File::open(&staging)?.into(),
+                oversized.clone(),
+            )
+        }?;
+        assert!(fixture.record_then_deny(&oversized).is_err());
+        assert_eq!(fixture.status, ObservationStatus::Uncertain);
+        assert!(!staging.join(STAGED).exists());
+        assert!(!receipt.join(PUBLISHED).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn staging_symlink_and_publish_race_do_not_replace_evidence() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir()?;
+        let mut fixture = make_fixture(parent.path())?;
+        let target = parent.path().join("external");
+        std::fs::write(&target, b"protected")?;
+        symlink(&target, parent.path().join("staging").join(STAGED))?;
+        assert!(fixture.record_then_deny(&intent()).is_err());
+        assert_eq!(std::fs::read(&target)?, b"protected");
+        assert!(
+            std::fs::symlink_metadata(parent.path().join("staging").join(STAGED))?
+                .file_type()
+                .is_symlink()
+        );
+
+        let parent = tempfile::tempdir()?;
+        let mut fixture = make_fixture(parent.path())?;
+        let target = parent.path().join("receipt").join(PUBLISHED);
+        assert!(
+            fixture
+                .record_then_deny_with(&intent(), &mut |stage| {
+                    if stage == Stage::Publish {
+                        std::fs::write(&target, b"competing")?;
+                    }
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read(target)?, b"competing");
+        assert!(parent.path().join("staging").join(STAGED).exists());
+        assert_eq!(fixture.status, ObservationStatus::Uncertain);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_replacement_does_not_redirect_descriptor_relative_write() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let mut fixture = make_fixture(parent.path())?;
+        let original = parent.path().join("original-receipt");
+        std::fs::rename(parent.path().join("receipt"), &original)?;
+        std::fs::create_dir(parent.path().join("receipt"))?;
+        assert!(fixture.record_then_deny(&intent()).is_err());
+        assert_eq!(fixture.status, ObservationStatus::Durable);
+        assert!(original.join(PUBLISHED).exists());
+        assert!(!parent.path().join("receipt").join(PUBLISHED).exists());
+        Ok(())
+    }
+
+    #[test]
     fn same_directory_alias_is_rejected() -> io::Result<()> {
         let parent = tempfile::tempdir()?;
         let dir = std::fs::File::open(parent.path())?;
