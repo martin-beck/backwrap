@@ -387,7 +387,11 @@ impl GuardianMonitor {
         Self::start_inner(guardian, None, lifetime_writer)
     }
 
-    /// Close the lifetime writer if either required authenticated identity exits.
+    /// Close the lifetime writer if either caller-authenticated identity exits.
+    ///
+    /// This does not verify that the pidfds identify distinct processes. The
+    /// caller must authenticate both and ensure they identify different roles
+    /// and processes; duplicate pidfds supply no independent failure coverage.
     /// This does not establish custody, quiescence, or authorization.
     pub fn start_with_manager(
         guardian: Guardian,
@@ -733,6 +737,38 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn monitor_rejects_guardian_that_exited_before_start() {
+        let mut guardian = TestGuardian::start();
+        let guardian_identity = guardian.guardian();
+        let manager = TestGuardian::start();
+        guardian.terminate();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        assert!(
+            GuardianMonitor::start_with_manager(guardian_identity, manager.guardian(), writer)
+                .is_err()
+        );
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn duplicate_identities_supply_only_one_failure_signal() {
+        let mut process = TestGuardian::start();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        let monitor =
+            GuardianMonitor::start_with_manager(process.guardian(), process.guardian(), writer)
+                .unwrap();
+        process.terminate();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        monitor.stop().unwrap();
     }
 
     #[test]
