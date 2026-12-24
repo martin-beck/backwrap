@@ -3394,6 +3394,26 @@ impl GuardianOwnerRecovery {
             })
         }
     }
+
+    /// Resolve a retained journal transition after both processes are fenced,
+    /// then record unresolved execution. All authority remains retained.
+    ///
+    /// # Safety
+    /// The caller must independently authenticate the expected intent and
+    /// journal, fence every possible writer, resolve the represented operation
+    /// and any earlier ambiguous writes, and meet every obligation of
+    /// `recover_after_reconciliation`. A visible intent or head is not proof.
+    pub unsafe fn recover_after_pending_transition(
+        &mut self,
+        expected: &crate::transaction_record::TransitionIntent,
+        timeout: Duration,
+    ) -> io::Result<GuardianDeathEvidence> {
+        unsafe {
+            self.recover_after_reconciliation(timeout, |journal| {
+                journal.resolve_pending_transition(expected).map(|_| ())
+            })
+        }
+    }
 }
 
 impl TransactionGuardianProcess {
@@ -9294,38 +9314,25 @@ mod tests {
                         })
                     }
                     .unwrap_err();
-                    if case == "owned-unpublished-retained" {
-                        assert!(matches!(
-                            failure,
-                            crate::transaction_record::PublishError::BeforePublication(_)
-                        ));
-                        assert_eq!(launch.head().unwrap().unwrap().state, State::Finalizing);
-                        // SAFETY: this owner observed a completed unmount and definite non-publication.
-                        unsafe { launch.retry_retained_after_unpublished_record() }.unwrap();
-                    } else {
-                        assert!(matches!(
-                            failure,
-                            crate::transaction_record::PublishError::PublishedButNotDurable(_)
-                        ));
-                        // SAFETY: the ambiguous-publication guard must reject this retry.
-                        assert!(
-                            unsafe { launch.retry_retained_after_unpublished_record() }.is_err()
-                        );
-                    }
-                    assert_eq!(launch.head().unwrap().unwrap().state, State::Retained);
-                    // SAFETY: duplicate recovery is rejected by this live owner.
+                    assert!(matches!(
+                        failure,
+                        crate::transaction_record::PublishError::PublishedButNotDurable(_)
+                    ));
+                    assert_eq!(
+                        launch.head().unwrap().unwrap().state,
+                        if case == "owned-unpublished-retained" {
+                            State::Finalizing
+                        } else {
+                            State::Retained
+                        }
+                    );
+                    // The durable intent makes both failures recovery-only.
                     assert!(unsafe { launch.retry_retained_after_unpublished_record() }.is_err());
                     drop(launch);
                     drop(owner);
-                    // SAFETY: the guest owns the quiescent retained fixture.
-                    let upper = unsafe {
-                        crate::storage::reopen_retained_btrfs_overlay(root.path(), &mut journal)
-                    }
-                    .unwrap();
+                    assert!(journal.pending_transition().unwrap().is_some());
                     assert_eq!(
-                        upper
-                            .read_file(std::path::Path::new("marker"), 128)
-                            .unwrap(),
+                        std::fs::read(layer.upper().join("marker")).unwrap(),
                         expected
                     );
                     continue;
@@ -11183,11 +11190,7 @@ mod tests {
                 })
             }
             .unwrap_err();
-            if stage == Stage::FileSync {
-                assert!(!matches!(failure, PublishError::PublishedButNotDurable(_)));
-            } else {
-                assert!(matches!(failure, PublishError::PublishedButNotDurable(_)));
-            }
+            assert!(matches!(failure, PublishError::PublishedButNotDurable(_)));
             let expected = journal.head().unwrap().unwrap().state;
             let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
             let mut child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -11205,6 +11208,22 @@ mod tests {
             .unwrap_or_else(|_| panic!("pidfd unavailable"));
             let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
             let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+            let intent = monitor
+                .recovery
+                .journal
+                .pending_transition()
+                .unwrap()
+                .unwrap();
+            assert!(
+                unsafe {
+                    monitor.recover_after_pending_transition(&intent, Duration::from_secs(2))
+                }
+                .is_err()
+            );
+            assert_eq!(
+                monitor.recovery.journal.pending_transition().unwrap(),
+                Some(intent.clone())
+            );
             let fence = unsafe { monitor.fence_owner(Duration::from_secs(2)) };
             assert!(fence.guardian.is_ok() && fence.owner.is_ok());
             assert!(
@@ -11445,8 +11464,40 @@ mod tests {
                 );
                 assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
             }
+            let intent = monitor
+                .recovery
+                .journal
+                .pending_transition()
+                .unwrap()
+                .unwrap();
+            let observed = monitor
+                .recovery
+                .journal
+                .inspect_pending_transition()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observed,
+                if stage == "file" {
+                    crate::transaction_record::InterruptedTransition::Previous
+                } else {
+                    crate::transaction_record::InterruptedTransition::Target
+                }
+            );
+            let mut wrong_intent = intent.clone();
+            wrong_intent.target.sequence += 1;
+            assert!(
+                unsafe {
+                    monitor.recover_after_pending_transition(&wrong_intent, Duration::from_secs(3))
+                }
+                .is_err()
+            );
+            assert_eq!(
+                monitor.recovery.journal.pending_transition().unwrap(),
+                Some(intent.clone())
+            );
             let evidence = unsafe {
-                monitor.recover_after_expected_position_sync(&expected, Duration::from_secs(3))
+                monitor.recover_after_pending_transition(&intent, Duration::from_secs(3))
             }
             .unwrap();
             evidence.cleanup.unwrap();
@@ -13469,6 +13520,9 @@ mod tests {
                 Err(_) => panic!("journal handoff failed"),
             };
             assert_eq!(socket.send(b"R").unwrap(), 1);
+            let mut active = [0u8; 1];
+            assert_eq!(socket.recv(&mut active).unwrap(), 1);
+            assert_eq!(active, *b"A");
             // SAFETY: this isolated test establishes and protects the association.
             let guardian =
                 unsafe { GuardianTransaction::new(journal, group, owner, storage.into()) };
@@ -13630,6 +13684,7 @@ mod tests {
             assert_eq!(socket.recv(&mut ack).unwrap(), 1);
             assert_eq!(ack, *b"R");
             unsafe { journal.append(crate::transaction_record::State::Active) }.unwrap();
+            assert_eq!(socket.send(b"A").unwrap(), 1);
             // SAFETY: this dedicated fixture owns the gated child, cgroup and wait state;
             // the guardian has already retained independent cleanup authority.
             let started = unsafe {
@@ -13726,7 +13781,7 @@ mod tests {
                 Ok(())
             });
         }
-        let mut guardian = guardian_command.spawn().unwrap();
+        let guardian = guardian_command.spawn().unwrap();
         drop(receiver);
         let mut marker = [0];
         owner
@@ -13738,7 +13793,12 @@ mod tests {
         assert_eq!(marker, *b"O");
         identity.kill().unwrap();
         owner.wait().unwrap();
-        assert!(guardian.wait().unwrap().success());
+        let guardian_result = guardian.wait_with_output().unwrap();
+        assert!(
+            guardian_result.status.success(),
+            "guardian failed: {}",
+            String::from_utf8_lossy(&guardian_result.stderr)
+        );
         assert!(!group.populated().unwrap());
         let reopened =
             unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
