@@ -682,7 +682,7 @@ impl ProtectedJournal {
         unsafe { self.resolve_pending_transition_with(expected, &mut |_| Ok(())) }
     }
 
-    unsafe fn resolve_pending_transition_with(
+    pub(crate) unsafe fn resolve_pending_transition_with(
         &self,
         expected: &TransitionIntent,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
