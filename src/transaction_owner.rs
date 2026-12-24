@@ -840,6 +840,41 @@ mod tests {
         complete: bool,
     }
 
+    fn stop_child(child: &mut Child) -> io::Result<()> {
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while child.try_wait()?.is_none() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::other("child cleanup timed out"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(())
+    }
+
+    fn fixture_start(result: Result<GatedOwnerLaunch, Box<StartError>>) -> GatedOwnerLaunch {
+        match result {
+            Ok(launch) => launch,
+            Err(error) => match *error {
+                StartError::BeforeSpawn { error, .. } => panic!("owner launch failed: {error}"),
+                StartError::Identity {
+                    error,
+                    mut child,
+                    cgroup,
+                    ..
+                } => {
+                    let stopped = stop_child(&mut child);
+                    let emptied = cgroup.terminate_and_wait(Duration::from_secs(3));
+                    panic!(
+                        "owner identity failed: {error}; child cleanup: {stopped:?}; cgroup cleanup: {emptied:?}"
+                    );
+                }
+            },
+        }
+    }
+
     impl std::ops::Deref for LaunchCleanup {
         type Target = GatedOwnerLaunch;
         fn deref(&self) -> &Self::Target {
@@ -856,27 +891,23 @@ mod tests {
             if self.complete {
                 return Ok(());
             }
-            if let Some(guardian) = self.launch.guardian_mut() {
-                let child = guardian.child_mut();
-                if child.try_wait()?.is_none() {
-                    child.kill()?;
-                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                    while child.try_wait()?.is_none() {
-                        if std::time::Instant::now() >= deadline {
-                            return Err(io::Error::other("guardian cleanup timed out"));
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-            }
+            let guardian = self
+                .launch
+                .guardian_mut()
+                .map(|guardian| stop_child(guardian.child_mut()))
+                .unwrap_or(Ok(()));
             let owner = self.launch.owner_mut();
-            match owner.kill() {
-                Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(error) => return Err(error),
+            let killed = match owner.kill() {
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                other => other,
+            };
+            let waited = owner.wait(Duration::from_secs(3));
+            let emptied = self.group.terminate_and_wait(Duration::from_secs(3));
+            if guardian.is_err() || killed.is_err() || waited.is_err() || emptied.is_err() {
+                return Err(io::Error::other(format!(
+                    "guardian: {guardian:?}; owner signal: {killed:?}; owner wait: {waited:?}; cgroup: {emptied:?}"
+                )));
             }
-            owner.wait(Duration::from_secs(3))?;
-            self.group.terminate_and_wait(Duration::from_secs(3))?;
             if let Some(path) = self.mount.as_ref() {
                 rustix::mount::unmount(path, rustix::mount::UnmountFlags::empty())?;
                 self.mount = None;
@@ -945,6 +976,7 @@ mod tests {
             }
             .unwrap();
             let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
             unsafe { journal.publish_cgroup_identity("owner-payload", &group) }.unwrap();
             let spec = crate::offline_launch::OfflineLaunchSpec {
                 supervisor: "/backwrap-offline-supervisor".into(),
@@ -997,14 +1029,11 @@ mod tests {
                     )
                 }
             };
-            let mut launch = match start {
-                Ok(launch) => LaunchCleanup {
-                    launch,
-                    group: unsafe { Cgroup::open(group_dir.path()) }.unwrap(),
-                    mount: None,
-                    complete: false,
-                },
-                Err(_) => panic!("owner launch failed"),
+            let mut launch = LaunchCleanup {
+                launch: fixture_start(start),
+                group: cleanup_group,
+                mount: None,
+                complete: false,
             };
             assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
             unsafe {
@@ -1141,6 +1170,7 @@ mod tests {
             }
             .unwrap();
             let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
             unsafe { journal.publish_cgroup_identity("source-change", &group) }.unwrap();
             let source_fd = std::fs::File::open(&source).unwrap();
             let parent_fd = std::fs::File::open(parent.path()).unwrap();
@@ -1155,7 +1185,7 @@ mod tests {
                 socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
             };
             let mut launch = LaunchCleanup {
-                launch: unsafe {
+                launch: fixture_start(unsafe {
                     GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
                         Path::new("/backwrap-transaction-owner"),
                         root.path(),
@@ -1173,9 +1203,8 @@ mod tests {
                         },
                         payload,
                     )
-                }
-                .unwrap_or_else(|_| panic!("owner launch failed")),
-                group: unsafe { Cgroup::open(group_dir.path()) }.unwrap(),
+                }),
+                group: cleanup_group,
                 mount: None,
                 complete: false,
             };
