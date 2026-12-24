@@ -571,6 +571,45 @@ impl ProtectedJournal {
         self.lock.discover_head(&self.directory)
     }
 
+    /// Observe the exact sequence and record while retaining the journal lock.
+    /// This does not resolve an interrupted write or establish authority.
+    pub fn head_position(&self) -> io::Result<Option<JournalPosition>> {
+        Ok(discover_journal(&self.directory)?
+            .map(|(sequence, record)| JournalPosition { sequence, record }))
+    }
+
+    /// Re-sync an independently identified exact journal position.
+    ///
+    /// The caller must protect the journal paths, exclude non-cooperating
+    /// writers, and retain storage. The sequence and record must come from
+    /// independently established evidence, not merely a fresh observation.
+    /// This does not establish operation completion or authorize recovery.
+    pub fn sync_expected_position(&self, expected: &JournalPosition) -> io::Result<()> {
+        self.sync_expected_position_with(expected, &mut |_| Ok(()))
+    }
+
+    fn sync_expected_position_with(
+        &self,
+        expected: &JournalPosition,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        expected.record.validate()?;
+        let actual = self
+            .head_position()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
+        if actual != *expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal position differs from expected sequence and record",
+            ));
+        }
+        inject(Stage::DirectorySync)?;
+        std::fs::File::open(&self.directory)?.sync_all()?;
+        inject(Stage::StagingSync)?;
+        std::fs::File::open(&self.staging)?.sync_all()?;
+        Ok(())
+    }
+
     /// Re-sync a visible journal head after an indeterminate publication.
     ///
     /// This does not infer operation completion or authorize a transition.
@@ -823,6 +862,13 @@ pub struct Record {
     pub transaction_id: String,
     pub backend: Backend,
     pub state: State,
+}
+
+/// A journal record together with its zero-based position in the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalPosition {
+    pub sequence: usize,
+    pub record: Record,
 }
 
 /// The storage provider responsible for the transaction.
@@ -1556,6 +1602,68 @@ mod tests {
         }
         std::fs::write(root.join("entries/unexpected"), b"")?;
         assert!(journal.sync_expected_head(&active).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_expected_position_distinguishes_repeated_records_and_retains_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        // SAFETY: this test exclusively owns the journal paths and writers.
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let initial = JournalPosition {
+            sequence: 0,
+            record: record(),
+        };
+        assert!(journal.head_position()?.is_none());
+        assert_eq!(
+            journal.sync_expected_position(&initial).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        unsafe { journal.initialize(&initial.record) }?;
+        assert_eq!(journal.head_position()?, Some(initial.clone()));
+        journal.sync_expected_position(&initial)?;
+        unsafe { journal.append(State::PreparingFailed) }?;
+        // SAFETY: this synthetic fixture owns all recovery prerequisites.
+        unsafe { journal.append_recovery(State::Preparing) }?;
+        let current = JournalPosition {
+            sequence: 2,
+            record: initial.record.clone(),
+        };
+        assert_eq!(journal.head_position()?, Some(current.clone()));
+        assert_eq!(
+            journal.sync_expected_position(&initial).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut wrong = current.clone();
+        wrong.record.transaction_id = "other".into();
+        assert_eq!(
+            journal.sync_expected_position(&wrong).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        for failure in [Stage::DirectorySync, Stage::StagingSync] {
+            let error = journal
+                .sync_expected_position_with(&current, &mut |stage| {
+                    if stage == failure {
+                        Err(io::Error::other("injected position sync failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "injected position sync failure");
+            assert_eq!(journal.head_position()?, Some(current.clone()));
+            assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        }
+        journal.sync_expected_position(&current)?;
+        assert_eq!(journal.head_position()?, Some(current));
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
         Ok(())
     }
 
