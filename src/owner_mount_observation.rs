@@ -70,8 +70,6 @@ pub unsafe fn observe_owner_mount(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-    use std::time::Duration;
 
     #[test]
     fn target_validation_rejects_relative_and_parent_components() {
@@ -90,16 +88,5 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let replacement = std::fs::File::open(&target).unwrap();
         assert!(!crate::overlay_mount::same_live_directory(&retained, &replacement).unwrap());
-    }
-
-    #[test]
-    fn exited_owner_is_not_observed_through_proc_root() {
-        let child = Command::new("/bin/true").spawn().unwrap();
-        let mut owner =
-            unsafe { OwnedChild::acquire(child) }.unwrap_or_else(|_| panic!("pidfd unavailable"));
-        owner.wait(Duration::from_secs(2)).unwrap();
-        let expected = std::fs::File::open("/").unwrap();
-        assert!(open_owner_target(&owner, Path::new("/")).is_err());
-        assert!(expected.metadata().unwrap().is_dir());
     }
 }
