@@ -124,6 +124,16 @@ impl<'a> MountedDescriptorWorkspace<'a> {
         unsafe { append_mounted_intent(self.journal, state) }
     }
 
+    #[cfg(test)]
+    pub(crate) unsafe fn append_mounted_intent_with(
+        &mut self,
+        state: crate::transaction_record::State,
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        // SAFETY: the caller accepts the same intent obligations.
+        unsafe { append_mounted_intent_with(self.journal, state, inject) }
+    }
+
     /// Borrow the journal only after this owner successfully unmounted.
     ///
     /// # Safety
@@ -233,6 +243,16 @@ impl<'a> MountedWorkspace<'a> {
         unsafe { append_mounted_intent(self.journal, state) }
     }
 
+    #[cfg(test)]
+    pub(crate) unsafe fn append_mounted_intent_with(
+        &mut self,
+        state: crate::transaction_record::State,
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        // SAFETY: the caller accepts the same intent obligations.
+        unsafe { append_mounted_intent_with(self.journal, state, inject) }
+    }
+
     /// Borrow the journal only after this owner successfully unmounted.
     ///
     /// # Safety
@@ -259,6 +279,15 @@ unsafe fn append_mounted_intent(
     journal: &mut ProtectedJournal,
     state: crate::transaction_record::State,
 ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+    // SAFETY: the caller accepts the same intent obligations.
+    unsafe { append_mounted_intent_with(journal, state, &mut |_| Ok(())) }
+}
+
+unsafe fn append_mounted_intent_with(
+    journal: &mut ProtectedJournal,
+    state: crate::transaction_record::State,
+    inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
     use crate::transaction_record::State;
     if !matches!(
         state,
@@ -269,7 +298,7 @@ unsafe fn append_mounted_intent(
         );
     }
     // SAFETY: the caller accepts the protected, exclusive journal contract.
-    unsafe { journal.append(state) }
+    unsafe { journal.append_with(state, inject) }
 }
 
 #[cfg(test)]

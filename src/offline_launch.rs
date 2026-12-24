@@ -27,6 +27,10 @@ pub(crate) enum FinalizationFault {
     Finalizing,
     Unmount,
     Retained,
+    FinalizingSync,
+    RetainedSync,
+    FailedFinalizing,
+    BusyUnmount,
 }
 
 /// A fixed offline seccomp launch profile. Other socket policies are rejected.
@@ -146,6 +150,22 @@ impl LaunchWorkspace<'_, '_> {
             // SAFETY: the caller accepts the journal intent obligations.
             Self::Path(workspace) => unsafe { workspace.append_mounted_intent(state) },
             Self::Descriptor(workspace) => unsafe { workspace.append_mounted_intent(state) },
+        }
+        .map(|_| ())
+    }
+
+    #[cfg(test)]
+    unsafe fn append_mounted_intent_with(
+        &mut self,
+        state: State,
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        match self {
+            // SAFETY: the caller accepts the journal intent obligations.
+            Self::Path(workspace) => unsafe { workspace.append_mounted_intent_with(state, inject) },
+            Self::Descriptor(workspace) => unsafe {
+                workspace.append_mounted_intent_with(state, inject)
+            },
         }
         .map(|_| ())
     }
@@ -505,31 +525,68 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             unsafe { self.workspace.append_mounted_intent(State::ActiveFailed) }?;
         }
         #[cfg(test)]
-        self.fail_finalization_at(FinalizationFault::Finalizing)?;
+        self.fail_finalization_at(if succeeded {
+            FinalizationFault::Finalizing
+        } else {
+            FinalizationFault::FailedFinalizing
+        })?;
+        let intent = if succeeded {
+            State::Finalizing
+        } else {
+            State::FailedFinalizing
+        };
+        #[cfg(test)]
+        if self.finalization_fault == Some(FinalizationFault::FinalizingSync) {
+            // SAFETY: the caller establishes exclusive journal ownership.
+            unsafe {
+                self.workspace
+                    .append_mounted_intent_with(intent, &mut |stage| {
+                        if stage == crate::transaction_record::Stage::DirectorySync {
+                            Err(io::Error::other("injected journal sync failure"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+            }?;
+        } else {
+            // SAFETY: the caller establishes exclusive journal ownership.
+            unsafe { self.workspace.append_mounted_intent(intent) }?;
+        }
+        #[cfg(not(test))]
         // SAFETY: the caller establishes exclusive journal ownership.
-        unsafe {
-            self.workspace.append_mounted_intent(if succeeded {
-                State::Finalizing
-            } else {
-                State::FailedFinalizing
-            })
-        }?;
+        unsafe { self.workspace.append_mounted_intent(intent) }?;
         #[cfg(test)]
         self.fail_finalization_at(FinalizationFault::Unmount)?;
         // SAFETY: the caller independently excludes all mount users.
         unsafe { self.workspace.unmount() }?;
         #[cfg(test)]
         self.fail_finalization_at(FinalizationFault::Retained)?;
+        let retained = if succeeded {
+            State::Retained
+        } else {
+            State::FailedRetained
+        };
+        #[cfg(test)]
+        if self.finalization_fault == Some(FinalizationFault::RetainedSync) {
+            // SAFETY: the caller keeps the unmounted layer and journal protected.
+            unsafe {
+                self.workspace
+                    .unmounted_journal_mut()?
+                    .append_with(retained, &mut |stage| {
+                        if stage == crate::transaction_record::Stage::DirectorySync {
+                            Err(io::Error::other("injected journal sync failure"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+            }?;
+        } else {
+            // SAFETY: the caller keeps the unmounted layer and journal protected.
+            unsafe { self.workspace.unmounted_journal_mut()?.append(retained) }?;
+        }
+        #[cfg(not(test))]
         // SAFETY: the caller keeps the unmounted layer and journal protected.
-        unsafe {
-            self.workspace
-                .unmounted_journal_mut()?
-                .append(if succeeded {
-                    State::Retained
-                } else {
-                    State::FailedRetained
-                })
-        }?;
+        unsafe { self.workspace.unmounted_journal_mut()?.append(retained) }?;
         Ok(succeeded)
     }
 
@@ -1298,6 +1355,10 @@ mod tests {
             FinalizationFault::Finalizing,
             FinalizationFault::Unmount,
             FinalizationFault::Retained,
+            FinalizationFault::FinalizingSync,
+            FinalizationFault::RetainedSync,
+            FinalizationFault::FailedFinalizing,
+            FinalizationFault::BusyUnmount,
         ]
         .into_iter()
         .enumerate()
@@ -1341,7 +1402,11 @@ mod tests {
                         executable: "/work/restricted-payload".into(),
                         arguments: vec![
                             "--probe".into(),
-                            if fault == FinalizationFault::ActiveFailed {
+                            if matches!(
+                                fault,
+                                FinalizationFault::ActiveFailed
+                                    | FinalizationFault::FailedFinalizing
+                            ) {
                                 "/work/missing/file".into()
                             } else {
                                 "/work/file".into()
@@ -1356,23 +1421,56 @@ mod tests {
                 )
             }?;
             launch.exchange(Duration::from_secs(15))?;
+            let busy = if fault == FinalizationFault::BusyUnmount {
+                Some(
+                    Command::new("/bin/sleep")
+                        .arg("30")
+                        .current_dir(&target)
+                        .spawn()?,
+                )
+            } else {
+                None
+            };
             launch.set_finalization_fault(fault);
-            assert!(unsafe { launch.finalize_retained(&group) }.is_err());
+            let failure = unsafe { launch.finalize_retained(&group) }.unwrap_err();
+            if matches!(
+                fault,
+                FinalizationFault::FinalizingSync | FinalizationFault::RetainedSync
+            ) {
+                assert!(matches!(failure, PublishError::PublishedButNotDurable(_)));
+            }
             assert!(unsafe { launch.finalize_retained(&group) }.is_err());
             let expected = match fault {
-                FinalizationFault::Unmount | FinalizationFault::Retained => State::Finalizing,
+                FinalizationFault::Unmount
+                | FinalizationFault::Retained
+                | FinalizationFault::FinalizingSync
+                | FinalizationFault::BusyUnmount => State::Finalizing,
+                FinalizationFault::RetainedSync => State::Retained,
+                FinalizationFault::FailedFinalizing => State::ActiveFailed,
                 _ => State::Active,
             };
             assert_eq!(launch.workspace.journal().head()?.unwrap().state, expected);
             assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
             assert!(!group.populated()?);
-            if fault == FinalizationFault::Retained {
+            if matches!(
+                fault,
+                FinalizationFault::Retained
+                    | FinalizationFault::RetainedSync
+                    | FinalizationFault::BusyUnmount
+            ) {
                 assert!(launch.workspace.verify_active_root().is_err());
             } else {
                 launch.workspace.verify_active_root()?;
             }
             drop(launch);
-            if fault != FinalizationFault::Retained {
+            if let Some(mut child) = busy {
+                child.kill()?;
+                child.wait()?;
+            }
+            if !matches!(
+                fault,
+                FinalizationFault::Retained | FinalizationFault::RetainedSync
+            ) {
                 unsafe { mounted.unmount() }?;
             }
             assert_eq!(std::fs::read(source.join("file"))?, b"before");
