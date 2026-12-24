@@ -317,6 +317,10 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     cat /tmp/guardian-launcher-death.log
     grep -q "^test supervisor_recovery::tests::guardian_fences_owner_when_launcher_dies_and_retains_journal ... ok$" /tmp/guardian-launcher-death.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-launcher-death.log || result=1
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_fences_during_failed_handoff_after_launcher_death --nocapture > /tmp/guardian-handoff-death.log 2>&1 || result=$?
+    cat /tmp/guardian-handoff-death.log
+    grep -q "^test supervisor_recovery::tests::guardian_fences_during_failed_handoff_after_launcher_death ... ok$" /tmp/guardian-handoff-death.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-handoff-death.log || result=1
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction --nocapture > /tmp/guardian-nested-owner-test.log 2>&1 || result=$?
     cat /tmp/guardian-nested-owner-test.log
     grep -q "^test supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction ... ok$" /tmp/guardian-nested-owner-test.log || result=1

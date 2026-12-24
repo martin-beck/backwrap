@@ -1,7 +1,8 @@
 # Design
 
 The internal owner launcher asks its guardian to retain a pidfd for the outer
-launcher as well as the owner. If either exits, the guardian attempts to kill
+launcher as well as the owner, including while its journal handoff is pending.
+If either exits, the guardian attempts to kill
 the exact owner, terminate the protected payload cgroup and retain the journal
 without publishing a result. An interrupted owner may have left an
 ambiguous journal write; separate reconciliation, storage and mount quiescence,

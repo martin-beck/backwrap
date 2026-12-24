@@ -21,7 +21,8 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::process_lifecycle::Cgroup;
     use backwrap::supervisor_recovery::{
-        GuardianLiveness, GuardianTransaction, receive_preparing_journal_for_owner_and_ack,
+        GuardianLiveness, GuardianTransaction, fence_guardian_owner,
+        receive_preparing_journal_for_owner_and_ack, wait_for_owner_or_launcher,
     };
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::net::UnixDatagram;
@@ -80,12 +81,58 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     socket.set_write_timeout(Some(timeout))?;
     // SAFETY: the trusted launcher must protect and authenticate the retained cgroup.
     let group = unsafe { Cgroup::from_owned_fd(group) }?;
+    let monitor = if let Some(launcher) = &launcher {
+        let monitor_group = group.try_clone()?;
+        let monitor_owner = owner.try_clone()?;
+        let monitor_launcher = launcher.try_clone()?;
+        Some(
+            std::thread::Builder::new()
+                .name("guardian-startup-monitor".into())
+                .spawn(move || {
+                    loop {
+                        match wait_for_owner_or_launcher(&monitor_owner, &monitor_launcher, timeout)
+                        {
+                            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
+                            Ok(_) => {}
+                            Err(error) => eprintln!(
+                                "guardian startup monitor failed: {error}; fencing conservatively"
+                            ),
+                        }
+                        // SAFETY: the launcher authenticates these retained handles.
+                        if let Err(error) =
+                            unsafe { fence_guardian_owner(&monitor_group, &monitor_owner, timeout) }
+                        {
+                            eprintln!(
+                                "guardian startup fencing failed: {error}; retaining authority"
+                            );
+                        }
+                        loop {
+                            std::thread::park();
+                            std::hint::black_box((
+                                &monitor_group,
+                                &monitor_owner,
+                                &monitor_launcher,
+                            ));
+                        }
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
     // SAFETY: the trusted launcher protects both endpoints and journal paths.
     let journal = match unsafe {
         receive_preparing_journal_for_owner_and_ack(&socket, &root, &group, &owner, &transaction)
     } {
         Ok(journal) => journal,
         Err(backwrap::supervisor_recovery::JournalHandoffError::Receive(error)) => {
+            if monitor.is_some() {
+                eprintln!("journal reception failed: {error}; retaining recovery handles");
+                loop {
+                    std::thread::park();
+                    std::hint::black_box((&group, &owner, &monitor));
+                }
+            }
             return Err(error.into());
         }
         Err(backwrap::supervisor_recovery::JournalHandoffError::Adopt(error)) => {
