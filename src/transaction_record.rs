@@ -678,6 +678,15 @@ impl ProtectedJournal {
         &self,
         expected: &TransitionIntent,
     ) -> io::Result<InterruptedTransition> {
+        // SAFETY: this wrapper retains the caller obligations.
+        unsafe { self.resolve_pending_transition_with(expected, &mut |_| Ok(())) }
+    }
+
+    unsafe fn resolve_pending_transition_with(
+        &self,
+        expected: &TransitionIntent,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> io::Result<InterruptedTransition> {
         if self.pending_transition()?.as_ref() != Some(expected) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -693,8 +702,46 @@ impl ProtectedJournal {
         };
         self.sync_expected_position(position)?;
         std::fs::remove_file(self.root.join("transition-intent.json"))?;
+        inject(Stage::DirectorySync)?;
         std::fs::File::open(&self.root)?.sync_all()?;
         Ok(observed)
+    }
+
+    /// Re-establish durable absence after an uncertain intent removal.
+    /// This does not resolve the represented operation or authorize cleanup.
+    ///
+    /// # Safety
+    /// The caller must independently authenticate the expected position and
+    /// journal, fence every possible writer, protect all paths, and resolve
+    /// the represented operation and all earlier ambiguous publications.
+    /// These obligations must remain true through this operation and any
+    /// subsequent use; an error requires retaining authority and fencing.
+    pub unsafe fn sync_expected_no_pending_transition(
+        &self,
+        expected: &JournalPosition,
+    ) -> io::Result<()> {
+        // SAFETY: this wrapper retains the caller obligations.
+        unsafe { self.sync_expected_no_pending_transition_with(expected, &mut |_| Ok(())) }
+    }
+
+    unsafe fn sync_expected_no_pending_transition_with(
+        &self,
+        expected: &JournalPosition,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.pending_transition()?.is_some() {
+            return Err(io::Error::other("pending transition is still present"));
+        }
+        self.sync_expected_position_with(expected, inject)?;
+        inject(Stage::DirectorySync)?;
+        std::fs::File::open(&self.root)?.sync_all()?;
+        if self.pending_transition()?.is_some() || self.head_position()?.as_ref() != Some(expected)
+        {
+            return Err(io::Error::other(
+                "journal changed while syncing intent absence",
+            ));
+        }
+        Ok(())
     }
 
     /// Re-sync an independently identified exact journal position.
@@ -1560,6 +1607,85 @@ mod tests {
             std::fs::read(root.join("transition-intent.json"))?,
             b"malformed"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uncertain_intent_removal_requires_exact_fenced_absence_sync()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for stage in [Stage::Write, Stage::DirectorySync] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }?;
+            assert!(
+                unsafe {
+                    journal.append_with(State::Active, &mut |at| {
+                        if at == stage {
+                            Err(io::Error::other("record fault"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+                .is_err()
+            );
+            let intent = journal.pending_transition()?.unwrap();
+            let position = journal.head_position()?.unwrap();
+            assert!(unsafe { journal.sync_expected_no_pending_transition(&position) }.is_err());
+            let intent_path = root.join("transition-intent.json");
+            let saved = std::fs::read(&intent_path)?;
+            std::fs::write(&intent_path, b"malformed")?;
+            assert!(unsafe { journal.sync_expected_no_pending_transition(&position) }.is_err());
+            std::fs::write(&intent_path, saved)?;
+            assert!(
+                unsafe {
+                    journal.resolve_pending_transition_with(&intent, &mut |_| {
+                        Err(io::Error::other("root sync fault"))
+                    })
+                }
+                .is_err()
+            );
+            assert_eq!(journal.pending_transition()?, None);
+            let mut wrong = position.clone();
+            wrong.sequence += 1;
+            assert!(unsafe { journal.sync_expected_no_pending_transition(&wrong) }.is_err());
+            assert!(
+                unsafe {
+                    journal.sync_expected_no_pending_transition_with(&position, &mut |at| {
+                        if at == Stage::StagingSync {
+                            Err(io::Error::other("staging sync fault"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+                .is_err()
+            );
+            let mut syncs = 0;
+            assert!(
+                unsafe {
+                    journal.sync_expected_no_pending_transition_with(&position, &mut |at| {
+                        if at == Stage::DirectorySync {
+                            syncs += 1;
+                            if syncs == 2 {
+                                return Err(io::Error::other("root sync fault"));
+                            }
+                        }
+                        Ok(())
+                    })
+                }
+                .is_err()
+            );
+            assert_eq!(syncs, 2);
+            unsafe { journal.sync_expected_no_pending_transition(&position) }?;
+            assert_eq!(journal.head_position()?, Some(position));
+        }
         Ok(())
     }
 
