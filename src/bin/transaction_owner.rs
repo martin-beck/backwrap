@@ -435,6 +435,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 Err(error) => return Err(error),
                                             }
                                         }
+                                        stream.shutdown(std::net::Shutdown::Write)?;
                                         Err(std::io::Error::other("experimental intent receipt is not yet implemented"))
                                     };
                                     backwrap::offline_launch::OfflinePayloadLaunch::spawn_guarded_descriptor_authorized_once(
