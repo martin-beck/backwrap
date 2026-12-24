@@ -3372,22 +3372,25 @@ impl GuardianOwnerRecovery {
         Ok(unsafe { self.recovery.recover_after_death(timeout) })
     }
 
-    /// Re-sync an independently identified visible head after fencing, then
-    /// recover. A mismatch or sync failure retains authority and never appends.
+    /// Re-sync an independently identified journal position after fencing,
+    /// then recover. A mismatch or sync failure retains authority and never
+    /// appends.
     ///
     /// # Safety
-    /// The caller must independently identify the expected exact record and
-    /// establish that re-syncing it resolves every prior ambiguous publication.
+    /// The caller must independently identify the expected sequence and exact
+    /// record, and establish that re-syncing that occurrence resolves every
+    /// prior ambiguous publication. A fresh observation alone is not evidence
+    /// that reconciliation is authorized.
     /// All obligations of `recover_after_reconciliation` continue to apply;
     /// this does not prove operation completion or filesystem quiescence.
-    pub unsafe fn recover_after_expected_head_sync(
+    pub unsafe fn recover_after_expected_position_sync(
         &mut self,
-        expected: &crate::transaction_record::Record,
+        expected: &crate::transaction_record::JournalPosition,
         timeout: Duration,
     ) -> io::Result<GuardianDeathEvidence> {
         unsafe {
             self.recover_after_reconciliation(timeout, |journal| {
-                journal.sync_expected_head(expected)
+                journal.sync_expected_position(expected)
             })
         }
     }
@@ -11221,9 +11224,73 @@ mod tests {
     }
 
     #[test]
+    fn guardian_owner_rejects_repeated_record_at_stale_sequence() {
+        use crate::transaction_record::{
+            Backend, JournalPosition, ProtectedJournal, Record, State,
+        };
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let initial = Record {
+            version: 1,
+            transaction_id: "repeated".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.unwrap();
+        unsafe { journal.append(State::PreparingFailed) }.unwrap();
+        unsafe { journal.append_recovery(State::Preparing) }.unwrap();
+        let stale = JournalPosition {
+            sequence: 0,
+            record: initial.clone(),
+        };
+        let current = JournalPosition {
+            sequence: 2,
+            record: initial,
+        };
+        assert_eq!(journal.head_position().unwrap(), Some(current.clone()));
+        // This host cgroup is observed only: mismatch must return before cleanup.
+        let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("repeated", &group) }.unwrap();
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        child.kill().unwrap();
+        let guardian = TransactionGuardianProcess {
+            child,
+            channel,
+            child_socket_fd: -1,
+        };
+        let owner = unsafe {
+            crate::pidfd_lifecycle::OwnedChild::acquire(
+                Command::new("sleep").arg("30").spawn().unwrap(),
+            )
+        }
+        .unwrap_or_else(|_| panic!("pidfd unavailable"));
+        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        let fence = unsafe { monitor.fence_owner(Duration::from_secs(2)) };
+        assert!(fence.guardian.is_ok() && fence.owner.is_ok());
+        let error =
+            unsafe { monitor.recover_after_expected_position_sync(&stale, Duration::from_secs(2)) }
+                .err()
+                .expect("stale sequence must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            monitor.recovery.journal.head_position().unwrap(),
+            Some(current)
+        );
+        assert!(!monitor.recovery.unknown_attempted);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+    }
+
+    #[test]
     #[ignore = "requires disposable cgroup"]
     fn guardian_owner_reconciles_live_interrupted_writer() {
-        use crate::transaction_record::{Backend, ProtectedJournal, Record, Stage, State};
+        use crate::transaction_record::{
+            Backend, JournalPosition, ProtectedJournal, Record, Stage, State,
+        };
         use std::io::{BufRead, BufReader, Write};
         const MODE: &str = "BACKWRAP_LIVE_WRITER_STAGE";
         const TEST: &str =
@@ -11326,23 +11393,43 @@ mod tests {
             let fence = unsafe { monitor.fence_owner(Duration::from_secs(3)) };
             assert!(fence.guardian.is_ok() && fence.owner.is_ok());
             let expected = if stage == "file" {
-                initial.clone()
+                JournalPosition {
+                    sequence: 0,
+                    record: initial.clone(),
+                }
             } else {
-                initial.transition(State::Active).unwrap()
+                JournalPosition {
+                    sequence: 1,
+                    record: initial.transition(State::Active).unwrap(),
+                }
             };
             let mut mismatch = expected.clone();
-            mismatch.transaction_id = "wrong".into();
+            mismatch.record.transaction_id = "wrong".into();
             assert!(
                 unsafe {
-                    monitor.recover_after_expected_head_sync(&mismatch, Duration::from_secs(3))
+                    monitor.recover_after_expected_position_sync(&mismatch, Duration::from_secs(3))
                 }
                 .is_err()
             );
-            assert_eq!(monitor.recovery.journal_head().unwrap().unwrap(), expected);
+            let mut wrong_sequence = expected.clone();
+            wrong_sequence.sequence += 1;
+            assert!(
+                unsafe {
+                    monitor.recover_after_expected_position_sync(
+                        &wrong_sequence,
+                        Duration::from_secs(3),
+                    )
+                }
+                .is_err()
+            );
+            assert_eq!(
+                monitor.recovery.journal.head_position().unwrap(),
+                Some(expected.clone())
+            );
             for failed_sync in [Stage::DirectorySync, Stage::StagingSync] {
                 let result = unsafe {
                     monitor.recover_after_reconciliation(Duration::from_secs(3), |journal| {
-                        journal.sync_expected_head_with(&expected, &mut |at| {
+                        journal.sync_expected_position_with(&expected, &mut |at| {
                             if at == failed_sync {
                                 Err(io::Error::other("injected resync failure"))
                             } else {
@@ -11352,11 +11439,14 @@ mod tests {
                     })
                 };
                 assert!(result.is_err());
-                assert_eq!(monitor.recovery.journal_head().unwrap().unwrap(), expected);
+                assert_eq!(
+                    monitor.recovery.journal.head_position().unwrap(),
+                    Some(expected.clone())
+                );
                 assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
             }
             let evidence = unsafe {
-                monitor.recover_after_expected_head_sync(&expected, Duration::from_secs(3))
+                monitor.recover_after_expected_position_sync(&expected, Duration::from_secs(3))
             }
             .unwrap();
             evidence.cleanup.unwrap();
@@ -13274,14 +13364,22 @@ mod tests {
             State::Active
         );
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        // The fixture controls the complete journal history and payload outcome.
+        let expected = crate::transaction_record::JournalPosition {
+            sequence: 1,
+            record: Record {
+                version: 1,
+                transaction_id: ID.into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Active,
+            },
+        };
         assert!(
             unsafe {
                 monitor.recover_after_reconciliation(Duration::from_secs(8), |journal| {
-                    let mut wrong = journal
-                        .head()?
-                        .ok_or_else(|| io::Error::other("missing fenced head"))?;
-                    wrong.state = State::Preparing;
-                    journal.sync_expected_head(&wrong)
+                    let mut wrong = expected.clone();
+                    wrong.record.state = State::Preparing;
+                    journal.sync_expected_position(&wrong)
                 })
             }
             .is_err()
@@ -13291,15 +13389,7 @@ mod tests {
             State::Active
         );
         let recovered = unsafe {
-            monitor.recover_after_reconciliation(Duration::from_secs(8), |journal| {
-                let head = journal
-                    .head()?
-                    .ok_or_else(|| io::Error::other("missing fenced head"))?;
-                if head.state != State::Active {
-                    return Err(io::Error::other("unexpected fenced head"));
-                }
-                journal.sync_expected_head(&head)
-            })
+            monitor.recover_after_expected_position_sync(&expected, Duration::from_secs(8))
         }
         .unwrap();
         recovered.cleanup.unwrap();
