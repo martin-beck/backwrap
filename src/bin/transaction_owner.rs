@@ -5,7 +5,7 @@
 
 #[cfg(target_os = "linux")]
 macro_rules! run_mounted {
-    ($mounted:ident, $payload:expr, $gate:ident, $socket:ident, $group:ident, $group_path:ident, $transaction:ident, $timeout:ident, $spawn:ident) => {{
+    ($mounted:ident, $payload:expr, $gate:ident, $socket:ident, $group:ident, $group_path:ident, $transaction:ident, $timeout:ident, $spawn:expr, $intent:expr) => {{
         if !matches!($socket.send(b"M"), Ok(1)) {
             loop {
                 std::thread::park();
@@ -34,13 +34,14 @@ macro_rules! run_mounted {
                 let mut authorization =
                     backwrap::execution_authorization::AuthorizationReceiver::new(stream);
                 Ok(unsafe {
-                    backwrap::offline_launch::OfflinePayloadLaunch::$spawn(
+                    ($spawn)(
                         &mut $mounted,
                         spec,
                         &launch_group,
                         &$transaction,
                         guardian,
                         &mut authorization,
+                        $intent,
                     )
                 }?)
             })();
@@ -153,6 +154,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let intent_fd = if next.as_deref() == Some(std::ffi::OsStr::new("--intent-channel")) {
+        let fd = parse_fd(args.next().ok_or("missing intent channel descriptor")?)?;
+        if descriptors.is_none()
+            || [gate_fd, socket_fd].contains(&fd)
+            || descriptors.is_some_and(|(source, parent)| fd == source || fd == parent)
+        {
+            return Err("invalid intent channel descriptor".into());
+        }
+        next = args.next();
+        Some(fd)
+    } else {
+        None
+    };
     let payload = match next {
         None => None,
         Some(marker) => {
@@ -176,6 +190,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| "invalid payload nonce")?;
             if fd == gate_fd
                 || fd == socket_fd
+                || intent_fd == Some(fd)
                 || descriptors.is_some_and(|(source, parent)| fd == source || fd == parent)
                 || duration == 0
                 || nonce.len() != 32
@@ -221,6 +236,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         payload.as_ref().map(|(fd, _)| *fd),
         descriptors.map(|(source, _)| source),
         descriptors.map(|(_, parent)| parent),
+        intent_fd,
     ]
     .into_iter()
     .flatten()
@@ -368,6 +384,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             match mounted {
                 Ok(mut mounted) => {
+                    let mut intent_stream = intent_fd
+                        .map(|fd| unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) });
                     run_mounted!(
                         mounted,
                         payload,
@@ -377,7 +395,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         group_path,
                         transaction,
                         timeout,
-                        spawn_guarded_descriptor
+                        |workspace, spec, group, transaction, guardian, authorization, intent: &mut Option<std::os::unix::net::UnixStream>| {
+                            match intent {
+                                Some(stream) => {
+                                    let mut publish = |proposal: &backwrap::transaction_record::TransitionIntent| {
+                                        use std::io::Write;
+                                        let bytes = serde_json::to_vec(proposal)?;
+                                        if bytes.len() > 16_384 {
+                                            return Err(std::io::Error::other("intent exceeds limit"));
+                                        }
+                                        let deadline = std::time::Instant::now()
+                                            .checked_add(timeout)
+                                            .ok_or_else(|| std::io::Error::other("intent deadline overflow"))?;
+                                        let mut frame = Vec::with_capacity(bytes.len() + 4);
+                                        frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                                        frame.extend_from_slice(&bytes);
+                                        let mut written = 0;
+                                        while written < frame.len() {
+                                            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                                            if remaining.is_zero() {
+                                                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "intent write timed out"));
+                                            }
+                                            stream.set_write_timeout(Some(remaining))?;
+                                            match stream.write(&frame[written..]) {
+                                                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "intent peer closed")),
+                                                Ok(count) => written += count,
+                                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                                                Err(error) => return Err(error),
+                                            }
+                                        }
+                                        Err(std::io::Error::other("experimental intent receipt is not yet implemented"))
+                                    };
+                                    backwrap::offline_launch::OfflinePayloadLaunch::spawn_guarded_descriptor_authorized_once(
+                                        workspace, spec, group, transaction, guardian, authorization, &mut publish,
+                                    )
+                                }
+                                None => backwrap::offline_launch::OfflinePayloadLaunch::spawn_guarded_descriptor(
+                                    workspace, spec, group, transaction, guardian, authorization,
+                                ),
+                            }
+                        },
+                        &mut intent_stream
                     );
                 }
                 Err(_) => {
@@ -429,7 +487,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     group_path,
                     transaction,
                     timeout,
-                    spawn_guarded
+                    |workspace, spec, group, transaction, guardian, authorization, _: ()| {
+                        backwrap::offline_launch::OfflinePayloadLaunch::spawn_guarded(
+                            workspace,
+                            spec,
+                            group,
+                            transaction,
+                            guardian,
+                            authorization,
+                        )
+                    },
+                    ()
                 );
             }
             Err(_) => {

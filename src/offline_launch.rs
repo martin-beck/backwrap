@@ -19,6 +19,9 @@ use crate::storage_workspace::{MountedDescriptorWorkspace, MountedWorkspace};
 use crate::supervisor_recovery::{WatchdogExchangeEvidence, WatchdogProcess};
 use crate::transaction_record::{Backend, PublishError, State};
 
+type IntentCallback<'a> =
+    dyn FnMut(&crate::transaction_record::TransitionIntent) -> io::Result<()> + 'a;
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FinalizationFault {
@@ -297,6 +300,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
                 transaction_id,
                 guardian,
                 authorization,
+                None,
             )
         }
     }
@@ -323,6 +327,38 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
                 transaction_id,
                 guardian,
                 authorization,
+                None,
+            )
+        }
+    }
+
+    /// Attempt the Active publication through a single-use external callback.
+    ///
+    /// Denial or ambiguity must retain the workspace and recovery authority.
+    /// The callback does not protect other journal writers.
+    ///
+    /// # Safety
+    /// The caller must satisfy guarded-launch obligations and protect the
+    /// callback, receipt, journal and all other publication paths. Ambiguous
+    /// operations must not be retried without independent recovery.
+    pub unsafe fn spawn_guarded_descriptor_authorized_once(
+        workspace: &'a mut MountedDescriptorWorkspace<'mount>,
+        spec: OfflineLaunchSpec,
+        cgroup: &Cgroup,
+        transaction_id: &str,
+        guardian: crate::execution_authorization::Guardian,
+        authorization: &mut crate::execution_authorization::AuthorizationReceiver,
+        publish: &mut IntentCallback<'_>,
+    ) -> io::Result<Self> {
+        unsafe {
+            Self::spawn_guarded_inner(
+                LaunchWorkspace::Descriptor(workspace),
+                spec,
+                cgroup,
+                transaction_id,
+                guardian,
+                authorization,
+                Some(publish),
             )
         }
     }
@@ -334,6 +370,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         transaction_id: &str,
         guardian: crate::execution_authorization::Guardian,
         authorization: &mut crate::execution_authorization::AuthorizationReceiver,
+        publish: Option<&mut IntentCallback<'_>>,
     ) -> io::Result<Self> {
         let command = spec.command(workspace.path())?;
         workspace.verify_active_root()?;
@@ -363,8 +400,19 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         // Record a conservative active state before any watchdog can release a
         // payload. A failed or ambiguous publication forbids spawn and must be
         // reconciled by independently retained recovery authority.
-        let active_record =
-            unsafe { workspace.journal_mut().append(State::Active) }.map_err(io::Error::other)?;
+        let active_record = match publish {
+            Some(callback) => {
+                let mut authorizer =
+                    crate::transaction_record::OneShotTransitionAuthorizer::new(callback);
+                unsafe {
+                    workspace
+                        .journal_mut()
+                        .append_authorized_once(State::Active, &mut authorizer)
+                }
+            }
+            None => unsafe { workspace.journal_mut().append(State::Active) },
+        }
+        .map_err(io::Error::other)?;
         let (writer, reader) = std::os::unix::net::UnixStream::pair()?;
         let monitor = crate::execution_authorization::GuardianMonitor::start(guardian, writer)?;
         // SAFETY: the monitor owns the sole writer before the watchdog starts.
