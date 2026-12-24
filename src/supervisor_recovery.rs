@@ -2871,6 +2871,8 @@ pub struct PreparingJournalHandoff<'a> {
 pub struct TransactionGuardianProcess {
     child: Child,
     channel: std::os::unix::net::UnixDatagram,
+    #[cfg(test)]
+    child_socket_fd: i32,
 }
 
 /// Retains the outer authority while preparing one gated transaction owner.
@@ -3353,6 +3355,34 @@ impl TransactionGuardianProcess {
         timeout: Duration,
         watch_launcher: bool,
     ) -> io::Result<Self> {
+        unsafe {
+            Self::spawn_inner_with_trace(
+                executable,
+                cgroup,
+                owner_pidfd,
+                journal_root,
+                storage_parent,
+                transaction_id,
+                timeout,
+                watch_launcher,
+                #[cfg(test)]
+                false,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn spawn_inner_with_trace(
+        executable: &std::path::Path,
+        cgroup: &Cgroup,
+        owner_pidfd: std::os::fd::BorrowedFd<'_>,
+        journal_root: &std::path::Path,
+        storage_parent: &std::path::Path,
+        transaction_id: &str,
+        timeout: Duration,
+        watch_launcher: bool,
+        #[cfg(test)] trace_exec: bool,
+    ) -> io::Result<Self> {
         use std::os::fd::FromRawFd;
         use std::os::unix::process::CommandExt;
         if !executable.is_absolute()
@@ -3387,6 +3417,8 @@ impl TransactionGuardianProcess {
         parent.set_read_timeout(Some(timeout))?;
         parent.set_write_timeout(Some(timeout))?;
         let mut fds = vec![child.as_raw_fd(), group.as_raw_fd(), owner.as_raw_fd()];
+        #[cfg(test)]
+        let child_socket_fd = fds[0];
         if let Some(launcher) = &launcher {
             fds.push(launcher.as_raw_fd());
         }
@@ -3416,6 +3448,10 @@ impl TransactionGuardianProcess {
                         return Err(io::Error::last_os_error());
                     }
                 }
+                #[cfg(test)]
+                if trace_exec && libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -3424,6 +3460,8 @@ impl TransactionGuardianProcess {
         Ok(Self {
             child: child_process,
             channel: parent,
+            #[cfg(test)]
+            child_socket_fd,
         })
     }
 
@@ -10734,7 +10772,11 @@ mod tests {
         unsafe { journal.publish_cgroup_identity("outer", &group) }.unwrap();
         let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let child = Command::new("sleep").arg("30").spawn().unwrap();
-        let guardian = TransactionGuardianProcess { child, channel };
+        let guardian = TransactionGuardianProcess {
+            child,
+            channel,
+            child_socket_fd: -1,
+        };
         // SAFETY: the test owns the journal, child wait state and temporary association.
         let mut recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
         // SAFETY: the timeout path cannot publish or touch the group.
@@ -10778,6 +10820,7 @@ mod tests {
         let guardian = TransactionGuardianProcess {
             child: Command::new("sleep").arg("30").spawn().unwrap(),
             channel,
+            child_socket_fd: -1,
         };
         let owner = unsafe {
             crate::pidfd_lifecycle::OwnedChild::acquire(
@@ -10849,7 +10892,11 @@ mod tests {
             let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
             let mut child = Command::new("sleep").arg("30").spawn().unwrap();
             child.kill().unwrap();
-            let guardian = TransactionGuardianProcess { child, channel };
+            let guardian = TransactionGuardianProcess {
+                child,
+                channel,
+                child_socket_fd: -1,
+            };
             let owner = unsafe {
                 crate::pidfd_lifecycle::OwnedChild::acquire(
                     Command::new("sleep").arg("30").spawn().unwrap(),
@@ -10972,7 +11019,11 @@ mod tests {
                 .spawn()
                 .unwrap();
             child.kill().unwrap();
-            let guardian = TransactionGuardianProcess { child, channel };
+            let guardian = TransactionGuardianProcess {
+                child,
+                channel,
+                child_socket_fd: -1,
+            };
             let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
             let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
             let fence = unsafe { monitor.fence_owner(Duration::from_secs(3)) };
@@ -11237,7 +11288,11 @@ mod tests {
             .spawn()
             .unwrap();
         child.kill().unwrap();
-        let guardian = TransactionGuardianProcess { child, channel };
+        let guardian = TransactionGuardianProcess {
+            child,
+            channel,
+            child_socket_fd: -1,
+        };
         // SAFETY: this isolated test owns all handles and excludes publication races.
         let mut recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
         let evidence = unsafe { recovery.recover_after_death(Duration::from_secs(3)) };
@@ -11700,9 +11755,33 @@ mod tests {
     #[allow(clippy::zombie_processes)] // The disposable guest deliberately kills this launcher.
     fn guardian_fences_at_exact_handoff_syscall_boundaries() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{Read, Write};
         use std::os::fd::{AsFd, FromRawFd, OwnedFd};
         use std::os::unix::net::UnixDatagram;
+        struct ChildCleanup(Child);
+        impl Drop for ChildCleanup {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        struct PidfdCleanup(OwnedFd);
+        impl Drop for PidfdCleanup {
+            fn drop(&mut self) {
+                // The pidfd identifies the exact child even after reparenting.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        self.0.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    );
+                }
+            }
+        }
         const MODE: &str = "BACKWRAP_HANDOFF_BOUNDARY_CHILD";
         const TEST: &str =
             "supervisor_recovery::tests::guardian_fences_at_exact_handoff_syscall_boundaries";
@@ -11736,7 +11815,7 @@ mod tests {
                 .connect(std::env::var_os("BACKWRAP_HANDOFF_TEST_SOCKET").unwrap())
                 .unwrap();
             let mut guardian = unsafe {
-                TransactionGuardianProcess::spawn_watching_launcher(
+                TransactionGuardianProcess::spawn_inner_with_trace(
                     std::path::Path::new("/backwrap-transaction-guardian"),
                     &group,
                     owner_id.as_fd(),
@@ -11744,6 +11823,8 @@ mod tests {
                     &root,
                     "boundary",
                     Duration::from_secs(8),
+                    true,
+                    true,
                 )
             }
             .unwrap();
@@ -11753,14 +11834,7 @@ mod tests {
                 .unwrap();
             std::fs::write(group_path.join("cgroup.procs"), payload.id().to_string()).unwrap();
             let pid = guardian.child_mut().id() as libc::pid_t;
-            assert_eq!(
-                unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, libc::PTRACE_O_TRACESYSGOOD) },
-                0
-            );
-            assert_eq!(
-                unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0) },
-                0
-            );
+            let socket_fd = guardian.child_socket_fd;
             let deadline = Instant::now() + Duration::from_secs(8);
             let wait_stop = || {
                 let mut status = 0;
@@ -11780,7 +11854,13 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             };
-            wait_stop();
+            assert_eq!(libc::WSTOPSIG(wait_stop()), libc::SIGTRAP);
+            assert_eq!(
+                unsafe {
+                    libc::ptrace(libc::PTRACE_SETOPTIONS, pid, 0, libc::PTRACE_O_TRACESYSGOOD)
+                },
+                0
+            );
             let mut lock_sent = false;
             loop {
                 assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SYSCALL, pid, 0, 0) }, 0);
@@ -11801,13 +11881,20 @@ mod tests {
                 if info.op != libc::PTRACE_SYSCALL_INFO_ENTRY {
                     continue;
                 }
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(info.arch, 0xc000003e, "unexpected tracee architecture");
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(info.arch, 0xc00000b7, "unexpected tracee architecture");
                 assert!(
                     size as usize
                         >= std::mem::offset_of!(libc::ptrace_syscall_info, u)
                             + std::mem::size_of::<libc::__c_anonymous_ptrace_syscall_info_entry>()
                 );
                 let entry = unsafe { info.u.entry };
-                if entry.nr == libc::SYS_recvmsg as u64 && !lock_sent {
+                if entry.nr == libc::SYS_recvmsg as u64
+                    && entry.args[0] == socket_fd as u64
+                    && !lock_sent
+                {
                     let lock = journal.duplicate_lock_for_guardian().unwrap();
                     crate::supervisor_transfer::send_descriptor(&guardian.channel, lock.as_fd())
                         .unwrap();
@@ -11818,9 +11905,20 @@ mod tests {
                 }
                 if mode == "pre-ack"
                     && entry.nr == libc::SYS_sendto as u64
+                    && entry.args[0] == socket_fd as u64
                     && entry.args[2] == 1
                     && lock_sent
                 {
+                    // A valid data word can be -1; distinguish it from errno.
+                    unsafe { *libc::__errno_location() = 0 };
+                    let word = unsafe {
+                        libc::ptrace(libc::PTRACE_PEEKDATA, pid, entry.args[1] as usize, 0)
+                    };
+                    assert!(
+                        word != -1 || unsafe { *libc::__errno_location() } == 0,
+                        "ACK buffer inspection failed"
+                    );
+                    assert_eq!(word.to_ne_bytes()[0], b'A');
                     break;
                 }
             }
@@ -11846,7 +11944,7 @@ mod tests {
             control
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            let mut launcher = Command::new(std::env::current_exe().unwrap())
+            let launcher = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--ignored", "--nocapture"])
                 .env(MODE, mode)
                 .env("BACKWRAP_LAUNCHER_JOURNAL", root.path())
@@ -11859,16 +11957,64 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let retained_lock = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
-            let stderr = launcher.stderr.take().unwrap();
-            let mut ready = libc::pollfd {
-                fd: stderr.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
+            let mut launcher = ChildCleanup(launcher);
+            let retained_lock = match crate::supervisor_transfer::receive_descriptor(&control) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    let _ = launcher.0.kill();
+                    let _ = launcher.0.wait();
+                    let mut details = String::new();
+                    let mut stderr = launcher.0.stderr.take().unwrap();
+                    let flags = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_GETFL) };
+                    assert!(flags >= 0);
+                    assert_eq!(
+                        unsafe {
+                            libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                        },
+                        0
+                    );
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut details);
+                    panic!("{mode}: fixture descriptor timed out: {error}; child: {details}");
+                }
             };
-            assert!(unsafe { libc::poll(&mut ready, 1, 8000) } > 0);
-            let mut line = String::new();
-            BufReader::new(stderr).read_line(&mut line).unwrap();
+            let stderr = launcher.0.stderr.take().unwrap();
+            let mut stderr = stderr;
+            let flags = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut bytes = Vec::new();
+            while !bytes.contains(&10) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "{mode}: identity timeout");
+                let mut ready = libc::pollfd {
+                    fd: stderr.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                assert!(
+                    unsafe {
+                        libc::poll(
+                            &mut ready,
+                            1,
+                            left.as_millis().clamp(1, i32::MAX as u128) as i32,
+                        )
+                    } > 0,
+                    "{mode}: identity timeout"
+                );
+                let mut chunk = [0; 128];
+                match stderr.read(&mut chunk) {
+                    Ok(0) => panic!("{mode}: launcher closed identity stream"),
+                    Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) => panic!("{mode}: identity read failed: {error}"),
+                }
+                assert!(bytes.len() <= 1024, "{mode}: oversized identity");
+            }
+            let line = std::str::from_utf8(&bytes).unwrap();
             let ids: Vec<i32> = line
                 .split_whitespace()
                 .map(|value| value.parse().unwrap())
@@ -11881,9 +12027,11 @@ mod tests {
             };
             let guardian = pidfd(ids[0]);
             let owner = pidfd(ids[1]);
+            let _guardian_cleanup = PidfdCleanup(guardian.as_fd().try_clone_to_owned().unwrap());
+            let _owner_cleanup = PidfdCleanup(owner.as_fd().try_clone_to_owned().unwrap());
             let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
-            launcher.kill().unwrap();
-            launcher.wait().unwrap();
+            launcher.0.kill().unwrap();
+            launcher.0.wait().unwrap();
             monitor_validated_owner_pidfd(&owner, Duration::from_secs(8)).unwrap();
             let deadline = Instant::now() + Duration::from_secs(8);
             while group.populated().unwrap() {
