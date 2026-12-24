@@ -11480,9 +11480,39 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut line = String::new();
-            BufReader::new(launcher.stderr.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
+            let mut diagnostics = BufReader::new(launcher.stderr.take().unwrap());
+            let mut poll = libc::pollfd {
+                fd: diagnostics.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: the retained pipe is live and poll receives one entry.
+            assert!(
+                unsafe { libc::poll(&mut poll, 1, 8000) } > 0,
+                "{mode}: launcher timed out"
+            );
+            let mut retained_reported = false;
+            let expected = if mode == "adoption-error" {
+                "journal adoption failed"
+            } else {
+                "journal acknowledgement failed"
+            };
+            loop {
+                line.clear();
+                assert_ne!(
+                    diagnostics.read_line(&mut line).unwrap(),
+                    0,
+                    "{mode}: launcher exited"
+                );
+                retained_reported |= line.contains(expected);
+                if line.split_whitespace().count() == 2
+                    && line
+                        .split_whitespace()
+                        .all(|word| word.parse::<i32>().is_ok())
+                {
+                    break;
+                }
+            }
             let ids: Vec<i32> = line
                 .split_whitespace()
                 .map(|value| value.parse().unwrap())
@@ -11492,6 +11522,18 @@ mod tests {
                 2,
                 "{mode}: launcher identities missing: {line:?}"
             );
+            if mode == "adoption-error" || mode == "validation-error" {
+                let mut diagnostic = String::new();
+                while !retained_reported {
+                    diagnostic.clear();
+                    assert_ne!(
+                        diagnostics.read_line(&mut diagnostic).unwrap(),
+                        0,
+                        "{mode}: guardian diagnostic absent"
+                    );
+                    retained_reported = diagnostic.contains(expected);
+                }
+            }
             let open_pidfd = |pid: i32| {
                 let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
                 assert!(raw >= 0);
