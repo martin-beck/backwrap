@@ -123,6 +123,14 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test offline_launch::tests::inactive_or_uncertain_mount_never_authorizes_launch ... ok$" /tmp/offline-inactive-mount.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-inactive-mount.log || result=1
     fi
+    for test in finalization_failures_preserve_workspace_authority finalization_rejects_unavailable_or_unprotected_execution; do
+        if [ "$result" -eq 0 ]; then
+            BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact "offline_launch::tests::$test" --nocapture > "/tmp/$test.log" 2>&1 || result=$?
+            cat "/tmp/$test.log"
+            grep -q "^test offline_launch::tests::$test ... ok$" "/tmp/$test.log" || result=1
+            grep -q "^test result: ok. 1 passed; 0 failed;" "/tmp/$test.log" || result=1
+        fi
+    done
     if [ "$result" -eq 0 ]; then
         BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_reports_nonzero_and_encoded_signal_exit_status --nocapture > /tmp/offline-exit-status.log 2>&1 || result=$?
         cat /tmp/offline-exit-status.log

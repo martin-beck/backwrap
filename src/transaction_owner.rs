@@ -932,7 +932,8 @@ impl GatedOwnerLaunch {
             )
     }
 
-    /// Receive the trusted owner result once. Failure or timeout is ambiguous.
+    /// Receive the trusted owner result once after retained-output finalization.
+    /// Failure or timeout is ambiguous and does not authorize cleanup.
     pub fn payload_result(&mut self) -> io::Result<PayloadResult> {
         if !self.authorization_attempted || self.payload_result_attempted {
             return Err(io::Error::other(
@@ -1217,6 +1218,7 @@ mod tests {
             "descriptor-success",
             "descriptor-guardian-dead",
             "composed-success",
+            "composed-failure",
             "composed-handoff-failure",
             "composed-lost-ack",
         ] {
@@ -1267,14 +1269,22 @@ mod tests {
                 cgroup_path: group_dir.path().to_owned(),
                 helper: "/backwrap-exec-helper".into(),
                 executable: "/work/restricted-payload".into(),
-                arguments: vec!["--probe".into(), "/work/file".into()],
+                arguments: vec![
+                    "--probe".into(),
+                    if scenario == "composed-failure" {
+                        "/work/missing/file".into()
+                    } else {
+                        "/work/file".into()
+                    },
+                ],
                 timeout: Duration::from_secs(12),
                 nonce: [9; 16],
                 socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
             };
             let source_fd = std::fs::File::open(&source).unwrap();
             let parent_fd = std::fs::File::open(parent.path()).unwrap();
-            let start = if scenario.starts_with("descriptor-") {
+            let start = if scenario.starts_with("descriptor-") || scenario.starts_with("composed-")
+            {
                 unsafe {
                     GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
                         Path::new("/backwrap-transaction-owner"),
@@ -1362,13 +1372,26 @@ mod tests {
                 };
                 match result {
                     Ok(owner) => {
-                        assert_eq!(scenario, "composed-success");
+                        assert!(matches!(scenario, "composed-success" | "composed-failure"));
                         launch.launch = Some(owner);
-                        assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
-                        assert_eq!(
-                            std::fs::read(parent.path().join("overlay/upper/file")).unwrap(),
-                            b"RESTRICTED_PAYLOAD_PASSED"
-                        );
+                        if scenario == "composed-success" {
+                            assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
+                            assert_eq!(
+                                launch.journal().head().unwrap().unwrap().state,
+                                State::Retained
+                            );
+                            assert_eq!(
+                                std::fs::read(parent.path().join("overlay/upper/file")).unwrap(),
+                                b"RESTRICTED_PAYLOAD_PASSED"
+                            );
+                        } else {
+                            assert_eq!(launch.payload_result().unwrap(), PayloadResult::Failed);
+                            assert_eq!(
+                                launch.journal().head().unwrap().unwrap().state,
+                                State::FailedRetained
+                            );
+                            assert!(!parent.path().join("overlay/upper/file").exists());
+                        }
                     }
                     Err(mut error) => {
                         if scenario == "composed-lost-ack" {
@@ -1428,7 +1451,7 @@ mod tests {
                 assert!(launch.payload_result().is_err());
                 assert_eq!(
                     launch.journal().head().unwrap().unwrap().state,
-                    State::Active
+                    State::Retained
                 );
                 assert_eq!(
                     std::fs::read(parent.path().join("overlay/upper/file")).unwrap(),
@@ -1505,7 +1528,7 @@ mod tests {
             cgroup_path: group_dir.path().to_owned(),
             helper: "/backwrap-exec-helper".into(),
             executable: "/work/restricted-payload".into(),
-            arguments: vec!["--probe".into(), "/work/file".into()],
+            arguments: vec!["--probe".into(), "/work/file".into(), "--hold".into()],
             timeout: Duration::from_secs(12),
             nonce: [9; 16],
             socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
@@ -1549,12 +1572,19 @@ mod tests {
             WorkspacePreparation::Mounted
         );
         unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
-        assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !parent.path().join("overlay/upper/file").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "payload did not write marker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let journal_before_fencing = launch.journal().head().unwrap().unwrap();
         assert_eq!(journal_before_fencing.state, State::Active);
         launch.guardian_mut().unwrap().child_mut().kill().unwrap();
-        // The payload outcome is known; this fixture tests fencing and
-        // inspection, not recovery of an unresolved execution.
+        // The held payload has written its marker but has not exited; fence it
+        // before any finalization and inspect the interrupted active layers.
         let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
         let raw_launch = launch.launch.take().unwrap();
         let recovery = match unsafe { raw_launch.into_recovery() } {
