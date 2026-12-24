@@ -1453,6 +1453,10 @@ mod tests {
                 .success()
         );
         std::fs::write(source.join("file"), b"before")?;
+        std::fs::copy(
+            "/backwrap-restricted-payload",
+            source.join("restricted-payload"),
+        )?;
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join("entries"))?;
         std::fs::create_dir(root.path().join("staging"))?;
