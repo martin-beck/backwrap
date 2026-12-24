@@ -1076,6 +1076,13 @@ do not establish exclusive mount use, authenticated recovery, crash safety,
 durability of all filesystem contents, or a runnable rollback guarantee; the
 trusted caller must independently establish and maintain those prerequisites.
 
+A guarded owner-result observer waits on the private result channel and the
+retained owner and guardian pidfds together, prioritizing a death observed in
+the same poll over a ready result. A death after that poll can still race the
+result and requires independent reconciliation. An error or timeout is not quiescence and
+the launch remains owned for independent recovery. This is an observation API,
+not an authenticated manager, a durable handoff, or automatic recovery.
+
 The standalone cgroup-v2 termination primitive writes `cgroup.kill` and waits
 for `cgroup.events` to report `populated 0`. It requires an exclusively owned,
 properly delegated cgroup established by a trusted caller before any payload
