@@ -78,6 +78,12 @@ impl Guardian {
     }
 }
 
+impl AsRawFd for Guardian {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.pidfd.as_raw_fd()
+    }
+}
+
 /// The terminal state is retained even when a write or acknowledgment fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizationState {
