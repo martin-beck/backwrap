@@ -511,7 +511,7 @@ mod tests {
             assert!(mounted.journal().pending_transition()?.is_none());
             mounted.verify_active_root()?;
             assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
-            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+            let mountinfo = std::fs::read_to_string("/proc/thread-self/mountinfo")?;
             let target_text = target.to_str().ok_or("non-UTF8 target")?;
             assert!(mountinfo.lines().any(|line| {
                 line.split_once(" - ").is_some_and(|(prefix, suffix)| {
