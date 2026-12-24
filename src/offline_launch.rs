@@ -1457,6 +1457,7 @@ mod tests {
             "/backwrap-restricted-payload",
             source.join("restricted-payload"),
         )?;
+        assert!(source.join("restricted-payload").is_file());
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join("entries"))?;
         std::fs::create_dir(root.path().join("staging"))?;
