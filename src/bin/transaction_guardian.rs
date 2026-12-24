@@ -238,10 +238,27 @@ fn hold_after_fencing(
         }
     };
     loop {
-        if serve_status_once(listener, &response).is_err() {
-            guardian.hold_recovery_authority();
+        match serve_status_once(listener, &response) {
+            Ok(()) => {}
+            Err(error) if transient_accept_error(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => guardian.hold_recovery_authority(),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn transient_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::ConnectionAborted
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -289,5 +306,28 @@ mod tests {
         assert_eq!(actual["version"], 1);
         assert_eq!(actual["recovery_authorized"], false);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn nonblocking_listener_recovers_after_empty_accept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let response = serde_json::json!({"version": 1, "recovery_authorized": false});
+        let error = super::serve_status_once(&listener, &response).unwrap_err();
+        assert!(super::transient_accept_error(&error));
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        super::serve_status_once(&listener, &response).unwrap();
+        let mut bytes = String::new();
+        client.read_to_string(&mut bytes).unwrap();
+        let actual: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(actual["recovery_authorized"], false);
+        assert!(!super::transient_accept_error(
+            &std::io::Error::from_raw_os_error(libc::EBADF)
+        ));
     }
 }
