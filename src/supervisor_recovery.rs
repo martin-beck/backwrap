@@ -3414,6 +3414,28 @@ impl GuardianOwnerRecovery {
             })
         }
     }
+
+    /// Recover after a previously removed transition intent has been synced
+    /// absent against an independently established exact journal position.
+    ///
+    /// # Safety
+    /// The caller must satisfy every obligation of
+    /// `recover_after_reconciliation` and
+    /// `ProtectedJournal::sync_expected_no_pending_transition`. In particular,
+    /// both processes and every other writer must be fenced, the expected
+    /// position independently authenticated, and the represented operation
+    /// and all earlier ambiguities resolved. Absence is not authority.
+    pub unsafe fn recover_after_absent_transition_sync(
+        &mut self,
+        expected: &crate::transaction_record::JournalPosition,
+        timeout: Duration,
+    ) -> io::Result<GuardianDeathEvidence> {
+        unsafe {
+            self.recover_after_reconciliation(timeout, |journal| {
+                journal.sync_expected_no_pending_transition(expected)
+            })
+        }
+    }
 }
 
 impl TransactionGuardianProcess {
@@ -11552,6 +11574,121 @@ mod tests {
             );
             let evidence = unsafe {
                 monitor.recover_after_pending_transition(&intent, Duration::from_secs(3))
+            }
+            .unwrap();
+            evidence.cleanup.unwrap();
+            assert_eq!(evidence.publication.unwrap().state, State::ExecutionUnknown);
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup"]
+    fn guardian_owner_recovers_after_uncertain_intent_removal() {
+        use crate::transaction_record::{
+            Backend, JournalPosition, ProtectedJournal, Record, Stage, State,
+        };
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        for stage in [Stage::Write, Stage::DirectorySync] {
+            let group_dir = tempfile::Builder::new()
+                .prefix("backwrap-removal-recovery-")
+                .tempdir_in(&parent)
+                .unwrap();
+            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("entries")).unwrap();
+            std::fs::create_dir(root.path().join("staging")).unwrap();
+            std::fs::write(root.path().join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+            let initial = Record {
+                version: 1,
+                transaction_id: "removal-recovery".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            unsafe { journal.initialize(&initial) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("removal-recovery", &group) }.unwrap();
+            assert!(
+                unsafe {
+                    journal.append_with(State::Active, &mut |at| {
+                        if at == stage {
+                            Err(io::Error::other("record fault"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+                .is_err()
+            );
+            let intent = journal.pending_transition().unwrap().unwrap();
+            let expected = JournalPosition {
+                sequence: if stage == Stage::Write { 0 } else { 1 },
+                record: if stage == Stage::Write {
+                    initial.clone()
+                } else {
+                    initial.transition(State::Active).unwrap()
+                },
+            };
+            let owner = unsafe {
+                crate::pidfd_lifecycle::OwnedChild::acquire(
+                    Command::new("/bin/busybox")
+                        .args(["sleep", "30"])
+                        .spawn()
+                        .unwrap(),
+                )
+            }
+            .unwrap_or_else(|_| panic!("pidfd unavailable"));
+            let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let mut child = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            child.kill().unwrap();
+            let guardian = TransactionGuardianProcess {
+                child,
+                channel,
+                child_socket_fd: -1,
+            };
+            let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+            let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+            assert!(
+                unsafe {
+                    monitor.recover_after_absent_transition_sync(&expected, Duration::from_secs(3))
+                }
+                .is_err()
+            );
+            let fence = unsafe { monitor.fence_owner(Duration::from_secs(3)) };
+            assert!(fence.guardian.is_ok() && fence.owner.is_ok());
+            assert!(
+                unsafe {
+                    monitor.recover_after_absent_transition_sync(&expected, Duration::from_secs(3))
+                }
+                .is_err()
+            );
+            assert!(
+                unsafe {
+                    monitor
+                        .recovery
+                        .journal
+                        .resolve_pending_transition_with(&intent, &mut |_| {
+                            Err(io::Error::other(
+                                "injected root sync failure after intent removal",
+                            ))
+                        })
+                }
+                .is_err()
+            );
+            assert_eq!(monitor.recovery.journal.pending_transition().unwrap(), None);
+            let mut wrong = expected.clone();
+            wrong.sequence += 1;
+            assert!(
+                unsafe {
+                    monitor.recover_after_absent_transition_sync(&wrong, Duration::from_secs(3))
+                }
+                .is_err()
+            );
+            let evidence = unsafe {
+                monitor.recover_after_absent_transition_sync(&expected, Duration::from_secs(3))
             }
             .unwrap();
             evidence.cleanup.unwrap();
