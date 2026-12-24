@@ -9314,38 +9314,25 @@ mod tests {
                         })
                     }
                     .unwrap_err();
-                    if case == "owned-unpublished-retained" {
-                        assert!(matches!(
-                            failure,
-                            crate::transaction_record::PublishError::BeforePublication(_)
-                        ));
-                        assert_eq!(launch.head().unwrap().unwrap().state, State::Finalizing);
-                        // SAFETY: this owner observed a completed unmount and definite non-publication.
-                        unsafe { launch.retry_retained_after_unpublished_record() }.unwrap();
-                    } else {
-                        assert!(matches!(
-                            failure,
-                            crate::transaction_record::PublishError::PublishedButNotDurable(_)
-                        ));
-                        // SAFETY: the ambiguous-publication guard must reject this retry.
-                        assert!(
-                            unsafe { launch.retry_retained_after_unpublished_record() }.is_err()
-                        );
-                    }
-                    assert_eq!(launch.head().unwrap().unwrap().state, State::Retained);
-                    // SAFETY: duplicate recovery is rejected by this live owner.
+                    assert!(matches!(
+                        failure,
+                        crate::transaction_record::PublishError::PublishedButNotDurable(_)
+                    ));
+                    assert_eq!(
+                        launch.head().unwrap().unwrap().state,
+                        if case == "owned-unpublished-retained" {
+                            State::Finalizing
+                        } else {
+                            State::Retained
+                        }
+                    );
+                    // The durable intent makes both failures recovery-only.
                     assert!(unsafe { launch.retry_retained_after_unpublished_record() }.is_err());
                     drop(launch);
                     drop(owner);
-                    // SAFETY: the guest owns the quiescent retained fixture.
-                    let upper = unsafe {
-                        crate::storage::reopen_retained_btrfs_overlay(root.path(), &mut journal)
-                    }
-                    .unwrap();
+                    assert!(journal.pending_transition().unwrap().is_some());
                     assert_eq!(
-                        upper
-                            .read_file(std::path::Path::new("marker"), 128)
-                            .unwrap(),
+                        std::fs::read(layer.upper().join("marker")).unwrap(),
                         expected
                     );
                     continue;
