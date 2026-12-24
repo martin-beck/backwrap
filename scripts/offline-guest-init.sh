@@ -283,6 +283,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/descriptor-source-reject.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::descriptor_owner_loss_retains_inspectable_layers --nocapture > /tmp/descriptor-owner-loss.log 2>&1 || result=1
+    cat /tmp/descriptor-owner-loss.log
+    grep -q '^test transaction_owner::tests::descriptor_owner_loss_retains_inspectable_layers ... ok$' /tmp/descriptor-owner-loss.log || result=1
+    grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/descriptor-owner-loss.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload --nocapture > /tmp/owner-guarded-payload.log 2>&1 || result=$?
     cat /tmp/owner-guarded-payload.log
     grep -q '^test transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload ... ok$' /tmp/owner-guarded-payload.log || result=1

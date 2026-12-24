@@ -3164,6 +3164,33 @@ impl GuardianOwnerRecovery {
         }
     }
 
+    /// Inspect interrupted layers without relinquishing retained authority.
+    /// Both direct children must first have been fenced; that observation is
+    /// not sufficient to establish process or mount quiescence.
+    ///
+    /// # Safety
+    /// The caller must independently satisfy every obligation of
+    /// `inspect_interrupted_btrfs_pair`, authenticate the protected parent and
+    /// its namespace, exclude all remaining users and writers, and resolve
+    /// ambiguous publications. This does not authorize recovery or rollback.
+    pub unsafe fn inspect_interrupted(
+        &mut self,
+        parent: &std::path::Path,
+    ) -> io::Result<crate::storage::PairedInspection<'_>> {
+        if self.guardian_status.is_none() || self.owner_status.is_none() {
+            return Err(io::Error::other(
+                "guardian and owner have not both been fenced",
+            ));
+        }
+        self.recovery
+            .journal
+            .verify_cgroup_identity(&self.recovery.cgroup)?;
+        // SAFETY: the caller independently establishes the inspection obligations.
+        unsafe {
+            crate::storage::inspect_interrupted_btrfs_pair(parent, &mut self.recovery.journal)
+        }
+    }
+
     /// Observe guardian death, then kill and reap the exact owner.
     /// Each timeout is a separate best-effort budget; all handles are retained.
     ///
