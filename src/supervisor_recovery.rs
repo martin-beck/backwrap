@@ -11396,8 +11396,9 @@ mod tests {
     #[allow(clippy::zombie_processes)] // The guest deliberately kills the launcher.
     fn guardian_fences_during_failed_handoff_after_launcher_death() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{Read, Write};
         use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        use std::os::unix::net::UnixDatagram;
         const MODE: &str = "BACKWRAP_HANDOFF_FAILURE_CHILD";
         const TEST: &str = "supervisor_recovery::tests::guardian_fences_during_failed_handoff_after_launcher_death";
         if let Some(mode) = std::env::var_os(MODE) {
@@ -11425,6 +11426,10 @@ mod tests {
                 .spawn()
                 .unwrap();
             let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            let fixture = UnixDatagram::unbound().unwrap();
+            fixture
+                .connect(std::env::var_os("BACKWRAP_HANDOFF_TEST_SOCKET").unwrap())
+                .unwrap();
             // Arrange a broken or full inherited stderr before guardian exec.
             let saved_stderr = unsafe { libc::dup(libc::STDERR_FILENO) };
             assert!(saved_stderr >= 0);
@@ -11443,7 +11448,7 @@ mod tests {
                     0
                 );
                 let bytes = [120u8; 4096];
-                loop {
+                for _ in 0..4096 {
                     let written =
                         unsafe { libc::write(pipe[1], bytes.as_ptr().cast(), bytes.len()) };
                     if written < 0 {
@@ -11455,6 +11460,16 @@ mod tests {
                     }
                     assert!(written > 0);
                 }
+                assert_eq!(
+                    unsafe { libc::write(pipe[1], bytes.as_ptr().cast(), bytes.len()) },
+                    -1
+                );
+                assert_eq!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                let reader = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
+                crate::supervisor_transfer::send_descriptor(&fixture, reader.as_fd()).unwrap();
                 assert_eq!(unsafe { libc::fcntl(pipe[1], libc::F_SETFL, flags) }, 0);
             }
             assert_eq!(
@@ -11523,32 +11538,71 @@ mod tests {
                 .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
                 .unwrap();
             let root = tempfile::tempdir().unwrap();
+            let fixture = UnixDatagram::bind(root.path().join("fixture.sock")).unwrap();
+            fixture
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
             let mut launcher = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--ignored", "--nocapture"])
                 .env(MODE, mode)
                 .env("BACKWRAP_LAUNCHER_JOURNAL", root.path())
                 .env("BACKWRAP_LAUNCHER_GROUP", group_dir.path())
+                .env(
+                    "BACKWRAP_HANDOFF_TEST_SOCKET",
+                    root.path().join("fixture.sock"),
+                )
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut line = String::new();
-            let mut diagnostics = BufReader::new(launcher.stderr.take().unwrap());
+            let _retained_pipe_reader = if mode == "full-stderr" {
+                Some(crate::supervisor_transfer::receive_descriptor(&fixture).unwrap())
+            } else {
+                None
+            };
+            let mut diagnostics = launcher.stderr.take().unwrap();
+            let flags = unsafe { libc::fcntl(diagnostics.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe {
+                    libc::fcntl(
+                        diagnostics.as_raw_fd(),
+                        libc::F_SETFL,
+                        flags | libc::O_NONBLOCK,
+                    )
+                },
+                0
+            );
+            let mut bytes = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(8);
             let mut poll = libc::pollfd {
-                fd: diagnostics.get_ref().as_raw_fd(),
+                fd: diagnostics.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: the retained pipe is live and poll receives one entry.
-            assert!(
-                unsafe { libc::poll(&mut poll, 1, 8000) } > 0,
-                "{mode}: launcher timed out"
-            );
-            assert_ne!(
-                diagnostics.read_line(&mut line).unwrap(),
-                0,
-                "{mode}: launcher exited"
-            );
+            while !bytes.contains(&10) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "{mode}: launcher timed out");
+                assert!(
+                    unsafe {
+                        libc::poll(
+                            &mut poll,
+                            1,
+                            remaining.as_millis().min(i32::MAX as u128) as i32,
+                        )
+                    } > 0,
+                    "{mode}: launcher timed out"
+                );
+                let mut chunk = [0; 128];
+                match diagnostics.read(&mut chunk) {
+                    Ok(0) => panic!("{mode}: launcher exited"),
+                    Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(error) => panic!("{mode}: diagnostic read failed: {error}"),
+                }
+                assert!(bytes.len() <= 1024, "{mode}: diagnostic too long");
+            }
+            let line = std::str::from_utf8(&bytes).unwrap();
             let ids: Vec<i32> = line
                 .split_whitespace()
                 .map(|value| value.parse().unwrap())
@@ -11571,6 +11625,16 @@ mod tests {
                 let expected = std::fs::metadata(root.path().join("lock")).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(8);
                 loop {
+                    let mut guardian_poll = libc::pollfd {
+                        fd: guardian.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    assert_eq!(
+                        unsafe { libc::poll(&mut guardian_poll, 1, 0) },
+                        0,
+                        "{mode}: guardian exited before lock observation"
+                    );
                     let found = std::fs::read_dir(format!("/proc/{}/fd", ids[0]))
                         .ok()
                         .into_iter()
@@ -11580,6 +11644,11 @@ mod tests {
                         .any(|metadata| {
                             metadata.dev() == expected.dev() && metadata.ino() == expected.ino()
                         });
+                    assert_eq!(
+                        unsafe { libc::poll(&mut guardian_poll, 1, 0) },
+                        0,
+                        "{mode}: guardian exited during lock observation"
+                    );
                     if found {
                         break;
                     }
