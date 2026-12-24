@@ -12146,7 +12146,7 @@ mod tests {
                     }
                 }
                 if mode == "pre-ack"
-                    && entry.nr == libc::SYS_sendto as u64
+                    && [libc::SYS_sendto as u64, libc::SYS_write as u64].contains(&entry.nr)
                     && entry.args[0] == socket_fd as u64
                     && entry.args[2] == 1
                     && lock_sent
@@ -12196,14 +12196,12 @@ mod tests {
             assert_eq!(info.op, libc::PTRACE_SYSCALL_INFO_ENTRY);
             let entry = unsafe { info.u.entry };
             assert_eq!(entry.args[0], socket_fd as u64);
-            assert_eq!(
-                entry.nr,
-                if mode == "pre-receive" {
-                    libc::SYS_recvmsg as u64
-                } else {
-                    libc::SYS_sendto as u64
-                }
-            );
+            if mode == "pre-receive" {
+                assert_eq!(entry.nr, libc::SYS_recvmsg as u64);
+            } else {
+                assert!([libc::SYS_sendto as u64, libc::SYS_write as u64].contains(&entry.nr));
+                assert_eq!(entry.args[2], 1);
+            }
             assert_eq!(control.send(b"V").unwrap(), 1);
             assert_eq!(control.recv(&mut release).unwrap(), 1);
             assert_eq!(release, *b"R");
