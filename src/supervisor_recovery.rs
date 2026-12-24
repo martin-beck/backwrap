@@ -13777,7 +13777,7 @@ mod tests {
                 Ok(())
             });
         }
-        let mut guardian = guardian_command.spawn().unwrap();
+        let guardian = guardian_command.spawn().unwrap();
         drop(receiver);
         let mut marker = [0];
         owner
@@ -13789,7 +13789,12 @@ mod tests {
         assert_eq!(marker, *b"O");
         identity.kill().unwrap();
         owner.wait().unwrap();
-        assert!(guardian.wait().unwrap().success());
+        let guardian_result = guardian.wait_with_output().unwrap();
+        assert!(
+            guardian_result.status.success(),
+            "guardian failed: {}",
+            String::from_utf8_lossy(&guardian_result.stderr)
+        );
         assert!(!group.populated().unwrap());
         let reopened =
             unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
