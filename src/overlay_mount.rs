@@ -282,6 +282,7 @@ mod tests {
         std::fs::create_dir(journal_path.join("entries"))?;
         std::fs::create_dir(journal_path.join("staging"))?;
         std::fs::write(journal_path.join("lock"), b"")?;
+        let ns = PrivateMountNamespace::enter()?;
         // SAFETY: this test owns and protects the journal and storage.
         let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
         // SAFETY: this isolated test owns the journal.
@@ -307,7 +308,6 @@ mod tests {
         std::fs::create_dir(&target)?;
         std::fs::write(lower.join("file"), "before")?;
         let lower_fd = std::fs::File::open(&lower)?;
-        let ns = PrivateMountNamespace::enter()?;
         // SAFETY: the unready owner must fail before touching the target.
         assert!(unsafe { ns.mount_descriptor_layer(&lower_fd, &mut owner, &target) }.is_err());
         // SAFETY: this guest protects the retained parent and journal.
