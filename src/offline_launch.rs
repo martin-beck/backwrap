@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::isolation_plan::SocketPolicy;
 use crate::process_lifecycle::Cgroup;
-use crate::storage_workspace::MountedWorkspace;
+use crate::storage_workspace::{MountedDescriptorWorkspace, MountedWorkspace};
 use crate::supervisor_recovery::{WatchdogExchangeEvidence, WatchdogProcess};
 use crate::transaction_record::{Backend, State};
 
@@ -82,7 +82,7 @@ impl OfflineLaunchSpec {
 /// Owns the launch and its observations while retaining the workspace borrow.
 #[must_use = "retain independent recovery authority until all users are stopped"]
 pub struct OfflinePayloadLaunch<'a, 'mount> {
-    workspace: &'a mut MountedWorkspace<'mount>,
+    workspace: LaunchWorkspace<'a, 'mount>,
     watchdog: WatchdogProcess,
     result: std::os::unix::net::UnixStream,
     event: std::os::unix::net::UnixStream,
@@ -91,6 +91,43 @@ pub struct OfflinePayloadLaunch<'a, 'mount> {
     active_record: crate::transaction_record::Record,
     evidence: Option<WatchdogExchangeEvidence>,
     attempted: bool,
+}
+
+enum LaunchWorkspace<'a, 'mount> {
+    Path(&'a mut MountedWorkspace<'mount>),
+    Descriptor(&'a mut MountedDescriptorWorkspace<'mount>),
+}
+
+impl LaunchWorkspace<'_, '_> {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Path(workspace) => workspace.path(),
+            Self::Descriptor(workspace) => workspace.path(),
+        }
+    }
+
+    fn verify_active_root(&self) -> io::Result<()> {
+        match self {
+            Self::Path(workspace) => workspace.verify_active_root(),
+            Self::Descriptor(workspace) => workspace.verify_active_root(),
+        }
+    }
+
+    fn journal(&self) -> &crate::transaction_record::ProtectedJournal {
+        match self {
+            Self::Path(workspace) => workspace.journal(),
+            Self::Descriptor(workspace) => workspace.journal(),
+        }
+    }
+
+    unsafe fn journal_mut(&mut self) -> &mut crate::transaction_record::ProtectedJournal {
+        match self {
+            // SAFETY: the caller accepts the underlying journal obligations.
+            Self::Path(workspace) => unsafe { workspace.journal_mut() },
+            // SAFETY: the caller accepts the underlying journal obligations.
+            Self::Descriptor(workspace) => unsafe { workspace.journal_mut() },
+        }
+    }
 }
 
 enum Lifetime {
@@ -109,6 +146,23 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
     /// be replaced. No success here proves crash recovery or mount quiescence.
     pub unsafe fn spawn(
         workspace: &'a mut MountedWorkspace<'mount>,
+        spec: OfflineLaunchSpec,
+        cgroup: &Cgroup,
+        transaction_id: &str,
+    ) -> io::Result<Self> {
+        // SAFETY: the caller accepts the same launch and recovery obligations.
+        unsafe {
+            Self::spawn_inner(
+                LaunchWorkspace::Path(workspace),
+                spec,
+                cgroup,
+                transaction_id,
+            )
+        }
+    }
+
+    unsafe fn spawn_inner(
+        mut workspace: LaunchWorkspace<'a, 'mount>,
         spec: OfflineLaunchSpec,
         cgroup: &Cgroup,
         transaction_id: &str,
@@ -165,6 +219,53 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
     /// inherited by a payload. Guardian death can still race any operation.
     pub unsafe fn spawn_guarded(
         workspace: &'a mut MountedWorkspace<'mount>,
+        spec: OfflineLaunchSpec,
+        cgroup: &Cgroup,
+        transaction_id: &str,
+        guardian: crate::execution_authorization::Guardian,
+        authorization: &mut crate::execution_authorization::AuthorizationReceiver,
+    ) -> io::Result<Self> {
+        // SAFETY: the caller accepts the same guarded launch obligations.
+        unsafe {
+            Self::spawn_guarded_inner(
+                LaunchWorkspace::Path(workspace),
+                spec,
+                cgroup,
+                transaction_id,
+                guardian,
+                authorization,
+            )
+        }
+    }
+
+    /// Start a guarded payload with the descriptor-owned workspace.
+    ///
+    /// # Safety
+    /// The caller must satisfy all obligations of [`Self::spawn_guarded`],
+    /// including independent recovery and protected descriptor associations.
+    pub unsafe fn spawn_guarded_descriptor(
+        workspace: &'a mut MountedDescriptorWorkspace<'mount>,
+        spec: OfflineLaunchSpec,
+        cgroup: &Cgroup,
+        transaction_id: &str,
+        guardian: crate::execution_authorization::Guardian,
+        authorization: &mut crate::execution_authorization::AuthorizationReceiver,
+    ) -> io::Result<Self> {
+        // SAFETY: the caller accepts the same guarded launch obligations.
+        unsafe {
+            Self::spawn_guarded_inner(
+                LaunchWorkspace::Descriptor(workspace),
+                spec,
+                cgroup,
+                transaction_id,
+                guardian,
+                authorization,
+            )
+        }
+    }
+
+    unsafe fn spawn_guarded_inner(
+        mut workspace: LaunchWorkspace<'a, 'mount>,
         spec: OfflineLaunchSpec,
         cgroup: &Cgroup,
         transaction_id: &str,
@@ -1323,6 +1424,122 @@ mod tests {
         assert!(mounted.path().join("started").exists());
         assert!(!source.join("started").exists());
         // Independent transaction recovery is not proven by this fixture.
+        unsafe { mounted.unmount() }?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and offline supervisor in the guest"]
+    fn guarded_descriptor_workspace_executes_and_retains_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::execution_authorization::{
+            AuthorizationReceiver, AuthorizationSender, Guardian,
+        };
+        use crate::overlay_mount::PrivateMountNamespace;
+        use crate::storage::DescriptorStorageOwner;
+        use crate::storage_workspace::MountedDescriptorWorkspace;
+        use crate::transaction_record::{ProtectedJournal, Record};
+        use std::os::fd::FromRawFd;
+
+        let parent = tempfile::Builder::new()
+            .prefix("guarded-descriptor-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"before")?;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("entries"))?;
+        std::fs::create_dir(root.path().join("staging"))?;
+        std::fs::write(root.path().join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "guarded-descriptor".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let group_path = PathBuf::from(
+            std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").ok_or("missing cgroup parent")?,
+        )
+        .join("guarded-descriptor");
+        std::fs::create_dir(&group_path)?;
+        let namespace = PrivateMountNamespace::enter()?;
+        let parent_fd = std::fs::File::open(parent.path())?;
+        let source_fd = std::fs::File::open(&source)?;
+        let mut storage =
+            unsafe { DescriptorStorageOwner::new(journal, "guarded-descriptor".into()) };
+        unsafe { storage.prepare(&parent_fd, "overlay") }?;
+        unsafe { storage.prepare_baseline(&source_fd, "baseline") }?;
+        let group = unsafe { Cgroup::open(&group_path) }?;
+        unsafe {
+            storage
+                .journal()
+                .publish_cgroup_identity("guarded-descriptor", &group)
+        }?;
+        let target = parent.path().join("merged");
+        std::fs::create_dir(&target)?;
+        let mut mounted =
+            unsafe { MountedDescriptorWorkspace::mount(&mut storage, &namespace, &target) }?;
+        let mut guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        let make_guardian = |child: &std::process::Child| -> io::Result<Guardian> {
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe { Guardian::from_authenticated_pidfd(std::os::fd::OwnedFd::from_raw_fd(raw)) }
+        };
+        let identity = make_guardian(&guardian)?;
+        let sender_guardian = make_guardian(&guardian)?;
+        let (sender, receiver) = std::os::unix::net::UnixStream::pair()?;
+        let mut authorization = AuthorizationReceiver::new(receiver);
+        let authorizer = std::thread::spawn(move || {
+            AuthorizationSender::new(sender).authorize(
+                &sender_guardian,
+                [43; 16],
+                Duration::from_secs(12),
+            )
+        });
+        let mut launch = unsafe {
+            OfflinePayloadLaunch::spawn_guarded_descriptor(
+                &mut mounted,
+                OfflineLaunchSpec {
+                    supervisor: "/backwrap-offline-supervisor".into(),
+                    cgroup_path: group_path.clone(),
+                    helper: "/backwrap-exec-helper".into(),
+                    executable: "/work/restricted-payload".into(),
+                    arguments: vec!["--probe".into(), "/work/file".into()],
+                    timeout: Duration::from_secs(12),
+                    nonce: [43; 16],
+                    socket_policy: SocketPolicy::SeccompOffline,
+                },
+                &group,
+                "guarded-descriptor",
+                identity,
+                &mut authorization,
+            )
+        }?;
+        authorizer
+            .join()
+            .map_err(|_| "authorization thread panicked")??;
+        launch.exchange(Duration::from_secs(15))?;
+        assert!(launch.outcome()?.success());
+        drop(launch);
+        assert_eq!(mounted.journal().head()?.unwrap().state, State::Active);
+        assert_eq!(
+            std::fs::read(mounted.path().join("file"))?,
+            b"RESTRICTED_PAYLOAD_PASSED"
+        );
+        assert_eq!(std::fs::read(source.join("file"))?, b"before");
+        guardian.kill()?;
+        guardian.wait()?;
         unsafe { mounted.unmount() }?;
         Ok(())
     }
