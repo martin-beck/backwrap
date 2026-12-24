@@ -1364,6 +1364,11 @@ cgroup cleanup observations while the owner retains both handles on failure.
 This composition does not authenticate their association, preserve authority
 if the outer owner dies, reap unrelated descendants, or establish mount
 quiescence. It is not yet a production guardian launch or restart protocol.
+The guardian status observer reads a bounded response under an absolute
+deadline from a caller-authenticated connected socket. It rejects malformed,
+ambiguous or authority-claiming status and validates its journal record. The
+snapshot remains historical observation only: it is not proof of present
+quiescence, durability, endpoint identity or authority to recover or clean up.
 A one-shot sender retains its preparing journal and cgroup handles while it
 checks the transaction association, transfers the lock and waits for an exact
 acknowledgement. Failed or ambiguous transfers cannot be retried on that

@@ -16,6 +16,8 @@ pub mod exec_observation;
 pub mod execution_authorization;
 #[cfg(target_os = "linux")]
 pub mod export_fidelity;
+#[cfg(target_os = "linux")]
+pub mod guardian_status;
 pub mod isolation_plan;
 #[cfg(target_os = "linux")]
 pub mod landlock_probe;
