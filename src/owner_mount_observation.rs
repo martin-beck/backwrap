@@ -38,7 +38,7 @@ fn validate_target(target: &Path) -> io::Result<()> {
 fn open_owner_target(owner: &OwnedChild, target: &Path) -> io::Result<std::fs::File> {
     validate_target(target)?;
     let path = Path::new("/proc")
-        .join(owner.identity().pid().to_string())
+        .join(owner.unreaped_pid()?.to_string())
         .join("root")
         .join(target.strip_prefix("/").expect("absolute path"));
     std::fs::File::open(path)
@@ -48,7 +48,8 @@ fn open_owner_target(owner: &OwnedChild, target: &Path) -> io::Result<std::fs::F
 ///
 /// # Safety
 /// The caller must exclusively own waits for this exact child, prevent PID
-/// reuse, protect its namespace and all reachable paths, authenticate the
+/// reuse by excluding external reapers and auto-reaping, protect its namespace
+/// and all reachable paths, authenticate the
 /// expected descriptor and cgroup, and exclude concurrent mount replacement.
 /// `/proc` and descriptor checks do not enforce any of these obligations.
 pub unsafe fn observe_owner_mount(
@@ -88,5 +89,45 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let replacement = std::fs::File::open(&target).unwrap();
         assert!(!crate::overlay_mount::same_live_directory(&retained, &replacement).unwrap());
+    }
+
+    #[test]
+    fn reaped_owner_is_rejected_before_numeric_pid_lookup() {
+        let child = std::process::Command::new("/bin/true").spawn().unwrap();
+        // SAFETY: this test exclusively owns the child and its wait status.
+        let mut owner = match unsafe { OwnedChild::acquire(child) } {
+            Ok(owner) => owner,
+            Err(_) => panic!("pidfd acquisition failed"),
+        };
+        owner.wait(std::time::Duration::from_secs(3)).unwrap();
+        let error = open_owner_target(&owner, Path::new("/")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "child was reaped; numeric PID is no longer owned"
+        );
+    }
+
+    #[test]
+    fn timed_out_owner_remains_observable_until_reaped() {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // SAFETY: this test exclusively owns the child and its wait status.
+        let mut owner = match unsafe { OwnedChild::acquire(child) } {
+            Ok(owner) => owner,
+            Err(_) => panic!("pidfd acquisition failed"),
+        };
+        assert_eq!(
+            owner
+                .wait(std::time::Duration::from_millis(10))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(open_owner_target(&owner, Path::new("/")).is_ok());
+        owner.kill().unwrap();
+        owner.wait(std::time::Duration::from_secs(3)).unwrap();
+        assert!(open_owner_target(&owner, Path::new("/")).is_err());
     }
 }

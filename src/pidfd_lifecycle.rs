@@ -19,6 +19,7 @@ pub struct ChildIdentity {
 pub struct OwnedChild {
     child: Child,
     identity: ChildIdentity,
+    reaped: bool,
 }
 
 /// Identity acquisition failed; ownership of the child remains with the caller.
@@ -45,7 +46,11 @@ impl OwnedChild {
         open: impl FnOnce(&Child) -> io::Result<ChildIdentity>,
     ) -> Result<Self, AcquireError> {
         match open(&child) {
-            Ok(identity) => Ok(Self { child, identity }),
+            Ok(identity) => Ok(Self {
+                child,
+                identity,
+                reaped: false,
+            }),
             Err(error) => Err(AcquireError { child, error }),
         }
     }
@@ -74,7 +79,20 @@ impl OwnedChild {
     /// Callers must close stdin and concurrently drain piped output as needed;
     /// this method neither closes nor drains streams.
     pub fn wait(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
-        self.identity.wait(&mut self.child, timeout)
+        let status = self.identity.wait(&mut self.child, timeout)?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    /// Return the numeric PID only while this owner has not reaped the child.
+    /// External reapers and SIGCHLD auto-reaping must still be excluded.
+    pub(crate) fn unreaped_pid(&self) -> io::Result<u32> {
+        if self.reaped {
+            return Err(io::Error::other(
+                "child was reaped; numeric PID is no longer owned",
+            ));
+        }
+        Ok(self.identity.pid())
     }
 
     /// Signal the retained pidfd. Wait separately to confirm reaping.
