@@ -36,6 +36,8 @@ pub mod offline_syscalls;
 #[cfg(target_os = "linux")]
 pub mod overlay_mount;
 #[cfg(target_os = "linux")]
+pub mod owner_mount_observation;
+#[cfg(target_os = "linux")]
 pub mod pidfd_lifecycle;
 #[cfg(target_os = "linux")]
 pub mod process_lifecycle;
