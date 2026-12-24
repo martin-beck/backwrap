@@ -6,7 +6,9 @@
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
+use std::time::Duration;
 
+use crate::intent_observer::IntentObserver;
 use crate::transaction_record::TransitionIntent;
 
 const MAX_OBSERVATION: usize = 16_384;
@@ -70,16 +72,39 @@ impl FixtureObservation {
         self.record_then_deny_with(actual, &mut |_| Ok(()))
     }
 
+    fn observe_then_deny_with(
+        &mut self,
+        observer: &mut IntentObserver,
+        timeout: Duration,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.status != ObservationStatus::Unattempted {
+            return Err(io::Error::other("fixture observation already attempted"));
+        }
+        // Consume this fixture even when the channel is malformed or incomplete.
+        self.status = ObservationStatus::Uncertain;
+        let actual = observer.observe(&self.expected, timeout)?;
+        self.publish_observation_with(&actual, inject)
+    }
+
     fn record_then_deny_with(
         &mut self,
         actual: &TransitionIntent,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
     ) -> io::Result<()> {
-        use rustix::fs::{self, Mode, OFlags, RenameFlags};
         if self.status != ObservationStatus::Unattempted {
             return Err(io::Error::other("fixture observation already attempted"));
         }
         self.status = ObservationStatus::Uncertain;
+        self.publish_observation_with(actual, inject)
+    }
+
+    fn publish_observation_with(
+        &mut self,
+        actual: &TransitionIntent,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use rustix::fs::{self, Mode, OFlags, RenameFlags};
         if actual != &self.expected {
             return Err(io::Error::other("fixture intent mismatch"));
         }
@@ -122,6 +147,8 @@ impl FixtureObservation {
 mod tests {
     use super::*;
     use crate::transaction_record::{Backend, JournalPosition, Record, State};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
 
     fn intent() -> TransitionIntent {
         let previous = Record {
@@ -156,6 +183,144 @@ mod tests {
                 intent(),
             )
         }
+    }
+
+    fn proposal_stream(proposal: &TransitionIntent) -> io::Result<(UnixStream, UnixStream)> {
+        let (reader, mut writer) = UnixStream::pair()?;
+        let bytes = serde_json::to_vec(proposal).map_err(io::Error::other)?;
+        writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        writer.write_all(&bytes)?;
+        writer.shutdown(Shutdown::Write)?;
+        Ok((reader, writer))
+    }
+
+    #[test]
+    fn stream_observation_records_durably_but_never_acknowledges() -> io::Result<()> {
+        use std::io::Read;
+        let parent = tempfile::tempdir()?;
+        let mut fixture = make_fixture(parent.path())?;
+        let (reader, mut writer) = proposal_stream(&intent())?;
+        let mut observer = IntentObserver::new(reader);
+        let error = fixture
+            .observe_then_deny_with(&mut observer, Duration::from_secs(1), &mut |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "fixture deliberately denies authorization"
+        );
+        assert_eq!(fixture.status, ObservationStatus::Durable);
+        let bytes = std::fs::read(parent.path().join("receipt").join(PUBLISHED))?;
+        assert_eq!(
+            serde_json::from_slice::<TransitionIntent>(&bytes)?,
+            intent()
+        );
+        assert!(
+            fixture
+                .observe_then_deny_with(&mut observer, Duration::from_secs(1), &mut |_| Ok(()))
+                .is_err()
+        );
+        drop(observer);
+        let mut response = Vec::new();
+        writer.read_to_end(&mut response)?;
+        assert!(response.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stream_mismatch_and_incomplete_frame_consume_without_receipt() -> io::Result<()> {
+        for mismatch in [false, true] {
+            let parent = tempfile::tempdir()?;
+            let mut fixture = make_fixture(parent.path())?;
+            let mut proposal = intent();
+            proposal.previous.record.transaction_id = "different".into();
+            proposal.target.record.transaction_id = "different".into();
+            let (reader, writer) = if mismatch {
+                proposal_stream(&proposal)?
+            } else {
+                let (reader, mut writer) = UnixStream::pair()?;
+                writer.write_all(&[0, 0, 0, 4, b'{'])?;
+                writer.shutdown(Shutdown::Write)?;
+                (reader, writer)
+            };
+            let mut observer = IntentObserver::new(reader);
+            assert!(
+                fixture
+                    .observe_then_deny_with(&mut observer, Duration::from_secs(1), &mut |_| Ok(()))
+                    .is_err()
+            );
+            assert_eq!(fixture.status, ObservationStatus::Uncertain);
+            assert!(!parent.path().join("receipt").join(PUBLISHED).exists());
+            assert!(!parent.path().join("staging").join(STAGED).exists());
+            assert!(
+                fixture
+                    .observe_then_deny_with(&mut observer, Duration::from_secs(1), &mut |_| Ok(()))
+                    .is_err()
+            );
+            drop(writer);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_timeout_consumes_fixture_without_receipt() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let mut fixture = make_fixture(parent.path())?;
+        let (reader, _writer) = UnixStream::pair()?;
+        let mut observer = IntentObserver::new(reader);
+        let error = fixture
+            .observe_then_deny_with(&mut observer, Duration::from_millis(30), &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(fixture.status, ObservationStatus::Uncertain);
+        assert!(!parent.path().join("receipt").join(PUBLISHED).exists());
+        assert!(!parent.path().join("staging").join(STAGED).exists());
+        assert!(
+            fixture
+                .observe_then_deny_with(&mut observer, Duration::from_secs(1), &mut |_| Ok(()))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stream_receipt_faults_are_terminal_and_preserve_evidence() -> io::Result<()> {
+        for fault in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::ReceiptSync,
+            Stage::StagingSync,
+        ] {
+            let parent = tempfile::tempdir()?;
+            let mut fixture = make_fixture(parent.path())?;
+            let (reader, _writer) = proposal_stream(&intent())?;
+            let mut observer = IntentObserver::new(reader);
+            assert!(
+                fixture
+                    .observe_then_deny_with(&mut observer, Duration::from_secs(1), &mut |stage| {
+                        if stage == fault {
+                            Err(io::Error::other("injected"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .is_err()
+            );
+            assert_eq!(fixture.status, ObservationStatus::Uncertain);
+            assert!(
+                parent.path().join("staging").join(STAGED).exists()
+                    || parent.path().join("receipt").join(PUBLISHED).exists()
+            );
+            assert!(
+                fixture
+                    .observe_then_deny_with(&mut observer, Duration::from_secs(1), &mut |_| Ok(()))
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -341,6 +506,191 @@ mod tests {
             unsafe { FixtureObservation::new(dir.try_clone()?.into(), dir.into(), intent()) }
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and real owner executables"]
+    fn real_owner_proposal_is_recorded_but_denied() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::isolation_plan::SocketPolicy;
+        use crate::offline_launch::OfflineLaunchSpec;
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_owner::{DescriptorWorkspaceSpec, GatedOwnerLaunch};
+        use crate::transaction_record::ProtectedJournal;
+        use std::path::Path;
+        use std::process::Command;
+
+        for fault in [
+            None,
+            Some(Stage::Write),
+            Some(Stage::FileSync),
+            Some(Stage::Publish),
+            Some(Stage::ReceiptSync),
+            Some(Stage::StagingSync),
+        ] {
+            let group_dir = tempfile::Builder::new()
+                .prefix("receipt-owner-group-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                        .ok_or("missing cgroup parent")?,
+                )?;
+            let parent = tempfile::Builder::new()
+                .prefix("receipt-owner-storage-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").ok_or("missing Btrfs parent")?,
+                )?;
+            let source = parent.path().join("source");
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()?
+                    .success()
+            );
+            std::fs::write(source.join("file"), b"before")?;
+            std::fs::copy(
+                "/backwrap-restricted-payload",
+                source.join("restricted-payload"),
+            )?;
+            let target = parent.path().join("merged");
+            std::fs::create_dir(&target)?;
+            let root = tempfile::tempdir()?;
+            std::fs::create_dir(root.path().join("entries"))?;
+            std::fs::create_dir(root.path().join("staging"))?;
+            std::fs::write(root.path().join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+            let mut expected = intent();
+            expected.previous.record.transaction_id = "receipt-owner".into();
+            expected.target.record.transaction_id = "receipt-owner".into();
+            unsafe { journal.initialize(&expected.previous.record) }?;
+            let group = unsafe { Cgroup::open(group_dir.path()) }?;
+            unsafe { journal.publish_cgroup_identity("receipt-owner", &group) }?;
+            let source_fd = std::fs::File::open(&source)?;
+            let parent_fd = std::fs::File::open(parent.path())?;
+            let (manager, owner_channel) = UnixStream::pair()?;
+            let mut launch = unsafe {
+                GatedOwnerLaunch::spawn_descriptor_workspace_with_intent_channel(
+                    Path::new("/backwrap-transaction-owner"),
+                    root.path(),
+                    group_dir.path(),
+                    "receipt-owner",
+                    Duration::from_secs(20),
+                    journal,
+                    group,
+                    DescriptorWorkspaceSpec {
+                        source: &source_fd,
+                        source_path: &source,
+                        parent: &parent_fd,
+                        parent_path: parent.path(),
+                        target: &target,
+                    },
+                    OfflineLaunchSpec {
+                        supervisor: "/backwrap-offline-supervisor".into(),
+                        cgroup_path: group_dir.path().to_owned(),
+                        helper: "/backwrap-exec-helper".into(),
+                        executable: "/work/restricted-payload".into(),
+                        arguments: vec!["--probe".into(), "/work/file".into()],
+                        timeout: Duration::from_secs(12),
+                        nonce: [9; 16],
+                        socket_policy: SocketPolicy::SeccompOffline,
+                    },
+                    &owner_channel,
+                )
+            }
+            .map_err(|_| io::Error::other("owner start failed"))?;
+            drop(owner_channel);
+            let owner_pid = launch.owner_mut().identity().pid();
+            let mut launch = unsafe {
+                launch.prepare_and_authorize(
+                    Path::new("/backwrap-transaction-guardian"),
+                    parent.path(),
+                    Duration::from_secs(12),
+                )
+            }
+            .map_err(|error| io::Error::other(format!("owner preparation: {}", error.error)))?;
+            assert_eq!(
+                launch.journal().head_position()?,
+                Some(expected.previous.clone())
+            );
+            let receipt = tempfile::tempdir()?;
+            std::fs::create_dir(receipt.path().join("receipt"))?;
+            std::fs::create_dir(receipt.path().join("staging"))?;
+            let mut observation = unsafe {
+                FixtureObservation::new(
+                    std::fs::File::open(receipt.path().join("receipt"))?.into(),
+                    std::fs::File::open(receipt.path().join("staging"))?.into(),
+                    expected.clone(),
+                )
+            }?;
+            let mut observer = IntentObserver::new(manager);
+            assert!(
+                observation
+                    .observe_then_deny_with(&mut observer, Duration::from_secs(8), &mut |stage| {
+                        if Some(stage) == fault {
+                            Err(io::Error::other("injected guest fault"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                observation.status,
+                if fault.is_none() {
+                    ObservationStatus::Durable
+                } else {
+                    ObservationStatus::Uncertain
+                }
+            );
+            let published = receipt.path().join("receipt").join(PUBLISHED);
+            assert_eq!(
+                published.exists(),
+                fault.is_none() || matches!(fault, Some(Stage::ReceiptSync | Stage::StagingSync))
+            );
+            if published.exists() {
+                assert_eq!(
+                    serde_json::from_slice::<TransitionIntent>(&std::fs::read(published)?)?,
+                    expected
+                );
+            }
+            assert!(
+                observation
+                    .observe_then_deny_with(&mut observer, Duration::from_secs(1), &mut |_| Ok(()))
+                    .is_err()
+            );
+            assert!(
+                launch
+                    .guarded_payload_result(Duration::from_secs(8))
+                    .is_err()
+            );
+            assert_eq!(
+                launch.journal().head_position()?,
+                Some(expected.previous.clone())
+            );
+            assert!(launch.journal().pending_transition()?.is_none());
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            assert!(launch.guardian_alive()?);
+            assert!(!parent.path().join("overlay/upper/file").exists());
+            assert_eq!(std::fs::read(source.join("file"))?, b"before");
+            assert!(
+                std::fs::read_to_string(group_dir.path().join("cgroup.procs"))?
+                    .trim()
+                    .is_empty()
+            );
+            let mountinfo = std::fs::read_to_string(format!("/proc/{owner_pid}/mountinfo"))?;
+            assert!(mountinfo.lines().any(|line| {
+                line.split_once(" - ").is_some_and(|(before, after)| {
+                    before.split_whitespace().nth(4) == target.to_str()
+                        && after.split_whitespace().next() == Some("overlay")
+                })
+            }));
+            let guardian = launch.guardian_mut().ok_or("missing guardian")?.child_mut();
+            guardian.kill()?;
+            guardian.wait()?;
+            launch.owner_mut().kill()?;
+            launch.owner_mut().wait(Duration::from_secs(3))?;
+            eprintln!("MANAGER_OWNER_RECEIPT_SCENARIO_PASSED={fault:?}");
+        }
         Ok(())
     }
 
