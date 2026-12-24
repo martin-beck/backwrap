@@ -11055,6 +11055,60 @@ mod tests {
     }
 
     #[test]
+    fn guardian_handoff_before_ack_boundary_is_deterministic() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixDatagram;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "pre-ack".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        let filler = receiver.try_clone().unwrap();
+        filler.set_nonblocking(true).unwrap();
+        loop {
+            match filler.send(b"x") {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("saturating acknowledgement queue: {error}"),
+            }
+        }
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let root_path = root.path().to_owned();
+        let receiver_thread = std::thread::spawn(move || {
+            let received = crate::supervisor_transfer::receive_descriptor(&receiver).unwrap();
+            let adopted = unsafe { ProtectedJournal::adopt_lock(&root_path, received) }.unwrap();
+            assert_eq!(adopted.head().unwrap().unwrap().state, State::Preparing);
+            ready_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            assert!(receiver.send(b"A").is_err());
+            adopted
+        });
+        crate::supervisor_transfer::send_descriptor(&sender, lock.as_fd()).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(lock);
+        drop(sender);
+        resume_tx.send(()).unwrap();
+        let adopted = receiver_thread.join().unwrap();
+        drop(journal);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(adopted);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
+    }
+
+    #[test]
     #[ignore = "requires disposable cgroup and actual guardian executable"]
     fn guardian_owner_death_fences_owner_before_unknown() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
