@@ -1788,9 +1788,7 @@ mod tests {
                                 assert_eq!(proposal.target.record, target_record);
                             }
                             if scenario == "composed-intent-full" {
-                                let mut diagnostic = [0; 1];
-                                owner.owner_channel.recv(&mut diagnostic).unwrap();
-                                assert_eq!(&diagnostic, b"T");
+                                std::thread::sleep(Duration::from_secs(4));
                             }
                             let before = std::time::Instant::now();
                             assert!(
@@ -1800,6 +1798,16 @@ mod tests {
                             );
                             assert!(before.elapsed() < Duration::from_secs(8));
                             assert!(scenario_started.elapsed() < Duration::from_secs(20));
+                            if scenario == "composed-intent-full" {
+                                let manager = intent_manager.as_mut().unwrap();
+                                manager
+                                    .set_read_timeout(Some(Duration::from_secs(2)))
+                                    .unwrap();
+                                let mut discarded = Vec::new();
+                                manager.read_to_end(&mut discarded).unwrap();
+                                assert!(!discarded.is_empty());
+                                assert!(discarded.iter().all(|byte| *byte == 0x5a));
+                            }
                             assert_eq!(
                                 owner.journal().head().unwrap().unwrap().state,
                                 State::Preparing
