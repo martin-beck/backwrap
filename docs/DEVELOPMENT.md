@@ -49,6 +49,26 @@ Use disposable guests for hostile execution and preserve user data. Do not claim
 rollback of external network effects, charges, disclosure or unsupported
 operations; report actual enforced guarantees and fail closed when required.
 
+## Image qualification guest
+
+`scripts/image-guest-test.sh` takes a kernel image and requires
+`BACKWRAP_OVERLAY_MODULE` and `BACKWRAP_BTRFS_MODULE_DIR` to identify the
+corresponding compressed modules from the same kernel build. An unreadable
+kernel or module fails before the guest is constructed. Module existence does
+not establish that a module matches: select and verify the build yourself.
+`BACKWRAP_GUEST_MEMORY_MIB` selects guest memory in MiB (default 1024); use a
+larger value, such as 2048, if a large initramfs fails to unpack. Set
+`BACKWRAP_GUEST_ACCEL=kvm` only when KVM is available. Guest images and logs
+are retained under `BACKWRAP_GUEST_TMPDIR`, or `/srv/data/projects` by default.
+
+One comparison of an image fixture on Ubuntu `7.0.0-44-generic` observed
+Btrfs extent-buffer warnings during final unmount; the same fixture on Proxmox
+`7.0.14-29-pve` with matching modules completed without those warnings. This
+is a limited comparison, not a universal kernel requirement or proof that any
+warning is harmless. The guest log checker continues to reject these warnings
+even when the test result is successful. Preserve the console and investigate
+any failure rather than suppressing it.
+
 The current coordinator version only supports direct-child worktree paths for
 optional execution envelopes, while this environment uses Git-created worktrees
 under `/home/martin/.codex/worktrees/<name>/backwrap`. Until upstream supports

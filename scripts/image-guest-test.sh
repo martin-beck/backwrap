@@ -10,6 +10,17 @@ helper=${3:?provide absolute path to backwrap-exec-helper}
 copy_supervisor=${4:?provide absolute path to backwrap-copy-supervisor}
 copy_test=${5:?provide absolute path to the copy-stage qualification test binary}
 fixture_supervisor=${6:?provide absolute path to backwrap-fixture-supervisor}
+memory=${BACKWRAP_GUEST_MEMORY_MIB:-1024}
+case "$memory" in
+    ""|*[!0-9]*) echo "BACKWRAP_GUEST_MEMORY_MIB must be a positive integer in MiB" >&2; exit 1 ;;
+esac
+case "$memory" in *[1-9]*) ;; *) echo "BACKWRAP_GUEST_MEMORY_MIB must be a positive integer in MiB" >&2; exit 1 ;; esac
+[ -r "$kernel" ] || { echo "Guest kernel is unreadable: $kernel" >&2; exit 1; }
+module_dir=${BACKWRAP_BTRFS_MODULE_DIR:?set BACKWRAP_BTRFS_MODULE_DIR to the selected kernel module tree}
+overlay_module=${BACKWRAP_OVERLAY_MODULE:?set BACKWRAP_OVERLAY_MODULE to the selected kernel overlay.ko.zst}
+for module in "$overlay_module" "$module_dir/lib/crypto/libblake2b.ko.zst" "$module_dir/lib/raid6/raid6_pq.ko.zst" "$module_dir/crypto/xor.ko.zst" "$module_dir/fs/btrfs/btrfs.ko.zst"; do
+    [ -r "$module" ] || { echo "Guest module is unreadable: $module; use modules built for the selected kernel" >&2; exit 1; }
+done
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-image-guest.XXXXXX")
 disk=$work_dir/scratch.img
 truncate -s 256M "$disk"
@@ -23,7 +34,7 @@ cp /usr/bin/busybox "$root/usr/bin/busybox"
 ln -s busybox "$root/usr/bin/sh"
 cp /usr/bin/bwrap "$root/usr/bin/bwrap"
 for applet in sh mount umount mkdir poweroff insmod; do ln -s busybox "$root/bin/$applet"; done
-zstd -dc "${BACKWRAP_OVERLAY_MODULE:?provide the matching compressed overlay module}" > "$root/overlay.ko"
+zstd -dc "$overlay_module" > "$root/overlay.ko"
 cp /usr/sbin/mke2fs "$root/usr/sbin/mke2fs"
 cp /usr/bin/rsync "$root/usr/bin/rsync"
 cp /usr/bin/btrfs "$root/usr/bin/btrfs"
@@ -35,7 +46,6 @@ for executable in /usr/sbin/mke2fs /usr/sbin/mkfs.btrfs /usr/bin/rsync /usr/bin/
         [ -e "$root/usr/lib/x86_64-linux-gnu/${lib##*/}" ] || cp "$lib" "$root/usr/lib/x86_64-linux-gnu/"
     done
 done
-module_dir=${BACKWRAP_BTRFS_MODULE_DIR:?provide the matching kernel module tree}
 for module in lib/crypto/libblake2b lib/raid6/raid6_pq crypto/xor fs/btrfs/btrfs; do
     name=${module##*/}
     zstd -dc "$module_dir/$module.ko.zst" > "$root/$name.ko"
@@ -50,7 +60,7 @@ cp scripts/image-guest-init.sh "$root/init"
 chmod +x "$root/init"
 (cd "$root" && find . -print | cpio -o -H newc > "$work_dir/initramfs.cpio")
 echo "Guest artifacts: $work_dir"
-timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m "${BACKWRAP_GUEST_MEMORY_MIB:-1024}" -smp 2 \
+timeout 180 qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m "$memory" -smp 2 \
     -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" \
     -drive "file=$disk,format=raw,if=virtio" -append "console=ttyS0 panic=-1 rdinit=/init" > "$work_dir/console.log" 2>&1
 python3 "$(dirname "$0")/check_guest_log.py" "$work_dir/console.log"
