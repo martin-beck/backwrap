@@ -1,5 +1,14 @@
 # Design
 
+The caller-protected real owner launch can now retain its launch authority
+while observing a payload outcome, and on observed guardian death transfer the
+same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,
+owner death, malformed reply or failed handoff returns retained launch state;
+both individual fencing outcomes must be inspected. This continuation does
+not reconcile interrupted journal writes, prove mount quiescence, clean up, or
+provide authenticated management or restart recovery. Its caller must protect
+all handles, exclude competing waiters and preserve independent recovery.
+
 The internal owner launcher asks its guardian to retain a pidfd for the outer
 launcher as well as the owner, including while its journal handoff is pending.
 If either exits, the guardian attempts to kill

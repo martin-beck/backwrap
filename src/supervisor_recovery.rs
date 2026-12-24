@@ -11084,6 +11084,60 @@ mod tests {
     }
 
     #[test]
+    fn guardian_owner_retains_partial_fence_when_owner_wait_authority_is_lost() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "partial-fence".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("partial-fence", &group) }.unwrap();
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut guardian_child = Command::new("sleep").arg("30").spawn().unwrap();
+        guardian_child.kill().unwrap();
+        let guardian = TransactionGuardianProcess {
+            child: guardian_child,
+            channel,
+            child_socket_fd: -1,
+        };
+        let owner = unsafe {
+            crate::pidfd_lifecycle::OwnedChild::acquire(
+                Command::new("sleep").arg("30").spawn().unwrap(),
+            )
+        }
+        .unwrap_or_else(|_| panic!("pidfd unavailable"));
+        owner.kill().unwrap();
+        let mut status = 0;
+        // A competing waiter violates production prerequisites and forces
+        // partial fencing without caching the child exit status.
+        assert_eq!(
+            unsafe { libc::waitpid(owner.identity().pid() as i32, &mut status, 0) },
+            owner.identity().pid() as i32
+        );
+        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        let evidence = unsafe { monitor.fence_owner(Duration::from_secs(2)) };
+        assert!(evidence.guardian.is_ok());
+        assert!(evidence.owner.is_err());
+        assert!(unsafe { monitor.inspect_interrupted(root.path()) }.is_err());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert_eq!(
+            monitor.recovery.journal_head().unwrap().unwrap().state,
+            State::Preparing
+        );
+    }
+
+    #[test]
     fn interrupted_inspection_rejects_partial_fence_and_unassociated_cgroup() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
         let root = tempfile::tempdir().unwrap();
