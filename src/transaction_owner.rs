@@ -1473,7 +1473,9 @@ mod tests {
             if self.complete {
                 return Ok(());
             }
-            let launch = self.launch.as_mut().expect("launch retained");
+            let Some(launch) = self.launch.as_mut() else {
+                return Err(io::Error::other("launch authority was transferred"));
+            };
             let guardian = launch
                 .guardian_mut()
                 .map(|guardian| stop_child(guardian.child_mut()))
@@ -1827,6 +1829,100 @@ mod tests {
                             let mountinfo =
                                 std::fs::read_to_string(format!("/proc/{owner_pid}/mountinfo"))
                                     .unwrap();
+                            let observed_root = std::fs::File::open(
+                                Path::new("/proc")
+                                    .join(owner_pid.to_string())
+                                    .join("root")
+                                    .join(target.strip_prefix("/").unwrap()),
+                            )
+                            .unwrap();
+                            let wrong_root = std::fs::File::open(parent.path()).unwrap();
+                            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+                            let observed = unsafe {
+                                crate::owner_mount_observation::observe_owner_mount(
+                                    owner.owner_mut(),
+                                    &target,
+                                    &observed_root,
+                                    &group,
+                                )
+                            }
+                            .unwrap();
+                            assert!(observed.matches_expected_root);
+                            assert!(!observed.payload_cgroup_populated);
+                            let mismatched = unsafe {
+                                crate::owner_mount_observation::observe_owner_mount(
+                                    owner.owner_mut(),
+                                    &target,
+                                    &wrong_root,
+                                    &group,
+                                )
+                            }
+                            .unwrap();
+                            assert!(!mismatched.matches_expected_root);
+                            let replacement_path = parent.path().join("replacement-check");
+                            std::fs::create_dir(&replacement_path).unwrap();
+                            let replacement = std::fs::File::open(
+                                Path::new("/proc")
+                                    .join(owner_pid.to_string())
+                                    .join("root")
+                                    .join(replacement_path.strip_prefix("/").unwrap()),
+                            )
+                            .unwrap();
+                            let before_replacement = unsafe {
+                                crate::owner_mount_observation::observe_owner_mount(
+                                    owner.owner_mut(),
+                                    &replacement_path,
+                                    &replacement,
+                                    &group,
+                                )
+                            }
+                            .unwrap();
+                            assert!(before_replacement.matches_expected_root);
+                            std::fs::rename(
+                                &replacement_path,
+                                parent.path().join("replacement-old"),
+                            )
+                            .unwrap();
+                            std::fs::create_dir(&replacement_path).unwrap();
+                            let after_replacement = unsafe {
+                                crate::owner_mount_observation::observe_owner_mount(
+                                    owner.owner_mut(),
+                                    &replacement_path,
+                                    &replacement,
+                                    &group,
+                                )
+                            }
+                            .unwrap();
+                            assert!(!after_replacement.matches_expected_root);
+                            drop(replacement);
+                            if scenario == "composed-intent-denied" {
+                                use std::os::fd::AsRawFd;
+                                owner.owner_mut().kill().unwrap();
+                                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                                loop {
+                                    let mut pollfd = libc::pollfd {
+                                        fd: owner.owner_mut().identity().as_fd().as_raw_fd(),
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    };
+                                    if unsafe { libc::poll(&mut pollfd, 1, 0) } > 0 {
+                                        break;
+                                    }
+                                    assert!(std::time::Instant::now() < deadline);
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                                assert!(
+                                    unsafe {
+                                        crate::owner_mount_observation::observe_owner_mount(
+                                            owner.owner_mut(),
+                                            &target,
+                                            &observed_root,
+                                            &group,
+                                        )
+                                    }
+                                    .is_err()
+                                );
+                            }
                             assert!(
                                 mountinfo.lines().any(|line| {
                                     let Some((before, after)) = line.split_once(" - ") else {
