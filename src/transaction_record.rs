@@ -1221,7 +1221,7 @@ pub struct JournalPosition {
 
 #[cfg(target_os = "linux")]
 impl TransitionIntent {
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         self.previous.record.validate()?;
         self.target.record.validate()?;
         if self.version != 1

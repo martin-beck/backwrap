@@ -11,7 +11,8 @@ use crate::transaction_record::TransitionIntent;
 
 const MAX_INTENT_BYTES: usize = 16_384;
 
-/// A caller-protected channel is consumed after one observation attempt.
+/// A caller-protected channel is consumed after one observation attempt. This
+/// state is per object; callers must prevent duplicated or adopted readers.
 /// The returned value is not proof of an operation, a durable receipt, or an
 /// authenticated peer. This observer never writes an acknowledgement.
 pub struct IntentObserver {
@@ -58,6 +59,7 @@ impl IntentObserver {
         read_exact_until(&mut self.peer, &mut bytes, deadline)?;
         let intent: TransitionIntent = serde_json::from_slice(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        intent.validate()?;
         if &intent != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -189,6 +191,80 @@ mod tests {
             let mut observer = IntentObserver::new(reader);
             assert!(observer.observe(&expected, Duration::from_secs(1)).is_err());
             assert!(observer.observe(&expected, Duration::from_secs(1)).is_err());
+        }
+    }
+
+    #[test]
+    fn matching_invalid_semantics_and_unknown_or_extra_json_are_rejected() {
+        let valid = intent();
+        let mut bad_version = valid.clone();
+        bad_version.version = 2;
+        let mut bad_sequence = valid.clone();
+        bad_sequence.target.sequence += 1;
+        let mut bad_edge = valid.clone();
+        bad_edge.target.record.state = State::Retained;
+        let mut bad_transaction = valid.clone();
+        bad_transaction.target.record.transaction_id = "other".into();
+        for invalid in [bad_version, bad_sequence, bad_edge, bad_transaction] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer
+                .write_all(&frame(&serde_json::to_vec(&invalid).unwrap()))
+                .unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+            assert!(
+                IntentObserver::new(reader)
+                    .observe(&invalid, Duration::from_secs(1))
+                    .is_err()
+            );
+        }
+        let mut unknown = serde_json::to_value(&valid).unwrap();
+        unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".into(), true.into());
+        let mut extra_json = serde_json::to_vec(&valid).unwrap();
+        extra_json.extend_from_slice(b" {}");
+        for bytes in [serde_json::to_vec(&unknown).unwrap(), extra_json] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&frame(&bytes)).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+            assert!(
+                IntentObserver::new(reader)
+                    .observe(&valid, Duration::from_secs(1))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn partial_body_and_held_eof_share_the_same_deadline() {
+        let expected = intent();
+        let bytes = serde_json::to_vec(&expected).unwrap();
+        for held_eof in [false, true] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            let sender_bytes = bytes.clone();
+            let sender = std::thread::spawn(move || {
+                writer
+                    .write_all(&(sender_bytes.len() as u32).to_be_bytes())
+                    .unwrap();
+                let end = if held_eof {
+                    sender_bytes.len()
+                } else {
+                    sender_bytes.len() / 2
+                };
+                writer.write_all(&sender_bytes[..end]).unwrap();
+                std::thread::sleep(Duration::from_millis(180));
+            });
+            let mut observer = IntentObserver::new(reader);
+            let start = Instant::now();
+            assert!(
+                observer
+                    .observe(&expected, Duration::from_millis(75))
+                    .is_err()
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(observer.observe(&expected, Duration::from_secs(1)).is_err());
+            sender.join().unwrap();
         }
     }
 
