@@ -27,7 +27,9 @@ def validate(path: Path, marker: str = "BACKWRAP_IMAGE_GUEST_RESULT=0") -> str |
         return (
             "Btrfs reported an unreleased extent buffer during guest teardown; "
             "retain the guest artifacts and investigate the kernel warning before "
-            "accepting qualification"
+            "accepting qualification. Verify the selected kernel and matching "
+            "modules; see docs/DEVELOPMENT.md for the observed affected and "
+            "comparison builds. A different build must pass the same checks"
         )
     expected = re.escape(marker.encode("ascii"))
     prefix = re.escape(marker.split("=", 1)[0].encode("ascii"))
@@ -46,6 +48,7 @@ def main() -> int:
         choices=(
             "BACKWRAP_IMAGE_GUEST_RESULT=0",
             "BACKWRAP_GUEST_RESULT=0",
+            "BACKWRAP_TEARDOWN_CONTROL_RESULT=0",
             "BACKWRAP_CONTROL=mount-only RESULT=0",
             "BACKWRAP_CONTROL=subvolume RESULT=0",
             "BACKWRAP_REBOOT_PHASE=prepare RESULT=0",

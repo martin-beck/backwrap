@@ -32,5 +32,6 @@ timeout 180 qemu-system-x86_64 -machine accel=kvm -m 1024 -smp 2 \
     -drive "file=$work_dir/scratch.img,format=raw,if=virtio" \
     -drive "file=$work_dir/btrfs-direct.img,format=raw,if=virtio" \
     -append "console=ttyS0 panic=-1 rdinit=/init control_overlay=$overlay control_subvolume=$subvolume control_automount=$automount" > "$work_dir/console.log" 2>&1
-grep -q "^BACKWRAP_TEARDOWN_CONTROL_RESULT=0" "$work_dir/console.log"
+python3 "$(dirname "$0")/check_guest_log.py" "$work_dir/console.log" \
+    --result-marker BACKWRAP_TEARDOWN_CONTROL_RESULT=0
 echo "Control guest completed: $work_dir"

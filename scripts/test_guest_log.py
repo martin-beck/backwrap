@@ -27,6 +27,8 @@ class GuestLogTests(unittest.TestCase):
         )
         self.assertIn("unreleased extent buffer", error)
         self.assertIn("investigate", error)
+        self.assertIn("matching modules", error)
+        self.assertIn("docs/DEVELOPMENT.md", error)
 
     def test_extent_warning_fails_before_success_marker(self):
         error = self.check(
@@ -96,6 +98,7 @@ class GuestLogTests(unittest.TestCase):
         self.assertIn("BACKWRAP_CONTROL=$BACKWRAP_BTRFS_CONTROL RESULT=0", wrapper)
         self.assertIn("BACKWRAP_REBOOT_PHASE=$phase RESULT=0", wrapper)
         for marker in (
+            "BACKWRAP_TEARDOWN_CONTROL_RESULT=0",
             "BACKWRAP_CONTROL=mount-only RESULT=0",
             "BACKWRAP_CONTROL=subvolume RESULT=0",
             "BACKWRAP_REBOOT_PHASE=prepare RESULT=0",
@@ -105,10 +108,29 @@ class GuestLogTests(unittest.TestCase):
                 path = Path(directory) / "console.log"
                 path.write_bytes(marker.encode() + b"\n")
                 self.assertIsNone(check_guest_log.validate(path, marker))
+                result = subprocess.run(
+                    [sys.executable, str(Path(check_guest_log.__file__)), str(path), "--result-marker", marker],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
                 path.write_bytes(marker.encode() + b"\nBTRFS warning (device vdb): unable to release extent buffer 1\n")
                 self.assertIn("unreleased extent buffer", check_guest_log.validate(path, marker))
+                result = subprocess.run(
+                    [sys.executable, str(Path(check_guest_log.__file__)), str(path), "--result-marker", marker],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1)
                 path.write_bytes(marker.encode() + b"\n" + marker.encode() + b"\n")
                 self.assertIn("exactly one", check_guest_log.validate(path, marker))
+
+    def test_teardown_control_wrapper_uses_strict_parser(self):
+        wrapper = (Path(__file__).parent / "btrfs-teardown-control.sh").read_text()
+        self.assertIn("check_guest_log.py", wrapper)
+        self.assertIn("--result-marker BACKWRAP_TEARDOWN_CONTROL_RESULT=0", wrapper)
 
 
 if __name__ == "__main__":
