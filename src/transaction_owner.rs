@@ -67,6 +67,15 @@ pub struct WorkspaceSpec<'a> {
     pub target: &'a Path,
 }
 
+/// Authenticated caller-owned descriptors and protected launch paths.
+pub struct DescriptorWorkspaceSpec<'a> {
+    pub source: &'a std::fs::File,
+    pub source_path: &'a Path,
+    pub parent: &'a std::fs::File,
+    pub parent_path: &'a Path,
+    pub target: &'a Path,
+}
+
 type StartedOwner = (
     Child,
     std::fs::File,
@@ -121,6 +130,7 @@ impl GatedOwnerLaunch {
                 cgroup,
                 None,
                 None,
+                None,
             )
         }
     }
@@ -156,6 +166,7 @@ impl GatedOwnerLaunch {
                 journal,
                 cgroup,
                 Some(workspace),
+                None,
                 None,
             )
         }
@@ -193,6 +204,50 @@ impl GatedOwnerLaunch {
                 cgroup,
                 Some(workspace),
                 Some(payload),
+                None,
+            )
+        }
+    }
+
+    /// Start a real owner using source and parent descriptors held by the caller.
+    ///
+    /// # Safety
+    /// The caller must authenticate both descriptors and their reachable source
+    /// and parent paths, keep all paths, ancestors, mounts and aliases stable
+    /// through preparation and mounting, quiesce the source, retain independent
+    /// recovery, and satisfy the guarded launch obligations. Device and inode
+    /// comparison does not authenticate mounts or remove these obligations. The
+    /// guardian still relies on the protected parent path.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn spawn_descriptor_workspace_with_payload(
+        executable: &Path,
+        journal_root: &Path,
+        cgroup_path: &Path,
+        transaction_id: &str,
+        timeout: Duration,
+        journal: ProtectedJournal,
+        cgroup: Cgroup,
+        workspace: DescriptorWorkspaceSpec<'_>,
+        payload: crate::offline_launch::OfflineLaunchSpec,
+    ) -> Result<Self, Box<StartError>> {
+        let paths = WorkspaceSpec {
+            source: workspace.source_path,
+            parent: workspace.parent_path,
+            target: workspace.target,
+        };
+        // SAFETY: the caller accepts the same protected and recovery obligations.
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                journal_root,
+                cgroup_path,
+                transaction_id,
+                timeout,
+                journal,
+                cgroup,
+                Some(paths),
+                Some(payload),
+                Some((workspace.source, workspace.parent)),
             )
         }
     }
@@ -208,6 +263,7 @@ impl GatedOwnerLaunch {
         cgroup: Cgroup,
         workspace: Option<WorkspaceSpec<'_>>,
         payload: Option<crate::offline_launch::OfflineLaunchSpec>,
+        descriptors: Option<(&std::fs::File, &std::fs::File)>,
     ) -> Result<Self, Box<StartError>> {
         let started = (|| -> io::Result<StartedOwner> {
             if !executable.is_absolute()
@@ -245,10 +301,39 @@ impl GatedOwnerLaunch {
                 }
                 spec.command(paths.target)?;
             }
-            let parent_handle = workspace
-                .as_ref()
-                .map(|paths| std::fs::File::open(paths.parent))
-                .transpose()?;
+            let parent_handle = match descriptors {
+                Some((source, parent)) => {
+                    if !source.metadata()?.is_dir() || !parent.metadata()?.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "workspace descriptors must be directories",
+                        ));
+                    }
+                    for handle in [source, parent] {
+                        let flags = unsafe { libc::fcntl(handle.as_raw_fd(), libc::F_GETFD) };
+                        if flags < 0 || flags & libc::FD_CLOEXEC == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "workspace descriptors must be close-on-exec",
+                            ));
+                        }
+                    }
+                    let path_parent = std::fs::File::open(
+                        workspace.as_ref().expect("descriptor workspace").parent,
+                    )?;
+                    if !crate::overlay_mount::same_live_directory(parent, &path_parent)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "workspace parent path differs from descriptor",
+                        ));
+                    }
+                    Some(parent.try_clone()?)
+                }
+                None => workspace
+                    .as_ref()
+                    .map(|paths| std::fs::File::open(paths.parent))
+                    .transpose()?,
+            };
             if parent_handle
                 .as_ref()
                 .is_some_and(|handle| !handle.metadata().is_ok_and(|metadata| metadata.is_dir()))
@@ -270,10 +355,20 @@ impl GatedOwnerLaunch {
             let gate_fd = reader.as_raw_fd();
             let channel_fd = child_channel.as_raw_fd();
             let payload_fd = streams.as_ref().map(|(_, child)| child.as_raw_fd());
+            let descriptor_fds =
+                descriptors.map(|(source, parent)| (source.as_raw_fd(), parent.as_raw_fd()));
+            let private_fds = [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd];
             if [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd]
                 .iter()
                 .any(|fd| *fd < 3)
                 || payload_fd.is_some_and(|fd| fd < 3)
+                || descriptor_fds
+                    .is_some_and(|(source, parent)| source < 3 || parent < 3 || source == parent)
+                || descriptor_fds.is_some_and(|(source, parent)| {
+                    private_fds.contains(&source)
+                        || private_fds.contains(&parent)
+                        || payload_fd.is_some_and(|fd| fd == source || fd == parent)
+                })
                 || streams
                     .as_ref()
                     .is_some_and(|(parent, _)| parent.as_raw_fd() < 3)
@@ -300,6 +395,12 @@ impl GatedOwnerLaunch {
                     .arg(paths.source)
                     .arg(paths.parent)
                     .arg(paths.target);
+            }
+            if let Some((source, parent)) = descriptor_fds {
+                command
+                    .arg("--descriptor-workspace")
+                    .arg(source.to_string())
+                    .arg(parent.to_string());
             }
             if let Some(spec) = &payload {
                 use std::fmt::Write as _;
@@ -337,6 +438,13 @@ impl GatedOwnerLaunch {
                     if let Some(fd) = payload_fd {
                         if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                             return Err(io::Error::last_os_error());
+                        }
+                    }
+                    if let Some((source, parent)) = descriptor_fds {
+                        for fd in [source, parent] {
+                            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
                         }
                     }
                     Ok(())
@@ -725,10 +833,109 @@ mod tests {
     use super::*;
     use crate::transaction_record::{Backend, Record, State};
 
+    struct LaunchCleanup {
+        launch: GatedOwnerLaunch,
+        group: Cgroup,
+        mount: Option<std::path::PathBuf>,
+        complete: bool,
+    }
+
+    fn stop_child(child: &mut Child) -> io::Result<()> {
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while child.try_wait()?.is_none() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::other("child cleanup timed out"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(())
+    }
+
+    fn fixture_start(result: Result<GatedOwnerLaunch, Box<StartError>>) -> GatedOwnerLaunch {
+        match result {
+            Ok(launch) => launch,
+            Err(error) => match *error {
+                StartError::BeforeSpawn { error, .. } => panic!("owner launch failed: {error}"),
+                StartError::Identity {
+                    error,
+                    mut child,
+                    cgroup,
+                    ..
+                } => {
+                    let stopped = stop_child(&mut child);
+                    let emptied = cgroup.terminate_and_wait(Duration::from_secs(3));
+                    panic!(
+                        "owner identity failed: {error}; child cleanup: {stopped:?}; cgroup cleanup: {emptied:?}"
+                    );
+                }
+            },
+        }
+    }
+
+    impl std::ops::Deref for LaunchCleanup {
+        type Target = GatedOwnerLaunch;
+        fn deref(&self) -> &Self::Target {
+            &self.launch
+        }
+    }
+    impl std::ops::DerefMut for LaunchCleanup {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.launch
+        }
+    }
+    impl LaunchCleanup {
+        fn cleanup(&mut self) -> io::Result<()> {
+            if self.complete {
+                return Ok(());
+            }
+            let guardian = self
+                .launch
+                .guardian_mut()
+                .map(|guardian| stop_child(guardian.child_mut()))
+                .unwrap_or(Ok(()));
+            let owner = self.launch.owner_mut();
+            let killed = match owner.kill() {
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                other => other,
+            };
+            let waited = owner.wait(Duration::from_secs(3));
+            let emptied = self.group.terminate_and_wait(Duration::from_secs(3));
+            if guardian.is_err() || killed.is_err() || waited.is_err() || emptied.is_err() {
+                return Err(io::Error::other(format!(
+                    "guardian: {guardian:?}; owner signal: {killed:?}; owner wait: {waited:?}; cgroup: {emptied:?}"
+                )));
+            }
+            if let Some(path) = self.mount.as_ref() {
+                rustix::mount::unmount(path, rustix::mount::UnmountFlags::empty())?;
+                self.mount = None;
+            }
+            self.complete = true;
+            Ok(())
+        }
+    }
+    impl Drop for LaunchCleanup {
+        fn drop(&mut self) {
+            if let Err(error) = self.cleanup() {
+                eprintln!("fixture cleanup failed: {error}");
+                if !std::thread::panicking() {
+                    panic!("fixture cleanup failed");
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires disposable Btrfs, cgroup and dedicated guest executables"]
     fn owner_prepares_and_authorizes_guarded_payload() {
-        for scenario in ["success", "guardian-dead"] {
+        for scenario in [
+            "success",
+            "guardian-dead",
+            "descriptor-success",
+            "descriptor-guardian-dead",
+        ] {
             let group_dir = tempfile::Builder::new()
                 .prefix("owner-payload-group-")
                 .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
@@ -769,6 +976,7 @@ mod tests {
             }
             .unwrap();
             let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
             unsafe { journal.publish_cgroup_identity("owner-payload", &group) }.unwrap();
             let spec = crate::offline_launch::OfflineLaunchSpec {
                 supervisor: "/backwrap-offline-supervisor".into(),
@@ -780,25 +988,52 @@ mod tests {
                 nonce: [9; 16],
                 socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
             };
-            let mut launch = match unsafe {
-                GatedOwnerLaunch::spawn_workspace_with_payload(
-                    Path::new("/backwrap-transaction-owner"),
-                    root.path(),
-                    group_dir.path(),
-                    "owner-payload",
-                    Duration::from_secs(20),
-                    journal,
-                    group,
-                    WorkspaceSpec {
-                        source: &source,
-                        parent: parent.path(),
-                        target: &target,
-                    },
-                    spec,
-                )
-            } {
-                Ok(launch) => launch,
-                Err(_) => panic!("owner launch failed"),
+            let source_fd = std::fs::File::open(&source).unwrap();
+            let parent_fd = std::fs::File::open(parent.path()).unwrap();
+            let start = if scenario.starts_with("descriptor-") {
+                unsafe {
+                    GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
+                        Path::new("/backwrap-transaction-owner"),
+                        root.path(),
+                        group_dir.path(),
+                        "owner-payload",
+                        Duration::from_secs(20),
+                        journal,
+                        group,
+                        DescriptorWorkspaceSpec {
+                            source: &source_fd,
+                            source_path: &source,
+                            parent: &parent_fd,
+                            parent_path: parent.path(),
+                            target: &target,
+                        },
+                        spec,
+                    )
+                }
+            } else {
+                unsafe {
+                    GatedOwnerLaunch::spawn_workspace_with_payload(
+                        Path::new("/backwrap-transaction-owner"),
+                        root.path(),
+                        group_dir.path(),
+                        "owner-payload",
+                        Duration::from_secs(20),
+                        journal,
+                        group,
+                        WorkspaceSpec {
+                            source: &source,
+                            parent: parent.path(),
+                            target: &target,
+                        },
+                        spec,
+                    )
+                }
+            };
+            let mut launch = LaunchCleanup {
+                launch: fixture_start(start),
+                group: cleanup_group,
+                mount: None,
+                complete: false,
             };
             assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
             unsafe {
@@ -819,7 +1054,7 @@ mod tests {
                 State::Preparing
             );
             assert_eq!(std::fs::read(source.join("file")).unwrap(), b"before");
-            if scenario == "success" {
+            if scenario.ends_with("success") {
                 unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
                 assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
                 assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
@@ -849,12 +1084,177 @@ mod tests {
                 assert!(!parent.path().join("overlay/upper/file").exists());
             }
             assert_eq!(std::fs::read(source.join("file")).unwrap(), b"before");
-            if scenario == "success" {
-                launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+            launch.cleanup().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and dedicated guest executables"]
+    fn descriptor_workspace_rejects_mismatched_parent_before_spawn() {
+        let group_dir = tempfile::Builder::new()
+            .prefix("descriptor-reject-group-")
+            .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+            .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let source = std::fs::File::open(parent.path()).unwrap();
+        let parent_fd = std::fs::File::open(parent.path()).unwrap();
+        let payload = crate::offline_launch::OfflineLaunchSpec {
+            supervisor: "/backwrap-offline-supervisor".into(),
+            cgroup_path: group_dir.path().to_owned(),
+            helper: "/backwrap-exec-helper".into(),
+            executable: "/work/restricted-payload".into(),
+            arguments: vec![],
+            timeout: Duration::from_secs(3),
+            nonce: [9; 16],
+            socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
+        };
+        let result = unsafe {
+            GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
+                Path::new("/backwrap-transaction-owner"),
+                root.path(),
+                group_dir.path(),
+                "descriptor-reject",
+                Duration::from_secs(3),
+                journal,
+                group,
+                DescriptorWorkspaceSpec {
+                    source: &source,
+                    source_path: parent.path(),
+                    parent: &parent_fd,
+                    parent_path: other.path(),
+                    target: other.path(),
+                },
+                payload,
+            )
+        };
+        assert!(matches!(result, Err(error) if matches!(*error, StartError::BeforeSpawn { .. })));
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and dedicated guest executables"]
+    fn descriptor_workspace_rejects_source_changes_after_spawn() {
+        for overmount in [false, true] {
+            let group_dir = tempfile::Builder::new()
+                .prefix("descriptor-source-group-")
+                .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+                .unwrap();
+            let parent =
+                tempfile::tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())
+                    .unwrap();
+            let source = parent.path().join("source");
+            let replacement = parent.path().join("replacement");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::create_dir(&replacement).unwrap();
+            std::fs::write(source.join("file"), b"original").unwrap();
+            let target = parent.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("entries")).unwrap();
+            std::fs::create_dir(root.path().join("staging")).unwrap();
+            std::fs::write(root.path().join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "source-change".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
             }
-            launch.guardian_mut().unwrap().child_mut().wait().unwrap();
-            launch.owner_mut().kill().unwrap();
-            launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
+            .unwrap();
+            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("source-change", &group) }.unwrap();
+            let source_fd = std::fs::File::open(&source).unwrap();
+            let parent_fd = std::fs::File::open(parent.path()).unwrap();
+            let payload = crate::offline_launch::OfflineLaunchSpec {
+                supervisor: "/backwrap-offline-supervisor".into(),
+                cgroup_path: group_dir.path().to_owned(),
+                helper: "/backwrap-exec-helper".into(),
+                executable: "/work/restricted-payload".into(),
+                arguments: vec![],
+                timeout: Duration::from_secs(8),
+                nonce: [4; 16],
+                socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
+            };
+            let mut launch = LaunchCleanup {
+                launch: fixture_start(unsafe {
+                    GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
+                        Path::new("/backwrap-transaction-owner"),
+                        root.path(),
+                        group_dir.path(),
+                        "source-change",
+                        Duration::from_secs(8),
+                        journal,
+                        group,
+                        DescriptorWorkspaceSpec {
+                            source: &source_fd,
+                            source_path: &source,
+                            parent: &parent_fd,
+                            parent_path: parent.path(),
+                            target: &target,
+                        },
+                        payload,
+                    )
+                }),
+                group: cleanup_group,
+                mount: None,
+                complete: false,
+            };
+            unsafe {
+                launch.handoff_once(
+                    Path::new("/backwrap-transaction-guardian"),
+                    parent.path(),
+                    Duration::from_secs(8),
+                )
+            }
+            .unwrap();
+            if overmount {
+                rustix::mount::mount(
+                    &replacement,
+                    &source,
+                    "",
+                    rustix::mount::MountFlags::BIND,
+                    None::<&std::ffi::CStr>,
+                )
+                .unwrap();
+                launch.mount = Some(source.clone());
+            } else {
+                std::fs::rename(&source, parent.path().join("original")).unwrap();
+                std::fs::rename(&replacement, &source).unwrap();
+            }
+            unsafe { launch.release_preparation() }.unwrap();
+            assert_eq!(
+                launch.workspace_preparation().unwrap(),
+                WorkspacePreparation::Failed
+            );
+            assert_eq!(
+                launch.journal().head().unwrap().unwrap().state,
+                State::Preparing
+            );
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            assert!(launch.guardian_alive().unwrap());
+            assert!(!parent.path().join("overlay").exists());
+            assert!(!parent.path().join("baseline").exists());
+            let original_file = rustix::fs::openat(
+                &source_fd,
+                "file",
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            let mut original_file = std::fs::File::from(original_file);
+            let mut contents = Vec::new();
+            std::io::Read::read_to_end(&mut original_file, &mut contents).unwrap();
+            assert_eq!(contents, b"original");
+            launch.cleanup().unwrap();
         }
     }
 
