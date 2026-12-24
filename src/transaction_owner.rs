@@ -1283,7 +1283,8 @@ mod tests {
             };
             let source_fd = std::fs::File::open(&source).unwrap();
             let parent_fd = std::fs::File::open(parent.path()).unwrap();
-            let start = if scenario.starts_with("descriptor-") || scenario.starts_with("composed-") {
+            let start = if scenario.starts_with("descriptor-") || scenario.starts_with("composed-")
+            {
                 unsafe {
                     GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
                         Path::new("/backwrap-transaction-owner"),

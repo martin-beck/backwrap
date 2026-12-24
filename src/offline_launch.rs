@@ -433,7 +433,9 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         let succeeded = match &evidence.watchdog_result {
             Some(Ok(outcome)) => outcome.success(),
             _ => {
-                return Err(io::Error::other("payload outcome is unknown; retain authority").into());
+                return Err(
+                    io::Error::other("payload outcome is unknown; retain authority").into(),
+                );
             }
         };
         if self.workspace.journal().head()?.as_ref() != Some(&self.active_record) {
