@@ -1640,7 +1640,7 @@ mod tests {
                         group_dir.path(),
                         "owner-payload",
                         if scenario == "composed-intent-full" {
-                            Duration::from_millis(500)
+                            Duration::from_secs(3)
                         } else {
                             Duration::from_secs(20)
                         },
@@ -1715,6 +1715,7 @@ mod tests {
                 } else {
                     Path::new("/backwrap-transaction-guardian")
                 };
+                let scenario_started = std::time::Instant::now();
                 let result = if scenario == "composed-lost-ack" {
                     let (authorizer, mut peer) = UnixStream::pair().unwrap();
                     let held_peer = std::thread::spawn(move || {
@@ -1786,6 +1787,11 @@ mod tests {
                                 assert_eq!(proposal.target.sequence, previous.sequence + 1);
                                 assert_eq!(proposal.target.record, target_record);
                             }
+                            if scenario == "composed-intent-full" {
+                                let mut diagnostic = [0; 1];
+                                owner.owner_channel.recv(&mut diagnostic).unwrap();
+                                assert_eq!(&diagnostic, b"T");
+                            }
                             let before = std::time::Instant::now();
                             assert!(
                                 owner
@@ -1793,6 +1799,7 @@ mod tests {
                                     .is_err()
                             );
                             assert!(before.elapsed() < Duration::from_secs(8));
+                            assert!(scenario_started.elapsed() < Duration::from_secs(20));
                             assert_eq!(
                                 owner.journal().head().unwrap().unwrap().state,
                                 State::Preparing
@@ -1822,6 +1829,7 @@ mod tests {
                                 }),
                                 "owner overlay mount is missing"
                             );
+                            eprintln!("INTENT_SCENARIO_PASSED={scenario}");
                             launch.launch = Some(owner);
                             launch.cleanup().unwrap();
                             continue;

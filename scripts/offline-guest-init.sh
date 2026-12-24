@@ -305,6 +305,9 @@ fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload --nocapture > /tmp/owner-guarded-payload.log 2>&1 || result=$?
     cat /tmp/owner-guarded-payload.log
+    for scenario in composed-intent-denied composed-intent-disconnected composed-intent-full; do
+        grep -q "^INTENT_SCENARIO_PASSED=$scenario$" /tmp/owner-guarded-payload.log || result=1
+    done
     grep -q '^test transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload ... ok$' /tmp/owner-guarded-payload.log || result=1
     grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/owner-guarded-payload.log || result=1
 fi

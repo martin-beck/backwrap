@@ -33,6 +33,7 @@ macro_rules! run_mounted {
                 }?;
                 let mut authorization =
                     backwrap::execution_authorization::AuthorizationReceiver::new(stream);
+                let intent_socket = $socket.try_clone()?;
                 Ok(unsafe {
                     ($spawn)(
                         &mut $mounted,
@@ -41,7 +42,7 @@ macro_rules! run_mounted {
                         &$transaction,
                         guardian,
                         &mut authorization,
-                        $intent,
+                        ($intent, intent_socket),
                     )
                 }?)
             })();
@@ -395,7 +396,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         group_path,
                         transaction,
                         timeout,
-                        |workspace, spec, group, transaction, guardian, authorization, intent: &mut Option<std::os::unix::net::UnixStream>| {
+                        |workspace,
+                         spec,
+                         group,
+                         transaction,
+                         guardian,
+                         authorization,
+                         (intent, diagnostic): (
+                            &mut Option<std::os::unix::net::UnixStream>,
+                            std::os::unix::net::UnixDatagram
+                        )| {
                             match intent {
                                 Some(stream) => {
                                     let mut publish = |proposal: &backwrap::transaction_record::TransitionIntent| {
@@ -414,6 +424,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         while written < frame.len() {
                                             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                                             if remaining.is_zero() {
+                                                let _ = diagnostic.send(b"T");
                                                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "intent write timed out"));
                                             }
                                             stream.set_write_timeout(Some(remaining))?;
@@ -421,6 +432,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "intent peer closed")),
                                                 Ok(count) => written += count,
                                                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                                                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                                                    let _ = diagnostic.send(b"T");
+                                                    return Err(error);
+                                                }
                                                 Err(error) => return Err(error),
                                             }
                                         }
@@ -487,7 +502,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     group_path,
                     transaction,
                     timeout,
-                    |workspace, spec, group, transaction, guardian, authorization, _: ()| {
+                    |workspace,
+                     spec,
+                     group,
+                     transaction,
+                     guardian,
+                     authorization,
+                     _: ((), std::os::unix::net::UnixDatagram)| {
                         backwrap::offline_launch::OfflinePayloadLaunch::spawn_guarded(
                             workspace,
                             spec,
