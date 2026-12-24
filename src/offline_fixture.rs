@@ -625,14 +625,19 @@ impl<'a, 'mount> LaunchBoundFixture<'a, 'mount> {
         self.fixture.head()
     }
 
-    /// Re-sync the expected visible journal head while retaining this owner.
-    /// The caller must protect the paths and independently identify the record.
+    /// Observe the exact journal position while retaining the fixture borrow.
+    pub fn head_position(&self) -> io::Result<Option<crate::transaction_record::JournalPosition>> {
+        self.fixture.head_position()
+    }
+
+    /// Re-sync an expected journal position while retaining this owner.
+    /// The caller must protect the paths and independently identify the position.
     /// Success does not establish quiescence or authorize another operation.
-    pub fn sync_expected_head(
+    pub fn sync_expected_position(
         &self,
-        expected: &crate::transaction_record::Record,
+        expected: &crate::transaction_record::JournalPosition,
     ) -> io::Result<()> {
-        self.fixture.sync_expected_head(expected)
+        self.fixture.sync_expected_position(expected)
     }
 
     /// Observe whether a directory is the currently mounted merged root.
@@ -1091,15 +1096,20 @@ impl<'a> MountedFixtureOwner<'a> {
         self.journal.head()
     }
 
-    /// Re-sync the expected visible head without releasing the journal or mount.
-    /// The caller must protect the paths and independently identify the record.
+    /// Observe the exact journal position without releasing the mount.
+    pub fn head_position(&self) -> io::Result<Option<crate::transaction_record::JournalPosition>> {
+        self.journal.head_position()
+    }
+
+    /// Re-sync an expected position without releasing the journal or mount.
+    /// The caller must protect the paths and independently identify the position.
     /// This does not resolve operation completion, prove quiescence, or permit
     /// a retry, unmount, transition, or cleanup.
-    pub fn sync_expected_head(
+    pub fn sync_expected_position(
         &self,
-        expected: &crate::transaction_record::Record,
+        expected: &crate::transaction_record::JournalPosition,
     ) -> io::Result<()> {
-        self.journal.sync_expected_head(expected)
+        self.journal.sync_expected_position(expected)
     }
 
     /// Compare a candidate directory with the live merged mount root while
@@ -2449,16 +2459,25 @@ mod tests {
                     State::Retained
                 }
             );
-            let visible = owner.head()?.unwrap();
+            let visible = owner.head_position()?.unwrap();
             let mut mismatch = visible.clone();
-            mismatch.state = State::Active;
+            mismatch.record.state = State::Active;
             assert_eq!(
-                owner.sync_expected_head(&mismatch).unwrap_err().kind(),
+                owner.sync_expected_position(&mismatch).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
-            assert_eq!(owner.head()?, Some(visible.clone()));
-            owner.sync_expected_head(&visible)?;
-            assert_eq!(owner.head()?, Some(visible));
+            let mut wrong_sequence = visible.clone();
+            wrong_sequence.sequence += 1;
+            assert_eq!(
+                owner
+                    .sync_expected_position(&wrong_sequence)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(owner.head_position()?, Some(visible.clone()));
+            owner.sync_expected_position(&visible)?;
+            assert_eq!(owner.head_position()?, Some(visible));
             assert!(!owner.mount.observed_unmount_failure());
             assert!(unsafe { owner.retry_retained_after_unmount_error("task") }.is_err());
             assert!(unsafe { owner.retry_retained_after_unpublished_record("other") }.is_err());
