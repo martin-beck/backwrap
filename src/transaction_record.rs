@@ -588,7 +588,7 @@ impl ProtectedJournal {
         self.sync_expected_position_with(expected, &mut |_| Ok(()))
     }
 
-    fn sync_expected_position_with(
+    pub(crate) fn sync_expected_position_with(
         &self,
         expected: &JournalPosition,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
