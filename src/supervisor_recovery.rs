@@ -3209,9 +3209,12 @@ impl GuardianOwnerRecovery {
     /// Each timeout is a separate best-effort budget; all handles are retained.
     ///
     /// # Safety
-    /// The constructor obligations must remain true; execution must be
-    /// unresolved and cgroup migration excluded. This does not resolve any
-    /// interrupted journal write or authorize recovery.
+    /// The constructor obligations must remain true, cgroup migration must be
+    /// excluded, and the caller must authorize stopping the exact owner even if
+    /// its payload outcome is already known. Retain transaction authority and
+    /// independently resolve interrupted writes. Fencing does not publish an
+    /// outcome, authorize cleanup, or establish that execution is unresolved;
+    /// recovery that publishes `ExecutionUnknown` has separate obligations.
     pub unsafe fn fence_owner(&mut self, timeout: Duration) -> GuardianOwnerEvidence {
         if self.recovery.unknown_attempted {
             let error =
@@ -3273,6 +3276,15 @@ impl GuardianOwnerRecovery {
             guardian: Ok(status),
             owner: Ok(owner_status),
         }
+    }
+
+    /// Observe the journal while retaining the fenced transaction authority.
+    /// This does not resolve an interrupted write or authorize recovery.
+    #[cfg(test)]
+    pub(crate) fn fenced_journal_head(
+        &self,
+    ) -> io::Result<Option<crate::transaction_record::Record>> {
+        self.recovery.journal_head()
     }
 
     /// Recover only after a separate reconciliation of the fenced writer.

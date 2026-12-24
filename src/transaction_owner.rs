@@ -1205,18 +1205,10 @@ mod tests {
             WorkspacePreparation::Mounted
         );
         unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
-        // Simulate a lost result: the fixture sees the completed payload, but
-        // the recovery owner cannot consume its outcome or retry the exchange.
-        let mut discarded = [0u8; 2];
-        assert_eq!(launch.owner_channel.recv(&mut discarded).unwrap(), 1);
-        assert_eq!(discarded[0], b'S');
-        launch
-            .owner_channel
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        assert!(launch.payload_result().is_err());
+        assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
         launch.guardian_mut().unwrap().child_mut().kill().unwrap();
-        // This fixture loses a completed result, not a payload during execution.
+        // The payload outcome is known; this fixture tests fencing and
+        // inspection, not recovery of an unresolved execution.
         let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
         let raw_launch = launch.launch.take().unwrap();
         let recovery = match unsafe { raw_launch.into_recovery() } {
@@ -1236,6 +1228,15 @@ mod tests {
         let evidence = unsafe { recovery.recovery.fence_owner(Duration::from_secs(8)) };
         assert!(evidence.guardian.is_ok());
         assert!(evidence.owner.is_ok());
+        assert_eq!(
+            recovery
+                .recovery
+                .fenced_journal_head()
+                .unwrap()
+                .unwrap()
+                .state,
+            State::Active
+        );
         recovery
             .group
             .terminate_and_wait(Duration::from_secs(3))
