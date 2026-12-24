@@ -1394,6 +1394,12 @@ and reports incomplete observations as unknown; the outer owner must fence
 the processes and reconcile uncertain journal state before any cleanup.
 This remains a caller-protected experimental composition, not a production
 runtime or a claim of mount quiescence or crash-safe restart recovery.
+The retained launch composition attempts guardian handoff, workspace gate,
+preparation observation and payload authorization once each. On any failure
+it returns the launch with its journal, cgroup and child handles intact and
+the failed stage; an authorization failure may still mean the payload ran.
+This is a trusted internal composition, not authenticated production startup,
+automatic cleanup or durable recovery.
 An outer owner can retain a separate journal lock and cgroup handle while
 observing the guardian as its direct child. Once guardian death is observed,
 it can attempt cgroup cleanup and record ExecutionUnknown as separate results;

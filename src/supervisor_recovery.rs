@@ -11527,6 +11527,12 @@ mod tests {
             }
         }
         assert!(saturated, "acknowledgement queue did not saturate");
+        // The clone shares file status flags with receiver. Restore blocking
+        // mode so its descriptor read waits for the sender deterministically.
+        filler.set_nonblocking(false).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let root_path = root.path().to_owned();
