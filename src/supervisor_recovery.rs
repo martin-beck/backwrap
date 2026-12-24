@@ -10824,6 +10824,8 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         assert!(evidence.owner.is_err());
+        assert!(unsafe { monitor.inspect_interrupted(root.path()) }.is_err());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         assert_eq!(
             monitor.recovery.journal_head().unwrap().unwrap().state,
             State::Preparing
@@ -10833,6 +10835,51 @@ mod tests {
         monitor.owner.wait(Duration::from_secs(2)).unwrap();
         monitor.recovery.guardian.child.kill().unwrap();
         monitor.recovery.guardian.child.wait().unwrap();
+    }
+
+    #[test]
+    fn interrupted_inspection_rejects_partial_fence_and_wrong_cgroup() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "inspection".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        // No cgroup association is published, so verification must fail.
+        let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        let status = child.wait().unwrap();
+        let guardian = TransactionGuardianProcess { child, channel };
+        let owner = unsafe {
+            crate::pidfd_lifecycle::OwnedChild::acquire(
+                Command::new("sleep").arg("30").spawn().unwrap(),
+            )
+        }
+        .unwrap_or_else(|_| panic!("pidfd unavailable"));
+        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        monitor.guardian_status = Some(status);
+        assert!(unsafe { monitor.inspect_interrupted(root.path()) }.is_err());
+        monitor.owner.kill().unwrap();
+        monitor.owner_status = Some(monitor.owner.wait(Duration::from_secs(2)).unwrap());
+        let error = unsafe { monitor.inspect_interrupted(root.path()) }
+            .err()
+            .expect("missing cgroup association must fail");
+        assert_ne!(
+            error.to_string(),
+            "guardian and owner have not both been fenced"
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
     }
 
     #[test]

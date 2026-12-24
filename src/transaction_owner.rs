@@ -1255,6 +1255,19 @@ mod tests {
             b"RESTRICTED_PAYLOAD_PASSED"
         );
         drop(view);
+        let baseline = parent.path().join("baseline");
+        let preserved = parent.path().join("baseline-preserved");
+        std::fs::rename(&baseline, &preserved).unwrap();
+        std::fs::create_dir(&baseline).unwrap();
+        assert!(unsafe { recovery.recovery.inspect_interrupted(parent.path()) }.is_err());
+        std::fs::remove_dir(&baseline).unwrap();
+        std::fs::rename(&preserved, &baseline).unwrap();
+        let view = unsafe { recovery.recovery.inspect_interrupted(parent.path()) }.unwrap();
+        assert_eq!(
+            view.read_baseline(Path::new("file"), 64).unwrap(),
+            b"baseline"
+        );
+        drop(view);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
     }
 
