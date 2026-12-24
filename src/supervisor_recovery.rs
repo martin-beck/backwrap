@@ -11077,13 +11077,18 @@ mod tests {
         let (sender, receiver) = UnixDatagram::pair().unwrap();
         let filler = receiver.try_clone().unwrap();
         filler.set_nonblocking(true).unwrap();
-        loop {
+        let mut saturated = false;
+        for _ in 0..65536 {
             match filler.send(b"x") {
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    saturated = true;
+                    break;
+                }
                 Err(error) => panic!("saturating acknowledgement queue: {error}"),
             }
         }
+        assert!(saturated, "acknowledgement queue did not saturate");
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let root_path = root.path().to_owned();
@@ -11524,6 +11529,16 @@ mod tests {
             if mode == "adoption-error" || mode == "validation-error" {
                 let mut diagnostic = String::new();
                 while !retained_reported {
+                    // Bound the diagnostic wait even if the guardian hangs.
+                    let mut poll = libc::pollfd {
+                        fd: diagnostics.get_ref().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    assert!(
+                        unsafe { libc::poll(&mut poll, 1, 8000) } > 0,
+                        "{mode}: guardian diagnostic timed out"
+                    );
                     diagnostic.clear();
                     assert_ne!(
                         diagnostics.read_line(&mut diagnostic).unwrap(),
