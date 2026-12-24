@@ -9,7 +9,7 @@
 //! mounts, manage descendants, or prevent access to the original lower tree.
 
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use rustix::fs::{self, Mode, OFlags};
@@ -212,6 +212,16 @@ pub struct OverlayMount<'a> {
 }
 
 impl OverlayMount<'_> {
+    pub(crate) fn root(&self) -> io::Result<BorrowedFd<'_>> {
+        if !self.active {
+            return Err(io::Error::other("overlay mount is not active"));
+        }
+        self.root
+            .as_ref()
+            .map(AsFd::as_fd)
+            .ok_or_else(|| io::Error::other("mount root unavailable after unmount attempt"))
+    }
+
     /// Observe whether an open directory is this active mount root.
     ///
     /// The caller must protect the target and namespace throughout mounting and
