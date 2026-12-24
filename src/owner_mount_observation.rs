@@ -12,6 +12,9 @@ use crate::process_lifecycle::Cgroup;
 
 /// A point-in-time comparison, not a witness of mount construction, ownership,
 /// continued liveness, quiescence, or authorization to publish or clean up.
+/// Directory identity and cgroup population are sequential, not an atomic
+/// snapshot. A descriptor opened through the same owner path is not independent
+/// evidence that a manager constructed or authenticated that mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnerMountObservation {
     pub matches_expected_root: bool,
@@ -32,6 +35,15 @@ fn validate_target(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn open_owner_target(owner: &OwnedChild, target: &Path) -> io::Result<std::fs::File> {
+    validate_target(target)?;
+    let path = Path::new("/proc")
+        .join(owner.identity().pid().to_string())
+        .join("root")
+        .join(target.strip_prefix("/").expect("absolute path"));
+    std::fs::File::open(path)
+}
+
 /// Compare an owner-visible directory with a separately retained descriptor.
 ///
 /// # Safety
@@ -45,13 +57,7 @@ pub unsafe fn observe_owner_mount(
     expected_root: &impl AsFd,
     payload_cgroup: &Cgroup,
 ) -> io::Result<OwnerMountObservation> {
-    validate_target(target)?;
-    let pid = owner.identity().pid();
-    let path = Path::new("/proc")
-        .join(pid.to_string())
-        .join("root")
-        .join(target.strip_prefix("/").expect("absolute path"));
-    let observed = std::fs::File::open(path)?;
+    let observed = open_owner_target(owner, target)?;
     let matches_expected_root =
         crate::overlay_mount::same_live_directory(&observed, expected_root)?;
     let payload_cgroup_populated = payload_cgroup.populated()?;
@@ -64,11 +70,36 @@ pub unsafe fn observe_owner_mount(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use std::time::Duration;
 
     #[test]
     fn target_validation_rejects_relative_and_parent_components() {
         assert!(validate_target(Path::new("/workspace/target")).is_ok());
         assert!(validate_target(Path::new("workspace/target")).is_err());
         assert!(validate_target(Path::new("/workspace/../target")).is_err());
+    }
+
+    #[test]
+    fn replaced_path_does_not_match_retained_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let retained = std::fs::File::open(&target).unwrap();
+        std::fs::rename(&target, parent.path().join("original")).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let replacement = std::fs::File::open(&target).unwrap();
+        assert!(!crate::overlay_mount::same_live_directory(&retained, &replacement).unwrap());
+    }
+
+    #[test]
+    fn exited_owner_is_not_observed_through_proc_root() {
+        let child = Command::new("/bin/true").spawn().unwrap();
+        let mut owner =
+            unsafe { OwnedChild::acquire(child) }.unwrap_or_else(|_| panic!("pidfd unavailable"));
+        owner.wait(Duration::from_secs(2)).unwrap();
+        let expected = std::fs::File::open("/").unwrap();
+        assert!(open_owner_target(&owner, Path::new("/")).is_err());
+        assert!(expected.metadata().unwrap().is_dir());
     }
 }
