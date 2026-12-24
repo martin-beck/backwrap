@@ -1400,7 +1400,10 @@ or a supported production launch path.
 An experimental outer owner monitor may retain the guardian recovery handle
 and an exclusively owned direct owner child. It observes guardian death before
 signalling and reaping that owner. Recovery is a separate explicit call after
-the caller resolves interrupted journal writes. Timeouts
+the caller resolves interrupted journal writes. Fencing requires authorization
+to stop the owner whether or not its payload outcome is known; it neither
+publishes an outcome nor authorizes cleanup. Publishing ExecutionUnknown still
+requires an independently established unresolved execution. Timeouts
 and errors retain the handles; each wait has its own best-effort deadline.
 This requires caller-authenticated identities, exclusive journal writers and
 waiters, protected paths, and independent recovery if the monitor dies. It
