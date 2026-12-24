@@ -1764,28 +1764,28 @@ mod tests {
                         if scenario.starts_with("composed-intent-") {
                             use std::io::Read;
                             if scenario == "composed-intent-denied" {
-                                let manager = intent_manager.as_mut().unwrap();
-                                manager
-                                    .set_read_timeout(Some(Duration::from_secs(8)))
-                                    .unwrap();
-                                let mut size = [0; 4];
-                                manager.read_exact(&mut size).unwrap();
-                                let size = u32::from_be_bytes(size) as usize;
-                                assert!(size > 0 && size <= 16_384);
-                                let mut bytes = vec![0; size];
-                                manager.read_exact(&mut bytes).unwrap();
-                                let proposal: crate::transaction_record::TransitionIntent =
-                                    serde_json::from_slice(&bytes).unwrap();
-                                assert_eq!(proposal.target.record.state, State::Active);
-                                assert_eq!(proposal.previous.record.state, State::Preparing);
                                 let previous = owner.journal().head_position().unwrap().unwrap();
                                 let mut target_record = previous.record.clone();
                                 target_record.state = State::Active;
-                                assert_eq!(proposal.version, 1);
-                                assert!(!proposal.recovery);
-                                assert_eq!(proposal.previous, previous);
-                                assert_eq!(proposal.target.sequence, previous.sequence + 1);
-                                assert_eq!(proposal.target.record, target_record);
+                                let expected = crate::transaction_record::TransitionIntent {
+                                    version: 1,
+                                    target: crate::transaction_record::JournalPosition {
+                                        sequence: previous.sequence + 1,
+                                        record: target_record,
+                                    },
+                                    previous,
+                                    recovery: false,
+                                };
+                                let mut observer = crate::intent_observer::IntentObserver::new(
+                                    intent_manager.take().unwrap(),
+                                );
+                                assert_eq!(
+                                    observer.observe(&expected, Duration::from_secs(8)).unwrap(),
+                                    expected
+                                );
+                                assert!(
+                                    observer.observe(&expected, Duration::from_secs(1)).is_err()
+                                );
                             }
                             if scenario == "composed-intent-full" {
                                 std::thread::sleep(Duration::from_secs(4));
