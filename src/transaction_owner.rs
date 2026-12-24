@@ -106,6 +106,13 @@ pub enum GuardedPayloadObservation {
     OwnerExited,
 }
 
+/// A manager-aware result observation, not an authorization or recovery proof.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManagedGuardedPayloadObservation {
+    Existing(GuardedPayloadObservation),
+    ManagerExited,
+}
+
 /// A real launch observation together with all authority needed to resolve it.
 #[must_use = "retain transaction authority until the outcome is resolved"]
 pub enum ManagedPayloadObservation {
@@ -1033,6 +1040,34 @@ impl GatedOwnerLaunch {
         &mut self,
         timeout: Duration,
     ) -> io::Result<GuardedPayloadObservation> {
+        match self.guarded_payload_result_inner(None, timeout)? {
+            ManagedGuardedPayloadObservation::Existing(observation) => Ok(observation),
+            ManagedGuardedPayloadObservation::ManagerExited => {
+                unreachable!("no manager was supplied")
+            }
+        }
+    }
+
+    /// Observe the owner result while also monitoring a retained manager pidfd.
+    ///
+    /// A reported death is an observation, not a fence or cleanup permission.
+    /// The caller must authenticate this exact manager pidfd and ensure it is a
+    /// distinct process from the guardian and owner, retain its wait and
+    /// recovery authority, and exclude all competing result-channel readers.
+    /// A death racing after the poll can still make a result ambiguous.
+    pub fn guarded_payload_result_with_manager(
+        &mut self,
+        manager: std::os::fd::BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> io::Result<ManagedGuardedPayloadObservation> {
+        self.guarded_payload_result_inner(Some(manager), timeout)
+    }
+
+    fn guarded_payload_result_inner(
+        &mut self,
+        manager: Option<std::os::fd::BorrowedFd<'_>>,
+        timeout: Duration,
+    ) -> io::Result<ManagedGuardedPayloadObservation> {
         use std::os::fd::AsFd;
         if !self.authorization_attempted || self.payload_result_attempted {
             return Err(io::Error::other(
@@ -1048,6 +1083,7 @@ impl GatedOwnerLaunch {
             &self.owner_channel,
             guardian.as_fd(),
             self.authority.owner_mut().identity().as_fd(),
+            manager,
             timeout,
         )
     }
@@ -1168,8 +1204,9 @@ fn observe_guarded_result(
     channel: &UnixDatagram,
     guardian: impl std::os::fd::AsFd,
     owner: impl std::os::fd::AsFd,
+    manager: Option<std::os::fd::BorrowedFd<'_>>,
     timeout: Duration,
-) -> io::Result<GuardedPayloadObservation> {
+) -> io::Result<ManagedGuardedPayloadObservation> {
     use std::time::Instant;
     let deadline = Instant::now()
         .checked_add(timeout)
@@ -1185,6 +1222,11 @@ fn observe_guarded_result(
         },
         libc::pollfd {
             fd: owner.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: manager.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -1205,7 +1247,7 @@ fn observe_guarded_result(
                 )
             })?;
         let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
-        // SAFETY: fds points to three initialized poll descriptors.
+        // SAFETY: fds points to four initialized poll descriptors.
         let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
         if result < 0 {
             let error = io::Error::last_os_error();
@@ -1223,19 +1265,26 @@ fn observe_guarded_result(
             ));
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            return Ok(GuardedPayloadObservation::GuardianExited);
+            return Ok(ManagedGuardedPayloadObservation::Existing(
+                GuardedPayloadObservation::GuardianExited,
+            ));
         }
         if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            return Ok(GuardedPayloadObservation::OwnerExited);
+            return Ok(ManagedGuardedPayloadObservation::Existing(
+                GuardedPayloadObservation::OwnerExited,
+            ));
+        }
+        if fds[2].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            return Ok(ManagedGuardedPayloadObservation::ManagerExited);
         }
         if fds.iter().any(|fd| fd.revents & libc::POLLERR != 0)
-            || fds[2].revents & libc::POLLHUP != 0
+            || fds[3].revents & libc::POLLHUP != 0
         {
             return Err(io::Error::other(
                 "guarded result channel failed; retain authority",
             ));
         }
-        if fds[2].revents & libc::POLLIN != 0 {
+        if fds[3].revents & libc::POLLIN != 0 {
             let mut bytes = [0u8; 2];
             // SAFETY: bytes is writable and the channel is exclusively owned.
             let size = unsafe {
@@ -1250,10 +1299,12 @@ fn observe_guarded_result(
                 return Err(io::Error::last_os_error());
             }
             return match (size, bytes[0]) {
-                (1, b'S') => Ok(GuardedPayloadObservation::Completed(
-                    PayloadResult::Succeeded,
+                (1, b'S') => Ok(ManagedGuardedPayloadObservation::Existing(
+                    GuardedPayloadObservation::Completed(PayloadResult::Succeeded),
                 )),
-                (1, b'F') => Ok(GuardedPayloadObservation::Completed(PayloadResult::Failed)),
+                (1, b'F') => Ok(ManagedGuardedPayloadObservation::Existing(
+                    GuardedPayloadObservation::Completed(PayloadResult::Failed),
+                )),
                 _ => Err(io::Error::other("invalid payload result; retain authority")),
             };
         }
@@ -1307,17 +1358,30 @@ mod tests {
                 &channel,
                 guard_id.as_fd(),
                 owner_id.as_fd(),
+                None,
                 Duration::from_millis(100),
             );
             match scenario {
                 "result" => assert_eq!(
                     result.unwrap(),
-                    GuardedPayloadObservation::Completed(PayloadResult::Succeeded)
+                    ManagedGuardedPayloadObservation::Existing(
+                        GuardedPayloadObservation::Completed(PayloadResult::Succeeded)
+                    )
                 ),
                 "guardian" | "both" | "both-dead" => {
-                    assert_eq!(result.unwrap(), GuardedPayloadObservation::GuardianExited)
+                    assert_eq!(
+                        result.unwrap(),
+                        ManagedGuardedPayloadObservation::Existing(
+                            GuardedPayloadObservation::GuardianExited
+                        )
+                    )
                 }
-                "owner" => assert_eq!(result.unwrap(), GuardedPayloadObservation::OwnerExited),
+                "owner" => assert_eq!(
+                    result.unwrap(),
+                    ManagedGuardedPayloadObservation::Existing(
+                        GuardedPayloadObservation::OwnerExited
+                    )
+                ),
                 "timeout" => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut),
                 _ => assert!(result.is_err()),
             }
@@ -1330,6 +1394,140 @@ mod tests {
                 owner.wait().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn manager_death_precedes_result_and_live_manager_preserves_result() {
+        for manager_exits in [false, true] {
+            let (channel, peer) = UnixDatagram::pair().unwrap();
+            let mut guardian = Command::new("sleep").arg("30").spawn().unwrap();
+            let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
+            let mut manager = Command::new("sleep").arg("30").spawn().unwrap();
+            let guard_id =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
+            let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            let manager_id =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+            peer.send(b"S").unwrap();
+            if manager_exits {
+                manager.kill().unwrap();
+                manager.wait().unwrap();
+            }
+            let observed = observe_guarded_result(
+                &channel,
+                guard_id.as_fd(),
+                owner_id.as_fd(),
+                Some(manager_id.as_fd()),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(
+                observed,
+                if manager_exits {
+                    ManagedGuardedPayloadObservation::ManagerExited
+                } else {
+                    ManagedGuardedPayloadObservation::Existing(
+                        GuardedPayloadObservation::Completed(PayloadResult::Succeeded),
+                    )
+                }
+            );
+            for child in [&mut guardian, &mut owner, &mut manager] {
+                if child.try_wait().unwrap().is_none() {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_deadline_never_consumes_ready_result() {
+        use std::os::fd::AsFd;
+        let (channel, peer) = UnixDatagram::pair().unwrap();
+        let (invalid_manager, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut guardian = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
+        let guard_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
+        let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        peer.send(b"S").unwrap();
+        let observed = observe_guarded_result(
+            &channel,
+            guard_id.as_fd(),
+            owner_id.as_fd(),
+            Some(invalid_manager.as_fd()),
+            Duration::ZERO,
+        );
+        assert_eq!(observed.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let mut result = [0; 1];
+        assert_eq!(channel.recv(&mut result).unwrap(), 1);
+        assert_eq!(result, *b"S");
+        guardian.kill().unwrap();
+        guardian.wait().unwrap();
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+    }
+
+    #[test]
+    fn invalid_manager_descriptor_fails_before_ready_result() {
+        use std::os::fd::AsFd;
+        let (channel, peer) = UnixDatagram::pair().unwrap();
+        let (invalid_manager, manager_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut guardian = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
+        let guard_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
+        let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        peer.send(b"S").unwrap();
+        drop(manager_peer);
+        let observed = observe_guarded_result(
+            &channel,
+            guard_id.as_fd(),
+            owner_id.as_fd(),
+            Some(invalid_manager.as_fd()),
+            Duration::from_secs(2),
+        );
+        assert_ne!(
+            observed.unwrap(),
+            ManagedGuardedPayloadObservation::Existing(GuardedPayloadObservation::Completed(
+                PayloadResult::Succeeded
+            ))
+        );
+        let mut result = [0; 1];
+        assert_eq!(channel.recv(&mut result).unwrap(), 1);
+        assert_eq!(result, *b"S");
+        guardian.kill().unwrap();
+        guardian.wait().unwrap();
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+    }
+
+    #[test]
+    fn manager_exit_interrupts_pending_result_observation() {
+        let (channel, _peer) = UnixDatagram::pair().unwrap();
+        let mut guardian = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut manager = Command::new("sleep").arg("30").spawn().unwrap();
+        let guard_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
+        let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let manager_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+        let thread = std::thread::spawn(move || {
+            observe_guarded_result(
+                &channel,
+                guard_id.as_fd(),
+                owner_id.as_fd(),
+                Some(manager_id.as_fd()),
+                Duration::from_secs(2),
+            )
+        });
+        manager.kill().unwrap();
+        manager.wait().unwrap();
+        assert_eq!(
+            thread.join().unwrap().unwrap(),
+            ManagedGuardedPayloadObservation::ManagerExited
+        );
+        guardian.kill().unwrap();
+        guardian.wait().unwrap();
+        owner.kill().unwrap();
+        owner.wait().unwrap();
     }
 
     #[test]
