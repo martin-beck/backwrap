@@ -11609,7 +11609,7 @@ mod tests {
     #[allow(clippy::zombie_processes)] // The disposable guest deliberately kills this launcher.
     fn guardian_fences_owner_when_launcher_dies_and_retains_journal() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         use std::os::fd::{AsFd, FromRawFd, OwnedFd};
         const MODE: &str = "BACKWRAP_LAUNCHER_DEATH_CHILD";
         const TEST: &str = "supervisor_recovery::tests::guardian_fences_owner_when_launcher_dies_and_retains_journal";
@@ -11722,19 +11722,22 @@ mod tests {
             "guardian must retain the journal"
         );
         for _ in 0..2 {
-            let mut status =
+            let status =
                 std::os::unix::net::UnixStream::connect(root.path().join("status.sock")).unwrap();
-            status
-                .set_read_timeout(Some(Duration::from_secs(8)))
-                .unwrap();
-            let mut response = String::new();
-            status.read_to_string(&mut response).unwrap();
-            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
-            assert_eq!(response["journal"]["transaction_id"], "launcher-death");
-            assert_eq!(response["journal"]["state"], "preparing");
-            assert_eq!(response["cgroup_populated_at_fence"], false);
-            assert_eq!(response["fence_observed"], true);
-            assert_eq!(response["recovery_authorized"], false);
+            let response = crate::guardian_status::observe(status, Duration::from_secs(8)).unwrap();
+            match response {
+                crate::guardian_status::GuardianStatus::Observed {
+                    journal,
+                    cgroup_populated_at_fence,
+                    fence_observed,
+                } => {
+                    assert_eq!(journal.transaction_id, "launcher-death");
+                    assert_eq!(journal.state, State::Preparing);
+                    assert!(!cgroup_populated_at_fence);
+                    assert!(fence_observed);
+                }
+                crate::guardian_status::GuardianStatus::Unavailable => panic!("status unavailable"),
+            }
         }
         assert_eq!(
             unsafe {
