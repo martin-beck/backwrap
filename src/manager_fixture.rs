@@ -38,6 +38,7 @@ struct FixtureObservation {
 
 impl FixtureObservation {
     /// The caller must protect both directories and exclude competing writers.
+    /// Their trees and mount aliases must be disjoint; this is not verified here.
     unsafe fn new(
         receipt_dir: OwnedFd,
         staging_dir: OwnedFd,
@@ -82,6 +83,7 @@ impl FixtureObservation {
         if actual != &self.expected {
             return Err(io::Error::other("fixture intent mismatch"));
         }
+        actual.validate()?;
         let bytes = serde_json::to_vec(actual).map_err(io::Error::other)?;
         if bytes.len() > MAX_OBSERVATION {
             return Err(io::Error::other("fixture observation exceeds limit"));
@@ -252,6 +254,37 @@ mod tests {
     }
 
     #[test]
+    fn matching_malformed_intents_are_never_published() -> io::Result<()> {
+        for variant in 0..4 {
+            let parent = tempfile::tempdir()?;
+            let receipt = parent.path().join("receipt");
+            let staging = parent.path().join("staging");
+            std::fs::create_dir(&receipt)?;
+            std::fs::create_dir(&staging)?;
+            let mut malformed = intent();
+            match variant {
+                0 => malformed.version = 2,
+                1 => malformed.target.sequence += 1,
+                2 => malformed.target.record.transaction_id = "other".into(),
+                _ => malformed.target.record.state = State::Retained,
+            }
+            let mut fixture = unsafe {
+                FixtureObservation::new(
+                    std::fs::File::open(&receipt)?.into(),
+                    std::fs::File::open(&staging)?.into(),
+                    malformed.clone(),
+                )
+            }?;
+            assert!(fixture.record_then_deny(&malformed).is_err());
+            assert_eq!(fixture.status, ObservationStatus::Uncertain);
+            assert!(!staging.join(STAGED).exists());
+            assert!(!receipt.join(PUBLISHED).exists());
+            assert!(fixture.record_then_deny(&malformed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn staging_symlink_and_publish_race_do_not_replace_evidence() -> io::Result<()> {
         use std::os::unix::fs::symlink;
         let parent = tempfile::tempdir()?;
@@ -382,80 +415,122 @@ mod tests {
             mounted.journal().head_position()?,
             Some(expected.previous.clone())
         );
-        let receipt = tempfile::tempdir()?;
-        std::fs::create_dir(receipt.path().join("receipt"))?;
-        std::fs::create_dir(receipt.path().join("staging"))?;
-        let mut observation = unsafe {
-            FixtureObservation::new(
-                std::fs::File::open(receipt.path().join("receipt"))?.into(),
-                std::fs::File::open(receipt.path().join("staging"))?.into(),
-                expected.clone(),
-            )
-        }?;
-        let mut guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
-        let make_guardian = |child: &std::process::Child| -> io::Result<Guardian> {
-            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
-            if raw < 0 {
-                return Err(io::Error::last_os_error());
+        for fault in [
+            None,
+            Some(Stage::Write),
+            Some(Stage::FileSync),
+            Some(Stage::Publish),
+            Some(Stage::ReceiptSync),
+            Some(Stage::StagingSync),
+        ] {
+            let receipt = tempfile::tempdir()?;
+            std::fs::create_dir(receipt.path().join("receipt"))?;
+            std::fs::create_dir(receipt.path().join("staging"))?;
+            let mut observation = unsafe {
+                FixtureObservation::new(
+                    std::fs::File::open(receipt.path().join("receipt"))?.into(),
+                    std::fs::File::open(receipt.path().join("staging"))?.into(),
+                    expected.clone(),
+                )
+            }?;
+            let mut guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+            let make_guardian = |child: &std::process::Child| -> io::Result<Guardian> {
+                let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
+                if raw < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                unsafe { Guardian::from_authenticated_pidfd(OwnedFd::from_raw_fd(raw)) }
+            };
+            let identity = make_guardian(&guardian)?;
+            let sender_guardian = make_guardian(&guardian)?;
+            let (sender, receiver) = std::os::unix::net::UnixStream::pair()?;
+            let mut authorization = AuthorizationReceiver::new(receiver);
+            let authorizer = std::thread::spawn(move || {
+                AuthorizationSender::new(sender).authorize(
+                    &sender_guardian,
+                    [43; 16],
+                    Duration::from_secs(12),
+                )
+            });
+            let result = unsafe {
+                OfflinePayloadLaunch::spawn_guarded_descriptor_authorized_once(
+                    &mut mounted,
+                    OfflineLaunchSpec {
+                        supervisor: "/backwrap-offline-supervisor".into(),
+                        cgroup_path: group_path.clone(),
+                        helper: "/backwrap-exec-helper".into(),
+                        executable: "/work/restricted-payload".into(),
+                        arguments: vec!["--probe".into(), "/work/file".into()],
+                        timeout: Duration::from_secs(12),
+                        nonce: [43; 16],
+                        socket_policy: SocketPolicy::SeccompOffline,
+                    },
+                    &group,
+                    "manager-observation",
+                    identity,
+                    &mut authorization,
+                    &mut |actual| {
+                        observation.record_then_deny_with(actual, &mut |stage| {
+                            if Some(stage) == fault {
+                                Err(io::Error::other("injected guest fault"))
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    },
+                )
+            };
+            assert!(result.is_err());
+            drop(result);
+            authorizer
+                .join()
+                .map_err(|_| "authorization thread panicked")??;
+            assert_eq!(
+                observation.status,
+                if fault.is_none() {
+                    ObservationStatus::Durable
+                } else {
+                    ObservationStatus::Uncertain
+                }
+            );
+            let published = receipt.path().join("receipt").join(PUBLISHED);
+            let visible =
+                fault.is_none() || matches!(fault, Some(Stage::ReceiptSync | Stage::StagingSync));
+            assert_eq!(published.exists(), visible);
+            if visible {
+                assert_eq!(
+                    serde_json::from_slice::<TransitionIntent>(&std::fs::read(published)?)?,
+                    expected
+                );
             }
-            unsafe { Guardian::from_authenticated_pidfd(OwnedFd::from_raw_fd(raw)) }
-        };
-        let identity = make_guardian(&guardian)?;
-        let sender_guardian = make_guardian(&guardian)?;
-        let (sender, receiver) = std::os::unix::net::UnixStream::pair()?;
-        let mut authorization = AuthorizationReceiver::new(receiver);
-        let authorizer = std::thread::spawn(move || {
-            AuthorizationSender::new(sender).authorize(
-                &sender_guardian,
-                [43; 16],
-                Duration::from_secs(12),
-            )
-        });
-        let result = unsafe {
-            OfflinePayloadLaunch::spawn_guarded_descriptor_authorized_once(
-                &mut mounted,
-                OfflineLaunchSpec {
-                    supervisor: "/backwrap-offline-supervisor".into(),
-                    cgroup_path: group_path.clone(),
-                    helper: "/backwrap-exec-helper".into(),
-                    executable: "/work/restricted-payload".into(),
-                    arguments: vec!["--probe".into(), "/work/file".into()],
-                    timeout: Duration::from_secs(12),
-                    nonce: [43; 16],
-                    socket_policy: SocketPolicy::SeccompOffline,
-                },
-                &group,
-                "manager-observation",
-                identity,
-                &mut authorization,
-                &mut |actual| observation.record_then_deny(actual),
-            )
-        };
-        assert!(result.is_err());
-        drop(result);
-        authorizer
-            .join()
-            .map_err(|_| "authorization thread panicked")??;
-        assert_eq!(observation.status, ObservationStatus::Durable);
-        assert_eq!(
-            serde_json::from_slice::<TransitionIntent>(&std::fs::read(
-                receipt.path().join("receipt").join(PUBLISHED)
-            )?)?,
-            expected
-        );
-        assert_eq!(mounted.journal().head_position()?, Some(expected.previous));
-        assert!(mounted.journal().pending_transition()?.is_none());
-        mounted.verify_active_root()?;
-        assert_eq!(std::fs::read(mounted.path().join("file"))?, b"before");
-        assert_eq!(std::fs::read(source.join("file"))?, b"before");
-        assert!(
-            std::fs::read_to_string(group_path.join("cgroup.procs"))?
-                .trim()
-                .is_empty()
-        );
-        assert!(guardian.try_wait()?.is_none());
-        guardian.kill()?;
-        guardian.wait()?;
+            assert!(observation.record_then_deny(&expected).is_err());
+            assert_eq!(
+                mounted.journal().head_position()?,
+                Some(expected.previous.clone())
+            );
+            assert!(mounted.journal().pending_transition()?.is_none());
+            mounted.verify_active_root()?;
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+            let target_text = target.to_str().ok_or("non-UTF8 target")?;
+            assert!(mountinfo.lines().any(|line| {
+                line.split_once(" - ").is_some_and(|(prefix, suffix)| {
+                    prefix.split_whitespace().nth(4) == Some(target_text)
+                        && suffix.split_whitespace().next() == Some("overlay")
+                })
+            }));
+            assert_eq!(std::fs::read(mounted.path().join("file"))?, b"before");
+            assert_eq!(std::fs::read(source.join("file"))?, b"before");
+            assert!(
+                std::fs::read_to_string(group_path.join("cgroup.procs"))?
+                    .trim()
+                    .is_empty()
+            );
+            assert!(guardian.try_wait()?.is_none());
+            guardian.kill()?;
+            guardian.wait()?;
+            eprintln!("MANAGER_OBSERVATION_SCENARIO_PASSED={fault:?}");
+        }
         unsafe { mounted.unmount() }?;
         Ok(())
     }

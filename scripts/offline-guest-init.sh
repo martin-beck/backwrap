@@ -104,6 +104,9 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         cat /tmp/manager-observation.log
         grep -q "^test manager_fixture::tests::mounted_observation_denies_before_watchdog_and_retains_workspace ... ok$" /tmp/manager-observation.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-observation.log || result=1
+        for scenario in None "Some(Write)" "Some(FileSync)" "Some(Publish)" "Some(ReceiptSync)" "Some(StagingSync)"; do
+            grep -q "^MANAGER_OBSERVATION_SCENARIO_PASSED=$scenario$" /tmp/manager-observation.log || result=1
+        done
     fi
     if [ "$result" -eq 0 ]; then
         BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_stops_payload_after_owner_death --nocapture > /tmp/offline-owner-death.log 2>&1 || result=$?
