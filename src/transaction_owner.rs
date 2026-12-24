@@ -162,25 +162,31 @@ fn drive_launch<T: LaunchOperations>(
 
 // Constructed only by the unsafe entry point after its caller accepts the
 // underlying launch and recovery obligations.
-struct TrustedLaunch(GatedOwnerLaunch);
+struct TrustedLaunchWithHook<F> {
+    launch: GatedOwnerLaunch,
+    before_authorize: Option<F>,
+}
 
-impl LaunchOperations for TrustedLaunch {
+impl<F: FnOnce(&mut GatedOwnerLaunch)> LaunchOperations for TrustedLaunchWithHook<F> {
     fn handoff(
         &mut self,
         guardian: &Path,
         storage_parent: &Path,
         timeout: Duration,
     ) -> io::Result<()> {
-        unsafe { self.0.handoff_once(guardian, storage_parent, timeout) }
+        unsafe { self.launch.handoff_once(guardian, storage_parent, timeout) }
     }
     fn release(&mut self) -> io::Result<()> {
-        unsafe { self.0.release_preparation() }
+        unsafe { self.launch.release_preparation() }
     }
     fn preparation(&mut self) -> io::Result<WorkspacePreparation> {
-        self.0.workspace_preparation()
+        self.launch.workspace_preparation()
     }
     fn authorize(&mut self, timeout: Duration) -> io::Result<()> {
-        unsafe { self.0.authorize_payload(timeout) }
+        if let Some(hook) = self.before_authorize.take() {
+            hook(&mut self.launch);
+        }
+        unsafe { self.launch.authorize_payload(timeout) }
     }
 }
 
@@ -202,13 +208,33 @@ impl GatedOwnerLaunch {
         storage_parent: &Path,
         timeout: Duration,
     ) -> Result<Self, Box<RetainedLaunchError>> {
-        match drive_launch(TrustedLaunch(self), guardian, storage_parent, timeout) {
-            Ok(TrustedLaunch(launch)) => Ok(launch),
-            Err((stage, error, TrustedLaunch(launch))) => Err(Box::new(RetainedLaunchError {
-                stage,
-                error,
-                launch: Box::new(launch),
-            })),
+        self.prepare_and_authorize_with(guardian, storage_parent, timeout, |_| {})
+    }
+
+    fn prepare_and_authorize_with<F: FnOnce(&mut GatedOwnerLaunch)>(
+        self,
+        guardian: &Path,
+        storage_parent: &Path,
+        timeout: Duration,
+        before_authorize: F,
+    ) -> Result<Self, Box<RetainedLaunchError>> {
+        match drive_launch(
+            TrustedLaunchWithHook {
+                launch: self,
+                before_authorize: Some(before_authorize),
+            },
+            guardian,
+            storage_parent,
+            timeout,
+        ) {
+            Ok(TrustedLaunchWithHook { launch, .. }) => Ok(launch),
+            Err((stage, error, TrustedLaunchWithHook { launch, .. })) => {
+                Err(Box::new(RetainedLaunchError {
+                    stage,
+                    error,
+                    launch: Box::new(launch),
+                }))
+            }
         }
     }
 
@@ -1192,6 +1218,7 @@ mod tests {
             "descriptor-guardian-dead",
             "composed-success",
             "composed-handoff-failure",
+            "composed-lost-ack",
         ] {
             let group_dir = tempfile::Builder::new()
                 .prefix("owner-payload-group-")
@@ -1293,15 +1320,45 @@ mod tests {
                 complete: false,
             };
             if scenario.starts_with("composed-") {
-                let owner = launch.launch.take().unwrap();
+                let mut owner = launch.launch.take().unwrap();
+                let owner_pid = owner.owner_mut().identity().pid();
                 let guardian = if scenario.ends_with("handoff-failure") {
                     Path::new("/no-such-backwrap-guardian")
                 } else {
                     Path::new("/backwrap-transaction-guardian")
                 };
-                match unsafe {
-                    owner.prepare_and_authorize(guardian, parent.path(), Duration::from_secs(12))
-                } {
+                let result = if scenario == "composed-lost-ack" {
+                    let (authorizer, mut peer) = UnixStream::pair().unwrap();
+                    let held_peer = std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut grant = Vec::new();
+                        peer.read_to_end(&mut grant).unwrap();
+                        assert!(!grant.is_empty());
+                        std::thread::sleep(Duration::from_millis(300));
+                    });
+                    let result = owner.prepare_and_authorize_with(
+                        guardian,
+                        parent.path(),
+                        Duration::from_millis(100),
+                        |launch| {
+                            launch.payload_authorization =
+                                Some(crate::execution_authorization::AuthorizationSender::new(
+                                    authorizer,
+                                ));
+                        },
+                    );
+                    held_peer.join().unwrap();
+                    result
+                } else {
+                    unsafe {
+                        owner.prepare_and_authorize(
+                            guardian,
+                            parent.path(),
+                            Duration::from_secs(12),
+                        )
+                    }
+                };
+                match result {
                     Ok(owner) => {
                         assert_eq!(scenario, "composed-success");
                         launch.launch = Some(owner);
@@ -1311,11 +1368,31 @@ mod tests {
                             b"RESTRICTED_PAYLOAD_PASSED"
                         );
                     }
-                    Err(error) => {
-                        assert_eq!(scenario, "composed-handoff-failure");
-                        assert_eq!(error.stage, LaunchStage::Handoff);
-                        assert!(!error.launch.handed_off());
-                        assert!(!parent.path().join("overlay/upper/file").exists());
+                    Err(mut error) => {
+                        if scenario == "composed-lost-ack" {
+                            assert_eq!(error.stage, LaunchStage::Authorization);
+                            assert!(error.launch.handed_off());
+                            assert_eq!(error.launch.owner_mut().identity().pid(), owner_pid);
+                            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+                            assert!(error.launch.guardian_alive().unwrap());
+                            assert!(
+                                error
+                                    .launch
+                                    .authority
+                                    .cgroup()
+                                    .matches_path(group_dir.path())
+                                    .unwrap()
+                            );
+                            assert!(
+                                unsafe { error.launch.authorize_payload(Duration::from_secs(1)) }
+                                    .is_err()
+                            );
+                        } else {
+                            assert_eq!(scenario, "composed-handoff-failure");
+                            assert_eq!(error.stage, LaunchStage::Handoff);
+                            assert!(!error.launch.handed_off());
+                            assert!(!parent.path().join("overlay/upper/file").exists());
+                        }
                         launch.launch = Some(*error.launch);
                     }
                 }
