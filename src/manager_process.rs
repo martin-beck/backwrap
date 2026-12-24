@@ -39,6 +39,8 @@ pub struct ManagerProcess {
     channel: UnixDatagram,
     attempted: bool,
     root: Option<OwnedFd>,
+    namespace: Option<std::fs::File>,
+    target: PathBuf,
     pinned_source: std::fs::File,
     pinned_parent: std::fs::File,
 }
@@ -61,7 +63,10 @@ impl ManagerProcess {
     /// # Safety
     /// Authenticate the executable and all paths, protect all channel copies,
     /// exclude other journal writers and child waiters, and retain independent
-    /// recovery for every error and manager death. This is not a sandbox.
+    /// recovery for every error and manager death. Protect procfs and the
+    /// manager namespace and target against replacement, prevent SIGCHLD
+    /// auto-reaping and all external waiters throughout observation. This is
+    /// not a sandbox or proof of a constructed mount.
     pub unsafe fn spawn(
         executable: &Path,
         paths: &ManagerPaths<'_>,
@@ -72,6 +77,10 @@ impl ManagerProcess {
             || [paths.journal, paths.source, paths.parent, paths.target]
                 .iter()
                 .any(|path| !path.is_absolute())
+            || paths
+                .target
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
             || paths.transaction.is_empty()
         {
             return Err(StartError::BeforeSpawn(io::Error::new(
@@ -129,6 +138,8 @@ impl ManagerProcess {
             channel,
             attempted: false,
             root: None,
+            namespace: None,
+            target: paths.target.to_owned(),
             pinned_source,
             pinned_parent,
         })
@@ -162,12 +173,31 @@ impl ManagerProcess {
         self.root = Some(crate::supervisor_transfer::receive_descriptor(
             &self.channel,
         )?);
+        let pid = self.child.unreaped_pid()?;
+        let proc = Path::new("/proc").join(pid.to_string());
+        self.namespace = Some(std::fs::File::open(proc.join("ns/mnt"))?);
+        let relative = self.target.strip_prefix("/").map_err(io::Error::other)?;
+        let observed = std::fs::File::open(proc.join("root").join(relative))?;
+        if !crate::overlay_mount::same_live_directory(
+            self.root.as_ref().expect("root retained"),
+            &observed,
+        )? {
+            return Err(io::Error::other(
+                "manager target does not match retained root",
+            ));
+        }
         Ok(())
     }
 
     /// Borrow the observed root; it does not authenticate its origin.
     pub fn root(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.root.as_ref().map(AsFd::as_fd)
+    }
+
+    /// Borrow the observed namespace handle. It can outlive manager death but
+    /// does not establish a safe recovery, quiescence, or cleanup decision.
+    pub fn namespace(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.namespace.as_ref().map(AsFd::as_fd)
     }
 
     /// Retain the exact child and its pidfd for independent supervision.
@@ -468,6 +498,18 @@ mod tests {
     }
 
     #[test]
+    fn parent_traversal_target_is_rejected_before_spawn() {
+        let mut valid = paths(Path::new("/"));
+        valid.target = Path::new("/tmp/../other");
+        assert!(matches!(
+            unsafe {
+                ManagerProcess::spawn(Path::new("/bin/true"), &valid, Duration::from_secs(1))
+            },
+            Err(StartError::BeforeSpawn(_))
+        ));
+    }
+
+    #[test]
     fn silent_child_times_out_without_losing_child_custody() {
         let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let child = match unsafe { OwnedChild::acquire(child) } {
@@ -486,6 +528,8 @@ mod tests {
             channel,
             attempted: false,
             root: None,
+            namespace: None,
+            target: PathBuf::from("/"),
             pinned_source: std::fs::File::open("/").unwrap(),
             pinned_parent: std::fs::File::open("/").unwrap(),
         });
@@ -612,6 +656,27 @@ mod tests {
                 .wait(Duration::from_secs(3))?
                 .success()
         );
+        use std::os::unix::fs::MetadataExt;
+        let namespace = manager
+            .0
+            .namespace()
+            .ok_or_else(|| io::Error::other("missing retained namespace"))?;
+        let namespace_copy = namespace.try_clone_to_owned()?;
+        let namespace_metadata = std::fs::File::from(namespace_copy).metadata()?;
+        assert_ne!(namespace_metadata.ino(), 0);
+        let retained_root = manager
+            .0
+            .root()
+            .ok_or_else(|| io::Error::other("missing retained root"))?;
+        let file = rustix::fs::openat(
+            retained_root,
+            "file",
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let mut contents = String::new();
+        std::fs::File::from(file).read_to_string(&mut contents)?;
+        assert_eq!(contents, "baseline");
         assert!(journal.join("entries").read_dir()?.next().is_some());
         assert!(root.path().join("overlay").exists());
         assert!(root.path().join("baseline").exists());
