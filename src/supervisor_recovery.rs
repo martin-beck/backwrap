@@ -12164,11 +12164,8 @@ mod tests {
                     break;
                 }
             }
-            crate::supervisor_transfer::send_descriptor(
-                &control,
-                journal.duplicate_lock_for_guardian().unwrap().as_fd(),
-            )
-            .unwrap();
+            // Only the queued descriptor or adopted guardian now owns the lock.
+            drop(journal);
             writeln!(std::io::stderr(), "READY").unwrap();
             std::io::stderr().flush().unwrap();
             control
@@ -12208,7 +12205,7 @@ mod tests {
             assert_eq!(unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0) }, 0);
             loop {
                 std::thread::park();
-                std::hint::black_box((&mut owner, &payload, &guardian, &journal));
+                std::hint::black_box((&mut owner, &payload, &guardian));
             }
         }
         for mode in ["pre-receive", "pre-ack"] {
@@ -12254,24 +12251,6 @@ mod tests {
             let _owner_cleanup = PidfdCleanup(owner.as_fd().try_clone_to_owned().unwrap());
             let guardian = crate::supervisor_transfer::receive_descriptor(&control).unwrap();
             let _guardian_cleanup = PidfdCleanup(guardian.as_fd().try_clone_to_owned().unwrap());
-            let retained_lock = match crate::supervisor_transfer::receive_descriptor(&control) {
-                Ok(lock) => lock,
-                Err(error) => {
-                    let _ = launcher.0.kill();
-                    let mut details = String::new();
-                    let mut stderr = launcher.0.stderr.take().unwrap();
-                    let flags = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_GETFL) };
-                    assert!(flags >= 0);
-                    assert_eq!(
-                        unsafe {
-                            libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
-                        },
-                        0
-                    );
-                    let _ = std::io::Read::read_to_string(&mut stderr, &mut details);
-                    panic!("{mode}: fixture descriptor timed out: {error}; child: {details}");
-                }
-            };
             let stderr = launcher.0.stderr.take().unwrap();
             let mut stderr = stderr;
             let flags = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_GETFL) };
@@ -12320,11 +12299,11 @@ mod tests {
                 assert!(Instant::now() < deadline, "{mode}: payload not fenced");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(
-                unsafe { ProtectedJournal::open(root.path()) }.is_err(),
-                "{mode}: retained external lock lost"
-            );
-            drop(retained_lock);
+            let lock_error = match unsafe { ProtectedJournal::open(root.path()) } {
+                Ok(_) => panic!("{mode}: queued or guardian-held lock lost"),
+                Err(error) => error,
+            };
+            assert_eq!(lock_error.kind(), io::ErrorKind::WouldBlock);
             let mut guardian_alive = libc::pollfd {
                 fd: guardian.as_raw_fd(),
                 events: libc::POLLIN,
@@ -12352,6 +12331,33 @@ mod tests {
                 },
                 0
             );
+            let mut guardian_exit = libc::pollfd {
+                fd: guardian.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(
+                unsafe { libc::poll(&mut guardian_exit, 1, 8_000) },
+                1,
+                "{mode}: guardian exit was not observed"
+            );
+            assert_ne!(guardian_exit.revents & libc::POLLIN, 0);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                match unsafe { ProtectedJournal::open(root.path()) } {
+                    Ok(journal) => {
+                        assert_eq!(journal.head().unwrap().unwrap().state, State::Preparing);
+                        break;
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{mode}: lock not released after guardian death: {error}"),
+                }
+            }
         }
     }
 
