@@ -10917,7 +10917,11 @@ mod tests {
         let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let mut child = Command::new("true").spawn().unwrap();
         let status = child.wait().unwrap();
-        let guardian = TransactionGuardianProcess { child, channel };
+        let guardian = TransactionGuardianProcess {
+            child,
+            channel,
+            child_socket_fd: -1,
+        };
         let owner = unsafe {
             crate::pidfd_lifecycle::OwnedChild::acquire(
                 Command::new("sleep").arg("30").spawn().unwrap(),
