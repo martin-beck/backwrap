@@ -930,6 +930,15 @@ impl ProtectedJournal {
                 "transition authorization already attempted",
             ))
         })?;
+        if self
+            .pending_transition()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .is_some()
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "unresolved transition intent; retain authority",
+            )));
+        }
         unsafe { self.append_with_authorization_faults(next, &mut callback, intent_inject, inject) }
     }
 
@@ -1766,6 +1775,57 @@ mod tests {
         assert!(unsafe { journal.append_authorized_once(State::Active, &mut gate) }.is_err());
         assert_eq!(calls.get(), 0);
         assert!(journal.pending_transition()?.is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_shot_authorization_rejects_existing_or_malformed_intent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::cell::Cell;
+        for malformed in [false, true] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }?;
+            let previous = journal.head_position()?.unwrap();
+            let intent = TransitionIntent {
+                version: 1,
+                previous: previous.clone(),
+                target: JournalPosition {
+                    sequence: previous.sequence + 1,
+                    record: previous.record.transition(State::Active)?,
+                },
+                recovery: false,
+            };
+            let path = root.join("transition-intent.json");
+            let bytes = if malformed {
+                b"invalid intent".to_vec()
+            } else {
+                serde_json::to_vec(&intent)?
+            };
+            std::fs::write(&path, &bytes)?;
+            let calls = Cell::new(0);
+            let mut gate = OneShotTransitionAuthorizer::new(|_: &TransitionIntent| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            assert!(matches!(
+                unsafe { journal.append_authorized_once(State::Active, &mut gate) },
+                Err(PublishError::PublishedButNotDurable(_))
+            ));
+            assert!(matches!(
+                unsafe { journal.append_authorized_once(State::Active, &mut gate) },
+                Err(PublishError::PublishedButNotDurable(_))
+            ));
+            assert_eq!(calls.get(), 0);
+            assert_eq!(std::fs::read(path)?, bytes);
+            assert_eq!(journal.head_position()?, Some(previous));
+        }
         Ok(())
     }
 
