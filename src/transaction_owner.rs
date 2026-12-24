@@ -115,8 +115,77 @@ pub struct RetainedLaunchError {
     pub launch: Box<GatedOwnerLaunch>,
 }
 
+trait LaunchOperations {
+    fn handoff(
+        &mut self,
+        guardian: &Path,
+        storage_parent: &Path,
+        timeout: Duration,
+    ) -> io::Result<()>;
+    fn release(&mut self) -> io::Result<()>;
+    fn preparation(&mut self) -> io::Result<WorkspacePreparation>;
+    fn authorize(&mut self, timeout: Duration) -> io::Result<()>;
+}
+
+fn drive_launch<T: LaunchOperations>(
+    mut launch: T,
+    guardian: &Path,
+    storage_parent: &Path,
+    timeout: Duration,
+) -> Result<T, (LaunchStage, io::Error, T)> {
+    macro_rules! attempt {
+        ($stage:expr, $operation:expr) => {
+            if let Err(error) = $operation {
+                return Err(($stage, error, launch));
+            }
+        };
+    }
+    attempt!(
+        LaunchStage::Handoff,
+        launch.handoff(guardian, storage_parent, timeout)
+    );
+    attempt!(LaunchStage::PreparationRelease, launch.release());
+    match launch.preparation() {
+        Ok(WorkspacePreparation::Mounted) => {}
+        Ok(WorkspacePreparation::Failed) => {
+            return Err((
+                LaunchStage::PreparationResult,
+                io::Error::other("workspace preparation failed; retain authority"),
+                launch,
+            ));
+        }
+        Err(error) => return Err((LaunchStage::PreparationResult, error, launch)),
+    }
+    attempt!(LaunchStage::Authorization, launch.authorize(timeout));
+    Ok(launch)
+}
+
+// Constructed only by the unsafe entry point after its caller accepts the
+// underlying launch and recovery obligations.
+struct TrustedLaunch(GatedOwnerLaunch);
+
+impl LaunchOperations for TrustedLaunch {
+    fn handoff(
+        &mut self,
+        guardian: &Path,
+        storage_parent: &Path,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        unsafe { self.0.handoff_once(guardian, storage_parent, timeout) }
+    }
+    fn release(&mut self) -> io::Result<()> {
+        unsafe { self.0.release_preparation() }
+    }
+    fn preparation(&mut self) -> io::Result<WorkspacePreparation> {
+        self.0.workspace_preparation()
+    }
+    fn authorize(&mut self, timeout: Duration) -> io::Result<()> {
+        unsafe { self.0.authorize_payload(timeout) }
+    }
+}
+
 impl GatedOwnerLaunch {
-    /// Drive an already-created descriptor-backed launch through authorization.
+    /// Drive an already-created workspace launch through authorization.
     ///
     /// Each operation is attempted once. Every error returns the complete
     /// launch for independent reconciliation; an authorization error does not
@@ -128,49 +197,19 @@ impl GatedOwnerLaunch {
     /// processes and paths, exclusive waiters, and independent recovery.
     /// This does not establish a production sandbox or crash recovery.
     pub unsafe fn prepare_and_authorize(
-        mut self,
+        self,
         guardian: &Path,
         storage_parent: &Path,
         timeout: Duration,
     ) -> Result<Self, Box<RetainedLaunchError>> {
-        macro_rules! attempt {
-            ($stage:expr, $operation:expr) => {
-                if let Err(error) = $operation {
-                    return Err(Box::new(RetainedLaunchError {
-                        stage: $stage,
-                        error,
-                        launch: Box::new(self),
-                    }));
-                }
-            };
+        match drive_launch(TrustedLaunch(self), guardian, storage_parent, timeout) {
+            Ok(TrustedLaunch(launch)) => Ok(launch),
+            Err((stage, error, TrustedLaunch(launch))) => Err(Box::new(RetainedLaunchError {
+                stage,
+                error,
+                launch: Box::new(launch),
+            })),
         }
-        attempt!(LaunchStage::Handoff, unsafe {
-            self.handoff_once(guardian, storage_parent, timeout)
-        });
-        attempt!(LaunchStage::PreparationRelease, unsafe {
-            self.release_preparation()
-        });
-        let preparation = match self.workspace_preparation() {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(Box::new(RetainedLaunchError {
-                    stage: LaunchStage::PreparationResult,
-                    error,
-                    launch: Box::new(self),
-                }));
-            }
-        };
-        if preparation != WorkspacePreparation::Mounted {
-            return Err(Box::new(RetainedLaunchError {
-                stage: LaunchStage::PreparationResult,
-                error: io::Error::other("workspace preparation failed; retain authority"),
-                launch: Box::new(self),
-            }));
-        }
-        attempt!(LaunchStage::Authorization, unsafe {
-            self.authorize_payload(timeout)
-        });
-        Ok(self)
     }
 
     /// Spawn the trusted owner with private journal and gate descriptors.
@@ -942,6 +981,88 @@ fn receive_payload_result(channel: &UnixDatagram) -> io::Result<PayloadResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composed_launch_retains_state_and_never_retries_failed_stage() {
+        struct Fake {
+            failure: LaunchStage,
+            calls: Vec<LaunchStage>,
+            retained: std::sync::Arc<()>,
+            may_have_executed: bool,
+            preparation_failed: bool,
+        }
+        impl Fake {
+            fn step(&mut self, stage: LaunchStage) -> io::Result<()> {
+                assert!(!self.calls.contains(&stage), "stage was retried");
+                self.calls.push(stage);
+                if stage == LaunchStage::Authorization {
+                    self.may_have_executed = true;
+                }
+                if stage == self.failure
+                    && !(stage == LaunchStage::PreparationResult && self.preparation_failed)
+                {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "injected ambiguity",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl LaunchOperations for Fake {
+            fn handoff(&mut self, _: &Path, _: &Path, _: Duration) -> io::Result<()> {
+                self.step(LaunchStage::Handoff)
+            }
+            fn release(&mut self) -> io::Result<()> {
+                self.step(LaunchStage::PreparationRelease)
+            }
+            fn preparation(&mut self) -> io::Result<WorkspacePreparation> {
+                self.step(LaunchStage::PreparationResult)?;
+                Ok(if self.preparation_failed {
+                    WorkspacePreparation::Failed
+                } else {
+                    WorkspacePreparation::Mounted
+                })
+            }
+            fn authorize(&mut self, _: Duration) -> io::Result<()> {
+                self.step(LaunchStage::Authorization)
+            }
+        }
+        for (stage, preparation_failed) in [
+            (LaunchStage::Handoff, false),
+            (LaunchStage::PreparationRelease, false),
+            (LaunchStage::PreparationResult, false),
+            (LaunchStage::PreparationResult, true),
+            (LaunchStage::Authorization, false),
+        ] {
+            let authority = std::sync::Arc::new(());
+            let fake = Fake {
+                failure: stage,
+                calls: Vec::new(),
+                retained: authority.clone(),
+                may_have_executed: false,
+                preparation_failed,
+            };
+            let result = drive_launch(
+                fake,
+                Path::new("/guardian"),
+                Path::new("/storage"),
+                Duration::from_secs(1),
+            );
+            let (observed, _, retained) = match result {
+                Err(value) => value,
+                Ok(_) => panic!("expected failure"),
+            };
+            assert_eq!(observed, stage);
+            assert!(std::sync::Arc::ptr_eq(&authority, &retained.retained));
+            assert_eq!(retained.calls.last(), Some(&stage));
+            assert_eq!(
+                retained.may_have_executed,
+                stage == LaunchStage::Authorization
+            );
+        }
+    }
     use crate::transaction_record::{Backend, Record, State};
 
     struct LaunchCleanup {
