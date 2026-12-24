@@ -765,7 +765,9 @@ impl ProtectedJournal {
     ///
     /// # Safety
     /// The caller must resolve ambiguous prior syncs and verify that the
-    /// transaction identified by the record is owned by this journal.
+    /// transaction identified by the record is owned by this journal. The
+    /// caller must exclude every concurrent initializer and writer: initialization
+    /// is not serialized by the transition intent protocol.
     pub unsafe fn initialize(&self, record: &Record) -> Result<(), PublishError> {
         if self.head()?.is_some() {
             return Err(
@@ -792,7 +794,9 @@ impl ProtectedJournal {
     ///
     /// # Safety
     /// The caller must resolve prior ambiguous syncs and verify that the
-    /// operation represented by the transition has completed.
+    /// operation represented by the transition has completed. BeforePublication
+    /// may still leave an existing intent from another writer; any failure
+    /// requires retained authority and reconciliation before further work.
     pub unsafe fn append(&self, next: State) -> Result<Record, PublishError> {
         // SAFETY: this wrapper retains the caller's transition obligations.
         unsafe { self.append_with(next, &mut |_| Ok(())) }
@@ -855,7 +859,8 @@ impl ProtectedJournal {
     ///
     /// # Safety
     /// The caller must satisfy `append` obligations and verify recovery
-    /// ownership, quiescence and failed-phase prerequisites.
+    /// ownership, quiescence and failed-phase prerequisites. All writers must
+    /// use this intent protocol and retain authority on every failure.
     pub unsafe fn append_recovery(&self, next: State) -> Result<Record, PublishError> {
         let (index, previous) = discover_journal(&self.directory)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
