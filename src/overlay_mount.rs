@@ -243,6 +243,10 @@ impl OverlayMount<'_> {
         Ok(())
     }
 
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
     pub(crate) fn observed_unmount_failure(&self) -> bool {
         self.active && self.unmount_failed
     }
