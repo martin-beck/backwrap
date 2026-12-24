@@ -11944,6 +11944,8 @@ mod tests {
     #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
     fn ancestor_subreaper_reaps_gated_helper_after_owner_death() {
         use std::io::{BufRead, BufReader, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
         const MODE: &str = "BACKWRAP_ANCESTOR_REAPER_MODE";
         const TEST: &str =
             "supervisor_recovery::tests::ancestor_subreaper_reaps_gated_helper_after_owner_death";
@@ -11952,12 +11954,19 @@ mod tests {
             let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
             // SAFETY: this disposable guest protects the cgroup and gated child.
             let cgroup = unsafe { Cgroup::open(std::path::Path::new(&group)) }.unwrap();
-            let helper = match unsafe {
-                crate::supervisor::spawn_helper(
+            let gate_fd: i32 = std::env::var("BACKWRAP_TEST_GATE_FD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // SAFETY: the dedicated parent transferred this inherited descriptor.
+            let gate = unsafe { std::fs::File::from_raw_fd(gate_fd) };
+            let child = match unsafe {
+                crate::supervisor::spawn_helper_with_gate(
                     std::path::Path::new(&helper_path),
                     "offline-seccomp",
                     std::path::Path::new("/bin/sleep"),
                     &["30".into()],
+                    gate,
                     Duration::from_secs(3),
                 )
             } {
@@ -11965,24 +11974,28 @@ mod tests {
                 Err(_) => panic!("helper readiness failed"),
             };
             // SAFETY: this owner exclusively controls the unreaped gated child.
-            let identity =
-                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
-            unsafe { cgroup.attach_gated_child(&identity, &helper.child) }.unwrap();
-            writeln!(std::io::stderr(), "{}", helper.child.id()).unwrap();
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+            unsafe { cgroup.attach_gated_child(&identity, &child) }.unwrap();
+            writeln!(std::io::stderr(), "{}", child.id()).unwrap();
             std::thread::sleep(Duration::from_secs(30));
             return;
         }
-        if std::env::var(MODE).as_deref() != Ok("reaper") {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--ignored", "--nocapture"])
-                .env(MODE, "reaper")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "subreaper subprocess failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !matches!(
+            std::env::var(MODE).as_deref(),
+            Ok("reaper-live" | "reaper-exited")
+        ) {
+            for mode in ["reaper-live", "reaper-exited"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--ignored", "--nocapture"])
+                    .env(MODE, mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "subreaper subprocess {mode} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             return;
         }
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
@@ -11994,14 +12007,27 @@ mod tests {
         let reaper = unsafe { Subreaper::enable() }.unwrap();
         // SAFETY: the guest protects the dedicated cgroup and prevents migration.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
-        let mut owner = Command::new(std::env::current_exe().unwrap())
+        let (reader, writer) = crate::supervisor::create_gate().unwrap();
+        let reader_fd = reader.as_raw_fd();
+        let mut owner_command = Command::new(std::env::current_exe().unwrap());
+        owner_command
             .args(["--exact", TEST, "--ignored", "--nocapture"])
             .env(MODE, "owner")
             .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .env("BACKWRAP_TEST_GATE_FD", reader_fd.to_string())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        // SAFETY: only the gate reader crosses exec; its writer remains CLOEXEC.
+        unsafe {
+            owner_command.pre_exec(move || {
+                if libc::fcntl(reader_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut owner = owner_command.spawn().unwrap();
+        drop(reader);
         let mut line = String::new();
         BufReader::new(owner.stderr.take().unwrap())
             .read_line(&mut line)
@@ -12033,22 +12059,44 @@ mod tests {
             },
             0
         );
-        // The helper may already have exited when the owner closed its gate.
-        // Observe its exit without consuming the wait state needed by the reaper.
-        let mut helper_info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        assert_eq!(
-            unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    helper_pid as libc::id_t,
-                    helper_info.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            },
-            0
-        );
+        let exited_case = std::env::var(MODE).as_deref() == Ok("reaper-exited");
+        let mut writer = Some(writer);
+        if exited_case {
+            drop(writer.take());
+        }
+        // Observe without consuming wait state; the exited case is bounded.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut helper_info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            assert_eq!(
+                unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        helper_pid as libc::id_t,
+                        helper_info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                },
+                0
+            );
+            let observed = unsafe { helper_info.assume_init().si_pid() };
+            if !exited_case {
+                assert_eq!(observed, 0, "gated helper unexpectedly exited");
+                break;
+            }
+            if observed != 0 {
+                assert_eq!(observed, helper_pid);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gated helper did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: owner identity and child ownership are retained through cleanup.
         unsafe { reaper.monitor_owner_and_reap(&cgroup, &pidfd, Duration::from_secs(3)) }.unwrap();
+        drop(writer);
         assert_eq!(owner.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
         assert!(!cgroup.populated().unwrap());
         let mut status = 0;
