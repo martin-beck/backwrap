@@ -530,6 +530,7 @@ mod tests {
         let mut status = [0];
         assert_eq!(peer.recv(&mut status)?, 1);
         assert_eq!(status, *b"M");
+        peer.shutdown(std::net::Shutdown::Read)?;
         drop(peer);
         let root = std::fs::File::open("/")?;
         assert!(send_root(&sender, root.as_fd()).is_err());
@@ -768,6 +769,7 @@ mod tests {
         send_status(&sender)?;
         let mut status = [0];
         assert_eq!(peer.recv(&mut status)?, 1);
+        peer.shutdown(std::net::Shutdown::Read)?;
         drop(peer);
         assert!(send_root(&sender, mounted.mounted_root()?).is_err());
         assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&journal) }.is_err());
