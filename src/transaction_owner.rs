@@ -298,6 +298,7 @@ impl GatedOwnerLaunch {
                 None,
                 None,
                 None,
+                None,
             )
         }
     }
@@ -333,6 +334,7 @@ impl GatedOwnerLaunch {
                 journal,
                 cgroup,
                 Some(workspace),
+                None,
                 None,
                 None,
             )
@@ -371,6 +373,7 @@ impl GatedOwnerLaunch {
                 cgroup,
                 Some(workspace),
                 Some(payload),
+                None,
                 None,
             )
         }
@@ -415,6 +418,48 @@ impl GatedOwnerLaunch {
                 Some(paths),
                 Some(payload),
                 Some((workspace.source, workspace.parent)),
+                None,
+            )
+        }
+    }
+
+    /// Start an experimental owner with a protected publication channel.
+    ///
+    /// # Safety
+    /// In addition to descriptor launch obligations, the caller must protect
+    /// both channel ends, authenticate the peer, and retain independent
+    /// recovery for every ambiguous outcome and all other publication paths.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn spawn_descriptor_workspace_with_intent_channel(
+        executable: &Path,
+        journal_root: &Path,
+        cgroup_path: &Path,
+        transaction_id: &str,
+        timeout: Duration,
+        journal: ProtectedJournal,
+        cgroup: Cgroup,
+        workspace: DescriptorWorkspaceSpec<'_>,
+        payload: crate::offline_launch::OfflineLaunchSpec,
+        intent_channel: &UnixStream,
+    ) -> Result<Self, Box<StartError>> {
+        let paths = WorkspaceSpec {
+            source: workspace.source_path,
+            parent: workspace.parent_path,
+            target: workspace.target,
+        };
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                journal_root,
+                cgroup_path,
+                transaction_id,
+                timeout,
+                journal,
+                cgroup,
+                Some(paths),
+                Some(payload),
+                Some((workspace.source, workspace.parent)),
+                Some(intent_channel),
             )
         }
     }
@@ -431,6 +476,7 @@ impl GatedOwnerLaunch {
         workspace: Option<WorkspaceSpec<'_>>,
         payload: Option<crate::offline_launch::OfflineLaunchSpec>,
         descriptors: Option<(&std::fs::File, &std::fs::File)>,
+        intent_channel: Option<&UnixStream>,
     ) -> Result<Self, Box<StartError>> {
         let started = (|| -> io::Result<StartedOwner> {
             if !executable.is_absolute()
@@ -524,11 +570,19 @@ impl GatedOwnerLaunch {
             let payload_fd = streams.as_ref().map(|(_, child)| child.as_raw_fd());
             let descriptor_fds =
                 descriptors.map(|(source, parent)| (source.as_raw_fd(), parent.as_raw_fd()));
+            let intent_fd = intent_channel.map(AsRawFd::as_raw_fd);
             let private_fds = [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd];
             if [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd]
                 .iter()
                 .any(|fd| *fd < 3)
                 || payload_fd.is_some_and(|fd| fd < 3)
+                || intent_fd.is_some_and(|fd| {
+                    fd < 3
+                        || private_fds.contains(&fd)
+                        || payload_fd == Some(fd)
+                        || descriptor_fds
+                            .is_some_and(|(source, parent)| fd == source || fd == parent)
+                })
                 || descriptor_fds
                     .is_some_and(|(source, parent)| source < 3 || parent < 3 || source == parent)
                 || descriptor_fds.is_some_and(|(source, parent)| {
@@ -569,6 +623,9 @@ impl GatedOwnerLaunch {
                     .arg(source.to_string())
                     .arg(parent.to_string());
             }
+            if let Some(fd) = intent_fd {
+                command.arg("--intent-channel").arg(fd.to_string());
+            }
             if let Some(spec) = &payload {
                 use std::fmt::Write as _;
                 let mut nonce = String::with_capacity(32);
@@ -603,6 +660,11 @@ impl GatedOwnerLaunch {
                         }
                     }
                     if let Some(fd) = payload_fd {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    if let Some(fd) = intent_fd {
                         if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                             return Err(io::Error::last_os_error());
                         }
@@ -1484,6 +1546,9 @@ mod tests {
             "composed-owner-exit",
             "composed-handoff-failure",
             "composed-lost-ack",
+            "composed-intent-denied",
+            "composed-intent-disconnected",
+            "composed-intent-full",
         ] {
             let group_dir = tempfile::Builder::new()
                 .prefix("owner-payload-group-")
@@ -1552,8 +1617,47 @@ mod tests {
             };
             let source_fd = std::fs::File::open(&source).unwrap();
             let parent_fd = std::fs::File::open(parent.path()).unwrap();
-            let start = if scenario.starts_with("descriptor-") || scenario.starts_with("composed-")
-            {
+            let (intent_manager, intent_owner) = UnixStream::pair().unwrap();
+            if scenario == "composed-intent-full" {
+                use std::io::Write;
+                let mut writer = &intent_owner;
+                writer.set_nonblocking(true).unwrap();
+                loop {
+                    match writer.write(&[0x5a; 4096]) {
+                        Ok(0) => panic!("intent channel closed before filling"),
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => panic!("cannot fill intent channel: {error}"),
+                    }
+                }
+                writer.set_nonblocking(false).unwrap();
+            }
+            let start = if scenario.starts_with("composed-intent-") {
+                unsafe {
+                    GatedOwnerLaunch::spawn_descriptor_workspace_with_intent_channel(
+                        Path::new("/backwrap-transaction-owner"),
+                        root.path(),
+                        group_dir.path(),
+                        "owner-payload",
+                        if scenario == "composed-intent-full" {
+                            Duration::from_secs(3)
+                        } else {
+                            Duration::from_secs(20)
+                        },
+                        journal,
+                        group,
+                        DescriptorWorkspaceSpec {
+                            source: &source_fd,
+                            source_path: &source,
+                            parent: &parent_fd,
+                            parent_path: parent.path(),
+                            target: &target,
+                        },
+                        spec,
+                        &intent_owner,
+                    )
+                }
+            } else if scenario.starts_with("descriptor-") || scenario.starts_with("composed-") {
                 unsafe {
                     GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
                         Path::new("/backwrap-transaction-owner"),
@@ -1592,6 +1696,11 @@ mod tests {
                     )
                 }
             };
+            drop(intent_owner);
+            let mut intent_manager = Some(intent_manager);
+            if scenario == "composed-intent-disconnected" {
+                drop(intent_manager.take());
+            }
             let mut launch = LaunchCleanup {
                 launch: Some(fixture_start(start)),
                 group: cleanup_group,
@@ -1606,6 +1715,7 @@ mod tests {
                 } else {
                     Path::new("/backwrap-transaction-guardian")
                 };
+                let scenario_started = std::time::Instant::now();
                 let result = if scenario == "composed-lost-ack" {
                     let (authorizer, mut peer) = UnixStream::pair().unwrap();
                     let held_peer = std::thread::spawn(move || {
@@ -1647,7 +1757,91 @@ mod tests {
                                 | "composed-failure"
                                 | "composed-timeout"
                                 | "composed-owner-exit"
+                                | "composed-intent-denied"
+                                | "composed-intent-disconnected"
+                                | "composed-intent-full"
                         ));
+                        if scenario.starts_with("composed-intent-") {
+                            use std::io::Read;
+                            if scenario == "composed-intent-denied" {
+                                let manager = intent_manager.as_mut().unwrap();
+                                manager
+                                    .set_read_timeout(Some(Duration::from_secs(8)))
+                                    .unwrap();
+                                let mut size = [0; 4];
+                                manager.read_exact(&mut size).unwrap();
+                                let size = u32::from_be_bytes(size) as usize;
+                                assert!(size > 0 && size <= 16_384);
+                                let mut bytes = vec![0; size];
+                                manager.read_exact(&mut bytes).unwrap();
+                                let proposal: crate::transaction_record::TransitionIntent =
+                                    serde_json::from_slice(&bytes).unwrap();
+                                assert_eq!(proposal.target.record.state, State::Active);
+                                assert_eq!(proposal.previous.record.state, State::Preparing);
+                                let previous = owner.journal().head_position().unwrap().unwrap();
+                                let mut target_record = previous.record.clone();
+                                target_record.state = State::Active;
+                                assert_eq!(proposal.version, 1);
+                                assert!(!proposal.recovery);
+                                assert_eq!(proposal.previous, previous);
+                                assert_eq!(proposal.target.sequence, previous.sequence + 1);
+                                assert_eq!(proposal.target.record, target_record);
+                            }
+                            if scenario == "composed-intent-full" {
+                                std::thread::sleep(Duration::from_secs(4));
+                            }
+                            let before = std::time::Instant::now();
+                            assert!(
+                                owner
+                                    .guarded_payload_result(Duration::from_secs(8))
+                                    .is_err()
+                            );
+                            assert!(before.elapsed() < Duration::from_secs(8));
+                            assert!(scenario_started.elapsed() < Duration::from_secs(20));
+                            if scenario == "composed-intent-full" {
+                                let manager = intent_manager.as_mut().unwrap();
+                                manager
+                                    .set_read_timeout(Some(Duration::from_secs(2)))
+                                    .unwrap();
+                                let mut discarded = Vec::new();
+                                manager.read_to_end(&mut discarded).unwrap();
+                                assert!(!discarded.is_empty());
+                                assert!(discarded.iter().all(|byte| *byte == 0x5a));
+                            }
+                            assert_eq!(
+                                owner.journal().head().unwrap().unwrap().state,
+                                State::Preparing
+                            );
+                            assert!(parent.path().join("baseline").exists());
+                            assert!(parent.path().join("overlay/upper").exists());
+                            assert!(!parent.path().join("overlay/upper/file").exists());
+                            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+                            assert!(owner.guardian_alive().unwrap());
+                            assert!(owner.owner_mut().wait(Duration::from_millis(100)).is_err());
+                            assert!(!owner.authority.cgroup().populated().unwrap());
+                            assert!(
+                                std::fs::read_to_string(group_dir.path().join("cgroup.procs"))
+                                    .unwrap()
+                                    .is_empty()
+                            );
+                            let mountinfo =
+                                std::fs::read_to_string(format!("/proc/{owner_pid}/mountinfo"))
+                                    .unwrap();
+                            assert!(
+                                mountinfo.lines().any(|line| {
+                                    let Some((before, after)) = line.split_once(" - ") else {
+                                        return false;
+                                    };
+                                    before.split_whitespace().nth(4) == target.to_str()
+                                        && after.split_whitespace().next() == Some("overlay")
+                                }),
+                                "owner overlay mount is missing"
+                            );
+                            eprintln!("INTENT_SCENARIO_PASSED={scenario}");
+                            launch.launch = Some(owner);
+                            launch.cleanup().unwrap();
+                            continue;
+                        }
                         if scenario == "composed-owner-exit" {
                             owner.owner_mut().kill().unwrap();
                             let observation = unsafe {
