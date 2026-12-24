@@ -1827,6 +1827,36 @@ mod tests {
                             let mountinfo =
                                 std::fs::read_to_string(format!("/proc/{owner_pid}/mountinfo"))
                                     .unwrap();
+                            let observed_root = std::fs::File::open(
+                                Path::new("/proc")
+                                    .join(owner_pid.to_string())
+                                    .join("root")
+                                    .join(target.strip_prefix("/").unwrap()),
+                            )
+                            .unwrap();
+                            let wrong_root = std::fs::File::open(parent.path()).unwrap();
+                            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+                            let observed = unsafe {
+                                crate::owner_mount_observation::observe_owner_mount(
+                                    owner.owner_mut(),
+                                    &target,
+                                    &observed_root,
+                                    &group,
+                                )
+                            }
+                            .unwrap();
+                            assert!(observed.matches_expected_root);
+                            assert!(!observed.payload_cgroup_populated);
+                            let mismatched = unsafe {
+                                crate::owner_mount_observation::observe_owner_mount(
+                                    owner.owner_mut(),
+                                    &target,
+                                    &wrong_root,
+                                    &group,
+                                )
+                            }
+                            .unwrap();
+                            assert!(!mismatched.matches_expected_root);
                             assert!(
                                 mountinfo.lines().any(|line| {
                                     let Some((before, after)) = line.split_once(" - ") else {
