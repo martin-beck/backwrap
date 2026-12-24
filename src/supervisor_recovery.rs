@@ -11909,8 +11909,11 @@ mod tests {
                             .take(16)
                             .map(|task| {
                                 let read = |name| {
-                                    std::fs::read_to_string(task.path().join(name))
-                                        .map(|value| value.chars().take(512).collect::<String>())
+                                    let mut value = String::new();
+                                    std::fs::File::open(task.path().join(name))?
+                                        .take(512)
+                                        .read_to_string(&mut value)?;
+                                    Ok::<_, io::Error>(value)
                                 };
                                 (
                                     task.file_name(),
@@ -11966,11 +11969,20 @@ mod tests {
                 assert!(size >= 0, "ptrace syscall inspection failed");
                 assert!(size as usize >= std::mem::offset_of!(libc::ptrace_syscall_info, u));
                 let info = unsafe { info.assume_init() };
+                let info_size = size as usize;
+                let union_offset = std::mem::offset_of!(libc::ptrace_syscall_info, u);
                 if trace.len() == 32 {
                     trace.pop_front();
                 }
                 let event = match info.op {
                     libc::PTRACE_SYSCALL_INFO_ENTRY => {
+                        assert!(
+                            info_size
+                                >= union_offset
+                                    + std::mem::size_of::<
+                                        libc::__c_anonymous_ptrace_syscall_info_entry,
+                                    >()
+                        );
                         let entry = unsafe { info.u.entry };
                         format!(
                             "{:?} entry nr={} fd={} len={}",
@@ -11981,6 +11993,13 @@ mod tests {
                         )
                     }
                     libc::PTRACE_SYSCALL_INFO_EXIT => {
+                        assert!(
+                            info_size
+                                >= union_offset
+                                    + std::mem::size_of::<
+                                        libc::__c_anonymous_ptrace_syscall_info_exit,
+                                    >()
+                        );
                         let exit = unsafe { info.u.exit };
                         format!(
                             "{:?} exit value={} error={}",
