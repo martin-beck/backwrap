@@ -9,6 +9,18 @@ ambiguous journal write; separate reconciliation, storage and mount quiescence,
 and recovery if the guardian dies are still required. This is not restart
 recovery, automatic rollback, or a production isolation guarantee.
 
+A caller can optionally prebind and protect a Unix listener and pass it through
+the gated owner handoff to that guardian. After a monitored owner or launcher
+exit, the guardian attempts fencing, retains its journal, cgroup and owner
+handles, and serves a bounded version-one read-only status snapshot to clients.
+It reports the observed journal head, cgroup population at fencing, fencing result and
+`recovery_authorized: false`; an incomplete observation reports unavailable.
+The caller must protect the path and authenticate clients and the guardian: the
+socket itself provides no authority. A status cannot establish that publication
+was durable, the namespace is unmounted, or any cleanup or rollback is safe.
+Failed handoffs and monitoring errors may still retain authority without a
+status service. The listener does not transfer a lock or survive guardian death.
+
 The internal transaction-owner launcher now retains a dedicated owner process,
 sole preparation gate, journal, cgroup and guardian handles. It permits its
 one-shot gate release only after both journal handoffs acknowledge and the
