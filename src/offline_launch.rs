@@ -19,6 +19,16 @@ use crate::storage_workspace::{MountedDescriptorWorkspace, MountedWorkspace};
 use crate::supervisor_recovery::{WatchdogExchangeEvidence, WatchdogProcess};
 use crate::transaction_record::{Backend, PublishError, State};
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalizationFault {
+    Precheck,
+    ActiveFailed,
+    Finalizing,
+    Unmount,
+    Retained,
+}
+
 /// A fixed offline seccomp launch profile. Other socket policies are rejected.
 pub struct OfflineLaunchSpec {
     pub supervisor: PathBuf,
@@ -92,6 +102,8 @@ pub struct OfflinePayloadLaunch<'a, 'mount> {
     evidence: Option<WatchdogExchangeEvidence>,
     attempted: bool,
     finalization_attempted: bool,
+    #[cfg(test)]
+    finalization_fault: Option<FinalizationFault>,
 }
 
 enum LaunchWorkspace<'a, 'mount> {
@@ -126,6 +138,25 @@ impl LaunchWorkspace<'_, '_> {
             // SAFETY: the caller accepts the underlying unmount obligations.
             Self::Path(workspace) => unsafe { workspace.unmount() },
             Self::Descriptor(workspace) => unsafe { workspace.unmount() },
+        }
+    }
+
+    unsafe fn append_mounted_intent(&mut self, state: State) -> Result<(), PublishError> {
+        match self {
+            // SAFETY: the caller accepts the journal intent obligations.
+            Self::Path(workspace) => unsafe { workspace.append_mounted_intent(state) },
+            Self::Descriptor(workspace) => unsafe { workspace.append_mounted_intent(state) },
+        }
+        .map(|_| ())
+    }
+
+    unsafe fn unmounted_journal_mut(
+        &mut self,
+    ) -> io::Result<&mut crate::transaction_record::ProtectedJournal> {
+        match self {
+            // SAFETY: the caller accepts the protected unmounted obligations.
+            Self::Path(workspace) => unsafe { workspace.unmounted_journal_mut() },
+            Self::Descriptor(workspace) => unsafe { workspace.unmounted_journal_mut() },
         }
     }
 
@@ -215,6 +246,8 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             evidence: None,
             attempted: false,
             finalization_attempted: false,
+            #[cfg(test)]
+            finalization_fault: None,
         })
     }
 
@@ -329,6 +362,8 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             evidence: None,
             attempted: false,
             finalization_attempted: false,
+            #[cfg(test)]
+            finalization_fault: None,
         })
     }
 
@@ -401,6 +436,19 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_finalization_fault(&mut self, fault: FinalizationFault) {
+        self.finalization_fault = Some(fault);
+    }
+
+    #[cfg(test)]
+    fn fail_finalization_at(&self, point: FinalizationFault) -> io::Result<()> {
+        if self.finalization_fault == Some(point) {
+            return Err(io::Error::other("injected finalization failure"));
+        }
+        Ok(())
+    }
+
     /// Retain the completed payload changes after an independently checked unmount.
     /// This operation is attempted at most once, even when publication fails.
     ///
@@ -416,6 +464,8 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             );
         }
         self.finalization_attempted = true;
+        #[cfg(test)]
+        self.fail_finalization_at(FinalizationFault::Precheck)?;
         let evidence = self.evidence.as_ref().ok_or_else(|| {
             io::Error::other("launch observations are unavailable; retain authority")
         })?;
@@ -449,26 +499,36 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         }
         self.workspace.verify_active_root()?;
         if !succeeded {
+            #[cfg(test)]
+            self.fail_finalization_at(FinalizationFault::ActiveFailed)?;
             // SAFETY: the caller establishes exclusive journal ownership.
-            unsafe { self.workspace.journal_mut().append(State::ActiveFailed) }?;
+            unsafe { self.workspace.append_mounted_intent(State::ActiveFailed) }?;
         }
+        #[cfg(test)]
+        self.fail_finalization_at(FinalizationFault::Finalizing)?;
         // SAFETY: the caller establishes exclusive journal ownership.
         unsafe {
-            self.workspace.journal_mut().append(if succeeded {
+            self.workspace.append_mounted_intent(if succeeded {
                 State::Finalizing
             } else {
                 State::FailedFinalizing
             })
         }?;
+        #[cfg(test)]
+        self.fail_finalization_at(FinalizationFault::Unmount)?;
         // SAFETY: the caller independently excludes all mount users.
         unsafe { self.workspace.unmount() }?;
+        #[cfg(test)]
+        self.fail_finalization_at(FinalizationFault::Retained)?;
         // SAFETY: the caller keeps the unmounted layer and journal protected.
         unsafe {
-            self.workspace.journal_mut().append(if succeeded {
-                State::Retained
-            } else {
-                State::FailedRetained
-            })
+            self.workspace
+                .unmounted_journal_mut()?
+                .append(if succeeded {
+                    State::Retained
+                } else {
+                    State::FailedRetained
+                })
         }?;
         Ok(succeeded)
     }
@@ -1202,6 +1262,238 @@ mod tests {
         );
         assert_eq!(std::fs::read(source.join("file"))?, b"before");
         unsafe { mounted.unmount() }?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and offline supervisor in the guest"]
+    fn finalization_failures_preserve_workspace_authority() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::overlay_mount::PrivateMountNamespace;
+        use crate::storage::PreparingStorageOwner;
+        use crate::transaction_record::{ProtectedJournal, Record};
+
+        let parent = tempfile::Builder::new()
+            .prefix("finalize-faults-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").ok_or("missing Btrfs parent")?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"before")?;
+        std::fs::copy(
+            "/backwrap-restricted-payload",
+            source.join("restricted-payload"),
+        )?;
+        let namespace = PrivateMountNamespace::enter()?;
+        for (index, fault) in [
+            FinalizationFault::Precheck,
+            FinalizationFault::ActiveFailed,
+            FinalizationFault::Finalizing,
+            FinalizationFault::Unmount,
+            FinalizationFault::Retained,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = tempfile::tempdir()?;
+            std::fs::create_dir(root.path().join("entries"))?;
+            std::fs::create_dir(root.path().join("staging"))?;
+            std::fs::write(root.path().join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "fault".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }?;
+            let storage_path = parent.path().join(format!("storage-{index}"));
+            std::fs::create_dir(&storage_path)?;
+            let group_path = PathBuf::from(
+                std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").ok_or("missing cgroup parent")?,
+            )
+            .join(format!("finalize-fault-{index}"));
+            std::fs::create_dir(&group_path)?;
+            let group = unsafe { Cgroup::open(&group_path) }?;
+            unsafe { journal.publish_cgroup_identity("fault", &group) }?;
+            let mut storage = unsafe { PreparingStorageOwner::new(journal, "fault".into()) };
+            unsafe { storage.prepare(&source, &storage_path) }?;
+            let target = storage_path.join("merged");
+            std::fs::create_dir(&target)?;
+            let mut mounted = unsafe {
+                MountedWorkspace::mount(&mut storage, &namespace, &storage_path, &target)
+            }?;
+            let mut launch = unsafe {
+                OfflinePayloadLaunch::spawn(
+                    &mut mounted,
+                    OfflineLaunchSpec {
+                        supervisor: "/backwrap-offline-supervisor".into(),
+                        cgroup_path: group_path.clone(),
+                        helper: "/backwrap-exec-helper".into(),
+                        executable: "/work/restricted-payload".into(),
+                        arguments: vec![
+                            "--probe".into(),
+                            if fault == FinalizationFault::ActiveFailed {
+                                "/work/missing/file".into()
+                            } else {
+                                "/work/file".into()
+                            },
+                        ],
+                        timeout: Duration::from_secs(12),
+                        nonce: [4; 16],
+                        socket_policy: SocketPolicy::SeccompOffline,
+                    },
+                    &group,
+                    "fault",
+                )
+            }?;
+            launch.exchange(Duration::from_secs(15))?;
+            launch.set_finalization_fault(fault);
+            assert!(unsafe { launch.finalize_retained(&group) }.is_err());
+            assert!(unsafe { launch.finalize_retained(&group) }.is_err());
+            let expected = match fault {
+                FinalizationFault::Unmount | FinalizationFault::Retained => State::Finalizing,
+                _ => State::Active,
+            };
+            assert_eq!(launch.workspace.journal().head()?.unwrap().state, expected);
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            assert!(!group.populated()?);
+            if fault == FinalizationFault::Retained {
+                assert!(launch.workspace.verify_active_root().is_err());
+            } else {
+                launch.workspace.verify_active_root()?;
+            }
+            drop(launch);
+            if fault != FinalizationFault::Retained {
+                unsafe { mounted.unmount() }?;
+            }
+            assert_eq!(std::fs::read(source.join("file"))?, b"before");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and offline supervisor in the guest"]
+    fn finalization_rejects_unavailable_or_unprotected_execution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::overlay_mount::PrivateMountNamespace;
+        use crate::storage::PreparingStorageOwner;
+        use crate::transaction_record::{ProtectedJournal, Record};
+
+        let parent = tempfile::Builder::new()
+            .prefix("finalize-invalid-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").ok_or("missing Btrfs parent")?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::copy(
+            "/backwrap-restricted-payload",
+            source.join("restricted-payload"),
+        )?;
+        let namespace = PrivateMountNamespace::enter()?;
+        for scenario in ["unavailable", "mismatch", "populated"] {
+            let root = tempfile::tempdir()?;
+            std::fs::create_dir(root.path().join("entries"))?;
+            std::fs::create_dir(root.path().join("staging"))?;
+            std::fs::write(root.path().join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "invalid".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }?;
+            let group_path = PathBuf::from(
+                std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").ok_or("missing cgroup parent")?,
+            )
+            .join(format!("finalize-invalid-{scenario}"));
+            let other_path = group_path.with_extension("other");
+            std::fs::create_dir(&group_path)?;
+            std::fs::create_dir(&other_path)?;
+            let group = unsafe { Cgroup::open(&group_path) }?;
+            let other = unsafe { Cgroup::open(&other_path) }?;
+            unsafe { journal.publish_cgroup_identity("invalid", &group) }?;
+            let storage_path = parent.path().join(scenario);
+            std::fs::create_dir(&storage_path)?;
+            let mut storage = unsafe { PreparingStorageOwner::new(journal, "invalid".into()) };
+            unsafe { storage.prepare(&source, &storage_path) }?;
+            let target = storage_path.join("merged");
+            std::fs::create_dir(&target)?;
+            let mut mounted = unsafe {
+                MountedWorkspace::mount(&mut storage, &namespace, &storage_path, &target)
+            }?;
+            let mut launch = unsafe {
+                OfflinePayloadLaunch::spawn(
+                    &mut mounted,
+                    OfflineLaunchSpec {
+                        supervisor: "/backwrap-offline-supervisor".into(),
+                        cgroup_path: group_path.clone(),
+                        helper: "/backwrap-exec-helper".into(),
+                        executable: "/work/restricted-payload".into(),
+                        arguments: vec!["--probe".into()],
+                        timeout: Duration::from_secs(12),
+                        nonce: [4; 16],
+                        socket_policy: SocketPolicy::SeccompOffline,
+                    },
+                    &group,
+                    "invalid",
+                )
+            }?;
+            if scenario != "unavailable" {
+                launch.exchange(Duration::from_secs(15))?;
+            }
+            let mut child = if scenario == "populated" {
+                let child = Command::new("/bin/sleep").arg("30").spawn()?;
+                std::fs::write(group_path.join("cgroup.procs"), child.id().to_string())?;
+                assert!(group.populated()?);
+                Some(child)
+            } else {
+                None
+            };
+            assert!(
+                unsafe {
+                    launch.finalize_retained(if scenario == "mismatch" {
+                        &other
+                    } else {
+                        &group
+                    })
+                }
+                .is_err()
+            );
+            assert!(unsafe { launch.finalize_retained(&group) }.is_err());
+            assert_eq!(
+                launch.workspace.journal().head()?.unwrap().state,
+                State::Active
+            );
+            launch.workspace.verify_active_root()?;
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            if let Some(ref mut child) = child {
+                child.kill()?;
+                child.wait()?;
+            }
+            if scenario == "unavailable" {
+                let _ = launch.recover(Duration::from_secs(5));
+            }
+            drop(launch);
+            unsafe { mounted.unmount() }?;
+        }
         Ok(())
     }
 

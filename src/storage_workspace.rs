@@ -110,6 +110,32 @@ impl<'a> MountedDescriptorWorkspace<'a> {
         self.journal
     }
 
+    /// Record lifecycle intent without unmounting or changing the layer.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the journal, establish the requested
+    /// execution outcome and exclude other writers. This does not establish
+    /// quiescence, authorize unmount, or perform a filesystem operation.
+    pub(crate) unsafe fn append_mounted_intent(
+        &mut self,
+        state: crate::transaction_record::State,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        // SAFETY: the caller accepts the same intent obligations.
+        unsafe { append_mounted_intent(self.journal, state) }
+    }
+
+    /// Borrow the journal only after this owner successfully unmounted.
+    ///
+    /// # Safety
+    /// The caller must protect the layer and journal and exclude all other
+    /// writers or remounts until its publication is resolved.
+    pub(crate) unsafe fn unmounted_journal_mut(&mut self) -> io::Result<&mut ProtectedJournal> {
+        if self.mount.is_active() {
+            return Err(io::Error::other("workspace remains mounted"));
+        }
+        Ok(self.journal)
+    }
+
     /// Unmount only after independently stopping all mount users.
     ///
     /// # Safety
@@ -193,6 +219,32 @@ impl<'a> MountedWorkspace<'a> {
         self.journal
     }
 
+    /// Record lifecycle intent without unmounting or changing the layer.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the journal, establish the requested
+    /// execution outcome and exclude other writers. This does not establish
+    /// quiescence, authorize unmount, or perform a filesystem operation.
+    pub(crate) unsafe fn append_mounted_intent(
+        &mut self,
+        state: crate::transaction_record::State,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        // SAFETY: the caller accepts the same intent obligations.
+        unsafe { append_mounted_intent(self.journal, state) }
+    }
+
+    /// Borrow the journal only after this owner successfully unmounted.
+    ///
+    /// # Safety
+    /// The caller must protect the layer and journal and exclude all other
+    /// writers or remounts until its publication is resolved.
+    pub(crate) unsafe fn unmounted_journal_mut(&mut self) -> io::Result<&mut ProtectedJournal> {
+        if self.mount.is_active() {
+            return Err(io::Error::other("workspace remains mounted"));
+        }
+        Ok(self.journal)
+    }
+
     /// Unmount after independently establishing that all users have stopped.
     /// An error keeps this owner available for inspection and retry.
     ///
@@ -201,6 +253,23 @@ impl<'a> MountedWorkspace<'a> {
     pub unsafe fn unmount(&mut self) -> io::Result<()> {
         self.mount.unmount()
     }
+}
+
+unsafe fn append_mounted_intent(
+    journal: &mut ProtectedJournal,
+    state: crate::transaction_record::State,
+) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+    use crate::transaction_record::State;
+    if !matches!(
+        state,
+        State::ActiveFailed | State::Finalizing | State::FailedFinalizing
+    ) {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "unsupported mounted intent").into(),
+        );
+    }
+    // SAFETY: the caller accepts the protected, exclusive journal contract.
+    unsafe { journal.append(state) }
 }
 
 #[cfg(test)]
