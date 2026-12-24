@@ -119,8 +119,10 @@ impl PrivateMountNamespace {
     /// Mount a ready descriptor-owned layer with a caller-protected lower fd.
     ///
     /// # Safety
-    /// Authenticate and protect the owner, lower, target and namespace;
-    /// independently establish baseline quiescence and stop all users before
+    /// Authenticate and protect the owner, lower, target and namespace. Prepare
+    /// the layer and open its parent, lower and target in this private mount
+    /// namespace; descriptors from another namespace are not supported.
+    /// Independently establish baseline quiescence and stop all users before
     /// unmount. This mount does not authorize launch or crash recovery.
     pub unsafe fn mount_descriptor_layer<'a>(
         &'a self,
