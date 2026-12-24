@@ -106,6 +106,26 @@ pub enum GuardedPayloadObservation {
     OwnerExited,
 }
 
+/// A real launch observation together with all authority needed to resolve it.
+#[must_use = "retain transaction authority until the outcome is resolved"]
+pub enum ManagedPayloadObservation {
+    Completed {
+        result: PayloadResult,
+        launch: Box<GatedOwnerLaunch>,
+    },
+    GuardianExited {
+        recovery: Box<crate::supervisor_recovery::GuardianOwnerRecovery>,
+        evidence: crate::supervisor_recovery::GuardianOwnerEvidence,
+    },
+    OwnerExited {
+        launch: Box<GatedOwnerLaunch>,
+    },
+    Unresolved {
+        error: io::Error,
+        launch: Box<GatedOwnerLaunch>,
+    },
+}
+
 /// Stage at which a retained launch could not be completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchStage {
@@ -970,6 +990,56 @@ impl GatedOwnerLaunch {
         )
     }
 
+    /// Observe the real launch and fence its owner if its guardian has exited.
+    ///
+    /// Every outcome retains the launch or recovery authority. Fencing does
+    /// not reconcile the journal or establish process or mount quiescence.
+    /// A completed result is only an observation and may race a later death.
+    ///
+    /// # Safety
+    /// The caller must satisfy `into_recovery` and `fence_owner` obligations,
+    /// including authorizing the exact owner to be stopped, independent
+    /// recovery if this manager fails, and exclusive wait and journal ownership.
+    pub unsafe fn observe_and_fence_guardian_loss(
+        mut self,
+        observation_timeout: Duration,
+        fence_timeout: Duration,
+    ) -> ManagedPayloadObservation {
+        match self.guarded_payload_result(observation_timeout) {
+            Ok(GuardedPayloadObservation::Completed(result)) => {
+                ManagedPayloadObservation::Completed {
+                    result,
+                    launch: Box::new(self),
+                }
+            }
+            Ok(GuardedPayloadObservation::OwnerExited) => ManagedPayloadObservation::OwnerExited {
+                launch: Box::new(self),
+            },
+            Ok(GuardedPayloadObservation::GuardianExited) => {
+                let mut recovery = match unsafe { self.into_recovery() } {
+                    Ok(recovery) => recovery,
+                    Err(launch) => {
+                        return ManagedPayloadObservation::Unresolved {
+                            error: io::Error::other(
+                                "guardian handoff unavailable; retain authority",
+                            ),
+                            launch,
+                        };
+                    }
+                };
+                let evidence = unsafe { recovery.fence_owner(fence_timeout) };
+                ManagedPayloadObservation::GuardianExited {
+                    recovery: Box::new(recovery),
+                    evidence,
+                }
+            }
+            Err(error) => ManagedPayloadObservation::Unresolved {
+                error,
+                launch: Box::new(self),
+            },
+        }
+    }
+
     /// Retain the owner while testing recovery without granting gate access.
     #[cfg(test)]
     fn gate_is_pending(&self) -> bool {
@@ -1410,6 +1480,8 @@ mod tests {
             "descriptor-guardian-dead",
             "composed-success",
             "composed-failure",
+            "composed-timeout",
+            "composed-owner-exit",
             "composed-handoff-failure",
             "composed-lost-ack",
         ] {
@@ -1460,14 +1532,20 @@ mod tests {
                 cgroup_path: group_dir.path().to_owned(),
                 helper: "/backwrap-exec-helper".into(),
                 executable: "/work/restricted-payload".into(),
-                arguments: vec![
-                    "--probe".into(),
-                    if scenario == "composed-failure" {
-                        "/work/missing/file".into()
-                    } else {
-                        "/work/file".into()
-                    },
-                ],
+                arguments: {
+                    let mut arguments = vec![
+                        "--probe".into(),
+                        if scenario == "composed-failure" {
+                            "/work/missing/file".into()
+                        } else {
+                            "/work/file".into()
+                        },
+                    ];
+                    if matches!(scenario, "composed-timeout" | "composed-owner-exit") {
+                        arguments.push("--hold".into());
+                    }
+                    arguments
+                },
                 timeout: Duration::from_secs(12),
                 nonce: [9; 16],
                 socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
@@ -1562,16 +1640,77 @@ mod tests {
                     }
                 };
                 match result {
-                    Ok(owner) => {
-                        assert!(matches!(scenario, "composed-success" | "composed-failure"));
-                        launch.launch = Some(owner);
-                        if scenario == "composed-success" {
-                            assert_eq!(
+                    Ok(mut owner) => {
+                        assert!(matches!(
+                            scenario,
+                            "composed-success"
+                                | "composed-failure"
+                                | "composed-timeout"
+                                | "composed-owner-exit"
+                        ));
+                        if scenario == "composed-owner-exit" {
+                            owner.owner_mut().kill().unwrap();
+                            let observation = unsafe {
+                                owner.observe_and_fence_guardian_loss(
+                                    Duration::from_secs(8),
+                                    Duration::from_secs(8),
+                                )
+                            };
+                            match observation {
+                                ManagedPayloadObservation::OwnerExited { launch: retained } => {
+                                    launch.launch = Some(*retained);
+                                }
+                                _ => panic!("expected retained owner-exit authority"),
+                            }
+                            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+                            assert!(
                                 launch
-                                    .guarded_payload_result(Duration::from_secs(12))
-                                    .unwrap(),
-                                GuardedPayloadObservation::Completed(PayloadResult::Succeeded)
+                                    .guarded_payload_result(Duration::from_secs(1))
+                                    .is_err()
                             );
+                            continue;
+                        }
+                        if scenario == "composed-timeout" {
+                            let observation = unsafe {
+                                owner.observe_and_fence_guardian_loss(
+                                    Duration::from_millis(10),
+                                    Duration::from_secs(8),
+                                )
+                            };
+                            match observation {
+                                ManagedPayloadObservation::Unresolved {
+                                    error,
+                                    launch: retained,
+                                } => {
+                                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                                    launch.launch = Some(*retained);
+                                }
+                                _ => panic!("expected a retained timeout"),
+                            }
+                            assert!(launch.guardian_alive().unwrap());
+                            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+                            assert!(
+                                launch
+                                    .guarded_payload_result(Duration::from_secs(1))
+                                    .is_err()
+                            );
+                            continue;
+                        }
+                        let observation = unsafe {
+                            owner.observe_and_fence_guardian_loss(
+                                Duration::from_secs(12),
+                                Duration::from_secs(8),
+                            )
+                        };
+                        let (result, retained) = match observation {
+                            ManagedPayloadObservation::Completed { result, launch } => {
+                                (result, launch)
+                            }
+                            _ => panic!("expected a completed managed owner result"),
+                        };
+                        launch.launch = Some(*retained);
+                        if scenario == "composed-success" {
+                            assert_eq!(result, PayloadResult::Succeeded);
                             assert_eq!(
                                 launch.journal().head().unwrap().unwrap().state,
                                 State::Retained
@@ -1581,12 +1720,7 @@ mod tests {
                                 b"RESTRICTED_PAYLOAD_PASSED"
                             );
                         } else {
-                            assert_eq!(
-                                launch
-                                    .guarded_payload_result(Duration::from_secs(12))
-                                    .unwrap(),
-                                GuardedPayloadObservation::Completed(PayloadResult::Failed)
-                            );
+                            assert_eq!(result, PayloadResult::Failed);
                             assert_eq!(
                                 launch.journal().head().unwrap().unwrap().state,
                                 State::FailedRetained
@@ -1793,31 +1927,25 @@ mod tests {
         let journal_before_fencing = launch.journal().head().unwrap().unwrap();
         assert_eq!(journal_before_fencing.state, State::Active);
         launch.guardian_mut().unwrap().child_mut().kill().unwrap();
-        assert_eq!(
-            launch
-                .guarded_payload_result(Duration::from_secs(5))
-                .unwrap(),
-            GuardedPayloadObservation::GuardianExited
-        );
         // The held payload has written its marker but has not exited; fence it
         // before any finalization and inspect the interrupted active layers.
         let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
         let raw_launch = launch.launch.take().unwrap();
-        let recovery = match unsafe { raw_launch.into_recovery() } {
-            Ok(recovery) => recovery,
-            Err(retained) => {
-                launch.launch = Some(*retained);
-                panic!("handoff lost");
+        let (recovery, evidence) = match unsafe {
+            raw_launch
+                .observe_and_fence_guardian_loss(Duration::from_secs(5), Duration::from_secs(8))
+        } {
+            ManagedPayloadObservation::GuardianExited { recovery, evidence } => {
+                (recovery, evidence)
             }
+            _ => panic!("guardian death was not observed"),
         };
         launch.complete = true;
         let mut recovery = RecoveryCleanup {
-            recovery,
+            recovery: *recovery,
             group: cleanup_group,
             complete: false,
         };
-        assert!(unsafe { recovery.recovery.inspect_interrupted(parent.path()) }.is_err());
-        let evidence = unsafe { recovery.recovery.fence_owner(Duration::from_secs(8)) };
         assert!(evidence.guardian.is_ok());
         assert!(evidence.owner.is_ok());
         assert_eq!(
