@@ -221,6 +221,7 @@ mod tests {
                 .success()
         );
         std::fs::write(source.join("file"), b"original")?;
+        let namespace = PrivateMountNamespace::enter()?;
         let root = root()?;
         let mut manager = unsafe { StorageManager::open(root.path(), "managed".into()) }?;
         manager.initialize()?;
@@ -239,7 +240,6 @@ mod tests {
         assert_eq!(std::fs::read(source.join("file"))?, b"original");
         let target = parent.path().join("merged");
         std::fs::create_dir(&target)?;
-        let namespace = PrivateMountNamespace::enter()?;
         let mut mounted = unsafe { manager.mount(&namespace, &target) }?;
         mounted.verify_active_root()?;
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
