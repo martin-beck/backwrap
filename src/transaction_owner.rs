@@ -954,8 +954,9 @@ impl GatedOwnerLaunch {
 
     /// Observe the real owner result and both retained process identities together.
     ///
-    /// Death takes precedence over a simultaneous result because publication may
-    /// be ambiguous. A timeout, malformed frame, or observation error consumes
+    /// Death takes precedence when observed in the same poll as a result;
+    /// a death racing after that poll can still make a result ambiguous.
+    /// A timeout, malformed frame, or observation error consumes
     /// the one attempt and retains the complete launch for reconciliation.
     /// The caller must exclusively own the channel and child wait states.
     pub fn guarded_payload_result(

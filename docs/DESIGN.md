@@ -1077,8 +1077,9 @@ durability of all filesystem contents, or a runnable rollback guarantee; the
 trusted caller must independently establish and maintain those prerequisites.
 
 A guarded owner-result observer waits on the private result channel and the
-retained owner and guardian pidfds together, prioritizing an observed death
-over a simultaneously ready result. An error or timeout is not quiescence and
+retained owner and guardian pidfds together, prioritizing a death observed in
+the same poll over a ready result. A death after that poll can still race the
+result and requires independent reconciliation. An error or timeout is not quiescence and
 the launch remains owned for independent recovery. This is an observation API,
 not an authenticated manager, a durable handoff, or automatic recovery.
 
