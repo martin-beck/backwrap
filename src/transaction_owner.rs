@@ -1481,6 +1481,7 @@ mod tests {
             "composed-success",
             "composed-failure",
             "composed-timeout",
+            "composed-owner-exit",
             "composed-handoff-failure",
             "composed-lost-ack",
         ] {
@@ -1540,7 +1541,7 @@ mod tests {
                             "/work/file".into()
                         },
                     ];
-                    if scenario == "composed-timeout" {
+                    if matches!(scenario, "composed-timeout" | "composed-owner-exit") {
                         arguments.push("--hold".into());
                     }
                     arguments
@@ -1639,11 +1640,36 @@ mod tests {
                     }
                 };
                 match result {
-                    Ok(owner) => {
+                    Ok(mut owner) => {
                         assert!(matches!(
                             scenario,
-                            "composed-success" | "composed-failure" | "composed-timeout"
+                            "composed-success"
+                                | "composed-failure"
+                                | "composed-timeout"
+                                | "composed-owner-exit"
                         ));
+                        if scenario == "composed-owner-exit" {
+                            owner.owner_mut().kill().unwrap();
+                            let observation = unsafe {
+                                owner.observe_and_fence_guardian_loss(
+                                    Duration::from_secs(8),
+                                    Duration::from_secs(8),
+                                )
+                            };
+                            match observation {
+                                ManagedPayloadObservation::OwnerExited { launch: retained } => {
+                                    launch.launch = Some(*retained);
+                                }
+                                _ => panic!("expected retained owner-exit authority"),
+                            }
+                            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+                            assert!(
+                                launch
+                                    .guarded_payload_result(Duration::from_secs(1))
+                                    .is_err()
+                            );
+                            continue;
+                        }
                         if scenario == "composed-timeout" {
                             let observation = unsafe {
                                 owner.observe_and_fence_guardian_loss(
