@@ -43,6 +43,7 @@ pub struct MountedWorkspace<'a> {
 /// ```
 #[must_use = "retain the mount until its users have stopped and unmount succeeds"]
 pub struct MountedDescriptorWorkspace<'a> {
+    journal: &'a mut ProtectedJournal,
     mount: OverlayMount<'a>,
     target: std::path::PathBuf,
 }
@@ -62,9 +63,12 @@ impl<'a> MountedDescriptorWorkspace<'a> {
     ) -> io::Result<Self> {
         // SAFETY: the caller accepts the protected-baseline obligations.
         let baseline = unsafe { owner.baseline_fd() }?;
-        // SAFETY: the caller accepts the protected-mount obligations.
-        let mount = unsafe { namespace.mount_descriptor_layer(&baseline, owner, target) }?;
+        let (journal, layer) = owner
+            .ready_parts()
+            .ok_or_else(|| io::Error::other("descriptor workspace is not ready"))?;
+        let mount = namespace.mount_descriptor_fd(&baseline, layer, target)?;
         Ok(Self {
+            journal,
             mount,
             target: target.to_owned(),
         })
@@ -72,6 +76,38 @@ impl<'a> MountedDescriptorWorkspace<'a> {
 
     pub fn path(&self) -> &Path {
         &self.target
+    }
+
+    pub fn journal(&self) -> &ProtectedJournal {
+        self.journal
+    }
+
+    /// Observe that the protected path still denotes this active overlay root.
+    /// This point-in-time check does not establish ownership or quiescence.
+    pub fn verify_active_root(&self) -> io::Result<()> {
+        let current = rustix::fs::open(
+            &self.target,
+            rustix::fs::OFlags::PATH
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        if !self.mount.matches_root(&current)? {
+            return Err(io::Error::other(
+                "workspace path does not match the retained overlay root",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Borrow the journal for a separately authorized lifecycle transition.
+    ///
+    /// # Safety
+    /// The caller must enforce every journal obligation and must not finalize,
+    /// roll back, clean up, or publish results while the workspace is mounted.
+    pub unsafe fn journal_mut(&mut self) -> &mut ProtectedJournal {
+        self.journal
     }
 
     /// Unmount only after independently stopping all mount users.
@@ -227,9 +263,24 @@ mod tests {
         std::fs::rename(parent.path(), &moved)?;
         let mut mount =
             unsafe { MountedDescriptorWorkspace::mount(&mut owner, &namespace, target.path()) }?;
+        mount.verify_active_root()?;
+        assert_eq!(mount.journal().head()?.unwrap().state, State::Preparing);
         assert_eq!(std::fs::read(mount.path().join("file"))?, b"before");
         std::fs::write(mount.path().join("file"), b"changed")?;
         assert_eq!(std::fs::read(moved.join("source/file"))?, b"before");
+        let nested = mount.path().join("nested");
+        std::fs::create_dir(&nested)?;
+        rustix::mount::mount(
+            "tmpfs",
+            &nested,
+            "tmpfs",
+            rustix::mount::MountFlags::empty(),
+            None::<&std::ffi::CStr>,
+        )?;
+        assert!(unsafe { mount.unmount() }.is_err());
+        assert!(mount.verify_active_root().is_err());
+        assert_eq!(mount.journal().head()?.unwrap().state, State::Preparing);
+        rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
         unsafe { mount.unmount() }?;
         drop(mount);
         assert_eq!(std::fs::read(moved.join("overlay/upper/file"))?, b"changed");
