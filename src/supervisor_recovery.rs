@@ -12331,6 +12331,17 @@ mod tests {
                 },
                 0
             );
+            let mut guardian_exit = libc::pollfd {
+                fd: guardian.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(
+                unsafe { libc::poll(&mut guardian_exit, 1, 8_000) },
+                1,
+                "{mode}: guardian exit was not observed"
+            );
+            assert_ne!(guardian_exit.revents & libc::POLLIN, 0);
             let deadline = Instant::now() + Duration::from_secs(8);
             loop {
                 match unsafe { ProtectedJournal::open(root.path()) } {
