@@ -1548,6 +1548,7 @@ mod tests {
             "composed-lost-ack",
             "composed-intent-denied",
             "composed-intent-disconnected",
+            "composed-intent-full",
         ] {
             let group_dir = tempfile::Builder::new()
                 .prefix("owner-payload-group-")
@@ -1617,6 +1618,20 @@ mod tests {
             let source_fd = std::fs::File::open(&source).unwrap();
             let parent_fd = std::fs::File::open(parent.path()).unwrap();
             let (intent_manager, intent_owner) = UnixStream::pair().unwrap();
+            if scenario == "composed-intent-full" {
+                use std::io::Write;
+                let mut writer = &intent_owner;
+                writer.set_nonblocking(true).unwrap();
+                loop {
+                    match writer.write(&[0x5a; 4096]) {
+                        Ok(0) => panic!("intent channel closed before filling"),
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => panic!("cannot fill intent channel: {error}"),
+                    }
+                }
+                writer.set_nonblocking(false).unwrap();
+            }
             let start = if scenario.starts_with("composed-intent-") {
                 unsafe {
                     GatedOwnerLaunch::spawn_descriptor_workspace_with_intent_channel(
@@ -1624,7 +1639,11 @@ mod tests {
                         root.path(),
                         group_dir.path(),
                         "owner-payload",
-                        Duration::from_secs(20),
+                        if scenario == "composed-intent-full" {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_secs(20)
+                        },
                         journal,
                         group,
                         DescriptorWorkspaceSpec {
@@ -1739,10 +1758,12 @@ mod tests {
                                 | "composed-owner-exit"
                                 | "composed-intent-denied"
                                 | "composed-intent-disconnected"
+                                | "composed-intent-full"
                         ));
                         if scenario.starts_with("composed-intent-") {
                             use std::io::Read;
-                            if let Some(manager) = &mut intent_manager {
+                            if scenario == "composed-intent-denied" {
+                                let manager = intent_manager.as_mut().unwrap();
                                 manager
                                     .set_read_timeout(Some(Duration::from_secs(8)))
                                     .unwrap();
@@ -1756,12 +1777,22 @@ mod tests {
                                     serde_json::from_slice(&bytes).unwrap();
                                 assert_eq!(proposal.target.record.state, State::Active);
                                 assert_eq!(proposal.previous.record.state, State::Preparing);
+                                let previous = owner.journal().head_position().unwrap().unwrap();
+                                let mut target_record = previous.record.clone();
+                                target_record.state = State::Active;
+                                assert_eq!(proposal.version, 1);
+                                assert!(!proposal.recovery);
+                                assert_eq!(proposal.previous, previous);
+                                assert_eq!(proposal.target.sequence, previous.sequence + 1);
+                                assert_eq!(proposal.target.record, target_record);
                             }
+                            let before = std::time::Instant::now();
                             assert!(
                                 owner
                                     .guarded_payload_result(Duration::from_secs(8))
                                     .is_err()
                             );
+                            assert!(before.elapsed() < Duration::from_secs(8));
                             assert_eq!(
                                 owner.journal().head().unwrap().unwrap().state,
                                 State::Preparing
@@ -1771,6 +1802,26 @@ mod tests {
                             assert!(!parent.path().join("overlay/upper/file").exists());
                             assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
                             assert!(owner.guardian_alive().unwrap());
+                            assert!(owner.owner_mut().wait(Duration::from_millis(100)).is_err());
+                            assert!(!owner.authority.cgroup().populated().unwrap());
+                            assert!(
+                                std::fs::read_to_string(group_dir.path().join("cgroup.procs"))
+                                    .unwrap()
+                                    .is_empty()
+                            );
+                            let mountinfo =
+                                std::fs::read_to_string(format!("/proc/{owner_pid}/mountinfo"))
+                                    .unwrap();
+                            assert!(
+                                mountinfo.lines().any(|line| {
+                                    let Some((before, after)) = line.split_once(" - ") else {
+                                        return false;
+                                    };
+                                    before.split_whitespace().nth(4) == target.to_str()
+                                        && after.split_whitespace().next() == Some("overlay")
+                                }),
+                                "owner overlay mount is missing"
+                            );
                             launch.launch = Some(owner);
                             launch.cleanup().unwrap();
                             continue;
