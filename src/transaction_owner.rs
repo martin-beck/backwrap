@@ -833,35 +833,65 @@ mod tests {
     use super::*;
     use crate::transaction_record::{Backend, Record, State};
 
-    struct LaunchCleanup(GatedOwnerLaunch);
+    struct LaunchCleanup {
+        launch: GatedOwnerLaunch,
+        group: Cgroup,
+        mount: Option<std::path::PathBuf>,
+        complete: bool,
+    }
 
     impl std::ops::Deref for LaunchCleanup {
         type Target = GatedOwnerLaunch;
         fn deref(&self) -> &Self::Target {
-            &self.0
+            &self.launch
         }
     }
     impl std::ops::DerefMut for LaunchCleanup {
         fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.0
+            &mut self.launch
+        }
+    }
+    impl LaunchCleanup {
+        fn cleanup(&mut self) -> io::Result<()> {
+            if self.complete {
+                return Ok(());
+            }
+            if let Some(guardian) = self.launch.guardian_mut() {
+                let child = guardian.child_mut();
+                if child.try_wait()?.is_none() {
+                    child.kill()?;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while child.try_wait()?.is_none() {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(io::Error::other("guardian cleanup timed out"));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            let owner = self.launch.owner_mut();
+            match owner.kill() {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) => return Err(error),
+            }
+            owner.wait(Duration::from_secs(3))?;
+            self.group.terminate_and_wait(Duration::from_secs(3))?;
+            if let Some(path) = self.mount.as_ref() {
+                rustix::mount::unmount(path, rustix::mount::UnmountFlags::empty())?;
+                self.mount = None;
+            }
+            self.complete = true;
+            Ok(())
         }
     }
     impl Drop for LaunchCleanup {
         fn drop(&mut self) {
-            if let Some(guardian) = self.0.guardian_mut() {
-                let _ = guardian.child_mut().kill();
-                let _ = guardian.child_mut().wait();
-            }
-            let _ = self.0.owner_mut().kill();
-            let _ = self.0.owner_mut().wait(Duration::from_secs(3));
-        }
-    }
-
-    struct MountCleanup(Option<std::path::PathBuf>);
-    impl Drop for MountCleanup {
-        fn drop(&mut self) {
-            if let Some(path) = self.0.take() {
-                let _ = rustix::mount::unmount(&path, rustix::mount::UnmountFlags::empty());
+            if let Err(error) = self.cleanup() {
+                eprintln!("fixture cleanup failed: {error}");
+                if !std::thread::panicking() {
+                    panic!("fixture cleanup failed");
+                }
             }
         }
     }
@@ -968,7 +998,12 @@ mod tests {
                 }
             };
             let mut launch = match start {
-                Ok(launch) => LaunchCleanup(launch),
+                Ok(launch) => LaunchCleanup {
+                    launch,
+                    group: unsafe { Cgroup::open(group_dir.path()) }.unwrap(),
+                    mount: None,
+                    complete: false,
+                },
                 Err(_) => panic!("owner launch failed"),
             };
             assert!(unsafe { launch.authorize_payload(Duration::from_secs(1)) }.is_err());
@@ -1020,12 +1055,7 @@ mod tests {
                 assert!(!parent.path().join("overlay/upper/file").exists());
             }
             assert_eq!(std::fs::read(source.join("file")).unwrap(), b"before");
-            if scenario.ends_with("success") {
-                launch.guardian_mut().unwrap().child_mut().kill().unwrap();
-            }
-            launch.guardian_mut().unwrap().child_mut().wait().unwrap();
-            launch.owner_mut().kill().unwrap();
-            launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
+            launch.cleanup().unwrap();
         }
     }
 
@@ -1124,8 +1154,8 @@ mod tests {
                 nonce: [4; 16],
                 socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
             };
-            let mut launch = LaunchCleanup(
-                unsafe {
+            let mut launch = LaunchCleanup {
+                launch: unsafe {
                     GatedOwnerLaunch::spawn_descriptor_workspace_with_payload(
                         Path::new("/backwrap-transaction-owner"),
                         root.path(),
@@ -1145,7 +1175,10 @@ mod tests {
                     )
                 }
                 .unwrap_or_else(|_| panic!("owner launch failed")),
-            );
+                group: unsafe { Cgroup::open(group_dir.path()) }.unwrap(),
+                mount: None,
+                complete: false,
+            };
             unsafe {
                 launch.handoff_once(
                     Path::new("/backwrap-transaction-guardian"),
@@ -1154,7 +1187,6 @@ mod tests {
                 )
             }
             .unwrap();
-            let mut mount_cleanup = MountCleanup(None);
             if overmount {
                 rustix::mount::mount(
                     &replacement,
@@ -1164,7 +1196,7 @@ mod tests {
                     None::<&std::ffi::CStr>,
                 )
                 .unwrap();
-                mount_cleanup.0 = Some(source.clone());
+                launch.mount = Some(source.clone());
             } else {
                 std::fs::rename(&source, parent.path().join("original")).unwrap();
                 std::fs::rename(&replacement, &source).unwrap();
@@ -1193,14 +1225,7 @@ mod tests {
             let mut contents = Vec::new();
             std::io::Read::read_to_end(&mut original_file, &mut contents).unwrap();
             assert_eq!(contents, b"original");
-            launch.guardian_mut().unwrap().child_mut().kill().unwrap();
-            launch.guardian_mut().unwrap().child_mut().wait().unwrap();
-            launch.owner_mut().kill().unwrap();
-            launch.owner_mut().wait(Duration::from_secs(3)).unwrap();
-            if overmount {
-                rustix::mount::unmount(&source, rustix::mount::UnmountFlags::empty()).unwrap();
-                mount_cleanup.0 = None;
-            }
+            launch.cleanup().unwrap();
         }
     }
 
