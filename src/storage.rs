@@ -98,6 +98,9 @@ pub struct DescriptorStorageOwner {
     partial: Option<DescriptorLayerPartial>,
     attempted: bool,
     ready: bool,
+    baseline_attempted: bool,
+    baseline_parent: Option<OwnedFd>,
+    baseline_ready: bool,
 }
 
 impl DescriptorStorageOwner {
@@ -114,6 +117,9 @@ impl DescriptorStorageOwner {
             partial: None,
             attempted: false,
             ready: false,
+            baseline_attempted: false,
+            baseline_parent: None,
+            baseline_ready: false,
         }
     }
 
@@ -191,6 +197,79 @@ impl DescriptorStorageOwner {
     }
     pub fn is_ready(&self) -> bool {
         self.ready
+    }
+
+    /// Create a journal-associated baseline beneath the retained layer parent.
+    /// A failed attempt is not retryable and any partial state must be retained.
+    ///
+    /// # Safety
+    /// Authenticate and protect the source, layer parent and journal, exclude
+    /// source writers and mount changes, and preserve ambiguous publications.
+    /// This does not authorize launch, deletion, or crash recovery.
+    pub unsafe fn prepare_baseline(
+        &mut self,
+        source: &impl AsFd,
+        name: &str,
+    ) -> Result<(), PublishError> {
+        // SAFETY: the caller accepts the same protected, quiescent scope.
+        unsafe { self.prepare_baseline_with(source, name, &mut || Ok(()), &mut |_| Ok(())) }
+    }
+
+    unsafe fn prepare_baseline_with(
+        &mut self,
+        source: &impl AsFd,
+        name: &str,
+        after_create: &mut impl FnMut() -> io::Result<()>,
+        publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        if self.baseline_attempted {
+            return Err(io::Error::other("baseline preparation already attempted").into());
+        }
+        self.baseline_attempted = true;
+        let layer = self
+            .layer
+            .as_ref()
+            .filter(|_| self.ready)
+            .ok_or_else(|| io::Error::other("descriptor layer is not ready"))?;
+        layer.identity()?;
+        let parent = layer.parent.as_fd().try_clone_to_owned()?;
+        self.baseline_parent = Some(parent);
+        // SAFETY: the caller accepts the same protected, quiescent scope.
+        unsafe {
+            crate::storage_snapshot::prepare_baseline_at_with(
+                source,
+                self.baseline_parent.as_ref().expect("retained parent"),
+                name,
+                &mut self.journal,
+                &self.transaction_id,
+                after_create,
+                publish,
+            )
+        }?;
+        self.baseline_ready = true;
+        Ok(())
+    }
+
+    /// Observe the associated baseline while retaining the exclusive owner.
+    ///
+    /// # Safety
+    /// Protect all resources and resolve any ambiguous publication separately.
+    pub(crate) unsafe fn baseline_fd(&self) -> io::Result<OwnedFd> {
+        if !self.baseline_ready {
+            return Err(io::Error::other("baseline preparation is not complete"));
+        }
+        let parent = self
+            .baseline_parent
+            .as_ref()
+            .ok_or_else(|| io::Error::other("baseline parent is not retained"))?;
+        // SAFETY: the caller accepts the protected-baseline obligations.
+        unsafe {
+            crate::storage_snapshot::open_baseline_fd_at_states(
+                parent,
+                &self.journal,
+                &[State::Preparing],
+            )
+        }
     }
 
     pub(crate) fn ready_layer_mut(&mut self) -> Option<&mut DescriptorBtrfsLayer> {
@@ -1328,6 +1407,70 @@ mod tests {
             // SAFETY: retry is rejected without modifying the retained layer.
             assert!(unsafe { owner.prepare(&directory, "another") }.is_err());
             assert!(!renamed.join("another").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable mounted Btrfs filesystem"]
+    fn descriptor_owner_rejects_ambiguous_baseline_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transaction_record::{Record, Stage};
+        let parent = tempfile::Builder::new()
+            .prefix("descriptor-baseline-owner-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        for (index, failure) in [Stage::Write, Stage::DirectorySync].into_iter().enumerate() {
+            let root = parent.path().join(format!("case-{index}"));
+            std::fs::create_dir(&root)?;
+            let source = root.join("source");
+            assert!(
+                std::process::Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()?
+                    .success()
+            );
+            let journal_path = root.join("journal");
+            std::fs::create_dir(&journal_path)?;
+            std::fs::create_dir(journal_path.join("entries"))?;
+            std::fs::create_dir(journal_path.join("staging"))?;
+            std::fs::write(journal_path.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "task".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }?;
+            let parent_fd = std::fs::File::open(&root)?;
+            let source_fd = std::fs::File::open(&source)?;
+            let mut owner = unsafe { DescriptorStorageOwner::new(journal, "task".into()) };
+            unsafe { owner.prepare(&parent_fd, "overlay") }?;
+            let error = unsafe {
+                owner.prepare_baseline_with(&source_fd, "baseline", &mut || Ok(()), &mut |stage| {
+                    if stage == failure {
+                        Err(io::Error::other("injected publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            .unwrap_err();
+            assert_eq!(
+                matches!(error, PublishError::PublishedButNotDurable(_)),
+                failure == Stage::DirectorySync
+            );
+            assert!(root.join("baseline").is_dir());
+            assert!(owner.layer().is_some());
+            assert!(unsafe { owner.baseline_fd() }.is_err());
+            assert!(unsafe { owner.prepare_baseline(&source_fd, "other") }.is_err());
+            assert!(!root.join("other").exists());
+            assert_eq!(
+                owner.journal().baseline_identity().is_ok(),
+                failure == Stage::DirectorySync
+            );
         }
         Ok(())
     }
