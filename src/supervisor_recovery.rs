@@ -10896,7 +10896,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_inspection_rejects_partial_fence_and_wrong_cgroup() {
+    fn interrupted_inspection_rejects_partial_fence_and_unassociated_cgroup() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("entries")).unwrap();
@@ -10940,6 +10940,32 @@ mod tests {
         assert_ne!(
             error.to_string(),
             "guardian and owner have not both been fenced"
+        );
+        // Publish an actual association, then alter its observed inode to model
+        // a different cgroup without requiring a writable host cgroup hierarchy.
+        unsafe {
+            monitor
+                .recovery
+                .journal
+                .publish_cgroup_identity("inspection", &monitor.recovery.cgroup)
+        }
+        .unwrap();
+        let association = root.path().join("cgroup-identity.json");
+        let mut recorded: crate::transaction_record::CgroupIdentityRecord =
+            serde_json::from_slice(&std::fs::read(&association).unwrap()).unwrap();
+        recorded.observation.inode = if recorded.observation.inode == u64::MAX {
+            1
+        } else {
+            recorded.observation.inode + 1
+        };
+        std::fs::write(&association, serde_json::to_vec(&recorded).unwrap()).unwrap();
+        let error = unsafe { monitor.inspect_interrupted(root.path()) }
+            .err()
+            .expect("mismatched cgroup association must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "cgroup identity does not match journal and retained cgroup"
         );
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
     }
