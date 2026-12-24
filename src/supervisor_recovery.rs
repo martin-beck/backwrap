@@ -2720,6 +2720,110 @@ fn monitor_validated_owner_pidfd(
     }
 }
 
+/// Identifies which protected process caused a guardian observation to finish.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GuardianLiveness {
+    OwnerExited,
+    LauncherExited,
+}
+
+/// Wait for either of two independently authenticated pidfds to become readable.
+///
+/// This only observes process exit. It does not kill a process, resolve journal
+/// writes, prove storage quiescence, or provide recovery if the guardian dies.
+pub fn wait_for_owner_or_launcher(
+    owner: &std::os::fd::OwnedFd,
+    launcher: &std::os::fd::OwnedFd,
+    timeout: Duration,
+) -> io::Result<GuardianLiveness> {
+    validate_owner_pidfd(owner)?;
+    validate_owner_pidfd(launcher)?;
+    let started = Instant::now();
+    loop {
+        let left = timeout
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "guardian monitoring timed out")
+            })?;
+        let mut fds = [
+            libc::pollfd {
+                fd: owner.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: launcher.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: both entries contain retained, validated descriptors.
+        let result = unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                left.as_millis().clamp(1, 50) as i32,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
+            return Err(io::Error::other("invalid guardian liveness descriptor"));
+        }
+        // Launcher exit takes precedence if both have exited: the owner may
+        // have been interrupted while publishing a journal entry.
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(GuardianLiveness::LauncherExited);
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(GuardianLiveness::OwnerExited);
+        }
+    }
+}
+
+/// Fence an authenticated owner and its dedicated cgroup without requiring a
+/// journal handoff. This preserves neither journal authority nor storage state.
+///
+/// # Safety
+/// The caller must authenticate the exact owner and dedicated cgroup, prevent
+/// migration and retain separate recovery if this operation or guardian fails.
+pub unsafe fn fence_guardian_owner(
+    cgroup: &Cgroup,
+    owner: &std::os::fd::OwnedFd,
+    timeout: Duration,
+) -> io::Result<()> {
+    validate_owner_pidfd(owner)?;
+    // SAFETY: the retained authenticated pidfd identifies the exact owner.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            owner.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    let signal = if result == 0 {
+        Ok(())
+    } else {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    };
+    let cleanup = cgroup.terminate_and_wait(timeout);
+    let exited = monitor_validated_owner_pidfd(owner, timeout);
+    signal.and(cleanup).and(exited)
+}
+
 fn validate_owner_pidfd(owner_pidfd: &std::os::fd::OwnedFd) -> io::Result<()> {
     // Signal zero checks the descriptor type without changing the process. A
     // dead or inaccessible process is still a valid pidfd to monitor.
@@ -2828,7 +2932,7 @@ impl TransactionOwnerLaunch {
         }
         self.attempted = true;
         let guardian = unsafe {
-            TransactionGuardianProcess::spawn(
+            TransactionGuardianProcess::spawn_watching_launcher(
                 executable,
                 &self.cgroup,
                 self.owner.identity().as_fd(),
@@ -3177,7 +3281,10 @@ impl TransactionGuardianProcess {
     /// # Safety
     /// The caller must exclusively own the live unreaped owner child, protect
     /// all paths and cgroup membership, authenticate the executable, and retain
-    /// independent recovery if the guardian dies.
+    /// independent recovery if the guardian dies. Before invoking this
+    /// owner-only mode, the caller must ensure any possible interrupted
+    /// owner publication can be independently resolved; this mode attempts
+    /// to append an unknown outcome after observing owner exit.
     /// Successful spawn does not authorize payload execution.
     pub unsafe fn spawn(
         executable: &std::path::Path,
@@ -3188,6 +3295,65 @@ impl TransactionGuardianProcess {
         transaction_id: &str,
         timeout: Duration,
     ) -> io::Result<Self> {
+        // SAFETY: this preserves the original owner-only guardian contract.
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                cgroup,
+                owner_pidfd,
+                journal_root,
+                storage_parent,
+                transaction_id,
+                timeout,
+                false,
+            )
+        }
+    }
+
+    /// Also watch this launching process and fence the owner if it exits.
+    ///
+    /// # Safety
+    /// The requirements of `spawn` apply. The caller must additionally ensure
+    /// this process is the protected outer launcher, prevent cgroup migration,
+    /// exclude unrelated journal writers, and retain separate recovery if the
+    /// guardian itself dies. Launcher death leaves journal outcome unresolved.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn spawn_watching_launcher(
+        executable: &std::path::Path,
+        cgroup: &Cgroup,
+        owner_pidfd: std::os::fd::BorrowedFd<'_>,
+        journal_root: &std::path::Path,
+        storage_parent: &std::path::Path,
+        transaction_id: &str,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        // SAFETY: the caller accepts the same protected-handle obligations.
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                cgroup,
+                owner_pidfd,
+                journal_root,
+                storage_parent,
+                transaction_id,
+                timeout,
+                true,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn spawn_inner(
+        executable: &std::path::Path,
+        cgroup: &Cgroup,
+        owner_pidfd: std::os::fd::BorrowedFd<'_>,
+        journal_root: &std::path::Path,
+        storage_parent: &std::path::Path,
+        transaction_id: &str,
+        timeout: Duration,
+        watch_launcher: bool,
+    ) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
         use std::os::unix::process::CommandExt;
         if !executable.is_absolute()
             || !journal_root.is_absolute()
@@ -3207,16 +3373,32 @@ impl TransactionGuardianProcess {
         let group = cgroup.as_fd().try_clone_to_owned()?;
         let owner = owner_pidfd.try_clone_to_owned()?;
         validate_owner_pidfd(&owner)?;
+        let launcher = if watch_launcher {
+            // SAFETY: pidfd_open returns a fresh descriptor for this process.
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) })
+        } else {
+            None
+        };
         let (parent, child) = std::os::unix::net::UnixDatagram::pair()?;
         parent.set_read_timeout(Some(timeout))?;
         parent.set_write_timeout(Some(timeout))?;
-        let fds = [child.as_raw_fd(), group.as_raw_fd(), owner.as_raw_fd()];
+        let mut fds = vec![child.as_raw_fd(), group.as_raw_fd(), owner.as_raw_fd()];
+        if let Some(launcher) = &launcher {
+            fds.push(launcher.as_raw_fd());
+        }
         command.args([fds[0].to_string(), fds[1].to_string(), fds[2].to_string()]);
         command
             .arg(journal_root)
             .arg(storage_parent)
             .arg(transaction_id)
             .arg(timeout.as_millis().to_string());
+        if let Some(launcher) = &launcher {
+            command.arg(launcher.as_raw_fd().to_string());
+        }
         // SAFETY: this dedicated command owns the inherited descriptors until spawn.
         unsafe {
             command.pre_exec(move || {
@@ -3229,7 +3411,7 @@ impl TransactionGuardianProcess {
                 {
                     return Err(io::Error::last_os_error());
                 }
-                for fd in fds {
+                for &fd in &fds {
                     if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -3238,7 +3420,7 @@ impl TransactionGuardianProcess {
             });
         }
         let child_process = command.spawn()?;
-        drop((child, group, owner));
+        drop((child, group, owner, launcher));
         Ok(Self {
             child: child_process,
             channel: parent,
@@ -3497,6 +3679,29 @@ impl GuardianTransaction {
         self.verify_cgroup_identity()?;
         validate_owner_pidfd(&self.owner_pidfd)?;
         monitor_validated_owner_pidfd(&self.owner_pidfd, timeout)
+    }
+
+    /// Observe the owner and protected launcher without changing either.
+    pub fn wait_for_owner_or_launcher(
+        &self,
+        launcher: &std::os::fd::OwnedFd,
+        timeout: Duration,
+    ) -> io::Result<GuardianLiveness> {
+        self.verify_cgroup_identity()?;
+        wait_for_owner_or_launcher(&self.owner_pidfd, launcher, timeout)
+    }
+
+    /// Fence the exact owner and terminate its dedicated payload cgroup.
+    /// The caller must separately reconcile journal state and retain storage.
+    ///
+    /// # Safety
+    /// The caller must authenticate the owner and cgroup association, exclude
+    /// unrelated writers and migration, and retain independent recovery if
+    /// this guardian dies. Success is not proof of mount quiescence.
+    pub unsafe fn fence_owner_after_monitored_exit(&self, timeout: Duration) -> io::Result<()> {
+        self.verify_cgroup_identity()?;
+        // SAFETY: the caller accepts the same protected association contract.
+        unsafe { fence_guardian_owner(&self.cgroup, &self.owner_pidfd, timeout) }
     }
 
     /// Retain the protected lock without authorizing any state transition.
@@ -4470,7 +4675,7 @@ mod tests {
     }
     #[test]
     fn owner_monitor_rejects_non_pidfds_and_accepts_live_and_dead_pidfds() {
-        use std::os::fd::{AsFd, OwnedFd};
+        use std::os::fd::OwnedFd;
         use std::process::Command;
 
         let file: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
@@ -10813,6 +11018,101 @@ mod tests {
     }
 
     #[test]
+    fn guardian_liveness_observes_each_pidfd_and_rejects_invalid_descriptors() {
+        use std::os::fd::OwnedFd;
+        let mut owner = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut launcher = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+        let launcher_id =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&launcher) }.unwrap();
+        let owner_fd = owner_id.as_fd().try_clone_to_owned().unwrap();
+        let launcher_fd = launcher_id.as_fd().try_clone_to_owned().unwrap();
+        assert_eq!(
+            wait_for_owner_or_launcher(&owner_fd, &launcher_fd, Duration::from_millis(20))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        let invalid: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(wait_for_owner_or_launcher(&owner_fd, &invalid, Duration::from_secs(1)).is_err());
+        owner_id.kill().unwrap();
+        assert_eq!(
+            wait_for_owner_or_launcher(&owner_fd, &launcher_fd, Duration::from_secs(3)).unwrap(),
+            GuardianLiveness::OwnerExited
+        );
+        launcher_id.kill().unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if wait_for_owner_or_launcher(&owner_fd, &launcher_fd, Duration::from_secs(1)).unwrap()
+                == GuardianLiveness::LauncherExited
+            {
+                break;
+            }
+            assert!(Instant::now() < until);
+        }
+        owner.wait().unwrap();
+        launcher.wait().unwrap();
+    }
+
+    #[test]
+    fn guardian_handoff_before_ack_boundary_is_deterministic() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixDatagram;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "pre-ack".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let lock = journal.duplicate_lock_for_guardian().unwrap();
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        let filler = receiver.try_clone().unwrap();
+        filler.set_nonblocking(true).unwrap();
+        let mut saturated = false;
+        for _ in 0..65536 {
+            match filler.send(b"x") {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    saturated = true;
+                    break;
+                }
+                Err(error) => panic!("saturating acknowledgement queue: {error}"),
+            }
+        }
+        assert!(saturated, "acknowledgement queue did not saturate");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let root_path = root.path().to_owned();
+        let receiver_thread = std::thread::spawn(move || {
+            let received = crate::supervisor_transfer::receive_descriptor(&receiver).unwrap();
+            let adopted = unsafe { ProtectedJournal::adopt_lock(&root_path, received) }.unwrap();
+            assert_eq!(adopted.head().unwrap().unwrap().state, State::Preparing);
+            ready_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            assert!(receiver.send(b"A").is_err());
+            adopted
+        });
+        crate::supervisor_transfer::send_descriptor(&sender, lock.as_fd()).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(lock);
+        drop(sender);
+        resume_tx.send(()).unwrap();
+        let adopted = receiver_thread.join().unwrap();
+        drop(journal);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(adopted);
+    }
+
+    #[test]
     #[ignore = "requires disposable cgroup and actual guardian executable"]
     fn guardian_owner_death_fences_owner_before_unknown() {
         use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
@@ -10950,6 +11250,449 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         let second = unsafe { recovery.recover_after_death(Duration::from_secs(1)) };
         assert!(second.guardian.is_err() && second.cleanup.is_err() && second.publication.is_err());
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and transaction guardian executable"]
+    #[allow(clippy::zombie_processes)] // The disposable guest deliberately kills this launcher.
+    fn guardian_fences_owner_when_launcher_dies_and_retains_journal() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        const MODE: &str = "BACKWRAP_LAUNCHER_DEATH_CHILD";
+        const TEST: &str = "supervisor_recovery::tests::guardian_fences_owner_when_launcher_dies_and_retains_journal";
+
+        if std::env::var_os(MODE).is_some() {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_LAUNCHER_JOURNAL").unwrap());
+            let group_path =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_LAUNCHER_GROUP").unwrap());
+            std::fs::create_dir(root.join("entries")).unwrap();
+            std::fs::create_dir(root.join("staging")).unwrap();
+            std::fs::write(root.join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(&root) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "launcher-death".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .unwrap();
+            let group = unsafe { Cgroup::open(&group_path) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("launcher-death", &group) }.unwrap();
+            let mut owner = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            let mut guardian = unsafe {
+                TransactionGuardianProcess::spawn_watching_launcher(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    &group,
+                    owner_id.as_fd(),
+                    &root,
+                    &root,
+                    "launcher-death",
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap();
+            let mut handoff =
+                unsafe { PreparingJournalHandoff::new(&journal, &group, "launcher-death") };
+            unsafe { guardian.handoff(&mut handoff) }.unwrap();
+            let payload = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            std::fs::write(group_path.join("cgroup.procs"), payload.id().to_string()).unwrap();
+            assert!(group.populated().unwrap());
+            writeln!(
+                std::io::stderr(),
+                "{} {}",
+                guardian.child_mut().id(),
+                owner.id()
+            )
+            .unwrap();
+            std::io::stderr().flush().unwrap();
+            loop {
+                std::thread::park();
+                std::hint::black_box((&mut owner, &payload, &guardian, &handoff));
+            }
+        }
+
+        let group_dir = tempfile::Builder::new()
+            .prefix("backwrap-launcher-death-")
+            .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut launcher = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(MODE, "1")
+            .env("BACKWRAP_LAUNCHER_JOURNAL", root.path())
+            .env("BACKWRAP_LAUNCHER_GROUP", group_dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(launcher.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let ids: Vec<i32> = line
+            .split_whitespace()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "launcher did not report identities: {line:?}");
+        let open_pidfd = |pid: i32| {
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+            assert!(raw >= 0, "pidfd_open: {}", io::Error::last_os_error());
+            unsafe { OwnedFd::from_raw_fd(raw) }
+        };
+        let guardian = open_pidfd(ids[0]);
+        let owner = open_pidfd(ids[1]);
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        assert!(group.populated().unwrap());
+        launcher.kill().unwrap();
+        launcher.wait().unwrap();
+        monitor_validated_owner_pidfd(&owner, Duration::from_secs(8)).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while group.populated().unwrap() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            unsafe { ProtectedJournal::open(root.path()) }.is_err(),
+            "guardian must retain the journal"
+        );
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    guardian.as_fd().as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let journal = loop {
+            match unsafe { ProtectedJournal::open(root.path()) } {
+                Ok(journal) => break journal,
+                Err(_) => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        assert_eq!(journal.head().unwrap().unwrap().state, State::Preparing);
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and transaction guardian executable"]
+    #[allow(clippy::zombie_processes)] // The guest deliberately kills the launcher.
+    fn guardian_fences_during_failed_handoff_after_launcher_death() {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::io::{Read, Write};
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        use std::os::unix::net::UnixDatagram;
+        const MODE: &str = "BACKWRAP_HANDOFF_FAILURE_CHILD";
+        const TEST: &str = "supervisor_recovery::tests::guardian_fences_during_failed_handoff_after_launcher_death";
+        if let Some(mode) = std::env::var_os(MODE) {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_LAUNCHER_JOURNAL").unwrap());
+            let group_path =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_LAUNCHER_GROUP").unwrap());
+            std::fs::create_dir(root.join("entries")).unwrap();
+            std::fs::create_dir(root.join("staging")).unwrap();
+            std::fs::write(root.join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(&root) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "handoff-failure".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .unwrap();
+            let group = unsafe { Cgroup::open(&group_path) }.unwrap();
+            unsafe { journal.publish_cgroup_identity("handoff-failure", &group) }.unwrap();
+            let mut owner = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            let fixture = UnixDatagram::unbound().unwrap();
+            fixture
+                .connect(std::env::var_os("BACKWRAP_HANDOFF_TEST_SOCKET").unwrap())
+                .unwrap();
+            // Arrange a broken or full inherited stderr before guardian exec.
+            let saved_stderr = unsafe { libc::dup(libc::STDERR_FILENO) };
+            assert!(saved_stderr >= 0);
+            let mut pipe = [-1; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            if mode != "full-stderr" {
+                assert_eq!(unsafe { libc::close(pipe[0]) }, 0);
+            } else {
+                let flags = unsafe { libc::fcntl(pipe[1], libc::F_GETFL) };
+                assert!(flags >= 0);
+                assert_eq!(
+                    unsafe { libc::fcntl(pipe[1], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                    0
+                );
+                let bytes = [120u8; 4096];
+                for _ in 0..4096 {
+                    let written =
+                        unsafe { libc::write(pipe[1], bytes.as_ptr().cast(), bytes.len()) };
+                    if written < 0 {
+                        assert_eq!(
+                            std::io::Error::last_os_error().kind(),
+                            std::io::ErrorKind::WouldBlock
+                        );
+                        break;
+                    }
+                    assert!(written > 0);
+                }
+                assert_eq!(
+                    unsafe { libc::write(pipe[1], bytes.as_ptr().cast(), bytes.len()) },
+                    -1
+                );
+                assert_eq!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                let reader = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
+                crate::supervisor_transfer::send_descriptor(&fixture, reader.as_fd()).unwrap();
+                assert_eq!(unsafe { libc::fcntl(pipe[1], libc::F_SETFL, flags) }, 0);
+            }
+            assert_eq!(
+                unsafe { libc::dup2(pipe[1], libc::STDERR_FILENO) },
+                libc::STDERR_FILENO
+            );
+            assert_eq!(unsafe { libc::close(pipe[1]) }, 0);
+            let mut guardian = unsafe {
+                TransactionGuardianProcess::spawn_watching_launcher(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    &group,
+                    owner_id.as_fd(),
+                    &root,
+                    &root,
+                    "handoff-failure",
+                    Duration::from_secs(2),
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                unsafe { libc::dup2(saved_stderr, libc::STDERR_FILENO) },
+                libc::STDERR_FILENO
+            );
+            assert_eq!(unsafe { libc::close(saved_stderr) }, 0);
+            let payload = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            std::fs::write(group_path.join("cgroup.procs"), payload.id().to_string()).unwrap();
+            if mode != "no-send" {
+                if mode == "adoption-error" || mode == "closed-stderr" || mode == "full-stderr" {
+                    std::fs::rename(root.join("staging"), root.join("staging-hidden")).unwrap();
+                }
+                if mode == "validation-error" {
+                    for entry in std::fs::read_dir(root.join("entries")).unwrap() {
+                        std::fs::remove_file(entry.unwrap().path()).unwrap();
+                    }
+                }
+                let lock = journal.duplicate_lock_for_guardian().unwrap();
+                crate::supervisor_transfer::send_descriptor(&guardian.channel, lock.as_fd())
+                    .unwrap();
+            }
+            writeln!(
+                std::io::stderr(),
+                "{} {}",
+                guardian.child_mut().id(),
+                owner.id()
+            )
+            .unwrap();
+            std::io::stderr().flush().unwrap();
+            loop {
+                std::thread::park();
+                std::hint::black_box((&mut owner, &payload, &guardian, &journal));
+            }
+        }
+        for mode in [
+            "no-send",
+            "adoption-error",
+            "validation-error",
+            "transfer",
+            "closed-stderr",
+            "full-stderr",
+        ] {
+            let group_dir = tempfile::Builder::new()
+                .prefix("backwrap-handoff-failure-")
+                .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())
+                .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let fixture = UnixDatagram::bind(root.path().join("fixture.sock")).unwrap();
+            fixture
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut launcher = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(MODE, mode)
+                .env("BACKWRAP_LAUNCHER_JOURNAL", root.path())
+                .env("BACKWRAP_LAUNCHER_GROUP", group_dir.path())
+                .env(
+                    "BACKWRAP_HANDOFF_TEST_SOCKET",
+                    root.path().join("fixture.sock"),
+                )
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _retained_pipe_reader = if mode == "full-stderr" {
+                Some(crate::supervisor_transfer::receive_descriptor(&fixture).unwrap())
+            } else {
+                None
+            };
+            let mut diagnostics = launcher.stderr.take().unwrap();
+            let flags = unsafe { libc::fcntl(diagnostics.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe {
+                    libc::fcntl(
+                        diagnostics.as_raw_fd(),
+                        libc::F_SETFL,
+                        flags | libc::O_NONBLOCK,
+                    )
+                },
+                0
+            );
+            let mut bytes = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut poll = libc::pollfd {
+                fd: diagnostics.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            while !bytes.contains(&10) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "{mode}: launcher timed out");
+                assert!(
+                    unsafe {
+                        libc::poll(
+                            &mut poll,
+                            1,
+                            remaining.as_millis().min(i32::MAX as u128) as i32,
+                        )
+                    } > 0,
+                    "{mode}: launcher timed out"
+                );
+                let mut chunk = [0; 128];
+                match diagnostics.read(&mut chunk) {
+                    Ok(0) => panic!("{mode}: launcher exited"),
+                    Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(error) => panic!("{mode}: diagnostic read failed: {error}"),
+                }
+                assert!(bytes.len() <= 1024, "{mode}: diagnostic too long");
+            }
+            let line = std::str::from_utf8(&bytes).unwrap();
+            let ids: Vec<i32> = line
+                .split_whitespace()
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(
+                ids.len(),
+                2,
+                "{mode}: launcher identities missing: {line:?}"
+            );
+            let open_pidfd = |pid: i32| {
+                let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+                assert!(raw >= 0);
+                unsafe { OwnedFd::from_raw_fd(raw) }
+            };
+            let guardian = open_pidfd(ids[0]);
+            let owner = open_pidfd(ids[1]);
+            let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+            if mode != "no-send" {
+                use std::os::unix::fs::MetadataExt;
+                let expected = std::fs::metadata(root.path().join("lock")).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    let mut guardian_poll = libc::pollfd {
+                        fd: guardian.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    assert_eq!(
+                        unsafe { libc::poll(&mut guardian_poll, 1, 0) },
+                        0,
+                        "{mode}: guardian exited before lock observation"
+                    );
+                    let found = std::fs::read_dir(format!("/proc/{}/fd", ids[0]))
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|entry| std::fs::metadata(entry.path()).ok())
+                        .any(|metadata| {
+                            metadata.dev() == expected.dev() && metadata.ino() == expected.ino()
+                        });
+                    assert_eq!(
+                        unsafe { libc::poll(&mut guardian_poll, 1, 0) },
+                        0,
+                        "{mode}: guardian exited during lock observation"
+                    );
+                    if found {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{mode}: guardian never received lock"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            launcher.kill().unwrap();
+            launcher.wait().unwrap();
+            monitor_validated_owner_pidfd(&owner, Duration::from_secs(8)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while group.populated().unwrap() {
+                assert!(Instant::now() < deadline, "{mode}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if mode == "adoption-error" || mode == "closed-stderr" || mode == "full-stderr" {
+                std::fs::rename(
+                    root.path().join("staging-hidden"),
+                    root.path().join("staging"),
+                )
+                .unwrap();
+            }
+            if mode != "no-send" {
+                assert!(
+                    unsafe { ProtectedJournal::open(root.path()) }.is_err(),
+                    "{mode}: lock lost"
+                );
+            }
+            assert_eq!(
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        guardian.as_fd().as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                },
+                0
+            );
+        }
     }
 
     #[test]
@@ -11944,6 +12687,8 @@ mod tests {
     #[ignore = "requires an explicitly delegated disposable cgroup-v2 parent"]
     fn ancestor_subreaper_reaps_gated_helper_after_owner_death() {
         use std::io::{BufRead, BufReader, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
         const MODE: &str = "BACKWRAP_ANCESTOR_REAPER_MODE";
         const TEST: &str =
             "supervisor_recovery::tests::ancestor_subreaper_reaps_gated_helper_after_owner_death";
@@ -11952,12 +12697,19 @@ mod tests {
             let helper_path = std::env::var_os("BACKWRAP_TEST_HELPER").unwrap();
             // SAFETY: this disposable guest protects the cgroup and gated child.
             let cgroup = unsafe { Cgroup::open(std::path::Path::new(&group)) }.unwrap();
-            let helper = match unsafe {
-                crate::supervisor::spawn_helper(
+            let gate_fd: i32 = std::env::var("BACKWRAP_TEST_GATE_FD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // SAFETY: the dedicated parent transferred this inherited descriptor.
+            let gate = unsafe { std::fs::File::from_raw_fd(gate_fd) };
+            let child = match unsafe {
+                crate::supervisor::spawn_helper_with_gate(
                     std::path::Path::new(&helper_path),
                     "offline-seccomp",
                     std::path::Path::new("/bin/sleep"),
                     &["30".into()],
+                    gate,
                     Duration::from_secs(3),
                 )
             } {
@@ -11965,24 +12717,28 @@ mod tests {
                 Err(_) => panic!("helper readiness failed"),
             };
             // SAFETY: this owner exclusively controls the unreaped gated child.
-            let identity =
-                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&helper.child) }.unwrap();
-            unsafe { cgroup.attach_gated_child(&identity, &helper.child) }.unwrap();
-            writeln!(std::io::stderr(), "{}", helper.child.id()).unwrap();
+            let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+            unsafe { cgroup.attach_gated_child(&identity, &child) }.unwrap();
+            writeln!(std::io::stderr(), "{}", child.id()).unwrap();
             std::thread::sleep(Duration::from_secs(30));
             return;
         }
-        if std::env::var(MODE).as_deref() != Ok("reaper") {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--ignored", "--nocapture"])
-                .env(MODE, "reaper")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "subreaper subprocess failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !matches!(
+            std::env::var(MODE).as_deref(),
+            Ok("reaper-live" | "reaper-exited")
+        ) {
+            for mode in ["reaper-live", "reaper-exited"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--ignored", "--nocapture"])
+                    .env(MODE, mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "subreaper subprocess {mode} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             return;
         }
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
@@ -11994,14 +12750,27 @@ mod tests {
         let reaper = unsafe { Subreaper::enable() }.unwrap();
         // SAFETY: the guest protects the dedicated cgroup and prevents migration.
         let cgroup = unsafe { Cgroup::open(directory.path()) }.unwrap();
-        let mut owner = Command::new(std::env::current_exe().unwrap())
+        let (reader, writer) = crate::supervisor::create_gate().unwrap();
+        let reader_fd = reader.as_raw_fd();
+        let mut owner_command = Command::new(std::env::current_exe().unwrap());
+        owner_command
             .args(["--exact", TEST, "--ignored", "--nocapture"])
             .env(MODE, "owner")
             .env("BACKWRAP_TEST_CGROUP", directory.path())
+            .env("BACKWRAP_TEST_GATE_FD", reader_fd.to_string())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        // SAFETY: only the gate reader crosses exec; its writer remains CLOEXEC.
+        unsafe {
+            owner_command.pre_exec(move || {
+                if libc::fcntl(reader_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut owner = owner_command.spawn().unwrap();
+        drop(reader);
         let mut line = String::new();
         BufReader::new(owner.stderr.take().unwrap())
             .read_line(&mut line)
@@ -12033,15 +12802,47 @@ mod tests {
             },
             0
         );
-        let mut status = 0;
-        assert_eq!(
-            unsafe { libc::waitpid(helper_pid, &mut status, libc::WNOHANG) },
-            0
-        );
+        let exited_case = std::env::var(MODE).as_deref() == Ok("reaper-exited");
+        let mut writer = Some(writer);
+        if exited_case {
+            drop(writer.take());
+        }
+        // Observe without consuming wait state; the exited case is bounded.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut helper_info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            assert_eq!(
+                unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        helper_pid as libc::id_t,
+                        helper_info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                },
+                0
+            );
+            let observed = unsafe { helper_info.assume_init().si_pid() };
+            if !exited_case {
+                assert_eq!(observed, 0, "gated helper unexpectedly exited");
+                break;
+            }
+            if observed != 0 {
+                assert_eq!(observed, helper_pid);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gated helper did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: owner identity and child ownership are retained through cleanup.
         unsafe { reaper.monitor_owner_and_reap(&cgroup, &pidfd, Duration::from_secs(3)) }.unwrap();
+        drop(writer);
         assert_eq!(owner.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
         assert!(!cgroup.populated().unwrap());
+        let mut status = 0;
         assert_eq!(
             unsafe { libc::waitpid(helper_pid, &mut status, libc::WNOHANG) },
             -1
