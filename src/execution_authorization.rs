@@ -384,7 +384,28 @@ pub struct GuardianMonitor {
 
 impl GuardianMonitor {
     pub fn start(guardian: Guardian, lifetime_writer: UnixStream) -> io::Result<Self> {
+        Self::start_inner(guardian, None, lifetime_writer)
+    }
+
+    /// Close the lifetime writer if either required authenticated identity exits.
+    /// This does not establish custody, quiescence, or authorization.
+    pub fn start_with_manager(
+        guardian: Guardian,
+        manager: Guardian,
+        lifetime_writer: UnixStream,
+    ) -> io::Result<Self> {
+        Self::start_inner(guardian, Some(manager), lifetime_writer)
+    }
+
+    fn start_inner(
+        guardian: Guardian,
+        manager: Option<Guardian>,
+        lifetime_writer: UnixStream,
+    ) -> io::Result<Self> {
         guardian.check()?;
+        if let Some(manager) = &manager {
+            manager.check()?;
+        }
         let (stop, wait) = UnixStream::pair()?;
         let thread = thread::Builder::new()
             .name("backwrap-guardian".into())
@@ -401,10 +422,17 @@ impl GuardianMonitor {
                         events: libc::POLLIN,
                         revents: 0,
                     },
+                    libc::pollfd {
+                        fd: manager
+                            .as_ref()
+                            .map_or(-1, |identity| identity.pidfd.as_raw_fd()),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
                 ];
                 loop {
-                    // SAFETY: descriptors contains two initialized poll entries.
-                    let result = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) };
+                    // SAFETY: descriptors contains three initialized poll entries.
+                    let result = unsafe { libc::poll(descriptors.as_mut_ptr(), 3, -1) };
                     if result < 0 {
                         let error = io::Error::last_os_error();
                         if error.kind() == io::ErrorKind::Interrupted {
@@ -412,7 +440,7 @@ impl GuardianMonitor {
                         }
                         return Err(error);
                     }
-                    if descriptors[0].revents != 0 || descriptors[1].revents != 0 {
+                    if descriptors.iter().any(|entry| entry.revents != 0) {
                         return Ok(());
                     }
                 }
@@ -658,6 +686,53 @@ mod tests {
             .unwrap();
         assert_eq!(reader.read(&mut byte).unwrap(), 0);
         monitor.stop().unwrap();
+    }
+
+    #[test]
+    fn monitor_closes_lifetime_when_either_required_process_exits() {
+        for terminate_manager in [false, true] {
+            let mut guardian = TestGuardian::start();
+            let mut manager = TestGuardian::start();
+            let (writer, mut reader) = UnixStream::pair().unwrap();
+            let monitor = GuardianMonitor::start_with_manager(
+                guardian.guardian(),
+                manager.guardian(),
+                writer,
+            )
+            .unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let mut byte = [0];
+            assert!(reader.read(&mut byte).is_err());
+            if terminate_manager {
+                manager.terminate();
+            } else {
+                guardian.terminate();
+            }
+            reader
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(reader.read(&mut byte).unwrap(), 0);
+            monitor.stop().unwrap();
+        }
+    }
+
+    #[test]
+    fn monitor_rejects_manager_that_exited_before_start() {
+        let guardian = TestGuardian::start();
+        let mut manager = TestGuardian::start();
+        let manager_identity = manager.guardian();
+        manager.terminate();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        assert!(
+            GuardianMonitor::start_with_manager(guardian.guardian(), manager_identity, writer)
+                .is_err()
+        );
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
