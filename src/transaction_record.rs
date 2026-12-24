@@ -896,18 +896,57 @@ impl ProtectedJournal {
     where
         F: FnMut(&TransitionIntent) -> io::Result<()>,
     {
+        // SAFETY: this wrapper retains the caller obligations.
+        unsafe { self.append_authorized_once_with(next, authorizer, &mut |_| Ok(())) }
+    }
+
+    unsafe fn append_authorized_once_with<F>(
+        &self,
+        next: State,
+        authorizer: &mut OneShotTransitionAuthorizer<F>,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<Record, PublishError>
+    where
+        F: FnMut(&TransitionIntent) -> io::Result<()>,
+    {
+        // SAFETY: this wrapper retains the caller obligations.
+        unsafe {
+            self.append_authorized_once_with_faults(next, authorizer, &mut |_| Ok(()), inject)
+        }
+    }
+
+    unsafe fn append_authorized_once_with_faults<F>(
+        &self,
+        next: State,
+        authorizer: &mut OneShotTransitionAuthorizer<F>,
+        intent_inject: &mut impl FnMut(Stage) -> io::Result<()>,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<Record, PublishError>
+    where
+        F: FnMut(&TransitionIntent) -> io::Result<()>,
+    {
         let mut callback = authorizer.callback.take().ok_or_else(|| {
             PublishError::PublishedButNotDurable(io::Error::other(
                 "transition authorization already attempted",
             ))
         })?;
-        unsafe { self.append_with_authorization(next, &mut callback, &mut |_| Ok(())) }
+        unsafe { self.append_with_authorization_faults(next, &mut callback, intent_inject, inject) }
     }
 
     unsafe fn append_with_authorization(
         &self,
         next: State,
         authorize: &mut impl FnMut(&TransitionIntent) -> io::Result<()>,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<Record, PublishError> {
+        unsafe { self.append_with_authorization_faults(next, authorize, &mut |_| Ok(()), inject) }
+    }
+
+    unsafe fn append_with_authorization_faults(
+        &self,
+        next: State,
+        authorize: &mut impl FnMut(&TransitionIntent) -> io::Result<()>,
+        intent_inject: &mut impl FnMut(Stage) -> io::Result<()>,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
     ) -> Result<Record, PublishError> {
         let (index, previous) = discover_journal(&self.directory)?
@@ -933,7 +972,7 @@ impl ProtectedJournal {
         };
         intent.validate()?;
         authorize(&intent).map_err(PublishError::PublishedButNotDurable)?;
-        self.publish_transition_intent(&intent)?;
+        self.publish_transition_intent_with(&intent, intent_inject)?;
         if self
             .head_position()
             .map_err(PublishError::PublishedButNotDurable)?
@@ -1007,12 +1046,20 @@ impl ProtectedJournal {
     }
 
     fn publish_transition_intent(&self, intent: &TransitionIntent) -> Result<(), PublishError> {
+        self.publish_transition_intent_with(intent, &mut |_| Ok(()))
+    }
+
+    fn publish_transition_intent_with(
+        &self,
+        intent: &TransitionIntent,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
         intent.validate()?;
         publish_staged(
             &self.root.join("transition-intent.json"),
             &self.staging,
             intent,
-            &mut |_| Ok(()),
+            inject,
         )
         .map_err(|error| PublishError::PublishedButNotDurable(io::Error::other(error)))
     }
@@ -1647,6 +1694,134 @@ mod tests {
         assert!(
             unsafe { journal.append_authorized_once(State::Finalizing, &mut permitted) }.is_err()
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_shot_authorization_retains_uncertain_post_ack_faults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::cell::Cell;
+        for stage in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+            Stage::StagingSync,
+        ] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }?;
+            let calls = Cell::new(0);
+            let mut gate = OneShotTransitionAuthorizer::new(|_: &TransitionIntent| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            let result = unsafe {
+                journal.append_authorized_once_with(State::Active, &mut gate, &mut |at| {
+                    if at == stage {
+                        Err(io::Error::other("record publication fault"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            assert!(matches!(
+                result,
+                Err(PublishError::PublishedButNotDurable(_))
+            ));
+            assert_eq!(calls.get(), 1);
+            assert!(journal.pending_transition()?.is_some());
+            assert!(unsafe { journal.append_authorized_once(State::Active, &mut gate) }.is_err());
+            assert_eq!(calls.get(), 1);
+            assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_shot_authorization_is_consumed_on_early_validation_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::cell::Cell;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }?;
+        let calls = Cell::new(0);
+        let mut gate = OneShotTransitionAuthorizer::new(|_: &TransitionIntent| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(unsafe { journal.append_authorized_once(State::Retained, &mut gate) }.is_err());
+        assert!(unsafe { journal.append_authorized_once(State::Active, &mut gate) }.is_err());
+        assert_eq!(calls.get(), 0);
+        assert!(journal.pending_transition()?.is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_shot_authorization_retains_uncertain_intent_faults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::cell::Cell;
+        for stage in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+            Stage::StagingSync,
+        ] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }?;
+            let calls = Cell::new(0);
+            let mut gate = OneShotTransitionAuthorizer::new(|_: &TransitionIntent| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            let result = unsafe {
+                journal.append_authorized_once_with_faults(
+                    State::Active,
+                    &mut gate,
+                    &mut |at| {
+                        if at == stage {
+                            Err(io::Error::other("intent publication fault"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    &mut |_| Ok(()),
+                )
+            };
+            assert!(matches!(
+                result,
+                Err(PublishError::PublishedButNotDurable(_))
+            ));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(
+                journal.pending_transition()?.is_some(),
+                matches!(stage, Stage::DirectorySync | Stage::StagingSync)
+            );
+            assert_eq!(journal.head()?.unwrap().state, State::Preparing);
+            assert!(unsafe { journal.append_authorized_once(State::Active, &mut gate) }.is_err());
+            assert_eq!(calls.get(), 1);
+            assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        }
         Ok(())
     }
 
