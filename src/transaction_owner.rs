@@ -1473,7 +1473,9 @@ mod tests {
             if self.complete {
                 return Ok(());
             }
-            let launch = self.launch.as_mut().expect("launch retained");
+            let Some(launch) = self.launch.as_mut() else {
+                return Err(io::Error::other("launch authority was transferred"));
+            };
             let guardian = launch
                 .guardian_mut()
                 .map(|guardian| stop_child(guardian.child_mut()))
@@ -1859,7 +1861,13 @@ mod tests {
                             assert!(!mismatched.matches_expected_root);
                             let replacement_path = parent.path().join("replacement-check");
                             std::fs::create_dir(&replacement_path).unwrap();
-                            let replacement = std::fs::File::open(&replacement_path).unwrap();
+                            let replacement = std::fs::File::open(
+                                Path::new("/proc")
+                                    .join(owner_pid.to_string())
+                                    .join("root")
+                                    .join(replacement_path.strip_prefix("/").unwrap()),
+                            )
+                            .unwrap();
                             let before_replacement = unsafe {
                                 crate::owner_mount_observation::observe_owner_mount(
                                     owner.owner_mut(),
