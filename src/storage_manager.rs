@@ -1,0 +1,281 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Narrow manager-owned preparation; this is not execution or crash recovery.
+
+use std::io;
+use std::os::fd::AsFd;
+use std::path::Path;
+
+use crate::overlay_mount::PrivateMountNamespace;
+use crate::storage::DescriptorStorageOwner;
+use crate::storage_workspace::MountedDescriptorWorkspace;
+use crate::transaction_record::{Backend, JournalPosition, ProtectedJournal, Record, State};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Uninitialized,
+    Initialized,
+    LayerReady,
+    Ready,
+    Uncertain,
+}
+
+/// Owns the sole journal handle used by this manager without transferring it.
+/// External writers and duplicated lock descriptions remain caller obligations.
+#[must_use = "retain the manager and resolve any partial publication independently"]
+pub struct StorageManager {
+    owner: DescriptorStorageOwner,
+    transaction: String,
+    phase: Phase,
+}
+
+impl StorageManager {
+    /// Open an existing private journal for one new transaction.
+    ///
+    /// # Safety
+    /// The caller must protect the journal paths, exclude all other writers and
+    /// lock-description holders, and retain independent recovery across death.
+    /// This does not authenticate the process or establish crash recovery.
+    pub unsafe fn open(root: &Path, transaction: String) -> io::Result<Self> {
+        let record = Record {
+            version: 1,
+            transaction_id: transaction.clone(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        record.validate()?;
+        let journal = unsafe { ProtectedJournal::open(root) }?;
+        let owner = unsafe { DescriptorStorageOwner::new(journal, transaction.clone()) };
+        Ok(Self {
+            owner,
+            transaction,
+            phase: Phase::Uninitialized,
+        })
+    }
+
+    /// Publish the initial inventory once; any failure requires reconciliation.
+    pub fn initialize(&mut self) -> io::Result<()> {
+        self.require(Phase::Uninitialized)?;
+        self.phase = Phase::Uncertain;
+        let record = Record {
+            version: 1,
+            transaction_id: self.transaction.clone(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { self.owner.journal().initialize(&record) }.map_err(io::Error::other)?;
+        self.phase = Phase::Initialized;
+        Ok(())
+    }
+
+    /// Create the transaction layer and its journal identity once.
+    ///
+    /// # Safety
+    /// Protect and authenticate the parent and all aliases through operation;
+    /// preserve partial state and resolve ambiguous publication independently.
+    pub unsafe fn prepare_layer(&mut self, parent: &impl AsFd, name: &str) -> io::Result<()> {
+        self.require(Phase::Initialized)?;
+        self.phase = Phase::Uncertain;
+        unsafe { self.owner.prepare(parent, name) }.map_err(io::Error::other)?;
+        self.phase = Phase::LayerReady;
+        Ok(())
+    }
+
+    /// Create the baseline and publish its identity once.
+    ///
+    /// # Safety
+    /// Authenticate and quiesce the source, protect mounts and paths, and
+    /// preserve every partial or ambiguous result for independent recovery.
+    pub unsafe fn prepare_baseline(&mut self, source: &impl AsFd, name: &str) -> io::Result<()> {
+        self.require(Phase::LayerReady)?;
+        self.phase = Phase::Uncertain;
+        unsafe { self.owner.prepare_baseline(source, name) }.map_err(io::Error::other)?;
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
+    /// Observe the journal without exposing its lock or mutation interface.
+    pub fn head_position(&self) -> io::Result<Option<JournalPosition>> {
+        self.owner.journal().head_position()
+    }
+
+    /// This means only preparation succeeded; it is not launch authorization.
+    pub fn is_prepared(&self) -> bool {
+        self.phase == Phase::Ready
+    }
+
+    /// Mount the prepared workspace while retaining the manager and journal.
+    ///
+    /// # Safety
+    /// The caller must protect the namespace, target and all storage paths,
+    /// resolve ambiguous mount outcomes and independently stop all users before
+    /// unmount. This mount does not establish process or recovery authority.
+    /// Attempting this operation is terminal even after a successful unmount;
+    /// independent reconciliation is required before any later operation.
+    pub unsafe fn mount<'a>(
+        &'a mut self,
+        namespace: &'a PrivateMountNamespace,
+        target: &Path,
+    ) -> io::Result<ManagedWorkspace<'a>> {
+        self.require(Phase::Ready)?;
+        self.phase = Phase::Uncertain;
+        let mounted =
+            unsafe { MountedDescriptorWorkspace::mount(&mut self.owner, namespace, target) }?;
+        Ok(ManagedWorkspace { mounted })
+    }
+
+    fn require(&self, phase: Phase) -> io::Result<()> {
+        if self.phase != phase {
+            return Err(io::Error::other(
+                "manager phase invalid or unresolved; retain authority",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A manager-retained mount with no journal mutation or lock transfer API.
+#[must_use = "retain the workspace until all users stop and unmount succeeds"]
+pub struct ManagedWorkspace<'a> {
+    mounted: MountedDescriptorWorkspace<'a>,
+}
+
+impl ManagedWorkspace<'_> {
+    /// Observe the retained overlay root, without authorizing execution.
+    pub fn verify_active_root(&self) -> io::Result<()> {
+        self.mounted.verify_active_root()
+    }
+
+    /// Unmount after independently establishing all users have stopped.
+    ///
+    /// # Safety
+    /// The caller must protect the mount and namespace and stop all users.
+    pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        unsafe { self.mounted.unmount() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> io::Result<tempfile::TempDir> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("entries"))?;
+        std::fs::create_dir(root.path().join("staging"))?;
+        std::fs::write(root.path().join("lock"), b"")?;
+        Ok(root)
+    }
+
+    #[test]
+    fn manager_retains_lock_and_rejects_out_of_order_preparation() -> io::Result<()> {
+        let root = root()?;
+        let mut manager = unsafe { StorageManager::open(root.path(), "managed".into()) }?;
+        let source = std::fs::File::open(root.path())?;
+        assert!(unsafe { manager.prepare_baseline(&source, "baseline") }.is_err());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        manager.initialize()?;
+        assert_eq!(
+            manager.head_position()?.unwrap().record.state,
+            State::Preparing
+        );
+        assert!(manager.initialize().is_err());
+        assert!(!manager.is_prepared());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_initial_publication_is_terminal_and_retains_lock() -> io::Result<()> {
+        let root = root()?;
+        let mut manager = unsafe { StorageManager::open(root.path(), "managed".into()) }?;
+        std::fs::write(
+            root.path()
+                .join("entries")
+                .join("00000000000000000000.json"),
+            b"malformed",
+        )?;
+        assert!(manager.initialize().is_err());
+        assert!(manager.initialize().is_err());
+        assert!(!manager.is_prepared());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs guest"]
+    fn manager_prepares_real_storage_without_transferring_journal() -> io::Result<()> {
+        let parent = tempfile::Builder::new()
+            .prefix("manager-storage-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            std::process::Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"original")?;
+        let root = root()?;
+        let mut manager = unsafe { StorageManager::open(root.path(), "managed".into()) }?;
+        manager.initialize()?;
+        let parent_fd = std::fs::File::open(parent.path())?;
+        let source_fd = std::fs::File::open(&source)?;
+        unsafe { manager.prepare_layer(&parent_fd, "overlay") }?;
+        unsafe { manager.prepare_baseline(&source_fd, "baseline") }?;
+        assert!(manager.is_prepared());
+        assert_eq!(
+            manager.head_position()?.unwrap().record.state,
+            State::Preparing
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert!(unsafe { manager.prepare_layer(&parent_fd, "other") }.is_err());
+        assert!(unsafe { manager.prepare_baseline(&source_fd, "other") }.is_err());
+        assert_eq!(std::fs::read(source.join("file"))?, b"original");
+        let target = parent.path().join("merged");
+        std::fs::create_dir(&target)?;
+        let namespace = PrivateMountNamespace::enter()?;
+        let mut mounted = unsafe { manager.mount(&namespace, &target) }?;
+        mounted.verify_active_root()?;
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert_eq!(std::fs::read(target.join("file"))?, b"original");
+        let nested = target.join("nested");
+        std::fs::create_dir(&nested)?;
+        rustix::mount::mount(
+            "tmpfs",
+            &nested,
+            "tmpfs",
+            rustix::mount::MountFlags::empty(),
+            None::<&std::ffi::CStr>,
+        )?;
+        assert!(unsafe { mounted.unmount() }.is_err());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        rustix::mount::unmount(&nested, rustix::mount::UnmountFlags::empty())?;
+        unsafe { mounted.unmount() }?;
+        drop(mounted);
+        assert!(!manager.is_prepared());
+        assert!(unsafe { manager.mount(&namespace, &target) }.is_err());
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+
+        let failed_root = self::root()?;
+        let mut failed =
+            unsafe { StorageManager::open(failed_root.path(), "failed-mount".into()) }?;
+        failed.initialize()?;
+        unsafe { failed.prepare_layer(&parent_fd, "failed-overlay") }?;
+        unsafe { failed.prepare_baseline(&source_fd, "failed-baseline") }?;
+        assert!(
+            unsafe { failed.mount(&namespace, &parent.path().join("missing-target")) }.is_err()
+        );
+        assert!(!failed.is_prepared());
+        assert!(unsafe { failed.mount(&namespace, &target) }.is_err());
+        assert!(unsafe { ProtectedJournal::open(failed_root.path()) }.is_err());
+        assert!(parent.path().join("failed-overlay").exists());
+        assert!(parent.path().join("failed-baseline").exists());
+        Ok(())
+    }
+}
