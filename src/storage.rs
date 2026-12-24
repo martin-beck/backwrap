@@ -70,6 +70,7 @@ pub struct DescriptorBtrfsLayer {
     parent: OwnedFd,
     name: String,
     handle: OwnedFd,
+    mounted: bool,
 }
 
 /// A failed layer creation retains parent/name if a subvolume was created.
@@ -191,6 +192,14 @@ impl DescriptorStorageOwner {
     pub fn is_ready(&self) -> bool {
         self.ready
     }
+
+    pub(crate) fn ready_layer_mut(&mut self) -> Option<&mut DescriptorBtrfsLayer> {
+        if self.ready {
+            self.layer.as_mut()
+        } else {
+            None
+        }
+    }
 }
 
 impl DescriptorBtrfsLayer {
@@ -210,6 +219,27 @@ impl DescriptorBtrfsLayer {
             ));
         }
         crate::storage_snapshot::subvolume_identity_fd(&self.handle)
+    }
+
+    pub(crate) fn open_layers(&self) -> io::Result<(OwnedFd, OwnedFd)> {
+        self.identity()?;
+        let open = |name| {
+            fs::openat2(
+                &self.handle,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+        };
+        Ok((open("upper")?, open("work")?))
+    }
+
+    pub(crate) fn is_mounted(&self) -> bool {
+        self.mounted
+    }
+    pub(crate) fn set_mounted(&mut self, mounted: bool) {
+        self.mounted = mounted;
     }
 }
 
@@ -799,6 +829,7 @@ impl BtrfsOverlayStorage {
             parent,
             name: name.into(),
             handle: handle.expect("successful setup retains handle"),
+            mounted: false,
         })
     }
 

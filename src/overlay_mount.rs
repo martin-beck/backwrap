@@ -19,7 +19,33 @@ use rustix::mount::{
 };
 use rustix::thread::{self, UnshareFlags};
 
-use crate::storage::OverlayTransaction;
+use crate::storage::{DescriptorBtrfsLayer, DescriptorStorageOwner, OverlayTransaction};
+
+enum MountLayer<'a> {
+    Path(&'a mut OverlayTransaction),
+    Descriptor(&'a mut DescriptorBtrfsLayer),
+}
+
+impl MountLayer<'_> {
+    fn is_mounted(&self) -> bool {
+        match self {
+            Self::Path(layer) => layer.is_mounted(),
+            Self::Descriptor(layer) => layer.is_mounted(),
+        }
+    }
+    fn open_layers(&self) -> io::Result<(OwnedFd, OwnedFd)> {
+        match self {
+            Self::Path(layer) => layer.open_layers(),
+            Self::Descriptor(layer) => layer.open_layers(),
+        }
+    }
+    fn set_mounted(&mut self, mounted: bool) {
+        match self {
+            Self::Path(layer) => layer.set_mounted(mounted),
+            Self::Descriptor(layer) => layer.set_mounted(mounted),
+        }
+    }
+}
 
 /// A mount namespace created and made recursively private by this helper.
 ///
@@ -87,6 +113,33 @@ impl PrivateMountNamespace {
         layer: &'a mut OverlayTransaction,
         target: &Path,
     ) -> io::Result<OverlayMount<'a>> {
+        self.mount_with_layer(lower, MountLayer::Path(layer), target)
+    }
+
+    /// Mount a ready descriptor-owned layer with a caller-protected lower fd.
+    ///
+    /// # Safety
+    /// Authenticate and protect the owner, lower, target and namespace;
+    /// independently establish baseline quiescence and stop all users before
+    /// unmount. This mount does not authorize launch or crash recovery.
+    pub unsafe fn mount_descriptor_layer<'a>(
+        &'a self,
+        lower: &impl AsFd,
+        owner: &'a mut DescriptorStorageOwner,
+        target: &Path,
+    ) -> io::Result<OverlayMount<'a>> {
+        let layer = owner
+            .ready_layer_mut()
+            .ok_or_else(|| io::Error::other("descriptor layer is not ready"))?;
+        self.mount_with_layer(lower, MountLayer::Descriptor(layer), target)
+    }
+
+    fn mount_with_layer<'a>(
+        &'a self,
+        lower: &impl AsFd,
+        mut layer: MountLayer<'a>,
+        target: &Path,
+    ) -> io::Result<OverlayMount<'a>> {
         if layer.is_mounted() {
             return Err(io::Error::other(
                 "overlay layer already has an active mount",
@@ -143,7 +196,7 @@ pub struct OverlayMount<'a> {
     active: bool,
     root: Option<OwnedFd>,
     unmount_failed: bool,
-    layer: &'a mut OverlayTransaction,
+    layer: MountLayer<'a>,
     _not_send_or_sync: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -215,6 +268,69 @@ mod tests {
     use super::*;
     use crate::storage::{OverlayStorage, StorageBackend};
     use std::process::Command;
+
+    #[test]
+    #[ignore = "requires a disposable Btrfs guest and mount namespace"]
+    fn descriptor_owner_mount_retains_layer_and_rejects_reuse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::Builder::new()
+            .prefix("descriptor-mount-")
+            .tempdir_in(std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").unwrap())?;
+        let journal_path = parent.path().join("journal");
+        std::fs::create_dir(&journal_path)?;
+        std::fs::create_dir(journal_path.join("entries"))?;
+        std::fs::create_dir(journal_path.join("staging"))?;
+        std::fs::write(journal_path.join("lock"), b"")?;
+        // SAFETY: this test owns and protects the journal and storage.
+        let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+        // SAFETY: this isolated test owns the journal.
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "task".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }?;
+        let layers = parent.path().join("layers");
+        std::fs::create_dir(&layers)?;
+        let parent_fd = std::fs::File::open(&layers)?;
+        let retained = parent.path().join("retained");
+        std::fs::rename(&layers, &retained)?;
+        std::fs::create_dir(&layers)?;
+        // SAFETY: this guest owns all paths and retains errors.
+        let mut owner = unsafe { DescriptorStorageOwner::new(journal, "task".into()) };
+        // SAFETY: this guest protects the retained parent and journal.
+        unsafe { owner.prepare(&parent_fd, "overlay") }?;
+        let lower = parent.path().join("lower");
+        let target = parent.path().join("target");
+        std::fs::create_dir(&lower)?;
+        std::fs::create_dir(&target)?;
+        std::fs::write(lower.join("file"), "before")?;
+        let lower_fd = std::fs::File::open(&lower)?;
+        let ns = PrivateMountNamespace::enter()?;
+        // SAFETY: the isolated guest protects lower, owner, target and namespace.
+        let mut mounted = unsafe { ns.mount_descriptor_layer(&lower_fd, &mut owner, &target) }?;
+        std::fs::write(target.join("file"), "after")?;
+        assert_eq!(std::fs::read_to_string(lower.join("file"))?, "before");
+        assert_eq!(std::fs::read_to_string(target.join("file"))?, "after");
+        let nested = target.join("nested");
+        std::fs::create_dir(&nested)?;
+        rustix::mount::mount_bind(&lower, &nested)?;
+        assert!(mounted.unmount().is_err());
+        rustix::mount::unmount(&nested, UnmountFlags::empty())?;
+        mounted.unmount()?;
+        drop(mounted);
+        assert!(retained.join("overlay/upper/file").is_file());
+        assert!(!layers.join("overlay").exists());
+        // SAFETY: the same protected test resources remain valid after unmount.
+        let abandoned = unsafe { ns.mount_descriptor_layer(&lower_fd, &mut owner, &target) }?;
+        drop(abandoned);
+        // SAFETY: duplicate mount must be rejected while the abandoned mount is active.
+        assert!(unsafe { ns.mount_descriptor_layer(&lower_fd, &mut owner, &target) }.is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires unprivileged user namespaces and fd-based OverlayFS mounts"]
