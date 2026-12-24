@@ -1206,6 +1206,8 @@ mod tests {
         );
         unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
         assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
+        let journal_before_fencing = launch.journal().head().unwrap().unwrap();
+        assert_eq!(journal_before_fencing.state, State::Active);
         launch.guardian_mut().unwrap().child_mut().kill().unwrap();
         // The payload outcome is known; this fixture tests fencing and
         // inspection, not recovery of an unresolved execution.
@@ -1229,13 +1231,8 @@ mod tests {
         assert!(evidence.guardian.is_ok());
         assert!(evidence.owner.is_ok());
         assert_eq!(
-            recovery
-                .recovery
-                .fenced_journal_head()
-                .unwrap()
-                .unwrap()
-                .state,
-            State::Active
+            recovery.recovery.fenced_journal_head().unwrap().unwrap(),
+            journal_before_fencing
         );
         recovery
             .group
