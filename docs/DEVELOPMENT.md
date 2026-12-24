@@ -69,6 +69,18 @@ warning is harmless. The guest log checker continues to reject these warnings
 even when the test result is successful. Preserve the console and investigate
 any failure rather than suppressing it.
 
+A separate, small same-kernel control exercised a Btrfs loop image, snapshot,
+overlay mount, unmount and read-only payload reopen on `7.0.0-44-generic`.
+Two runs each of an externally built original module and a module differing by
+a Btrfs teardown-ordering change produced extent-buffer warnings only with the
+original module. The experimental modules were unsigned and tainted the
+disposable guest; their provenance was not independently established from the
+distribution binary. This observation is limited to that fixture and does not
+establish general durability, kernel compatibility or warning harmlessness. Use
+a kernel and matching modules from a trusted supported build, retain the full
+guest console and images, and investigate any warnings. Do not substitute an
+experimental module or accept a warning as a qualification workaround.
+
 The current coordinator version only supports direct-child worktree paths for
 optional execution envelopes, while this environment uses Git-created worktrees
 under `/home/martin/.codex/worktrees/<name>/backwrap`. Until upstream supports
