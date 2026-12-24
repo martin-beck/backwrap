@@ -1333,7 +1333,9 @@ mod tests {
                         use std::io::Read;
                         let mut grant = Vec::new();
                         peer.read_to_end(&mut grant).unwrap();
-                        assert!(!grant.is_empty());
+                        assert_eq!(grant.len(), 20);
+                        assert_eq!(&grant[..4], b"BWG1");
+                        assert_eq!(&grant[4..], &[9; 16]);
                         std::thread::sleep(Duration::from_millis(300));
                     });
                     let result = owner.prepare_and_authorize_with(
