@@ -301,8 +301,6 @@ mod tests {
         std::fs::create_dir(&layers)?;
         // SAFETY: this guest owns all paths and retains errors.
         let mut owner = unsafe { DescriptorStorageOwner::new(journal, "task".into()) };
-        // SAFETY: this guest protects the retained parent and journal.
-        unsafe { owner.prepare(&parent_fd, "overlay") }?;
         let lower = parent.path().join("lower");
         let target = parent.path().join("target");
         std::fs::create_dir(&lower)?;
@@ -310,6 +308,18 @@ mod tests {
         std::fs::write(lower.join("file"), "before")?;
         let lower_fd = std::fs::File::open(&lower)?;
         let ns = PrivateMountNamespace::enter()?;
+        // SAFETY: the unready owner must fail before touching the target.
+        assert!(unsafe { ns.mount_descriptor_layer(&lower_fd, &mut owner, &target) }.is_err());
+        // SAFETY: this guest protects the retained parent and journal.
+        unsafe { owner.prepare(&parent_fd, "overlay") }?;
+        std::fs::write(target.join("keep"), "preserve")?;
+        // SAFETY: a nonempty target must be rejected without modification.
+        assert!(unsafe { ns.mount_descriptor_layer(&lower_fd, &mut owner, &target) }.is_err());
+        assert_eq!(std::fs::read_to_string(target.join("keep"))?, "preserve");
+        std::fs::remove_file(target.join("keep"))?;
+        let invalid_lower = std::fs::File::open(lower.join("file"))?;
+        // SAFETY: an invalid lower descriptor must not mount the layer.
+        assert!(unsafe { ns.mount_descriptor_layer(&invalid_lower, &mut owner, &target) }.is_err());
         // SAFETY: the isolated guest protects lower, owner, target and namespace.
         let mut mounted = unsafe { ns.mount_descriptor_layer(&lower_fd, &mut owner, &target) }?;
         std::fs::write(target.join("file"), "after")?;
@@ -318,7 +328,13 @@ mod tests {
         let nested = target.join("nested");
         std::fs::create_dir(&nested)?;
         rustix::mount::mount_bind(&lower, &nested)?;
+        let mounted_fd = std::fs::File::open(&target)?;
+        assert!(mounted.matches_root(&mounted_fd)?);
+        drop(mounted_fd);
         assert!(mounted.unmount().is_err());
+        let after_failed_unmount = std::fs::File::open(&target)?;
+        assert!(mounted.matches_root(&after_failed_unmount).is_err());
+        drop(after_failed_unmount);
         rustix::mount::unmount(&nested, UnmountFlags::empty())?;
         mounted.unmount()?;
         drop(mounted);
