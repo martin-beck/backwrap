@@ -355,6 +355,10 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-launcher-death.log || result=1
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_fences_during_failed_handoff_after_launcher_death --nocapture > /tmp/guardian-handoff-death.log 2>&1 || result=$?
     cat /tmp/guardian-handoff-death.log
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_fences_at_exact_handoff_syscall_boundaries --nocapture > /tmp/guardian-handoff-boundaries.log 2>&1 || result=$?
+    cat /tmp/guardian-handoff-boundaries.log
+    grep -q "^test supervisor_recovery::tests::guardian_fences_at_exact_handoff_syscall_boundaries ... ok$" /tmp/guardian-handoff-boundaries.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-handoff-boundaries.log || result=1
     grep -q "^test supervisor_recovery::tests::guardian_fences_during_failed_handoff_after_launcher_death ... ok$" /tmp/guardian-handoff-death.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-handoff-death.log || result=1
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_process_tracks_nested_owner_mounted_transaction --nocapture > /tmp/guardian-nested-owner-test.log 2>&1 || result=$?
