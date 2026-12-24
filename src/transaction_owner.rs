@@ -98,6 +98,14 @@ pub enum PayloadResult {
     Failed,
 }
 
+/// A guarded result observation, not an authorization to clean up storage.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GuardedPayloadObservation {
+    Completed(PayloadResult),
+    GuardianExited,
+    OwnerExited,
+}
+
 /// Stage at which a retained launch could not be completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchStage {
@@ -944,6 +952,35 @@ impl GatedOwnerLaunch {
         receive_payload_result(&self.owner_channel)
     }
 
+    /// Observe the real owner result and both retained process identities together.
+    ///
+    /// Death takes precedence over a simultaneous result because publication may
+    /// be ambiguous. A timeout, malformed frame, or observation error consumes
+    /// the one attempt and retains the complete launch for reconciliation.
+    /// The caller must exclusively own the channel and child wait states.
+    pub fn guarded_payload_result(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<GuardedPayloadObservation> {
+        use std::os::fd::AsFd;
+        if !self.authorization_attempted || self.payload_result_attempted {
+            return Err(io::Error::other(
+                "payload result unavailable or already consumed",
+            ));
+        }
+        self.payload_result_attempted = true;
+        let guardian = self
+            .guardian_pidfd
+            .as_ref()
+            .ok_or_else(|| io::Error::other("guardian identity unavailable; retain authority"))?;
+        observe_guarded_result(
+            &self.owner_channel,
+            guardian.as_fd(),
+            self.authority.owner_mut().identity().as_fd(),
+            timeout,
+        )
+    }
+
     /// Retain the owner while testing recovery without granting gate access.
     #[cfg(test)]
     fn gate_is_pending(&self) -> bool {
@@ -1005,9 +1042,164 @@ fn receive_payload_result(channel: &UnixDatagram) -> io::Result<PayloadResult> {
     }
 }
 
+fn observe_guarded_result(
+    channel: &UnixDatagram,
+    guardian: impl std::os::fd::AsFd,
+    owner: impl std::os::fd::AsFd,
+    timeout: Duration,
+) -> io::Result<GuardedPayloadObservation> {
+    use std::time::Instant;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .filter(|_| !timeout.is_zero())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid observation timeout")
+        })?;
+    let mut fds = [
+        libc::pollfd {
+            fd: guardian.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: owner.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: channel.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|v| !v.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "guarded result observation timed out",
+                )
+            })?;
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: fds points to three initialized poll descriptors.
+        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if result == 0 {
+            continue;
+        }
+        if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
+            return Err(io::Error::other(
+                "guarded result descriptor invalid; retain authority",
+            ));
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            return Ok(GuardedPayloadObservation::GuardianExited);
+        }
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            return Ok(GuardedPayloadObservation::OwnerExited);
+        }
+        if fds.iter().any(|fd| fd.revents & libc::POLLERR != 0)
+            || fds[2].revents & libc::POLLHUP != 0
+        {
+            return Err(io::Error::other(
+                "guarded result channel failed; retain authority",
+            ));
+        }
+        if fds[2].revents & libc::POLLIN != 0 {
+            let mut bytes = [0u8; 2];
+            // SAFETY: bytes is writable and the channel is exclusively owned.
+            let size = unsafe {
+                libc::recv(
+                    channel.as_raw_fd(),
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if size < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return match (size, bytes[0]) {
+                (1, b'S') => Ok(GuardedPayloadObservation::Completed(
+                    PayloadResult::Succeeded,
+                )),
+                (1, b'F') => Ok(GuardedPayloadObservation::Completed(PayloadResult::Failed)),
+                _ => Err(io::Error::other("invalid payload result; retain authority")),
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_result_prioritizes_death_and_bounds_waits() {
+        for scenario in [
+            "result",
+            "malformed",
+            "guardian",
+            "owner",
+            "both",
+            "timeout",
+        ] {
+            let (channel, peer) = UnixDatagram::pair().unwrap();
+            let mut guardian = Command::new("sleep").arg("30").spawn().unwrap();
+            let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
+            let guard_id =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian) }.unwrap();
+            let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&owner) }.unwrap();
+            if matches!(scenario, "result" | "both") {
+                peer.send(b"S").unwrap();
+            }
+            if scenario == "malformed" {
+                peer.send(b"SS").unwrap();
+            }
+            if matches!(scenario, "guardian" | "both") {
+                guardian.kill().unwrap();
+                guardian.wait().unwrap();
+            }
+            if scenario == "owner" {
+                owner.kill().unwrap();
+                owner.wait().unwrap();
+            }
+            let result = observe_guarded_result(
+                &channel,
+                guard_id.as_fd(),
+                owner_id.as_fd(),
+                Duration::from_millis(100),
+            );
+            match scenario {
+                "result" => assert_eq!(
+                    result.unwrap(),
+                    GuardedPayloadObservation::Completed(PayloadResult::Succeeded)
+                ),
+                "guardian" | "both" => {
+                    assert_eq!(result.unwrap(), GuardedPayloadObservation::GuardianExited)
+                }
+                "owner" => assert_eq!(result.unwrap(), GuardedPayloadObservation::OwnerExited),
+                "timeout" => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut),
+                _ => assert!(result.is_err()),
+            }
+            if guardian.try_wait().unwrap().is_none() {
+                guardian.kill().unwrap();
+                guardian.wait().unwrap();
+            }
+            if owner.try_wait().unwrap().is_none() {
+                owner.kill().unwrap();
+                owner.wait().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn composed_launch_retains_state_and_never_retries_failed_stage() {
@@ -1375,7 +1567,12 @@ mod tests {
                         assert!(matches!(scenario, "composed-success" | "composed-failure"));
                         launch.launch = Some(owner);
                         if scenario == "composed-success" {
-                            assert_eq!(launch.payload_result().unwrap(), PayloadResult::Succeeded);
+                            assert_eq!(
+                                launch
+                                    .guarded_payload_result(Duration::from_secs(12))
+                                    .unwrap(),
+                                GuardedPayloadObservation::Completed(PayloadResult::Succeeded)
+                            );
                             assert_eq!(
                                 launch.journal().head().unwrap().unwrap().state,
                                 State::Retained
@@ -1385,7 +1582,12 @@ mod tests {
                                 b"RESTRICTED_PAYLOAD_PASSED"
                             );
                         } else {
-                            assert_eq!(launch.payload_result().unwrap(), PayloadResult::Failed);
+                            assert_eq!(
+                                launch
+                                    .guarded_payload_result(Duration::from_secs(12))
+                                    .unwrap(),
+                                GuardedPayloadObservation::Completed(PayloadResult::Failed)
+                            );
                             assert_eq!(
                                 launch.journal().head().unwrap().unwrap().state,
                                 State::FailedRetained
@@ -1583,6 +1785,12 @@ mod tests {
         let journal_before_fencing = launch.journal().head().unwrap().unwrap();
         assert_eq!(journal_before_fencing.state, State::Active);
         launch.guardian_mut().unwrap().child_mut().kill().unwrap();
+        assert_eq!(
+            launch
+                .guarded_payload_result(Duration::from_secs(5))
+                .unwrap(),
+            GuardedPayloadObservation::GuardianExited
+        );
         // The held payload has written its marker but has not exited; fence it
         // before any finalization and inspect the interrupted active layers.
         let cleanup_group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
