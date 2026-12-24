@@ -2875,6 +2875,17 @@ pub struct TransactionGuardianProcess {
     child_socket_fd: i32,
 }
 
+fn guardian_command(executable: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    // The guardian holds recovery authority; it must not inherit loader hooks
+    // or other caller environment into the trusted process.
+    command
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    command
+}
+
 /// Retains the outer authority while preparing one gated transaction owner.
 /// Dropping this value neither stops children nor resolves partial handoffs.
 #[must_use = "retain all transaction authority on every launch outcome"]
@@ -3399,10 +3410,7 @@ impl TransactionGuardianProcess {
                 "invalid guardian launch parameters",
             ));
         }
-        let mut command = std::process::Command::new(executable);
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null());
+        let mut command = guardian_command(executable);
         let group = cgroup.as_fd().try_clone_to_owned()?;
         let owner = owner_pidfd.try_clone_to_owned()?;
         validate_owner_pidfd(&owner)?;
@@ -4688,6 +4696,46 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guardian_command_discards_ambient_environment() {
+        use std::{os::unix::ffi::OsStrExt, path::Path, process::Command};
+
+        let current = std::env::current_exe().unwrap();
+        let helper = "BACKWRAP_GUARDIAN_ENV_PROBE";
+        let marker = "BACKWRAP_GUARDIAN_ENV_SENTINEL";
+        if std::env::var_os(helper).is_some() {
+            let environment = std::fs::read("/proc/self/environ").unwrap();
+            let entries: Vec<_> = environment
+                .split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .collect();
+            assert_eq!(entries, [b"BACKWRAP_GUARDIAN_ENV_PROBE=1".as_slice()]);
+            return;
+        }
+
+        if std::env::var_os(marker).is_some() {
+            let mut command = super::guardian_command(Path::new(&current));
+            command
+                .arg("--exact")
+                .arg("supervisor_recovery::tests::guardian_command_discards_ambient_environment")
+                .env(helper, "1");
+            assert!(command.status().unwrap().success());
+            return;
+        }
+
+        let mut control = Command::new(&current);
+        control
+            .arg("--exact")
+            .arg("supervisor_recovery::tests::guardian_command_discards_ambient_environment")
+            .env(marker, "visible");
+        assert!(
+            control
+                .get_envs()
+                .any(|(key, _)| key.as_bytes() == marker.as_bytes())
+        );
+        assert!(control.status().unwrap().success());
+    }
+
     #[test]
     fn unknown_outcome_retains_cleanup_and_publication_failures_and_refuses_retry() {
         use super::{WatchdogRecoveryEvidence, unknown_evidence_with};
