@@ -18,6 +18,8 @@ pub mod execution_authorization;
 pub mod export_fidelity;
 #[cfg(target_os = "linux")]
 pub mod guardian_status;
+#[cfg(target_os = "linux")]
+pub mod intent_observer;
 pub mod isolation_plan;
 #[cfg(target_os = "linux")]
 pub mod landlock_probe;
