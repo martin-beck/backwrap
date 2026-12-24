@@ -1707,6 +1707,25 @@ mod tests {
         group: Cgroup,
         complete: bool,
     }
+
+    struct ManagerCleanup(crate::manager_process::ManagerProcess);
+
+    impl Drop for ManagerCleanup {
+        fn drop(&mut self) {
+            let child = self.0.child_mut();
+            let killed = match child.kill() {
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                other => other,
+            };
+            let waited = child.wait(Duration::from_secs(3));
+            if killed.is_err() || waited.is_err() {
+                eprintln!("manager fixture cleanup failed: signal={killed:?}; wait={waited:?}");
+                if !std::thread::panicking() {
+                    panic!("manager fixture cleanup failed");
+                }
+            }
+        }
+    }
     impl Drop for RecoveryCleanup {
         fn drop(&mut self) {
             if !self.complete {
@@ -2351,7 +2370,7 @@ mod tests {
             target: &manager_target,
             transaction: "manager-observer",
         };
-        let mut manager = match unsafe {
+        let manager = match unsafe {
             crate::manager_process::ManagerProcess::spawn(
                 Path::new("/backwrap-storage-manager"),
                 &paths,
@@ -2361,9 +2380,11 @@ mod tests {
             Ok(manager) => manager,
             Err(_) => panic!("manager spawn failed"),
         };
-        manager.prepare_once().unwrap();
-        assert!(manager.root().is_some());
+        let mut manager = ManagerCleanup(manager);
+        manager.0.prepare_once().unwrap();
+        assert!(manager.0.root().is_some());
         let manager_fd = manager
+            .0
             .child_mut()
             .identity()
             .as_fd()
@@ -2439,9 +2460,10 @@ mod tests {
             WorkspacePreparation::Mounted
         );
         unsafe { launch.authorize_payload(Duration::from_secs(12)) }.unwrap();
-        manager.child_mut().kill().unwrap();
+        manager.0.child_mut().kill().unwrap();
         assert!(
             !manager
+                .0
                 .child_mut()
                 .wait(Duration::from_secs(3))
                 .unwrap()
