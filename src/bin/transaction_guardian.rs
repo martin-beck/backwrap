@@ -37,6 +37,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut args = std::env::args_os().skip(1);
     let first = args.next().ok_or("missing guardian mode or socket")?;
+    if first == "--manager-recovery-watchdog" {
+        return manager_recovery_watchdog(args);
+    }
     if first == "--manager-fence" {
         return manager_fence(args);
     }
@@ -218,6 +221,87 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         report!("unknown outcome publication failed: {error}; retaining recovery authority");
     }
     guardian.hold_recovery_authority();
+}
+
+#[cfg(target_os = "linux")]
+fn manager_recovery_watchdog(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Duration;
+    let parse_fd = |value: std::ffi::OsString| {
+        value
+            .to_str()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|v| *v >= 3)
+            .ok_or("invalid watchdog descriptor")
+    };
+    let socket = parse_fd(args.next().ok_or("missing socket")?)?;
+    let group = parse_fd(args.next().ok_or("missing cgroup")?)?;
+    let manager = parse_fd(args.next().ok_or("missing manager")?)?;
+    let launcher = parse_fd(args.next().ok_or("missing launcher")?)?;
+    let timeout = args
+        .next()
+        .ok_or("missing timeout")?
+        .into_string()
+        .map_err(|_| "invalid timeout")?
+        .parse::<u64>()?;
+    let fds = [socket, group, manager, launcher];
+    if timeout == 0
+        || args.next().is_some()
+        || fds.iter().enumerate().any(|(i, fd)| fds[..i].contains(fd))
+    {
+        return Err("invalid watchdog arguments".into());
+    }
+    // SAFETY: this dedicated helper owns the distinct inherited descriptors.
+    let (socket, group, manager, launcher) = unsafe {
+        (
+            UnixDatagram::from_raw_fd(socket),
+            std::os::fd::OwnedFd::from_raw_fd(group),
+            std::os::fd::OwnedFd::from_raw_fd(manager),
+            std::os::fd::OwnedFd::from_raw_fd(launcher),
+        )
+    };
+    let setup_failed = fds.into_iter().fold(false, |failed, fd| {
+        // SAFETY: these are retained descriptors owned by this process.
+        failed | ((unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }) < 0)
+    });
+    let timeout = Duration::from_millis(timeout);
+    let group_copy = group.try_clone();
+    if setup_failed || group_copy.is_err() {
+        unsafe { fence_failed_manager_start(&manager, group_copy.ok(), timeout) };
+        let _ = socket.send(b"U");
+        loop {
+            std::thread::park();
+            std::hint::black_box((&socket, &group, &manager, &launcher));
+        }
+    }
+    // SAFETY: the launcher authenticated the protected dedicated cgroup.
+    let validated =
+        unsafe { backwrap::process_lifecycle::Cgroup::from_owned_fd(group_copy.unwrap()) };
+    let validated = match validated {
+        Ok(group) => group,
+        Err(_) => {
+            unsafe { fence_failed_manager_start(&manager, None, timeout) };
+            let _ = socket.send(b"U");
+            loop {
+                std::thread::park();
+                std::hint::black_box((&socket, &group, &manager, &launcher));
+            }
+        }
+    };
+    // SAFETY: the launcher authenticates the descriptors and retains recovery.
+    let fenced = unsafe {
+        backwrap::manager_recovery_watchdog::monitor_and_fence(
+            &socket, &validated, &manager, &launcher, timeout,
+        )
+    };
+    let _ = socket.send(if fenced.is_ok() { b"F" } else { b"U" });
+    loop {
+        std::thread::park();
+        std::hint::black_box((&socket, &group, &validated, &manager, &launcher));
+    }
 }
 
 /// Monitor a manager without receiving its journal or authorizing execution.
