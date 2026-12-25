@@ -180,6 +180,15 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_fixture::tests::real_owner_external_exchange_stays_gated --nocapture > /tmp/external-owner.log 2>&1 || result=$?
+        cat /tmp/external-owner.log
+        grep -q "^test manager_fixture::tests::real_owner_external_exchange_stays_gated ... ok$" /tmp/external-owner.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/external-owner.log || result=1
+        for scenario in published rejected lost-response retained-error; do
+            grep -q "^EXTERNAL_OWNER_SCENARIO_PASSED=$scenario$" /tmp/external-owner.log || result=1
+        done
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::offline_watchdog_stops_payload_after_owner_death --nocapture > /tmp/offline-owner-death.log 2>&1 || result=$?
         cat /tmp/offline-owner-death.log
         grep -q "^test offline_launch::tests::offline_watchdog_stops_payload_after_owner_death ... ok$" /tmp/offline-owner-death.log || result=1
