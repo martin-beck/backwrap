@@ -156,6 +156,15 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         fi
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact recovery_supervision::tests::custodian_death_fences_all_retained_processes_and_group --nocapture > /tmp/custodian-supervision.log 2>&1 || result=$?
+        cat /tmp/custodian-supervision.log
+        grep -q "^test recovery_supervision::tests::custodian_death_fences_all_retained_processes_and_group ... ok$" /tmp/custodian-supervision.log || result=1
+        for scenario in dead live invalid-guardian invalid-manager; do
+            grep -q "^CUSTODIAN_SUPERVISION_SCENARIO=$scenario$" /tmp/custodian-supervision.log || result=1
+        done
+        grep -q "test result: ok. 1 passed; 0 failed" /tmp/custodian-supervision.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         [ -x /custodian-manager-test ] || result=1
         if [ -x /custodian-manager-test ]; then
             BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /custodian-manager-test --ignored --exact custodian_fences_real_manager_after_real_guardian_exit --nocapture > /tmp/custodian-manager.log 2>&1 || result=$?
