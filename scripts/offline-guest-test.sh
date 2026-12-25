@@ -18,6 +18,7 @@ guardian=${10:?provide absolute path to the transaction guardian}
 owner=${11:?provide absolute path to the transaction owner}
 offline_supervisor=${12:?provide absolute path to the offline supervisor}
 storage_manager=${13:?provide absolute path to the storage manager}
+manager_observer=${14:?provide absolute path to the manager observer}
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-offline-guest.XXXXXX")
 root=$work_dir/root
 mkdir -p "$root/bin" "$root/usr/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
@@ -61,6 +62,7 @@ fi
 cp "$owner" "$root/backwrap-transaction-owner"
 cp "$offline_supervisor" "$root/backwrap-offline-supervisor"
 cp "$storage_manager" "$root/backwrap-storage-manager"
+cp "$manager_observer" "$root/backwrap-manager-observer"
 if [ -n "${BACKWRAP_MANAGER_CUSTODY_TEST:-}" ]; then
     cp "$BACKWRAP_MANAGER_CUSTODY_TEST" "$root/manager-custody-test"
 fi
