@@ -209,6 +209,13 @@ fn interrupted_manager_preparation_is_fenced_before_inspection() -> io::Result<(
                 Duration::from_secs(8),
             )
         }?);
+        unsafe {
+            monitors
+                .watchdog
+                .as_mut()
+                .expect("watchdog retained")
+                .install_death_monitor_once(&group, identity.as_fd(), Duration::from_secs(8))
+        }?;
         monitors
             .watchdog
             .as_mut()
