@@ -126,6 +126,16 @@ impl GuardedManager {
             )
         }?;
         self.watchdog = Some(watchdog);
+        unsafe {
+            self.watchdog
+                .as_mut()
+                .expect("watchdog retained")
+                .install_death_monitor_once(
+                    &self.cgroup,
+                    self.manager.child.identity().as_fd(),
+                    timeout,
+                )
+        }?;
         self.watchdog
             .as_mut()
             .expect("watchdog retained")

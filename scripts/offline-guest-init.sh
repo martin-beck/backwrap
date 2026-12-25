@@ -364,6 +364,11 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q "^test supervisor_recovery::tests::recovery_watchdog_process_fences_after_guardian_death ... ok$" /tmp/recovery-watchdog-process.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::recovery_watchdog_death_triggers_launcher_fence --nocapture > /tmp/recovery-watchdog-death.log 2>&1 || result=$?
+    cat /tmp/recovery-watchdog-death.log
+    grep -q "^test supervisor_recovery::tests::recovery_watchdog_death_triggers_launcher_fence ... ok$" /tmp/recovery-watchdog-death.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::recovery_watchdog_lost_transfer_fences_and_reports_unresolved --nocapture > /tmp/recovery-watchdog-lost.log 2>&1 || result=$?
     cat /tmp/recovery-watchdog-lost.log
     grep -q "^test supervisor_recovery::tests::recovery_watchdog_lost_transfer_fences_and_reports_unresolved ... ok$" /tmp/recovery-watchdog-lost.log || result=1

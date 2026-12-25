@@ -2889,9 +2889,18 @@ pub struct ManagerGuardianProcess {
 pub struct ManagerRecoveryWatchdog {
     child: Child,
     channel: std::os::unix::net::UnixDatagram,
+    monitor: Option<std::sync::mpsc::Receiver<WatchdogDeathEvidence>>,
+    monitor_attempted: bool,
     readiness_attempted: bool,
     ready: bool,
     attempted: bool,
+}
+
+/// Separate observations from the launcher-side watchdog-death monitor.
+/// Neither result authorizes journal reconciliation or payload execution.
+pub struct WatchdogDeathEvidence {
+    pub observation: io::Result<()>,
+    pub fence: io::Result<()>,
 }
 
 impl ManagerRecoveryWatchdog {
@@ -2964,9 +2973,70 @@ impl ManagerRecoveryWatchdog {
         Ok(Self {
             child: child_process,
             channel: parent,
+            monitor: None,
+            monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
             attempted: false,
+        })
+    }
+
+    /// Begin continuously monitoring the exact watchdog child before readiness.
+    /// Failed installation retains the child and requires independent fencing.
+    ///
+    /// # Safety
+    /// Protect and authenticate the manager and cgroup, prevent migration,
+    /// exclude all other child reapers from watchdog spawn, and retain separate
+    /// recovery if the launcher or monitor dies. This does not hold a journal.
+    pub unsafe fn install_death_monitor_once(
+        &mut self,
+        cgroup: &Cgroup,
+        manager: std::os::fd::BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if self.monitor_attempted || self.readiness_attempted || timeout.is_zero() {
+            return Err(io::Error::other(
+                "watchdog death monitor already attempted or invalid",
+            ));
+        }
+        self.monitor_attempted = true;
+        let group = cgroup.try_clone()?;
+        let manager = manager.try_clone_to_owned()?;
+        validate_owner_pidfd(&manager)?;
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&self.child) }?;
+        let watcher = identity.as_fd().try_clone_to_owned()?;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("manager-watchdog-monitor".into())
+            .spawn(move || {
+                let observation = loop {
+                    match monitor_validated_owner_pidfd(&watcher, Duration::from_secs(1)) {
+                        Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
+                        result => break result,
+                    }
+                };
+                // SAFETY: the installing caller authenticates and protects both handles.
+                let fence = unsafe { fence_guardian_owner(&group, &manager, timeout) };
+                let _ = sender.send(WatchdogDeathEvidence { observation, fence });
+            })?;
+        self.monitor = Some(receiver);
+        Ok(())
+    }
+
+    /// Await monitor evidence without consuming or reaping the watchdog child.
+    /// A timeout or disconnected monitor is unresolved and requires recovery.
+    pub fn death_evidence(&self, timeout: Duration) -> io::Result<WatchdogDeathEvidence> {
+        let receiver = self
+            .monitor
+            .as_ref()
+            .ok_or_else(|| io::Error::other("watchdog death monitor unavailable"))?;
+        receiver.recv_timeout(timeout).map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                io::Error::new(io::ErrorKind::TimedOut, "watchdog monitor did not report")
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                io::Error::other("watchdog monitor disconnected")
+            }
         })
     }
 
@@ -2976,6 +3046,9 @@ impl ManagerRecoveryWatchdog {
             return Err(io::Error::other("watchdog readiness already attempted"));
         }
         self.readiness_attempted = true;
+        if self.monitor.is_none() {
+            return Err(io::Error::other("watchdog death monitor not installed"));
+        }
         receive_watchdog_byte(&self.channel, b"W")?;
         if self.child.try_wait()?.is_some() {
             return Err(io::Error::other("recovery watchdog exited during startup"));
@@ -12131,6 +12204,14 @@ mod tests {
             .unwrap(),
         );
         assert!(unsafe { watchdog.0.attach_guardian_once(guardian_id.as_fd()) }.is_err());
+        unsafe {
+            watchdog.0.install_death_monitor_once(
+                &group,
+                manager_id.as_fd(),
+                Duration::from_secs(3),
+            )
+        }
+        .unwrap();
         watchdog.0.readiness_once().unwrap();
         assert!(watchdog.0.readiness_once().is_err());
         unsafe { watchdog.0.attach_guardian_once(guardian_id.as_fd()) }.unwrap();
@@ -12197,6 +12278,14 @@ mod tests {
             }
             .unwrap(),
         );
+        unsafe {
+            watchdog.0.install_death_monitor_once(
+                &group,
+                manager_id.as_fd(),
+                Duration::from_secs(3),
+            )
+        }
+        .unwrap();
         watchdog.0.readiness_once().unwrap();
         watchdog
             .0
@@ -12206,6 +12295,79 @@ mod tests {
         let mut outcome = [0];
         assert_eq!(watchdog.0.channel.recv(&mut outcome).unwrap(), 1);
         assert_eq!(outcome, *b"U");
+        assert_eq!(manager.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(payload.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!group.populated().unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and guardian executable"]
+    fn recovery_watchdog_death_triggers_launcher_fence() {
+        use std::os::unix::process::ExitStatusExt;
+        struct TestChild(Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        struct TestWatchdog(ManagerRecoveryWatchdog);
+        impl Drop for TestWatchdog {
+            fn drop(&mut self) {
+                let _ = self.0.child.kill();
+                let _ = self.0.child.wait();
+            }
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("watchdog-death-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut manager = TestChild(
+            Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap(),
+        );
+        let manager_id =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager.0) }.unwrap();
+        let mut payload = TestChild(
+            Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap(),
+        );
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            payload.0.id().to_string(),
+        )
+        .unwrap();
+        let mut watchdog = TestWatchdog(
+            unsafe {
+                ManagerRecoveryWatchdog::spawn(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    &group,
+                    manager_id.as_fd(),
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap(),
+        );
+        unsafe {
+            watchdog.0.install_death_monitor_once(
+                &group,
+                manager_id.as_fd(),
+                Duration::from_secs(3),
+            )
+        }
+        .unwrap();
+        watchdog.0.readiness_once().unwrap();
+        watchdog.0.child.kill().unwrap();
+        let evidence = watchdog.0.death_evidence(Duration::from_secs(8)).unwrap();
+        evidence.observation.unwrap();
+        evidence.fence.unwrap();
+        watchdog.0.child.wait().unwrap();
         assert_eq!(manager.0.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert_eq!(payload.0.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(!group.populated().unwrap());
@@ -12222,10 +12384,14 @@ mod tests {
         let mut watchdog = ManagerRecoveryWatchdog {
             child,
             channel,
+            monitor: None,
+            monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
             attempted: false,
         };
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        watchdog.monitor = Some(receiver);
         peer.send(b"WW").unwrap();
         assert!(watchdog.readiness_once().is_err());
         assert!(watchdog.readiness_once().is_err());
@@ -12240,10 +12406,14 @@ mod tests {
         let mut watchdog = ManagerRecoveryWatchdog {
             child,
             channel,
+            monitor: None,
+            monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
             attempted: false,
         };
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        watchdog.monitor = Some(receiver);
         peer.send(b"W").unwrap();
         watchdog.readiness_once().unwrap();
         let descriptor = std::fs::File::open("/dev/null").unwrap();
