@@ -3536,18 +3536,13 @@ mod tests {
                         Ok(_) => panic!("retained journal lock was unexpectedly available"),
                     }
                     if scenario == "gated-worker-timeout" {
-                        std::thread::sleep(Duration::from_millis(20));
-                        assert!(
-                            guarded
-                                .0
-                                .gated_worker
-                                .as_mut()
-                                .unwrap()
-                                .child
-                                .try_wait()?
-                                .is_none(),
-                            "worker exited before its setup deadline"
-                        );
+                        let worker = guarded.0.gated_worker.as_mut().unwrap();
+                        worker
+                            .channel
+                            .set_read_timeout(Some(Duration::from_secs(3)))?;
+                        let mut ready = [0];
+                        worker.channel.read_exact(&mut ready)?;
+                        assert_eq!(&ready, b"R");
                         let deadline = Instant::now() + Duration::from_secs(3);
                         loop {
                             let mut descriptor = libc::pollfd {
@@ -3564,6 +3559,19 @@ mod tests {
                                 "worker did not exit after setup timeout"
                             );
                         }
+                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        let result = unsafe {
+                            libc::waitid(
+                                libc::P_PIDFD,
+                                guarded.0.gated_worker_identity().unwrap().as_raw_fd()
+                                    as libc::id_t,
+                                &mut info,
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        };
+                        assert_eq!(result, 0);
+                        assert_eq!(info.si_code, libc::CLD_EXITED);
+                        assert_eq!(unsafe { info.si_status() }, 124);
                     }
                     unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
                     assert!(guarded.0.gated_worker.is_none());

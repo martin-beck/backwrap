@@ -181,7 +181,7 @@ fn manager_worker(
     }
     let namespace = unsafe { std::os::fd::OwnedFd::from_raw_fd(namespace) };
     let root = unsafe { std::os::fd::OwnedFd::from_raw_fd(root) };
-    unsafe {
+    let result = unsafe {
         backwrap::supervisor_recovery::run_manager_gated_worker(
             &helper,
             &payload,
@@ -190,7 +190,12 @@ fn manager_worker(
             root,
             &target,
         )
-    }?;
+    };
+    if matches!(&result, Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+    {
+        std::process::exit(124);
+    }
+    result?;
     Ok(())
 }
 

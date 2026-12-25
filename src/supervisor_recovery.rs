@@ -703,6 +703,17 @@ pub unsafe fn receive_worker_setup(
     std::os::unix::net::UnixStream,
     std::os::unix::net::UnixDatagram,
 )> {
+    unsafe { receive_worker_setup_inner(timeout, |_| Ok(())) }
+}
+
+unsafe fn receive_worker_setup_inner(
+    timeout: Duration,
+    before_wait: impl FnOnce(&mut std::os::unix::net::UnixStream) -> io::Result<()>,
+) -> io::Result<(
+    std::fs::File,
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixDatagram,
+)> {
     use std::os::fd::FromRawFd;
     fn descriptor(name: &str) -> io::Result<i32> {
         std::env::var(name)
@@ -734,6 +745,7 @@ pub unsafe fn receive_worker_setup(
             return Err(io::Error::last_os_error());
         }
     }
+    before_wait(&mut control)?;
     receive_worker_authorization(&mut control, timeout)?;
     Ok((gate, control, transfer))
 }
@@ -923,6 +935,7 @@ pub unsafe fn run_manager_gated_worker(
     root: std::os::fd::OwnedFd,
     target: &std::path::Path,
 ) -> io::Result<()> {
+    use std::io::Write;
     if !helper.is_absolute()
         || !executable.is_absolute()
         || !target.is_absolute()
@@ -933,7 +946,12 @@ pub unsafe fn run_manager_gated_worker(
             "invalid manager worker input",
         ));
     }
-    let (_gate, _control, _transfer) = unsafe { receive_worker_setup(timeout) }?;
+    let (_gate, _control, _transfer) = unsafe {
+        receive_worker_setup_inner(timeout, |control| {
+            control.write_all(b"R")?;
+            Ok(())
+        })
+    }?;
     let kind = unsafe { libc::ioctl(namespace.as_raw_fd(), 0xb703 as libc::c_ulong) };
     if kind != libc::CLONE_NEWNS {
         return Err(io::Error::other("invalid manager mount namespace"));
