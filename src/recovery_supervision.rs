@@ -114,7 +114,7 @@ impl RetainedCustodianSet {
     }
 }
 
-fn send_kill(id: &OwnedFd) -> io::Result<()> {
+pub(crate) fn send_kill(id: &OwnedFd) -> io::Result<()> {
     validate_owner_pidfd(id)?;
     let result = unsafe {
         libc::syscall(
@@ -136,7 +136,7 @@ fn send_kill(id: &OwnedFd) -> io::Result<()> {
     }
 }
 
-fn wait_exited(id: &OwnedFd, timeout: Duration) -> io::Result<()> {
+pub(crate) fn wait_exited(id: &OwnedFd, timeout: Duration) -> io::Result<()> {
     validate_owner_pidfd(id)?;
     let start = Instant::now();
     loop {
