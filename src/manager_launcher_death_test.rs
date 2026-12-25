@@ -1,0 +1,411 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Real launcher-death custody test for the diagnostic manager composition.
+
+use super::*;
+use crate::process_lifecycle::Cgroup;
+use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+use std::io::Read;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const TEST: &str = "manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock";
+const CHILD_ENV: &str = "BACKWRAP_LAUNCHER_DEATH_CHILD";
+
+struct TrackedChild(Child);
+
+impl Drop for TrackedChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if !matches!(self.0.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            eprintln!("launcher fixture child cleanup unresolved");
+        }
+    }
+}
+
+fn stop_pidfd(fd: &OwnedFd) -> io::Result<()> {
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+struct StopOnDrop(Vec<OwnedFd>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        for fd in &self.0 {
+            if let Err(error) = stop_pidfd(fd).and_then(|()| wait_pidfd(fd, Duration::from_secs(3)))
+            {
+                eprintln!("fixture pidfd cleanup unresolved: {error}");
+            }
+        }
+    }
+}
+
+fn wait_pidfd(fd: &OwnedFd, timeout: Duration) -> io::Result<()> {
+    let mut pollfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("invalid timeout"))?;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process did not exit",
+            ));
+        }
+        let millis = i32::try_from(remaining.as_millis().max(1)).map_err(io::Error::other)?;
+        let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if result == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process did not exit",
+            ));
+        }
+        if pollfd.revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::other("invalid process identity"));
+        }
+        if pollfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn ensure_live(fd: &OwnedFd) -> io::Result<()> {
+    let mut pollfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut pollfd, 1, 0) } != 0 {
+        return Err(io::Error::other("expected process is not live"));
+    }
+    Ok(())
+}
+
+fn launcher() -> io::Result<()> {
+    let raw = std::env::var(CHILD_ENV)
+        .map_err(io::Error::other)?
+        .parse::<i32>()
+        .map_err(io::Error::other)?;
+    let channel = unsafe { UnixDatagram::from_raw_fd(raw) };
+    let root = std::path::PathBuf::from(
+        std::env::var_os("BACKWRAP_DEATH_ROOT").ok_or_else(|| io::Error::other("missing root"))?,
+    );
+    let group_path = std::path::PathBuf::from(
+        std::env::var_os("BACKWRAP_DEATH_GROUP")
+            .ok_or_else(|| io::Error::other("missing group"))?,
+    );
+    let journal_path = root.join("journal");
+    std::fs::create_dir(&journal_path)?;
+    std::fs::create_dir(journal_path.join("entries"))?;
+    std::fs::create_dir(journal_path.join("staging"))?;
+    std::fs::write(journal_path.join("lock"), b"")?;
+    let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+    let group = unsafe { Cgroup::open(&group_path) }?;
+    let initial = Record {
+        version: 1,
+        transaction_id: "launcher-death".into(),
+        backend: Backend::BtrfsOverlay,
+        state: State::Preparing,
+    };
+    unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+    unsafe { journal.publish_cgroup_identity("launcher-death", &group) }
+        .map_err(io::Error::other)?;
+    let source = root.join("source");
+    let target = root.join("target");
+    if !Command::new("/usr/bin/btrfs")
+        .args(["subvolume", "create"])
+        .arg(&source)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("source subvolume creation failed"));
+    }
+    std::fs::write(source.join("file"), b"baseline")?;
+    std::fs::create_dir(&target)?;
+    let paths = ManagerPaths {
+        journal: &journal_path,
+        source: &source,
+        parent: &root,
+        target: &target,
+        transaction: "launcher-death",
+    };
+    let manager = unsafe {
+        ManagerProcess::spawn_initialized(
+            Path::new("/backwrap-storage-manager"),
+            &paths,
+            Duration::from_secs(10),
+        )
+    }
+    .map_err(|_| io::Error::other("manager spawn failed"))?;
+    let mut cleanup = super::tests::KillHandoffFixtureOnDrop(
+        match unsafe { GuardedManager::new(journal, group, manager) } {
+            Ok(guarded) => guarded,
+            Err(mut failure) => {
+                failure.manager.child_mut().kill()?;
+                failure.manager.child_mut().wait(Duration::from_secs(3))?;
+                return Err(io::Error::other(
+                    "guarded manager rejected after manager cleanup",
+                ));
+            }
+        },
+    );
+    let guarded = &mut cleanup.0;
+    unsafe {
+        guarded.handoff_once(
+            Path::new("/backwrap-transaction-guardian"),
+            Duration::from_secs(8),
+        )
+    }?;
+    guarded.manager.prepare_once()?;
+    let (owner_channel, owner_peer) = UnixStream::pair()?;
+    unsafe {
+        guarded.retain_no_journal_owner_once(
+            Path::new("/backwrap-transaction-owner"),
+            &owner_channel,
+            &target,
+            None,
+        )
+    }?;
+    let mut ready = [0];
+    guarded
+        .owner_bootstrap
+        .as_mut()
+        .ok_or_else(|| io::Error::other("owner bootstrap missing"))?
+        .read_exact(&mut ready)?;
+    if ready != *b"R" {
+        return Err(io::Error::other("owner not ready"));
+    }
+    unsafe {
+        guarded.retain_custodian_once(
+            Path::new("/backwrap-recovery-custodian"),
+            Duration::from_secs(8),
+        )
+    }?;
+    guarded.custodian_monitor_live()?;
+    let payload = TrackedChild(
+        Command::new("/bin/busybox")
+            .args(["sleep", "300"])
+            .spawn()?,
+    );
+    std::fs::write(group_path.join("cgroup.procs"), payload.0.id().to_string())?;
+    if !guarded.cgroup.populated()? {
+        return Err(io::Error::other("payload cgroup not populated"));
+    }
+    let payload_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&payload.0) }?;
+    let injected = std::env::var_os("BACKWRAP_DEATH_FAIL_AFTER").is_some();
+    crate::supervisor_transfer::send_descriptor(
+        &channel,
+        guarded.manager.child.identity().as_fd(),
+    )?;
+    if injected {
+        channel.send(b"X")?;
+        drop(payload);
+        cleanup.cleanup_checked()?;
+        channel.send(b"C")?;
+        return Err(io::Error::other("injected partial identity transfer"));
+    }
+    for fd in [
+        guarded
+            .custodian_identity()
+            .ok_or_else(|| io::Error::other("custodian missing"))?,
+        payload_id.as_fd(),
+        guarded
+            .no_journal_owner_identity()
+            .ok_or_else(|| io::Error::other("owner missing"))?,
+    ] {
+        crate::supervisor_transfer::send_descriptor(&channel, fd)?;
+    }
+    for pid in [
+        guarded
+            .guardian
+            .as_mut()
+            .ok_or_else(|| io::Error::other("guardian missing"))?
+            .child_mut()
+            .id(),
+        guarded
+            .watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?
+            .child_mut()
+            .id(),
+    ] {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        crate::supervisor_transfer::send_descriptor(&channel, fd.as_fd())?;
+    }
+    channel.send(b"R")?;
+    loop {
+        std::thread::park();
+        std::hint::black_box((&guarded, &payload, &owner_channel, &owner_peer));
+    }
+}
+
+#[test]
+#[ignore = "requires disposable Btrfs, cgroup-v2 and internal helper executables"]
+fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return launcher();
+    }
+    let root = tempfile::Builder::new()
+        .prefix("launcher-death-")
+        .tempdir_in(
+            std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+        )?;
+    let group_dir = tempfile::Builder::new()
+        .prefix("launcher-death-")
+        .tempdir_in(
+            std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+        )?;
+    let (channel, child_channel) = UnixDatagram::pair()?;
+    channel.set_read_timeout(Some(Duration::from_secs(45)))?;
+    let raw = child_channel.as_raw_fd();
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", TEST, "--ignored", "--nocapture"])
+        .env(CHILD_ENV, raw.to_string())
+        .env("BACKWRAP_DEATH_ROOT", root.path())
+        .env("BACKWRAP_DEATH_GROUP", group_dir.path())
+        .stdout(Stdio::null());
+    if std::env::var_os("BACKWRAP_DEATH_EXPECT_PARTIAL").is_some() {
+        command.env("BACKWRAP_DEATH_FAIL_AFTER", "1");
+    }
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(move || {
+            let flags = libc::fcntl(raw, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut launcher = TrackedChild(command.spawn()?);
+    drop(child_channel);
+    let mut identities = StopOnDrop(Vec::new());
+    identities
+        .0
+        .push(crate::supervisor_transfer::receive(&channel)?);
+    if std::env::var_os("BACKWRAP_DEATH_EXPECT_PARTIAL").is_some() {
+        let error = crate::supervisor_transfer::receive(&channel).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+        let mut cleaned = [0];
+        if channel.recv(&mut cleaned)? != 1 || cleaned != *b"C" {
+            return Err(io::Error::other("partial cleanup not confirmed"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = launcher.0.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "partial launcher did not exit",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!status.success());
+        wait_pidfd(&identities.0[0], Duration::from_secs(10))?;
+        let group = unsafe { Cgroup::open(group_dir.path()) }?;
+        assert!(!group.populated()?);
+        assert!(unsafe { ProtectedJournal::open(&root.path().join("journal")) }.is_ok());
+        eprintln!("GUARDED_LAUNCHER_PARTIAL_CLEANUP=passed");
+        return Ok(());
+    }
+    for _ in 1..6 {
+        identities
+            .0
+            .push(crate::supervisor_transfer::receive(&channel)?);
+    }
+    let mut ready = [0];
+    if channel.recv(&mut ready)? != 1 || ready != *b"R" {
+        return Err(io::Error::other("launcher did not report readiness"));
+    }
+    let group = unsafe { Cgroup::open(group_dir.path()) }?;
+    assert!(group.populated()?);
+    assert_eq!(
+        unsafe { ProtectedJournal::open(&root.path().join("journal")) }
+            .err()
+            .ok_or_else(|| io::Error::other("lock unexpectedly available"))?
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    launcher.0.kill()?;
+    let status = launcher.0.wait()?;
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    wait_pidfd(&identities.0[0], Duration::from_secs(10))?;
+    wait_pidfd(&identities.0[2], Duration::from_secs(10))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while group.populated()? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "payload cgroup remained populated",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop_pidfd(&identities.0[3])?;
+    wait_pidfd(&identities.0[3], Duration::from_secs(10))?;
+    stop_pidfd(&identities.0[4])?;
+    wait_pidfd(&identities.0[4], Duration::from_secs(10))?;
+    stop_pidfd(&identities.0[5])?;
+    wait_pidfd(&identities.0[5], Duration::from_secs(10))?;
+    ensure_live(&identities.0[1])?;
+    assert_eq!(
+        unsafe { ProtectedJournal::open(&root.path().join("journal")) }
+            .err()
+            .ok_or_else(|| io::Error::other("lock unexpectedly available"))?
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    stop_pidfd(&identities.0[1])?;
+    wait_pidfd(&identities.0[1], Duration::from_secs(10))?;
+    assert!(unsafe { ProtectedJournal::open(&root.path().join("journal")) }.is_ok());
+    eprintln!("GUARDED_LAUNCHER_DEATH_CUSTODY=passed");
+    Ok(())
+}

@@ -194,6 +194,20 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/owner-write-denial.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock --nocapture > /tmp/guarded-launcher-death.log 2>&1 || result=$?
+        cat /tmp/guarded-launcher-death.log
+        grep -q "^test manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock ... ok$" /tmp/guarded-launcher-death.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guarded-launcher-death.log || result=1
+        grep -q "^GUARDED_LAUNCHER_DEATH_CUSTODY=passed$" /tmp/guarded-launcher-death.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_DEATH_EXPECT_PARTIAL=1 BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock --nocapture > /tmp/guarded-launcher-partial.log 2>&1 || result=$?
+        cat /tmp/guarded-launcher-partial.log
+        grep -q "^test manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock ... ok$" /tmp/guarded-launcher-partial.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guarded-launcher-partial.log || result=1
+        grep -q "^GUARDED_LAUNCHER_PARTIAL_CLEANUP=passed$" /tmp/guarded-launcher-partial.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::real_guardian_manager_observer_stays_gated --nocapture > /tmp/guarded-observer.log 2>&1 || result=$?
         cat /tmp/guarded-observer.log
         grep -q "^test manager_process::tests::real_guardian_manager_observer_stays_gated ... ok$" /tmp/guarded-observer.log || result=1

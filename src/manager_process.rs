@@ -1681,6 +1681,10 @@ pub fn child_main() -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "manager_launcher_death_test.rs"]
+mod manager_launcher_death_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1718,7 +1722,7 @@ mod tests {
         }
     }
 
-    struct KillHandoffFixtureOnDrop(GuardedManager);
+    pub(super) struct KillHandoffFixtureOnDrop(pub(super) GuardedManager);
 
     struct GroupMember(Child);
     impl Drop for GroupMember {
@@ -1728,7 +1732,7 @@ mod tests {
     }
 
     impl KillHandoffFixtureOnDrop {
-        fn cleanup_checked(&mut self) -> io::Result<()> {
+        pub(super) fn cleanup_checked(&mut self) -> io::Result<()> {
             if self.0.owner.is_some() {
                 self.0.fence_no_journal_owner(Duration::from_secs(3))?;
             }
