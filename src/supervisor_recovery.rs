@@ -2875,6 +2875,126 @@ pub struct TransactionGuardianProcess {
     child_socket_fd: i32,
 }
 
+/// A separate manager-fencing guardian which never receives the journal.
+/// Its readiness acknowledgement is diagnostic and does not authorize launch.
+#[must_use = "retain guardian and independent recovery on every outcome"]
+pub struct ManagerGuardianProcess {
+    child: Child,
+    channel: std::os::unix::net::UnixDatagram,
+    attempted: bool,
+}
+
+impl ManagerGuardianProcess {
+    /// Spawn a guardian retaining exact manager and launcher identities.
+    ///
+    /// # Safety
+    /// Authenticate distinct manager and launcher identities and the executable, protect cgroup membership,
+    /// protect the original exclusive journal lock, keep payload gated and retain
+    /// independent recovery on every failure. This does not authorize execution.
+    pub unsafe fn spawn(
+        executable: &std::path::Path,
+        cgroup: &Cgroup,
+        journal: &crate::transaction_record::ProtectedJournal,
+        manager_pidfd: std::os::fd::BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        if !executable.is_absolute() || timeout.is_zero() || timeout.as_millis() > u64::MAX as u128
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid manager guardian launch",
+            ));
+        }
+        let group = cgroup.as_fd().try_clone_to_owned()?;
+        let lock = journal.duplicate_lock_for_guardian()?;
+        let manager = manager_pidfd.try_clone_to_owned()?;
+        validate_owner_pidfd(&manager)?;
+        // SAFETY: pidfd_open returns a fresh descriptor for this process.
+        let launcher_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+        if launcher_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let launcher = unsafe { std::os::fd::OwnedFd::from_raw_fd(launcher_raw as i32) };
+        let (parent, child) = std::os::unix::net::UnixDatagram::pair()?;
+        parent.set_read_timeout(Some(timeout))?;
+        let fds = [
+            child.as_raw_fd(),
+            group.as_raw_fd(),
+            manager.as_raw_fd(),
+            launcher.as_raw_fd(),
+            lock.as_raw_fd(),
+        ];
+        let mut command = guardian_command(executable);
+        command.arg("--manager-fence");
+        for fd in fds {
+            command.arg(fd.to_string());
+        }
+        command.arg(timeout.as_millis().to_string());
+        // SAFETY: only these dedicated descriptors are inherited into the helper.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                for fd in fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child_process = command.spawn()?;
+        drop((child, group, manager, launcher, lock));
+        Ok(Self {
+            child: child_process,
+            channel: parent,
+            attempted: false,
+        })
+    }
+
+    /// Observe one exact readiness byte while retaining the child on failure.
+    pub fn readiness_once(&mut self) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "manager guardian readiness already attempted",
+            ));
+        }
+        self.attempted = true;
+        let mut byte = [0u8; 1];
+        let count = unsafe {
+            libc::recv(
+                self.channel.as_raw_fd(),
+                byte.as_mut_ptr().cast(),
+                1,
+                libc::MSG_TRUNC,
+            )
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count != 1 || byte != *b"M" {
+            return Err(io::Error::other("manager guardian readiness unresolved"));
+        }
+        if self.child.try_wait()?.is_some() {
+            return Err(io::Error::other("manager guardian exited during startup"));
+        }
+        Ok(())
+    }
+
+    pub fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
 fn guardian_command(executable: &std::path::Path) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
     // The guardian holds recovery authority; it must not inherit loader hooks
@@ -11735,6 +11855,286 @@ mod tests {
         }
         owner.wait().unwrap();
         launcher.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup"]
+    fn manager_guardian_rejects_invalid_input_without_releasing_journal() {
+        use crate::transaction_record::ProtectedJournal;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group_dir = tempfile::Builder::new()
+            .prefix("manager-guardian-input-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let invalid = std::fs::File::open("/dev/null").unwrap();
+        assert!(
+            unsafe {
+                ManagerGuardianProcess::spawn(
+                    std::path::Path::new("relative"),
+                    &group,
+                    &journal,
+                    invalid.as_fd(),
+                    Duration::from_secs(1),
+                )
+            }
+            .is_err()
+        );
+        assert!(
+            unsafe {
+                ManagerGuardianProcess::spawn(
+                    std::path::Path::new("/bin/true"),
+                    &group,
+                    &journal,
+                    invalid.as_fd(),
+                    Duration::from_secs(1),
+                )
+            }
+            .is_err()
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+    }
+
+    #[test]
+    fn manager_guardian_readiness_is_one_shot_and_rejects_bad_frames() {
+        let (parent, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut guardian = ManagerGuardianProcess {
+            child,
+            channel: parent,
+            attempted: false,
+        };
+        peer.send(b"MM").unwrap();
+        assert!(guardian.readiness_once().is_err());
+        assert!(guardian.readiness_once().is_err());
+        guardian.child.kill().unwrap();
+        guardian.child.wait().unwrap();
+    }
+
+    #[test]
+    fn manager_guardian_readiness_accepts_one_frame_only() {
+        let (parent, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut guardian = ManagerGuardianProcess {
+            child,
+            channel: parent,
+            attempted: false,
+        };
+        peer.send(b"M").unwrap();
+        guardian.readiness_once().unwrap();
+        assert!(guardian.readiness_once().is_err());
+        guardian.child.kill().unwrap();
+        guardian.child.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and guardian executable"]
+    fn manager_guardian_exec_failure_preserves_caller_lock() {
+        use crate::transaction_record::ProtectedJournal;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group_dir = tempfile::Builder::new()
+            .prefix("manager-guardian-exec-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let mut manager = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+        assert!(
+            unsafe {
+                ManagerGuardianProcess::spawn(
+                    std::path::Path::new("/missing-manager-guardian"),
+                    &group,
+                    &journal,
+                    identity.as_fd(),
+                    Duration::from_secs(3),
+                )
+            }
+            .is_err()
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        manager.kill().unwrap();
+        manager.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and guardian executable"]
+    #[allow(clippy::zombie_processes)] // The disposable guest kills the launcher.
+    fn manager_guardian_fences_on_launcher_death_and_retains_lock() {
+        use crate::transaction_record::ProtectedJournal;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::fd::{FromRawFd, OwnedFd};
+        const MODE: &str = "BACKWRAP_MANAGER_GUARDIAN_LAUNCHER";
+        const TEST: &str = "supervisor_recovery::tests::manager_guardian_fences_on_launcher_death_and_retains_lock";
+        if std::env::var_os(MODE).is_some() {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_GUARDIAN_JOURNAL").unwrap());
+            let group_path =
+                std::path::PathBuf::from(std::env::var_os("BACKWRAP_GUARDIAN_GROUP").unwrap());
+            std::fs::create_dir(root.join("entries")).unwrap();
+            std::fs::create_dir(root.join("staging")).unwrap();
+            std::fs::write(root.join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(&root) }.unwrap();
+            let group = unsafe { Cgroup::open(&group_path) }.unwrap();
+            let mut manager = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            let identity =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+            let mut guardian = unsafe {
+                ManagerGuardianProcess::spawn(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    &group,
+                    &journal,
+                    identity.as_fd(),
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap();
+            guardian.readiness_once().unwrap();
+            let payload = Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap();
+            std::fs::write(group_path.join("cgroup.procs"), payload.id().to_string()).unwrap();
+            writeln!(
+                std::io::stderr(),
+                "{} {}",
+                guardian.child_mut().id(),
+                manager.id()
+            )
+            .unwrap();
+            std::io::stderr().flush().unwrap();
+            loop {
+                std::thread::park();
+                std::hint::black_box((&mut manager, &payload, &guardian, &journal));
+            }
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group_dir = tempfile::Builder::new()
+            .prefix("manager-guardian-launcher-")
+            .tempdir_in(parent)
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut launcher = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(MODE, "1")
+            .env("BACKWRAP_GUARDIAN_JOURNAL", root.path())
+            .env("BACKWRAP_GUARDIAN_GROUP", group_dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(launcher.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let ids: Vec<i32> = line
+            .split_whitespace()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "launcher did not report identities: {line:?}");
+        let open_pidfd = |pid: i32| {
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+            assert!(raw >= 0);
+            unsafe { OwnedFd::from_raw_fd(raw) }
+        };
+        let guardian = open_pidfd(ids[0]);
+        let manager = open_pidfd(ids[1]);
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        launcher.kill().unwrap();
+        launcher.wait().unwrap();
+        monitor_validated_owner_pidfd(&manager, Duration::from_secs(8)).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while group.populated().unwrap() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    guardian.as_fd().as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            },
+            0
+        );
+        monitor_validated_owner_pidfd(&guardian, Duration::from_secs(8)).unwrap();
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and guardian executable"]
+    fn manager_guardian_fences_real_process_and_retains_lock() {
+        use crate::transaction_record::ProtectedJournal;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group_dir = tempfile::Builder::new()
+            .prefix("manager-guardian-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let mut manager = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+        let mut guardian = unsafe {
+            ManagerGuardianProcess::spawn(
+                std::path::Path::new("/backwrap-transaction-guardian"),
+                &group,
+                &journal,
+                identity.as_fd(),
+                Duration::from_secs(3),
+            )
+        }
+        .unwrap();
+        guardian.readiness_once().unwrap();
+        assert!(guardian.readiness_once().is_err());
+        let mut payload = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            group_dir.path().join("cgroup.procs"),
+            payload.id().to_string(),
+        )
+        .unwrap();
+        assert!(group.populated().unwrap());
+        manager.kill().unwrap();
+        manager.wait().unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while group.populated().unwrap() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        payload.wait().unwrap();
+        drop(journal);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        guardian.child.kill().unwrap();
+        guardian.child.wait().unwrap();
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
     }
 
     #[test]
