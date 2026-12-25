@@ -268,6 +268,12 @@ mod tests {
 
     #[test]
     fn adopted_manager_writes_while_outer_retains_lock() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "storage_manager::tests::adopted_manager_writes_while_outer_retains_lock",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
         let root = root()?;
         let outer = unsafe { ProtectedJournal::open(root.path()) }?;
         let duplicate = outer.duplicate_lock_for_guardian()?;
@@ -282,11 +288,17 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         drop(outer);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
-        Ok(())
+        run.finish()
     }
 
     #[test]
     fn rejected_manager_construction_returns_locked_journal() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "storage_manager::tests::rejected_manager_construction_returns_locked_journal",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
         let root = root()?;
         let journal = unsafe { ProtectedJournal::open(root.path()) }?;
         let failure = match unsafe { StorageManager::from_protected_journal(journal, "".into()) } {
@@ -296,7 +308,7 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         drop(failure.journal);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
-        Ok(())
+        run.finish()
     }
 
     #[test]
