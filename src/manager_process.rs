@@ -124,6 +124,20 @@ impl GuardedManager {
             ));
         }
         self.attempted = true;
+        let handoff = unsafe { self.handoff_inner(executable, timeout) };
+        if let Err(error) = handoff {
+            let fencing = unsafe { self.fence_once(timeout) };
+            return match fencing {
+                Ok(()) => Err(error),
+                Err(fence) => Err(io::Error::other(format!(
+                    "manager handoff failed: {error}; manager fencing failed: {fence}"
+                ))),
+            };
+        }
+        Ok(())
+    }
+
+    unsafe fn handoff_inner(&mut self, executable: &Path, timeout: Duration) -> io::Result<()> {
         self.journal.verify_cgroup_identity(&self.cgroup)?;
         let watchdog = unsafe {
             crate::supervisor_recovery::ManagerRecoveryWatchdog::spawn(
@@ -134,7 +148,7 @@ impl GuardedManager {
             )
         }?;
         self.watchdog = Some(watchdog);
-        let installed = unsafe {
+        unsafe {
             self.watchdog
                 .as_mut()
                 .expect("watchdog retained")
@@ -143,16 +157,7 @@ impl GuardedManager {
                     self.manager.child.identity().as_fd(),
                     timeout,
                 )
-        };
-        if let Err(error) = installed {
-            let fencing = unsafe { self.fence_once(timeout) };
-            return match fencing {
-                Ok(()) => Err(error),
-                Err(fence) => Err(io::Error::other(format!(
-                    "watchdog monitor installation failed: {error}; manager fencing failed: {fence}"
-                ))),
-            };
-        }
+        }?;
         self.watchdog
             .as_mut()
             .expect("watchdog retained")
@@ -191,7 +196,15 @@ impl GuardedManager {
             .as_mut()
             .expect("guardian retained")
             .readiness_once()?;
+        self.watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .death_monitor_live()?;
         unsafe { self.manager.handoff_journal_once(&self.journal) }?;
+        self.watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .death_monitor_live()?;
         self.handed_off = true;
         Ok(())
     }
@@ -1414,6 +1427,8 @@ mod tests {
         assert!(!guarded.handed_off);
         assert!(guarded.guardian.is_none());
         assert!(guarded.watchdog.is_none());
+        assert!(guarded.fence_attempted);
+        assert!(guarded.fenced);
         assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
         assert!(guarded.cgroup.matches_path(group_dir.path())?);
         assert!(unsafe { guarded.prepare_fixture_once() }.is_err());
@@ -1426,8 +1441,6 @@ mod tests {
             }
             .is_err()
         );
-        guarded.manager.child.kill()?;
-        guarded.manager.child.wait(Duration::from_secs(3))?;
         let manager = match unsafe {
             ManagerProcess::spawn_initialized(
                 Path::new("/backwrap-storage-manager"),
@@ -1476,11 +1489,17 @@ mod tests {
             .kill()?;
         let evidence = guarded
             .watchdog
-            .as_ref()
+            .as_mut()
             .expect("watchdog retained")
             .death_evidence(Duration::from_secs(8))?;
-        evidence.observation?;
-        evidence.fence?;
+        evidence
+            .observation
+            .as_ref()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        evidence
+            .fence
+            .as_ref()
+            .map_err(|error| io::Error::other(error.to_string()))?;
         guarded.manager.child.wait(Duration::from_secs(3))?;
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         while guarded.cgroup.populated()? {

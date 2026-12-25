@@ -2890,6 +2890,7 @@ pub struct ManagerRecoveryWatchdog {
     child: Child,
     channel: std::os::unix::net::UnixDatagram,
     monitor: Option<std::sync::mpsc::Receiver<WatchdogDeathEvidence>>,
+    monitor_evidence: Option<WatchdogDeathEvidence>,
     monitor_attempted: bool,
     readiness_attempted: bool,
     ready: bool,
@@ -2974,6 +2975,7 @@ impl ManagerRecoveryWatchdog {
             child: child_process,
             channel: parent,
             monitor: None,
+            monitor_evidence: None,
             monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
@@ -3023,21 +3025,48 @@ impl ManagerRecoveryWatchdog {
         Ok(())
     }
 
-    /// Await monitor evidence without consuming or reaping the watchdog child.
+    /// Await and retain monitor evidence without reaping the watchdog child.
     /// A timeout or disconnected monitor is unresolved and requires recovery.
-    pub fn death_evidence(&self, timeout: Duration) -> io::Result<WatchdogDeathEvidence> {
+    pub fn death_evidence(&mut self, timeout: Duration) -> io::Result<&WatchdogDeathEvidence> {
+        if self.monitor_evidence.is_none() {
+            let receiver = self
+                .monitor
+                .as_ref()
+                .ok_or_else(|| io::Error::other("watchdog death monitor unavailable"))?;
+            self.monitor_evidence = Some(receiver.recv_timeout(timeout).map_err(
+                |error| match error {
+                    std::sync::mpsc::RecvTimeoutError::Timeout => {
+                        io::Error::new(io::ErrorKind::TimedOut, "watchdog monitor did not report")
+                    }
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                        io::Error::other("watchdog monitor disconnected")
+                    }
+                },
+            )?);
+        }
+        Ok(self.monitor_evidence.as_ref().expect("evidence retained"))
+    }
+
+    /// Reject a monitor that already reported or disconnected. This is only a
+    /// point-in-time check and cannot make a later handoff atomic.
+    pub fn death_monitor_live(&mut self) -> io::Result<()> {
+        if self.monitor_evidence.is_some() {
+            return Err(io::Error::other("watchdog death already observed"));
+        }
         let receiver = self
             .monitor
             .as_ref()
             .ok_or_else(|| io::Error::other("watchdog death monitor unavailable"))?;
-        receiver.recv_timeout(timeout).map_err(|error| match error {
-            std::sync::mpsc::RecvTimeoutError::Timeout => {
-                io::Error::new(io::ErrorKind::TimedOut, "watchdog monitor did not report")
+        match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::other("watchdog death monitor disconnected"))
             }
-            std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                io::Error::other("watchdog monitor disconnected")
+            Ok(evidence) => {
+                self.monitor_evidence = Some(evidence);
+                Err(io::Error::other("watchdog death already observed"))
             }
-        })
+        }
     }
 
     /// Observe startup once, before spawning the manager guardian.
@@ -3046,13 +3075,12 @@ impl ManagerRecoveryWatchdog {
             return Err(io::Error::other("watchdog readiness already attempted"));
         }
         self.readiness_attempted = true;
-        if self.monitor.is_none() {
-            return Err(io::Error::other("watchdog death monitor not installed"));
-        }
+        self.death_monitor_live()?;
         receive_watchdog_byte(&self.channel, b"W")?;
         if self.child.try_wait()?.is_some() {
             return Err(io::Error::other("recovery watchdog exited during startup"));
         }
+        self.death_monitor_live()?;
         self.ready = true;
         Ok(())
     }
@@ -3072,12 +3100,13 @@ impl ManagerRecoveryWatchdog {
             ));
         }
         self.attempted = true;
+        self.death_monitor_live()?;
         crate::supervisor_transfer::send_descriptor(&self.channel, guardian)?;
         receive_watchdog_byte(&self.channel, b"G")?;
         if self.child.try_wait()?.is_some() {
             return Err(io::Error::other("recovery watchdog exited"));
         }
-        Ok(())
+        self.death_monitor_live()
     }
 
     /// Observe F (fence completed); any other result is unresolved.
@@ -12365,8 +12394,12 @@ mod tests {
         watchdog.0.readiness_once().unwrap();
         watchdog.0.child.kill().unwrap();
         let evidence = watchdog.0.death_evidence(Duration::from_secs(8)).unwrap();
-        evidence.observation.unwrap();
-        evidence.fence.unwrap();
+        evidence.observation.as_ref().unwrap();
+        evidence.fence.as_ref().unwrap();
+        assert!(watchdog.0.death_monitor_live().is_err());
+        let evidence = watchdog.0.death_evidence(Duration::ZERO).unwrap();
+        evidence.observation.as_ref().unwrap();
+        evidence.fence.as_ref().unwrap();
         watchdog.0.child.wait().unwrap();
         assert_eq!(manager.0.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert_eq!(payload.0.wait().unwrap().signal(), Some(libc::SIGKILL));
@@ -12385,6 +12418,7 @@ mod tests {
             child,
             channel,
             monitor: None,
+            monitor_evidence: None,
             monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
@@ -12407,6 +12441,7 @@ mod tests {
             child,
             channel,
             monitor: None,
+            monitor_evidence: None,
             monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
@@ -12424,6 +12459,90 @@ mod tests {
         assert!(unsafe { watchdog.attach_guardian_once(descriptor.as_fd()) }.is_err());
         assert!(unsafe { watchdog.attach_guardian_once(descriptor.as_fd()) }.is_err());
         receiver.join().unwrap();
+        watchdog.child.kill().unwrap();
+        watchdog.child.wait().unwrap();
+    }
+
+    #[test]
+    fn recovery_watchdog_retains_observation_and_fence_failures() {
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        sender
+            .send(WatchdogDeathEvidence {
+                observation: Err(io::Error::other("observation failed")),
+                fence: Err(io::Error::other("fence failed")),
+            })
+            .unwrap();
+        drop(sender);
+        let mut watchdog = ManagerRecoveryWatchdog {
+            child,
+            channel,
+            monitor: Some(receiver),
+            monitor_evidence: None,
+            monitor_attempted: true,
+            readiness_attempted: false,
+            ready: false,
+            attempted: false,
+        };
+        for _ in 0..2 {
+            assert!(watchdog.death_monitor_live().is_err());
+            let evidence = watchdog.death_evidence(Duration::ZERO).unwrap();
+            assert_eq!(
+                evidence.observation.as_ref().unwrap_err().to_string(),
+                "observation failed"
+            );
+            assert_eq!(
+                evidence.fence.as_ref().unwrap_err().to_string(),
+                "fence failed"
+            );
+        }
+        watchdog.child.kill().unwrap();
+        watchdog.child.wait().unwrap();
+    }
+
+    #[test]
+    fn recovery_watchdog_rejects_disconnected_monitor_before_readiness() {
+        let (channel, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(sender);
+        let mut watchdog = ManagerRecoveryWatchdog {
+            child,
+            channel,
+            monitor: Some(receiver),
+            monitor_evidence: None,
+            monitor_attempted: true,
+            readiness_attempted: false,
+            ready: false,
+            attempted: false,
+        };
+        peer.send(b"W").unwrap();
+        assert!(watchdog.readiness_once().is_err());
+        assert!(!watchdog.ready);
+        watchdog.child.kill().unwrap();
+        watchdog.child.wait().unwrap();
+    }
+
+    #[test]
+    fn recovery_watchdog_rejects_disconnected_monitor_before_transfer() {
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(sender);
+        let mut watchdog = ManagerRecoveryWatchdog {
+            child,
+            channel,
+            monitor: Some(receiver),
+            monitor_evidence: None,
+            monitor_attempted: true,
+            readiness_attempted: true,
+            ready: true,
+            attempted: false,
+        };
+        let descriptor = std::fs::File::open("/dev/null").unwrap();
+        assert!(unsafe { watchdog.attach_guardian_once(descriptor.as_fd()) }.is_err());
+        assert!(watchdog.attempted);
         watchdog.child.kill().unwrap();
         watchdog.child.wait().unwrap();
     }
