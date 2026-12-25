@@ -2162,7 +2162,12 @@ mod tests {
             }
         }
 
-        for scenario in ["success", "mismatch", "manager-death", "guardian-death"] {
+        for scenario in [
+            "success",
+            "mismatch",
+            "manager-death-before-delivery",
+            "guardian-death-before-delivery",
+        ] {
             let parent = tempfile::Builder::new()
                 .prefix("guarded-observer-")
                 .tempdir_in(
@@ -2260,10 +2265,10 @@ mod tests {
                 );
             }
             assert!(observer.0.try_wait()?.is_none());
-            if scenario == "manager-death" {
+            if scenario == "manager-death-before-delivery" {
                 guarded.0.manager.child.kill()?;
                 guarded.0.manager.child.wait(Duration::from_secs(3))?;
-            } else if scenario == "guardian-death" {
+            } else if scenario == "guardian-death-before-delivery" {
                 let identity = guarded.0.guardian_identity.as_ref().unwrap();
                 identity.kill()?;
                 let guardian = guarded.0.guardian.as_mut().unwrap();
@@ -2319,6 +2324,8 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
+                assert_eq!(guarded.0.journal.head_position()?, Some(expected.previous));
+                assert!(guarded.0.journal.pending_transition()?.is_none());
             }
             assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
             eprintln!("GUARDED_OBSERVER_SCENARIO_PASSED={scenario}");

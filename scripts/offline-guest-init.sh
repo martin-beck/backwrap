@@ -150,7 +150,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         cat /tmp/guarded-observer.log
         grep -q "^test manager_process::tests::real_guardian_manager_observer_stays_gated ... ok$" /tmp/guarded-observer.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guarded-observer.log || result=1
-        for scenario in success mismatch manager-death guardian-death; do
+        for scenario in success mismatch manager-death-before-delivery guardian-death-before-delivery; do
             grep -q "^GUARDED_OBSERVER_SCENARIO_PASSED=$scenario$" /tmp/guarded-observer.log || result=1
         done
     fi
