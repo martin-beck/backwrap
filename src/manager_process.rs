@@ -80,6 +80,10 @@ pub struct GuardedManager {
     #[cfg(test)]
     custodian_monitor_fault: Option<Receiver<()>>,
     #[cfg(test)]
+    custodian_monitor_fail_spawn: bool,
+    #[cfg(test)]
+    custodian_die_before_monitor: bool,
+    #[cfg(test)]
     recovery_attempted: bool,
     #[cfg(test)]
     transfer_probe: Option<TransferProbe>,
@@ -183,6 +187,10 @@ impl GuardedManager {
             custodian_monitor_attempted: false,
             #[cfg(test)]
             custodian_monitor_fault: None,
+            #[cfg(test)]
+            custodian_monitor_fail_spawn: false,
+            #[cfg(test)]
+            custodian_die_before_monitor: false,
             #[cfg(test)]
             recovery_attempted: false,
             #[cfg(test)]
@@ -519,6 +527,12 @@ impl GuardedManager {
                 .identity()
         }?;
         self.custodian_identity = Some(identity);
+        #[cfg(test)]
+        if self.custodian_die_before_monitor {
+            let identity = self.custodian_identity.as_ref().expect("identity retained");
+            identity.kill()?;
+            observe_custodian_exit(&identity.as_fd().try_clone_to_owned()?)?;
+        }
         self.watchdog
             .as_mut()
             .expect("watchdog retained")
@@ -594,6 +608,10 @@ impl GuardedManager {
         let (sender, receiver) = mpsc::sync_channel(1);
         #[cfg(test)]
         let fault = self.custodian_monitor_fault.take();
+        #[cfg(test)]
+        if self.custodian_monitor_fail_spawn {
+            return Err(io::Error::other("injected custodian monitor spawn failure"));
+        }
         std::thread::Builder::new()
             .name("custodian-loss-monitor".into())
             .spawn(move || {
@@ -643,7 +661,9 @@ impl GuardedManager {
         Ok(self.custodian_evidence.as_ref().expect("evidence retained"))
     }
 
-    /// Check only current monitor state. This cannot exclude a later failure.
+    /// Check only current channel state. An empty channel does not establish
+    /// that observation has started, cannot exclude a later failure and must
+    /// never be used as a readiness or execution authorization barrier.
     pub fn custodian_monitor_live(&mut self) -> io::Result<()> {
         if self.custodian_evidence.is_some() {
             return Err(io::Error::other("custodian loss already observed"));
@@ -2661,6 +2681,8 @@ mod tests {
             "custodian-success",
             "custodian-loss",
             "custodian-monitor-fault",
+            "custodian-monitor-spawn-failure",
+            "custodian-dead-before-monitor",
             "custodian-failed-start",
         ] {
             for manager_owned in [false, true] {
@@ -2674,6 +2696,8 @@ mod tests {
                     "custodian-success"
                         | "custodian-loss"
                         | "custodian-monitor-fault"
+                        | "custodian-monitor-spawn-failure"
+                        | "custodian-dead-before-monitor"
                         | "custodian-failed-start"
                 ) && manager_owned
                 {
@@ -2869,7 +2893,10 @@ mod tests {
                 }
                 if matches!(
                     scenario,
-                    "custodian-success" | "custodian-loss" | "custodian-monitor-fault"
+                    "custodian-success"
+                        | "custodian-loss"
+                        | "custodian-monitor-fault"
+                        | "custodian-dead-before-monitor"
                 ) {
                     let (retained_channel, retained_peer) = UnixStream::pair()?;
                     let fault_resume = if scenario == "custodian-monitor-fault" {
@@ -2879,6 +2906,8 @@ mod tests {
                     } else {
                         None
                     };
+                    guarded.0.custodian_die_before_monitor =
+                        scenario == "custodian-dead-before-monitor";
                     unsafe {
                         guarded.0.retain_no_journal_owner_once(
                             Path::new("/backwrap-transaction-owner"),
@@ -2893,7 +2922,9 @@ mod tests {
                     }
                     drop(retained_channel);
                     assert!(guarded.0.custodian_identity().is_some());
-                    guarded.0.custodian_monitor_live()?;
+                    if scenario != "custodian-dead-before-monitor" {
+                        guarded.0.custodian_monitor_live()?;
+                    }
                     assert!(
                         unsafe {
                             guarded.0.retain_custodian_once(
@@ -2933,8 +2964,10 @@ mod tests {
                         eprintln!("GUARDED_CUSTODIAN_MONITOR_DISCONNECTED=passed");
                         continue;
                     }
-                    if scenario == "custodian-loss" {
-                        guarded.0.custodian_identity.as_ref().unwrap().kill()?;
+                    if matches!(scenario, "custodian-loss" | "custodian-dead-before-monitor") {
+                        if scenario == "custodian-loss" {
+                            guarded.0.custodian_identity.as_ref().unwrap().kill()?;
+                        }
                         let evidence =
                             guarded.0.custodian_loss_evidence(Duration::from_secs(12))?;
                         assert!(evidence.observation.is_ok(), "{:?}", evidence.observation);
@@ -2958,9 +2991,54 @@ mod tests {
                     guarded.cleanup_checked()?;
                     if scenario == "custodian-loss" {
                         eprintln!("GUARDED_CUSTODIAN_DEATH_FENCED=passed");
+                    } else if scenario == "custodian-dead-before-monitor" {
+                        eprintln!("GUARDED_CUSTODIAN_DEAD_ON_INSTALL=passed");
                     } else {
                         eprintln!("GUARDED_CUSTODIAN_OWNER_RETAINED=passed");
                     }
+                    continue;
+                }
+                if scenario == "custodian-monitor-spawn-failure" {
+                    let (retained_channel, retained_peer) = UnixStream::pair()?;
+                    unsafe {
+                        guarded.0.retain_no_journal_owner_once(
+                            Path::new("/backwrap-transaction-owner"),
+                            &retained_channel,
+                            &target,
+                            None,
+                        )?;
+                    }
+                    guarded.0.custodian_monitor_fail_spawn = true;
+                    let error = unsafe {
+                        guarded.0.retain_custodian_once(
+                            Path::new("/backwrap-recovery-custodian"),
+                            Duration::from_secs(8),
+                        )
+                    }
+                    .unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("injected custodian monitor spawn failure")
+                    );
+                    assert!(guarded.0.custodian.is_some());
+                    assert!(guarded.0.custodian_identity().is_some());
+                    assert!(guarded.0.custodian_monitor_live().is_err());
+                    assert!(
+                        unsafe {
+                            guarded
+                                .0
+                                .install_custodian_monitor_once(Duration::from_secs(8))
+                        }
+                        .is_err()
+                    );
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(expected.previous.clone())
+                    );
+                    drop((retained_channel, retained_peer));
+                    guarded.cleanup_checked()?;
+                    eprintln!("GUARDED_CUSTODIAN_MONITOR_SPAWN_FAILED=passed");
                     continue;
                 }
                 if scenario == "custodian-failed-start" {

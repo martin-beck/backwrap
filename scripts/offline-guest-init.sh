@@ -195,6 +195,8 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_CUSTODIAN_OWNER_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_DEATH_FENCED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_MONITOR_DISCONNECTED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_CUSTODIAN_DEAD_ON_INSTALL=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_CUSTODIAN_MONITOR_SPAWN_FAILED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_FAILED_START_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^RETAINED_OWNER_FENCE=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^UNIDENTIFIED_OWNER_RETAINED=passed$" /tmp/guarded-observer.log || result=1
