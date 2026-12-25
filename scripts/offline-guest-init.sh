@@ -181,7 +181,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         cat /tmp/external-owner.log
         grep -q "^test manager_fixture::tests::real_owner_external_exchange_stays_gated ... ok$" /tmp/external-owner.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/external-owner.log || result=1
-        for scenario in published rejected lost-response retained-error; do
+        for scenario in published rejected lost-response retained-error manager-death-held-peer; do
             grep -q "^EXTERNAL_OWNER_SCENARIO_PASSED=$scenario$" /tmp/external-owner.log || result=1
         done
     fi
