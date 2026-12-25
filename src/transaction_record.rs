@@ -21,13 +21,17 @@ pub struct JournalLock {
 }
 
 /// A cooperating-writer lock paired with a protected journal directory.
-/// This does not authenticate filesystem ownership or operation evidence.
+/// Head observation uses a pinned entries descriptor; other operations remain
+/// path-based. This does not authenticate filesystem ownership, relax path
+/// protection requirements, or establish recovery or operation authority.
 #[cfg(target_os = "linux")]
 pub struct ProtectedJournal {
     lock: JournalLock,
     root: std::path::PathBuf,
     directory: std::path::PathBuf,
     staging: std::path::PathBuf,
+    root_fd: std::os::fd::OwnedFd,
+    entries_fd: std::os::fd::OwnedFd,
 }
 
 /// A durable description of a journal publication, not evidence that the
@@ -552,6 +556,18 @@ impl ProtectedJournal {
                 "journal entries must be a directory",
             ));
         }
+        let entries_fd = rustix::fs::openat(
+            &opened_root,
+            "entries",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        if !crate::overlay_mount::same_live_directory(&opened, &entries_fd)? {
+            return Err(io::Error::other("journal entries changed during open"));
+        }
         let lock = if let Some(inherited) = inherited {
             use std::os::unix::fs::MetadataExt;
             let file = std::fs::File::from(inherited);
@@ -582,7 +598,8 @@ impl ProtectedJournal {
         use std::os::unix::fs::MetadataExt;
         let stage_metadata = stage.metadata()?;
         let entries_metadata = opened.metadata()?;
-        let root_metadata = std::fs::File::from(opened_root).metadata()?;
+        let root_metadata =
+            std::fs::File::from(opened_root.as_fd().try_clone_to_owned()?).metadata()?;
         if stage_metadata.dev() != entries_metadata.dev() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -610,19 +627,56 @@ impl ProtectedJournal {
             root: root.to_owned(),
             directory,
             staging,
+            root_fd: opened_root,
+            entries_fd,
         })
     }
 
     /// Discover the structurally valid head under the paired lock.
     pub fn head(&self) -> io::Result<Option<Record>> {
-        self.lock.discover_head(&self.directory)
+        Ok(self.observed_head_position()?.map(|(_, record)| record))
     }
 
     /// Observe the exact sequence and record while retaining the journal lock.
     /// This does not resolve an interrupted write or establish authority.
     pub fn head_position(&self) -> io::Result<Option<JournalPosition>> {
-        Ok(discover_journal(&self.directory)?
+        Ok(self
+            .observed_head_position()?
             .map(|(sequence, record)| JournalPosition { sequence, record }))
+    }
+
+    fn observed_head_position(&self) -> io::Result<Option<(usize, Record)>> {
+        self.verify_observed_directories()?;
+        let head = discover_journal_at(&self.entries_fd)?;
+        self.verify_observed_directories()?;
+        Ok(head)
+    }
+
+    fn verify_observed_directories(&self) -> io::Result<()> {
+        let root = rustix::fs::openat2(
+            rustix::fs::CWD,
+            &self.root,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS,
+        )?;
+        let entries = rustix::fs::openat(
+            &root,
+            "entries",
+            rustix::fs::OFlags::PATH
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        if !crate::overlay_mount::same_live_directory(&self.root_fd, &root)?
+            || !crate::overlay_mount::same_live_directory(&self.entries_fd, &entries)?
+        {
+            return Err(io::Error::other(
+                "journal directories changed during observation",
+            ));
+        }
+        Ok(())
     }
 
     /// Read a bounded pending transition. Its contents are not authority.
@@ -1386,21 +1440,32 @@ pub fn read(path: &Path) -> io::Result<Record> {
 
 #[cfg(target_os = "linux")]
 fn discover_journal(directory: &Path) -> io::Result<Option<(usize, Record)>> {
-    use std::os::unix::fs::OpenOptionsExt;
+    let fd = rustix::fs::open(
+        directory,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    discover_journal_at(&fd)
+}
 
-    let mut paths = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
+#[cfg(target_os = "linux")]
+fn discover_journal_at(directory: &impl AsFd) -> io::Result<Option<(usize, Record)>> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(directory)? {
         let entry = entry?;
-        if paths.len() == MAX_JOURNAL_ENTRIES {
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid journal name"))?;
+        if name == "." || name == ".." {
+            continue;
+        }
+        if names.len() == MAX_JOURNAL_ENTRIES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "journal entry limit exceeded",
             ));
         }
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid journal name"))?;
         if name.len() != 25
             || !name.ends_with(".json")
             || !name.as_bytes()[..20].iter().all(u8::is_ascii_digit)
@@ -1410,32 +1475,42 @@ fn discover_journal(directory: &Path) -> io::Result<Option<(usize, Record)>> {
                 "unexpected journal entry",
             ));
         }
-        paths.push((name.to_owned(), entry.path()));
+        names.push(name.to_owned());
     }
-    paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    names.sort_unstable();
     let mut head: Option<Record> = None;
-    for (index, (name, path)) in paths.iter().enumerate() {
+    for (index, name) in names.iter().enumerate() {
         if *name != format!("{index:020}.json") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "journal sequence has a gap",
             ));
         }
-        let inspected = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
-        if !inspected.metadata()?.is_file() {
+        use std::os::unix::fs::MetadataExt;
+        let inspected = std::fs::File::from(rustix::fs::openat(
+            directory,
+            name,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
+        let expected = inspected.metadata()?;
+        if !expected.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "journal entry is not a regular file",
             ));
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
+        let file = std::fs::File::from(rustix::fs::openat(
+            directory,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
+        let actual = file.metadata()?;
+        if !actual.is_file() || (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "journal entry is not a regular file",
@@ -1480,7 +1555,7 @@ fn discover_journal(directory: &Path) -> io::Result<Option<(usize, Record)>> {
         }
         head = Some(current);
     }
-    Ok(head.map(|record| (paths.len() - 1, record)))
+    Ok(head.map(|record| (names.len() - 1, record)))
 }
 
 /// A publication failure distinguishes an ambiguous post-publication sync.
@@ -3222,6 +3297,57 @@ mod tests {
         // SAFETY: no processes or storage exist in this isolated test.
         let recovered = unsafe { lock.append_discovered_recovery(&journal, State::Preparing) }?;
         assert_eq!(lock.discover_head(&journal)?, Some(recovered));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn journal_head_rejects_replaced_root_or_entries() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        publish(&root.join("entries/00000000000000000000.json"), &record())
+            .map_err(io::Error::other)?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        std::fs::rename(root.join("entries"), root.join("old-entries"))?;
+        std::fs::create_dir(root.join("entries"))?;
+        assert!(journal.head().is_err());
+        assert!(journal.head_position().is_err());
+        assert_eq!(discover_journal(&root.join("entries"))?, None);
+        std::fs::remove_dir(root.join("entries"))?;
+        std::fs::rename(root.join("old-entries"), root.join("entries"))?;
+        assert_eq!(journal.head()?, Some(record()));
+        std::fs::rename(&root, parent.path().join("old-root"))?;
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        assert!(journal.head().is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_journal_head_rejects_nonregular_and_malformed_entries() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let entry = root.join("entries/00000000000000000000.json");
+        std::os::unix::fs::symlink("/dev/null", &entry)?;
+        assert!(journal.head().is_err());
+        std::fs::remove_file(&entry)?;
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(entry.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(journal.head().is_err());
+        std::fs::remove_file(&entry)?;
+        std::fs::write(&entry, b"invalid")?;
+        assert!(journal.head().is_err());
         Ok(())
     }
 
