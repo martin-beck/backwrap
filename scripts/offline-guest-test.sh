@@ -28,7 +28,7 @@ ln -s usr/lib64 "$root/lib64"
 cp /usr/bin/busybox "$root/bin/busybox"
 cp /usr/bin/busybox "$root/usr/bin/busybox"
 ln -s busybox "$root/usr/bin/sh"
-for applet in sh mount umount mkdir sleep poweroff insmod; do
+for applet in sh mount umount mkdir sleep poweroff insmod true; do
     ln -s busybox "$root/bin/$applet"
 done
 cp /usr/bin/unshare "$root/usr/bin/unshare"
