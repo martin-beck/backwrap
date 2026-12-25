@@ -125,6 +125,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         for scenario in None "Some(Write)" "Some(FileSync)" "Some(Publish)" "Some(ReceiptSync)" "Some(StagingSync)"; do
             grep -q "^MANAGER_OBSERVATION_SCENARIO_PASSED=$scenario$" /tmp/manager-observation.log || result=1
         done
+        grep -q "^EXTERNAL_ACTIVE_GATE_SCENARIO_PASSED=published-no-watchdog$" /tmp/manager-observation.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::guarded_initialized_manager_fences_after_manager_death --nocapture > /tmp/guarded-manager.log 2>&1 || result=$?
