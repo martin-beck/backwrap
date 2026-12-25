@@ -37,6 +37,18 @@ single attempt. This operation does not authorize an owner intent, payload,
 recovery or cleanup. Protected paths, exclusive writers and independent
 failure recovery remain caller obligations.
 
+A guarded diagnostic can retain a private responder for a no-journal owner,
+connect it to the prepared manager and attempt one bounded intent exchange.
+It requires successful preparation and point-in-time watchdog and custodian
+observations, retains process identities on failure, and refuses a retry. A
+partial transfer or missing response is unresolved even if publication may
+already have occurred. An absolute deadline bounds the individual protocol
+waits, not arbitrary kernel scheduling or filesystem operations. The caller
+must authenticate every peer, protect journal aliases and all inherited
+descriptors, exclude and fence every writer, and retain independent recovery.
+Neither a successful reply nor any of these observations authorizes payload
+execution, proves continuous custody, or establishes a recovery protocol.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,

@@ -150,6 +150,29 @@ fn exchange_remaining(deadline: Instant) -> io::Result<Duration> {
 }
 
 #[cfg(test)]
+fn wait_for_test_stop(child: BorrowedFd<'_>, deadline: Instant) -> io::Result<()> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                child.as_raw_fd() as libc::id_t,
+                &mut info,
+                libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { info.si_pid() } != 0 {
+            return Ok(());
+        }
+        exchange_remaining(deadline)?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
 struct TransferProbe {
     at: TransferProbePoint,
     reached: std::sync::mpsc::SyncSender<std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>>,
@@ -501,7 +524,8 @@ impl GuardedManager {
     }
 
     /// Create and retain both private endpoints for a no-journal owner.
-    /// Failure preserves every started child and consumes the owner attempt.
+    /// Once launch begins, failure preserves every started child and consumes
+    /// the owner attempt. Failure to create the private pair starts no child.
     ///
     /// # Safety
     /// Satisfy the no-journal owner launch contract and protect all endpoints;
@@ -605,6 +629,17 @@ impl GuardedManager {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("owner missing"))?,
         )?;
+        let bootstrap = self
+            .owner_bootstrap
+            .as_mut()
+            .ok_or_else(|| io::Error::other("owner bootstrap missing"))?;
+        bootstrap.set_read_timeout(Some(exchange_remaining(deadline)?))?;
+        bootstrap.set_write_timeout(Some(exchange_remaining(deadline)?))?;
+        let mut status = [0];
+        bootstrap.read_exact(&mut status)?;
+        if status != *b"R" {
+            return Err(io::Error::other("invalid owner readiness"));
+        }
         #[cfg(test)]
         if self.retained_exchange_fault == Some(RetainedExchangeFault::OwnerStall) {
             let owner = self.owner.as_ref().expect("owner retained");
@@ -620,17 +655,7 @@ impl GuardedManager {
             if result != 0 {
                 return Err(io::Error::last_os_error());
             }
-        }
-        let bootstrap = self
-            .owner_bootstrap
-            .as_mut()
-            .ok_or_else(|| io::Error::other("owner bootstrap missing"))?;
-        bootstrap.set_read_timeout(Some(exchange_remaining(deadline)?))?;
-        bootstrap.set_write_timeout(Some(exchange_remaining(deadline)?))?;
-        let mut status = [0];
-        bootstrap.read_exact(&mut status)?;
-        if status != *b"R" {
-            return Err(io::Error::other("invalid owner readiness"));
+            wait_for_test_stop(owner.identity().as_fd(), deadline)?;
         }
         #[cfg(test)]
         if self.retained_exchange_fault == Some(RetainedExchangeFault::ManagerStall) {
@@ -647,6 +672,7 @@ impl GuardedManager {
             if result != 0 {
                 return Err(io::Error::last_os_error());
             }
+            wait_for_test_stop(manager.identity().as_fd(), deadline)?;
         }
         let responder = self
             .owner_responder
@@ -3138,6 +3164,12 @@ mod tests {
                 {
                     continue;
                 }
+                if (scenario.starts_with("retained-intent-")
+                    || scenario == "preparation-post-fault")
+                    && manager_owned
+                {
+                    continue;
+                }
                 if matches!(
                     scenario,
                     "custodian-success"
@@ -3309,7 +3341,41 @@ mod tests {
                             Some(expected.target.clone())
                         );
                     } else {
-                        assert!(exchange.is_err());
+                        let error = exchange.unwrap_err();
+                        match scenario {
+                            "retained-intent-owner-stall" | "retained-intent-manager-stall" => {
+                                assert!(
+                                    matches!(
+                                        error.kind(),
+                                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                    ),
+                                    "unexpected stalled response error: {error}"
+                                );
+                                assert!(guarded.0.manager.publication_attempted);
+                                assert!(guarded.0.owner_responder.is_none());
+                                assert_eq!(
+                                    guarded.0.journal.head_position()?,
+                                    Some(expected.previous.clone())
+                                );
+                            }
+                            "retained-intent-partial-write" => {
+                                assert_eq!(error.to_string(), "injected partial bootstrap write");
+                                assert_eq!(
+                                    guarded.0.journal.head_position()?,
+                                    Some(expected.previous.clone())
+                                );
+                            }
+                            "retained-intent-lost-ack" => {
+                                assert_eq!(
+                                    error.to_string(),
+                                    "injected lost manager acknowledgment"
+                                );
+                            }
+                            "retained-intent-monitor-loss" => {
+                                assert_eq!(error.to_string(), "custodian lost during exchange");
+                            }
+                            _ => unreachable!(),
+                        }
                         if scenario.ends_with("stall") {
                             assert!(started.elapsed() < Duration::from_secs(3));
                         }
@@ -3330,6 +3396,10 @@ mod tests {
                     );
                     assert!(guarded.0.no_journal_owner_identity().is_some());
                     assert!(guarded.0.custodian_identity().is_some());
+                    match unsafe { ProtectedJournal::open(&journal_path) } {
+                        Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                        Ok(_) => panic!("retained journal lock was unexpectedly available"),
+                    }
                     if scenario != "retained-intent-monitor-loss" {
                         guarded.0.custodian_identity.as_ref().unwrap().kill()?;
                     }
