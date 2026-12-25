@@ -1398,6 +1398,33 @@ mod tests {
 
     struct KillHandoffFixtureOnDrop(GuardedManager);
 
+    impl KillHandoffFixtureOnDrop {
+        fn cleanup_checked(&mut self) -> io::Result<()> {
+            if self.0.owner.is_some() {
+                self.0.fence_no_journal_owner(Duration::from_secs(3))?;
+            }
+            if let Some(custodian) = self.0.custodian.take() {
+                let (mut child, channel) = custodian.into_parts();
+                drop(channel);
+                stop_and_reap_test_child(&mut child)?;
+            }
+            if let Err(error) = self.0.manager.child.kill() {
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+            self.0.manager.child.wait(Duration::from_secs(3))?;
+            self.0.cgroup.terminate_and_wait(Duration::from_secs(3))?;
+            if let Some(guardian) = self.0.guardian.as_mut() {
+                stop_and_reap_test_child(guardian.child_mut())?;
+            }
+            if let Some(watchdog) = self.0.watchdog.as_mut() {
+                stop_and_reap_test_child(watchdog.child_mut())?;
+            }
+            Ok(())
+        }
+    }
+
     impl Drop for KillHandoffFixtureOnDrop {
         fn drop(&mut self) {
             if self.0.owner.is_some() {
@@ -1435,7 +1462,16 @@ mod tests {
     }
 
     fn stop_and_reap_test_child(child: &mut Child) -> io::Result<()> {
-        child.kill()?;
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if let Err(error) = child.kill() {
+            if error.kind() != io::ErrorKind::InvalidInput
+                && error.raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(error);
+            }
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             if child.try_wait()?.is_some() {
@@ -2671,11 +2707,8 @@ mod tests {
                         guarded.0.journal.head_position()?,
                         Some(expected.previous.clone())
                     );
-                    guarded.0.fence_no_journal_owner(Duration::from_secs(3))?;
                     drop(retained_peer);
-                    let (mut child, channel) = guarded.0.custodian.take().unwrap().into_parts();
-                    drop(channel);
-                    stop_and_reap_test_child(&mut child)?;
+                    guarded.cleanup_checked()?;
                     eprintln!("GUARDED_CUSTODIAN_OWNER_RETAINED=passed");
                     continue;
                 }
@@ -2713,11 +2746,8 @@ mod tests {
                         guarded.0.journal.head_position()?,
                         Some(expected.previous.clone())
                     );
-                    guarded.0.fence_no_journal_owner(Duration::from_secs(3))?;
                     drop(retained_peer);
-                    let (mut child, channel) = guarded.0.custodian.take().unwrap().into_parts();
-                    drop(channel);
-                    let _ = child.wait()?;
+                    guarded.cleanup_checked()?;
                     eprintln!("GUARDED_CUSTODIAN_FAILED_START_RETAINED=passed");
                     continue;
                 }
