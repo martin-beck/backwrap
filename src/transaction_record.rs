@@ -3601,6 +3601,150 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_authorized_writer_keeps_intent_until_explicit_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let Some(child) = self.0.as_mut() else { return };
+                if let Err(error) = child.kill() {
+                    eprintln!("failed to kill journal writer during cleanup: {error}");
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Err(error) => {
+                            eprintln!("failed to reap journal writer during cleanup: {error}");
+                            return;
+                        }
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
+                }
+                eprintln!("journal writer cleanup timed out");
+            }
+        }
+        const CHILD: &str = "BACKWRAP_AUTHORIZED_CRASH_STAGE";
+        const ROOT: &str = "BACKWRAP_AUTHORIZED_CRASH_ROOT";
+        if let Some(stage) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+            // SAFETY: this isolated child is the only writer of its temporary journal.
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            let mut authorizer = OneShotTransitionAuthorizer::new(|_: &TransitionIntent| Ok(()));
+            let selected = stage.to_string_lossy();
+            let mut crash = |at| {
+                let name = match at {
+                    Stage::Write => "write",
+                    Stage::FileSync => "sync",
+                    Stage::Publish => "publish",
+                    Stage::DirectorySync => "directory-sync",
+                    Stage::StagingSync => "staging-sync",
+                };
+                if name == selected {
+                    std::process::exit(42);
+                }
+                Ok(())
+            };
+            // SAFETY: the parent creates a private journal and waits for this child.
+            let _ = unsafe {
+                journal.append_authorized_once_with_faults(
+                    State::Active,
+                    &mut authorizer,
+                    &mut |_| Ok(()),
+                    &mut crash,
+                )
+            };
+            panic!("crash stage was not reached");
+        }
+
+        for stage in ["write", "sync", "publish", "directory-sync", "staging-sync"] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let initial = record();
+            {
+                // SAFETY: the temporary journal has no competing writers.
+                let journal = unsafe { ProtectedJournal::open(&root) }?;
+                // SAFETY: this fixture has not previously initialized the journal.
+                unsafe { journal.initialize(&initial) }?;
+            }
+            let mut child = ChildGuard(Some(std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "transaction_record::tests::interrupted_authorized_writer_keeps_intent_until_explicit_recovery",
+                ])
+                .env(CHILD, stage)
+                .env(ROOT, &root)
+                .spawn()?));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = child.0.as_mut().expect("child retained").try_wait()? {
+                    child.0 = None;
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::other("journal writer did not exit").into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            assert_eq!(status.code(), Some(42), "{stage}");
+
+            // SAFETY: the child has exited and is the only former writer.
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            let expected = TransitionIntent {
+                version: 1,
+                previous: JournalPosition {
+                    sequence: 0,
+                    record: initial.clone(),
+                },
+                target: JournalPosition {
+                    sequence: 1,
+                    record: initial.transition(State::Active)?,
+                },
+                recovery: false,
+            };
+            let position = if matches!(stage, "directory-sync" | "staging-sync") {
+                InterruptedTransition::Target
+            } else {
+                InterruptedTransition::Previous
+            };
+            assert_eq!(
+                journal.pending_transition()?.as_ref(),
+                Some(&expected),
+                "{stage}"
+            );
+            assert_eq!(
+                journal.inspect_pending_transition()?,
+                Some(position),
+                "{stage}"
+            );
+            let mut mismatch = expected.clone();
+            mismatch.target.record.transaction_id = "other".into();
+            // SAFETY: no writer survives; a mismatched intent must not be removed.
+            assert!(unsafe { journal.resolve_pending_transition(&mismatch) }.is_err());
+            assert_eq!(journal.pending_transition()?.as_ref(), Some(&expected));
+            // SAFETY: the sole child writer is reaped and the fixture owns the journal.
+            assert_eq!(
+                unsafe { journal.resolve_pending_transition(&expected) }?,
+                position
+            );
+            assert!(journal.pending_transition()?.is_none());
+            assert_eq!(
+                journal.head_position()?,
+                Some(match position {
+                    InterruptedTransition::Previous => expected.previous,
+                    InterruptedTransition::Target => expected.target,
+                })
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn staging_sync_failure_reports_published_but_not_durable()
     -> Result<(), Box<dyn std::error::Error>> {
