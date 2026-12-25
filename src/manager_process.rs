@@ -9,6 +9,7 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use crate::pidfd_lifecycle::OwnedChild;
@@ -73,10 +74,51 @@ pub struct GuardedManager {
     custodian: Option<crate::recovery_custodian::CustodianProcess>,
     custodian_identity: Option<crate::pidfd_lifecycle::ChildIdentity>,
     custodian_attempted: bool,
+    custodian_monitor: Option<Receiver<CustodianLossEvidence>>,
+    custodian_evidence: Option<CustodianLossEvidence>,
+    custodian_monitor_attempted: bool,
+    #[cfg(test)]
+    custodian_monitor_fault: Option<Receiver<()>>,
+    #[cfg(test)]
+    custodian_monitor_fail_spawn: bool,
+    #[cfg(test)]
+    custodian_die_before_monitor: bool,
     #[cfg(test)]
     recovery_attempted: bool,
     #[cfg(test)]
     transfer_probe: Option<TransferProbe>,
+}
+
+/// Observation and fencing outcomes remain distinct, including on failure.
+#[derive(Debug)]
+pub struct CustodianLossEvidence {
+    pub observation: io::Result<()>,
+    pub fencing: io::Result<()>,
+}
+
+fn observe_custodian_exit(identity: &OwnedFd) -> io::Result<()> {
+    crate::supervisor_recovery::validate_owner_pidfd(identity)?;
+    loop {
+        let mut descriptor = libc::pollfd {
+            fd: identity.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, -1) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if descriptor.revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::other("invalid custodian pidfd"));
+        }
+        if descriptor.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +182,15 @@ impl GuardedManager {
             custodian: None,
             custodian_identity: None,
             custodian_attempted: false,
+            custodian_monitor: None,
+            custodian_evidence: None,
+            custodian_monitor_attempted: false,
+            #[cfg(test)]
+            custodian_monitor_fault: None,
+            #[cfg(test)]
+            custodian_monitor_fail_spawn: false,
+            #[cfg(test)]
+            custodian_die_before_monitor: false,
             #[cfg(test)]
             recovery_attempted: false,
             #[cfg(test)]
@@ -476,10 +527,18 @@ impl GuardedManager {
                 .identity()
         }?;
         self.custodian_identity = Some(identity);
+        #[cfg(test)]
+        if self.custodian_die_before_monitor {
+            let identity = self.custodian_identity.as_ref().expect("identity retained");
+            identity.kill()?;
+            observe_custodian_exit(&identity.as_fd().try_clone_to_owned()?)?;
+        }
         self.watchdog
             .as_mut()
             .expect("watchdog retained")
             .death_monitor_live()?;
+        unsafe { self.install_custodian_monitor_once(timeout) }?;
+        self.custodian_monitor_live()?;
         Ok(())
     }
 
@@ -488,6 +547,141 @@ impl GuardedManager {
         self.custodian_identity
             .as_ref()
             .map(|identity| identity.as_fd())
+    }
+
+    /// Continuously watch the retained custodian and fence retained processes on
+    /// death or observation failure. This launcher-owned thread is diagnostic:
+    /// its loss, launcher loss and journal reconciliation require independent
+    /// recovery and it cannot authorize delivery of an intent or payload.
+    ///
+    /// # Safety
+    /// Authenticate all distinct identities and cgroup handles, prevent cgroup
+    /// migration, exclude other reapers, protect journal aliases and retain
+    /// independent recovery throughout startup and every failure outcome.
+    pub unsafe fn install_custodian_monitor_once(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.custodian_monitor_attempted || timeout.is_zero() {
+            return Err(io::Error::other(
+                "custodian monitor already attempted or invalid",
+            ));
+        }
+        self.custodian_monitor_attempted = true;
+        if self.fence_attempted || self.guardian_fence_attempted {
+            return Err(io::Error::other("guarded manager already fenced"));
+        }
+        let custodian = self
+            .custodian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian identity missing"))?
+            .as_fd()
+            .try_clone_to_owned()?;
+        let watcher = custodian.try_clone()?;
+        let manager = self.manager.child.identity().as_fd().try_clone_to_owned()?;
+        let guardian = self
+            .guardian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("guardian identity missing"))?
+            .as_fd()
+            .try_clone_to_owned()?;
+        let owner = self
+            .owner
+            .as_ref()
+            .ok_or_else(|| io::Error::other("owner identity missing"))?
+            .identity()
+            .as_fd()
+            .try_clone_to_owned()?;
+        let watchdog = self
+            .watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?;
+        watchdog.death_monitor_live()?;
+        let watchdog =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(watchdog.child_mut()) }?
+                .as_fd()
+                .try_clone_to_owned()?;
+        self.journal.verify_cgroup_identity(&self.cgroup)?;
+        let group = self.cgroup.try_clone()?;
+        let retained = unsafe {
+            crate::recovery_supervision::RetainedCustodianSet::new(
+                custodian, manager, guardian, owner, watchdog, group,
+            )
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        #[cfg(test)]
+        let fault = self.custodian_monitor_fault.take();
+        #[cfg(test)]
+        if self.custodian_monitor_fail_spawn {
+            return Err(io::Error::other("injected custodian monitor spawn failure"));
+        }
+        std::thread::Builder::new()
+            .name("custodian-loss-monitor".into())
+            .spawn(move || {
+                let observation = observe_custodian_exit(&watcher);
+                #[cfg(test)]
+                if let Some(resume) = fault {
+                    let _ = resume.recv();
+                    return;
+                }
+                // SAFETY: caller authenticates and protects the retained handles.
+                let fencing = unsafe { retained.fence_after_custodian_loss(timeout) };
+                let _ = sender.send(CustodianLossEvidence {
+                    observation,
+                    fencing,
+                });
+            })?;
+        self.custodian_monitor = Some(receiver);
+        Ok(())
+    }
+
+    /// Wait for and retain the actual observation and fencing result. Timeout
+    /// or monitor disconnection is unresolved, not evidence of fencing.
+    pub fn custodian_loss_evidence(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<&CustodianLossEvidence> {
+        if self.custodian_evidence.is_none() {
+            let receiver = self
+                .custodian_monitor
+                .as_ref()
+                .ok_or_else(|| io::Error::other("custodian monitor unavailable"))?;
+            self.custodian_evidence =
+                Some(
+                    receiver
+                        .recv_timeout(timeout)
+                        .map_err(|error| match error {
+                            mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "custodian monitor did not report",
+                            ),
+                            mpsc::RecvTimeoutError::Disconnected => {
+                                io::Error::other("custodian monitor disconnected")
+                            }
+                        })?,
+                );
+        }
+        Ok(self.custodian_evidence.as_ref().expect("evidence retained"))
+    }
+
+    /// Check only current channel state. An empty channel does not establish
+    /// that observation has started, cannot exclude a later failure and must
+    /// never be used as a readiness or execution authorization barrier.
+    pub fn custodian_monitor_live(&mut self) -> io::Result<()> {
+        if self.custodian_evidence.is_some() {
+            return Err(io::Error::other("custodian loss already observed"));
+        }
+        let receiver = self
+            .custodian_monitor
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian monitor unavailable"))?;
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => Ok(()),
+            Err(TryRecvError::Disconnected) => {
+                Err(io::Error::other("custodian monitor disconnected"))
+            }
+            Ok(evidence) => {
+                self.custodian_evidence = Some(evidence);
+                Err(io::Error::other("custodian loss already observed"))
+            }
+        }
     }
 
     /// Fence and reap the retained owner without discarding it on failure.
@@ -1377,6 +1571,22 @@ pub fn child_main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custodian_monitor_rejects_non_pidfd() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(observe_custodian_exit(&file.into()).is_err());
+    }
+
+    #[test]
+    fn custodian_monitor_observes_an_exited_child() -> io::Result<()> {
+        let mut child = Command::new("/bin/true").spawn()?;
+        let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&child) }?;
+        let descriptor = identity.as_fd().try_clone_to_owned()?;
+        observe_custodian_exit(&descriptor)?;
+        assert!(child.wait()?.success());
+        Ok(())
+    }
 
     struct KillOnDrop(ManagerProcess);
 
@@ -2469,6 +2679,10 @@ mod tests {
             "manager-death-before-delivery",
             "guardian-death-before-delivery",
             "custodian-success",
+            "custodian-loss",
+            "custodian-monitor-fault",
+            "custodian-monitor-spawn-failure",
+            "custodian-dead-before-monitor",
             "custodian-failed-start",
         ] {
             for manager_owned in [false, true] {
@@ -2477,8 +2691,15 @@ mod tests {
                 {
                     continue;
                 }
-                if matches!(scenario, "custodian-success" | "custodian-failed-start")
-                    && manager_owned
+                if matches!(
+                    scenario,
+                    "custodian-success"
+                        | "custodian-loss"
+                        | "custodian-monitor-fault"
+                        | "custodian-monitor-spawn-failure"
+                        | "custodian-dead-before-monitor"
+                        | "custodian-failed-start"
+                ) && manager_owned
                 {
                     continue;
                 }
@@ -2670,8 +2891,23 @@ mod tests {
                     );
                     eprintln!("RETAINED_OWNER_FENCE=passed");
                 }
-                if scenario == "custodian-success" {
+                if matches!(
+                    scenario,
+                    "custodian-success"
+                        | "custodian-loss"
+                        | "custodian-monitor-fault"
+                        | "custodian-dead-before-monitor"
+                ) {
                     let (retained_channel, retained_peer) = UnixStream::pair()?;
+                    let fault_resume = if scenario == "custodian-monitor-fault" {
+                        let (sender, receiver) = mpsc::channel();
+                        guarded.0.custodian_monitor_fault = Some(receiver);
+                        Some(sender)
+                    } else {
+                        None
+                    };
+                    guarded.0.custodian_die_before_monitor =
+                        scenario == "custodian-dead-before-monitor";
                     unsafe {
                         guarded.0.retain_no_journal_owner_once(
                             Path::new("/backwrap-transaction-owner"),
@@ -2679,13 +2915,29 @@ mod tests {
                             &target,
                             None,
                         )?;
+                    }
+                    let mut ready = [0];
+                    guarded
+                        .0
+                        .owner_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .read_exact(&mut ready)?;
+                    assert_eq!(&ready, b"R");
+                    let startup = unsafe {
                         guarded.0.retain_custodian_once(
                             Path::new("/backwrap-recovery-custodian"),
                             Duration::from_secs(8),
-                        )?;
+                        )
+                    };
+                    if scenario != "custodian-dead-before-monitor" {
+                        startup?;
                     }
                     drop(retained_channel);
                     assert!(guarded.0.custodian_identity().is_some());
+                    if scenario != "custodian-dead-before-monitor" {
+                        guarded.0.custodian_monitor_live()?;
+                    }
                     assert!(
                         unsafe {
                             guarded.0.retain_custodian_once(
@@ -2695,21 +2947,103 @@ mod tests {
                         }
                         .is_err()
                     );
-                    let mut ready = [0];
-                    guarded
-                        .0
-                        .owner_bootstrap
-                        .as_mut()
-                        .unwrap()
-                        .read_exact(&mut ready)?;
-                    assert_eq!(&ready, b"R");
                     assert_eq!(
                         guarded.0.journal.head_position()?,
                         Some(expected.previous.clone())
                     );
+                    if let Some(resume) = fault_resume {
+                        guarded.0.custodian_identity.as_ref().unwrap().kill()?;
+                        resume.send(()).map_err(io::Error::other)?;
+                        let error = guarded
+                            .0
+                            .custodian_loss_evidence(Duration::from_secs(12))
+                            .unwrap_err();
+                        assert!(error.to_string().contains("disconnected"));
+                        assert!(guarded.0.custodian_monitor_live().is_err());
+                        assert_eq!(
+                            guarded.0.journal.head_position()?,
+                            Some(expected.previous.clone())
+                        );
+                        drop(retained_peer);
+                        guarded.cleanup_checked()?;
+                        eprintln!("GUARDED_CUSTODIAN_MONITOR_DISCONNECTED=passed");
+                        continue;
+                    }
+                    if matches!(scenario, "custodian-loss" | "custodian-dead-before-monitor") {
+                        if scenario == "custodian-loss" {
+                            guarded.0.custodian_identity.as_ref().unwrap().kill()?;
+                        }
+                        let evidence =
+                            guarded.0.custodian_loss_evidence(Duration::from_secs(12))?;
+                        assert!(evidence.observation.is_ok(), "{:?}", evidence.observation);
+                        assert!(evidence.fencing.is_ok(), "{:?}", evidence.fencing);
+                        assert!(guarded.0.custodian_monitor_live().is_err());
+                        assert_eq!(
+                            guarded.0.journal.head_position()?,
+                            Some(expected.previous.clone())
+                        );
+                    }
                     drop(retained_peer);
+                    if scenario == "custodian-success" {
+                        // Stop the diagnostic monitor before fixture teardown;
+                        // dropping its receiver alone would still leave it fencing.
+                        guarded.0.custodian_identity.as_ref().unwrap().kill()?;
+                        let evidence =
+                            guarded.0.custodian_loss_evidence(Duration::from_secs(12))?;
+                        assert!(evidence.observation.is_ok(), "{:?}", evidence.observation);
+                        assert!(evidence.fencing.is_ok(), "{:?}", evidence.fencing);
+                    }
                     guarded.cleanup_checked()?;
-                    eprintln!("GUARDED_CUSTODIAN_OWNER_RETAINED=passed");
+                    if scenario == "custodian-loss" {
+                        eprintln!("GUARDED_CUSTODIAN_DEATH_FENCED=passed");
+                    } else if scenario == "custodian-dead-before-monitor" {
+                        eprintln!("GUARDED_CUSTODIAN_DEAD_ON_INSTALL=passed");
+                    } else {
+                        eprintln!("GUARDED_CUSTODIAN_OWNER_RETAINED=passed");
+                    }
+                    continue;
+                }
+                if scenario == "custodian-monitor-spawn-failure" {
+                    let (retained_channel, retained_peer) = UnixStream::pair()?;
+                    unsafe {
+                        guarded.0.retain_no_journal_owner_once(
+                            Path::new("/backwrap-transaction-owner"),
+                            &retained_channel,
+                            &target,
+                            None,
+                        )?;
+                    }
+                    guarded.0.custodian_monitor_fail_spawn = true;
+                    let error = unsafe {
+                        guarded.0.retain_custodian_once(
+                            Path::new("/backwrap-recovery-custodian"),
+                            Duration::from_secs(8),
+                        )
+                    }
+                    .unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("injected custodian monitor spawn failure")
+                    );
+                    assert!(guarded.0.custodian.is_some());
+                    assert!(guarded.0.custodian_identity().is_some());
+                    assert!(guarded.0.custodian_monitor_live().is_err());
+                    assert!(
+                        unsafe {
+                            guarded
+                                .0
+                                .install_custodian_monitor_once(Duration::from_secs(8))
+                        }
+                        .is_err()
+                    );
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(expected.previous.clone())
+                    );
+                    drop((retained_channel, retained_peer));
+                    guarded.cleanup_checked()?;
+                    eprintln!("GUARDED_CUSTODIAN_MONITOR_SPAWN_FAILED=passed");
                     continue;
                 }
                 if scenario == "custodian-failed-start" {
