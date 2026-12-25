@@ -3359,6 +3359,12 @@ mod tests {
     #[test]
     fn adoption_failure_after_entry_pin_retains_lock() -> io::Result<()> {
         use std::os::unix::fs::symlink;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::adoption_failure_after_entry_pin_retains_lock",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
         let parent = tempfile::tempdir()?;
         let root = parent.path().join("journal");
         std::fs::create_dir(&root)?;
@@ -3379,7 +3385,7 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
         drop(failure);
         assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
-        Ok(())
+        run.finish()
     }
 
     #[cfg(target_os = "linux")]
