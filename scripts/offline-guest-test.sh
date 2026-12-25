@@ -61,6 +61,9 @@ fi
 cp "$owner" "$root/backwrap-transaction-owner"
 cp "$offline_supervisor" "$root/backwrap-offline-supervisor"
 cp "$storage_manager" "$root/backwrap-storage-manager"
+if [ -n "${BACKWRAP_MANAGER_CUSTODY_TEST:-}" ]; then
+    cp "$BACKWRAP_MANAGER_CUSTODY_TEST" "$root/manager-custody-test"
+fi
 cp "$script_dir/offline-guest-init.sh" "$root/init"
 chmod +x "$root/init"
 cp /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 \
