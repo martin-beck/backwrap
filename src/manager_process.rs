@@ -65,6 +65,22 @@ pub struct GuardedManager {
     fenced: bool,
     #[cfg(test)]
     recovery_attempted: bool,
+    #[cfg(test)]
+    transfer_probe: Option<TransferProbe>,
+}
+
+#[cfg(test)]
+struct TransferProbe {
+    at: TransferProbePoint,
+    reached: std::sync::mpsc::SyncSender<std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>>,
+    resume: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferProbePoint {
+    BeforeDelivery,
+    BeforeAdoptionAck,
 }
 
 /// A rejected composition returns all original custody to the caller.
@@ -107,6 +123,8 @@ impl GuardedManager {
             fenced: false,
             #[cfg(test)]
             recovery_attempted: false,
+            #[cfg(test)]
+            transfer_probe: None,
         })
     }
 
@@ -196,6 +214,10 @@ impl GuardedManager {
             .as_mut()
             .expect("guardian retained")
             .readiness_once()?;
+        #[cfg(test)]
+        self.transfer_probe(TransferProbePoint::BeforeDelivery)?;
+        #[cfg(test)]
+        self.transfer_probe(TransferProbePoint::BeforeAdoptionAck)?;
         self.watchdog
             .as_mut()
             .expect("watchdog retained")
@@ -206,6 +228,29 @@ impl GuardedManager {
             .expect("watchdog retained")
             .death_monitor_live()?;
         self.handed_off = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn transfer_probe(&mut self, at: TransferProbePoint) -> io::Result<()> {
+        if self
+            .transfer_probe
+            .as_ref()
+            .is_some_and(|probe| probe.at == at)
+        {
+            let probe = self.transfer_probe.take().expect("probe present");
+            let fault = self
+                .watchdog
+                .as_ref()
+                .expect("watchdog retained")
+                .test_monitor_fault_sender()?;
+            probe.reached.send(fault).map_err(io::Error::other)?;
+            if let Some(resume) = probe.resume {
+                resume
+                    .recv_timeout(Duration::from_secs(8))
+                    .map_err(io::Error::other)?;
+            }
+        }
         Ok(())
     }
 
@@ -899,6 +944,50 @@ mod tests {
         }
     }
 
+    struct KillHandoffFixtureOnDrop(GuardedManager);
+
+    impl Drop for KillHandoffFixtureOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.manager.child.kill();
+            let _ = self.0.manager.child.wait(Duration::from_secs(3));
+            let _ = self.0.cgroup.terminate_and_wait(Duration::from_secs(3));
+            if let Some(guardian) = self.0.guardian.as_mut() {
+                stop_test_child(guardian.child_mut());
+            }
+            if let Some(watchdog) = self.0.watchdog.as_mut() {
+                stop_test_child(watchdog.child_mut());
+            }
+        }
+    }
+
+    fn stop_test_child(child: &mut Child) {
+        let _ = child.kill();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => return,
+            }
+        }
+    }
+
+    fn stop_and_reap_test_child(child: &mut Child) -> io::Result<()> {
+        child.kill()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::other("test child did not exit"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     struct KillChildOnDrop(Child);
 
     impl Drop for KillChildOnDrop {
@@ -925,6 +1014,115 @@ mod tests {
             target: root,
             transaction: "diagnostic",
         }
+    }
+
+    #[test]
+    #[ignore = "fixture child started only by the controlled guest test"]
+    fn handoff_fixture_child() -> io::Result<()> {
+        use std::os::fd::FromRawFd;
+        let channel_fd: i32 = std::env::var("BACKWRAP_FIXTURE_CHANNEL")
+            .map_err(io::Error::other)?
+            .parse()
+            .map_err(io::Error::other)?;
+        let barrier_fd: i32 = std::env::var("BACKWRAP_FIXTURE_BARRIER")
+            .map_err(io::Error::other)?
+            .parse()
+            .map_err(io::Error::other)?;
+        if channel_fd < 3 || barrier_fd < 3 || channel_fd == barrier_fd {
+            return Err(io::Error::other("invalid fixture descriptors"));
+        }
+        let journal_path = PathBuf::from(
+            std::env::var_os("BACKWRAP_FIXTURE_JOURNAL")
+                .ok_or_else(|| io::Error::other("missing fixture journal"))?,
+        );
+        // SAFETY: the isolated test launcher passes distinct owned socket descriptors.
+        let channel = unsafe { UnixDatagram::from_raw_fd(channel_fd) };
+        let barrier = unsafe { UnixDatagram::from_raw_fd(barrier_fd) };
+        channel.set_read_timeout(Some(Duration::from_secs(8)))?;
+        barrier.set_read_timeout(Some(Duration::from_secs(8)))?;
+        let lock = crate::supervisor_transfer::receive_descriptor(&channel)?;
+        let journal =
+            unsafe { crate::transaction_record::ProtectedJournal::adopt_lock(&journal_path, lock) }
+                .map_err(|error| error.error)?;
+        if barrier.send(b"R")? != 1 {
+            return Err(io::Error::other("fixture barrier report incomplete"));
+        }
+        let mut resume = [0u8; 1];
+        if barrier.recv(&mut resume)? != 1 || resume != *b"C" {
+            return Err(io::Error::other("fixture barrier unresolved"));
+        }
+        if channel.send(b"A")? != 1 {
+            return Err(io::Error::other("fixture acknowledgement incomplete"));
+        }
+        hold(&journal)
+    }
+
+    fn spawn_handoff_fixture(
+        journal_path: &Path,
+        root: &Path,
+    ) -> io::Result<(ManagerProcess, UnixDatagram)> {
+        use std::os::unix::process::CommandExt;
+        let (channel, child_channel) = UnixDatagram::pair()?;
+        let (barrier, child_barrier) = UnixDatagram::pair()?;
+        channel.set_read_timeout(Some(Duration::from_secs(8)))?;
+        barrier.set_read_timeout(Some(Duration::from_secs(8)))?;
+        let fds = [child_channel.as_raw_fd(), child_barrier.as_raw_fd()];
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "manager_process::tests::handoff_fixture_child",
+            ])
+            .env_clear()
+            .env("BACKWRAP_FIXTURE_CHANNEL", fds[0].to_string())
+            .env("BACKWRAP_FIXTURE_BARRIER", fds[1].to_string())
+            .env("BACKWRAP_FIXTURE_JOURNAL", journal_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: the isolated helper inherits only the two test socket endpoints.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                for fd in fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        drop((child_channel, child_barrier));
+        let child = unsafe { OwnedChild::acquire(child) }.map_err(|error| error.error)?;
+        let source = open_directory(root)?;
+        let parent = open_directory(root)?;
+        Ok((
+            ManagerProcess {
+                child,
+                channel,
+                attempted: false,
+                root: None,
+                namespace: None,
+                target: root.to_owned(),
+                pinned_source: source,
+                pinned_parent: parent,
+                managed: true,
+                initialized: true,
+                handoff_attempted: false,
+                adopted: false,
+            },
+            barrier,
+        ))
     }
 
     #[test]
@@ -1515,6 +1713,120 @@ mod tests {
         guardian.child_mut().wait()?;
         let watchdog = guarded.watchdog.as_mut().expect("watchdog retained");
         watchdog.child_mut().wait()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed guardian and disposable cgroup guest"]
+    fn monitor_disconnect_fences_during_fixture_manager_handoff() -> io::Result<()> {
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        for before_delivery in [true, false] {
+            let parent = tempfile::tempdir()?;
+            let group_dir = tempfile::Builder::new()
+                .prefix("handoff-monitor-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                        .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+                )?;
+            let group = unsafe { Cgroup::open(group_dir.path()) }?;
+            let journal_path = new_journal(parent.path(), "journal")?;
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            let initial = Record {
+                version: 1,
+                transaction_id: "handoff".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+            unsafe { journal.publish_cgroup_identity("handoff", &group) }
+                .map_err(io::Error::other)?;
+            let (manager, barrier) = spawn_handoff_fixture(&journal_path, parent.path())?;
+            let mut guarded = KillHandoffFixtureOnDrop(
+                unsafe { GuardedManager::new(journal, group, manager) }
+                    .map_err(|_| io::Error::other("fixture manager rejected"))?,
+            );
+            let mut payload =
+                KillChildOnDrop(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+            std::fs::write(
+                group_dir.path().join("cgroup.procs"),
+                payload.0.id().to_string(),
+            )?;
+            let (reached, fault_receiver) = std::sync::mpsc::sync_channel(1);
+            let (resume, resume_receiver) = std::sync::mpsc::channel();
+            guarded.0.transfer_probe = Some(TransferProbe {
+                at: if before_delivery {
+                    TransferProbePoint::BeforeDelivery
+                } else {
+                    TransferProbePoint::BeforeAdoptionAck
+                },
+                reached,
+                resume: before_delivery.then_some(resume_receiver),
+            });
+            let duplicate = guarded.0.journal.duplicate_lock_for_guardian()?;
+            let handoff = std::thread::scope(|scope| -> io::Result<io::Result<()>> {
+                let handoff = scope.spawn(|| unsafe {
+                    guarded.0.handoff_once(
+                        Path::new("/backwrap-transaction-guardian"),
+                        Duration::from_secs(8),
+                    )
+                });
+                let fault = fault_receiver
+                    .recv_timeout(Duration::from_secs(8))
+                    .map_err(io::Error::other)?;
+                if !before_delivery {
+                    let mut ready = [0u8; 1];
+                    if barrier.recv(&mut ready)? != 1 || ready != *b"R" {
+                        return Err(io::Error::other("fixture adoption unconfirmed"));
+                    }
+                    assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+                }
+                let (ack, observed) = std::sync::mpsc::sync_channel(1);
+                fault.send(ack).map_err(io::Error::other)?;
+                observed
+                    .recv_timeout(Duration::from_secs(8))
+                    .map_err(io::Error::other)?;
+                if before_delivery {
+                    resume.send(()).map_err(io::Error::other)?;
+                } else if barrier.send(b"C")? != 1 {
+                    return Err(io::Error::other("fixture resume incomplete"));
+                }
+                handoff
+                    .join()
+                    .map_err(|_| io::Error::other("handoff thread panicked"))
+            })?;
+            assert!(handoff.is_err());
+            assert!(
+                handoff
+                    .unwrap_err()
+                    .to_string()
+                    .contains("watchdog death monitor disconnected")
+            );
+            assert_eq!(guarded.0.manager.handoff_attempted, !before_delivery);
+            assert_eq!(guarded.0.manager.adopted, !before_delivery);
+            assert!(guarded.0.fence_attempted);
+            assert!(guarded.0.fenced);
+            assert!(guarded.0.manager.child.unreaped_pid().is_err());
+            assert!(!guarded.0.handed_off);
+            assert!(!guarded.0.cgroup.populated()?);
+            payload.0.wait()?;
+            assert!(guarded.0.guardian.is_some() && guarded.0.watchdog.is_some());
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            assert_eq!(guarded.0.journal.head_position()?.unwrap().record, initial);
+            drop(duplicate);
+            let guardian = guarded.0.guardian.as_mut().unwrap();
+            stop_and_reap_test_child(guardian.child_mut())?;
+            let watchdog = guarded.0.watchdog.as_mut().unwrap();
+            stop_and_reap_test_child(watchdog.child_mut())?;
+            println!(
+                "MANAGER_MONITOR_TRANSFER_SCENARIO={}",
+                if before_delivery {
+                    "before-delivery"
+                } else {
+                    "adopted-before-ack"
+                }
+            );
+        }
         Ok(())
     }
 

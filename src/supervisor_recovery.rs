@@ -2891,6 +2891,8 @@ pub struct ManagerRecoveryWatchdog {
     channel: std::os::unix::net::UnixDatagram,
     monitor: Option<std::sync::mpsc::Receiver<WatchdogDeathEvidence>>,
     monitor_evidence: Option<WatchdogDeathEvidence>,
+    #[cfg(test)]
+    monitor_fault: Option<std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>>,
     monitor_attempted: bool,
     readiness_attempted: bool,
     ready: bool,
@@ -2976,6 +2978,8 @@ impl ManagerRecoveryWatchdog {
             channel: parent,
             monitor: None,
             monitor_evidence: None,
+            #[cfg(test)]
+            monitor_fault: None,
             monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
@@ -3008,11 +3012,27 @@ impl ManagerRecoveryWatchdog {
         let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&self.child) }?;
         let watcher = identity.as_fd().try_clone_to_owned()?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        #[cfg(test)]
+        let (fault_sender, fault_receiver) = std::sync::mpsc::channel();
+        #[cfg(not(test))]
+        let poll_interval = Duration::from_secs(1);
+        #[cfg(test)]
+        let poll_interval = Duration::from_millis(100);
+        #[cfg(test)]
+        {
+            self.monitor_fault = Some(fault_sender);
+        }
         std::thread::Builder::new()
             .name("manager-watchdog-monitor".into())
             .spawn(move || {
                 let observation = loop {
-                    match monitor_validated_owner_pidfd(&watcher, Duration::from_secs(1)) {
+                    #[cfg(test)]
+                    if let Ok(ack) = fault_receiver.try_recv() {
+                        drop(sender);
+                        let _ = ack.send(());
+                        return;
+                    }
+                    match monitor_validated_owner_pidfd(&watcher, poll_interval) {
                         Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
                         result => break result,
                     }
@@ -3023,6 +3043,16 @@ impl ManagerRecoveryWatchdog {
             })?;
         self.monitor = Some(receiver);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_monitor_fault_sender(
+        &self,
+    ) -> io::Result<std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>> {
+        self.monitor_fault
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| io::Error::other("monitor fault channel absent"))
     }
 
     /// Await and retain monitor evidence without reaping the watchdog child.
@@ -12419,6 +12449,7 @@ mod tests {
             channel,
             monitor: None,
             monitor_evidence: None,
+            monitor_fault: None,
             monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
@@ -12442,6 +12473,7 @@ mod tests {
             channel,
             monitor: None,
             monitor_evidence: None,
+            monitor_fault: None,
             monitor_attempted: false,
             readiness_attempted: false,
             ready: false,
@@ -12480,6 +12512,7 @@ mod tests {
             channel,
             monitor: Some(receiver),
             monitor_evidence: None,
+            monitor_fault: None,
             monitor_attempted: true,
             readiness_attempted: false,
             ready: false,
@@ -12512,6 +12545,7 @@ mod tests {
             channel,
             monitor: Some(receiver),
             monitor_evidence: None,
+            monitor_fault: None,
             monitor_attempted: true,
             readiness_attempted: false,
             ready: false,
@@ -12535,6 +12569,7 @@ mod tests {
             channel,
             monitor: Some(receiver),
             monitor_evidence: None,
+            monitor_fault: None,
             monitor_attempted: true,
             readiness_attempted: true,
             ready: true,
