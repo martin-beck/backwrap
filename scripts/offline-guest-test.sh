@@ -63,9 +63,11 @@ cp "$owner" "$root/backwrap-transaction-owner"
 cp "$offline_supervisor" "$root/backwrap-offline-supervisor"
 cp "$storage_manager" "$root/backwrap-storage-manager"
 cp "$manager_observer" "$root/backwrap-manager-observer"
-: "${BACKWRAP_CUSTODIAN_MANAGER_TEST:?set BACKWRAP_CUSTODIAN_MANAGER_TEST to the built integration test}"
-[ -x "$BACKWRAP_CUSTODIAN_MANAGER_TEST" ] || exit 1
-cp "$BACKWRAP_CUSTODIAN_MANAGER_TEST" "$root/custodian-manager-test"
+if [ -z "${BACKWRAP_BTRFS_CONTROL:-}" ] && [ "${BACKWRAP_REBOOT_TEST:-0}" != 1 ] && [ -n "$disk" ]; then
+    : "${BACKWRAP_CUSTODIAN_MANAGER_TEST:?set BACKWRAP_CUSTODIAN_MANAGER_TEST to the built integration test}"
+    [ -x "$BACKWRAP_CUSTODIAN_MANAGER_TEST" ] || exit 1
+    cp "$BACKWRAP_CUSTODIAN_MANAGER_TEST" "$root/custodian-manager-test"
+fi
 : "${BACKWRAP_RECOVERY_CUSTODIAN:?set BACKWRAP_RECOVERY_CUSTODIAN to the built custodian binary}"
 [ -x "$BACKWRAP_RECOVERY_CUSTODIAN" ] || exit 1
 if [ -n "${BACKWRAP_RECOVERY_CUSTODIAN:-}" ]; then

@@ -5,6 +5,7 @@
 
 use std::io::{self, Read};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -169,6 +170,8 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
     let _custodian = ChildCleanup(child);
     unsafe { manager.0.handoff_journal_once(&journal) }?;
     assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+    assert!(payload.0.try_wait()?.is_none());
+    assert!(group.populated()?);
     guardian_identity.kill()?;
     guardian_identity.wait(guardian.0.child_mut(), Duration::from_secs(3))?;
     control.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -179,7 +182,8 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
     assert!(!group.populated()?);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        if payload.0.try_wait()?.is_some() {
+        if let Some(status) = payload.0.try_wait()? {
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
             break;
         }
         if Instant::now() >= deadline {
