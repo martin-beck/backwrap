@@ -150,6 +150,30 @@ mod tests {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
 
+    struct FixtureGuardian(std::process::Child);
+
+    impl Drop for FixtureGuardian {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match self.0.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    result => {
+                        eprintln!("fixture guardian cleanup unresolved: {result:?}");
+                        if !std::thread::panicking() {
+                            panic!("fixture guardian was not reaped");
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn intent() -> TransitionIntent {
         let previous = Record {
             version: 1,
@@ -898,7 +922,7 @@ mod tests {
         )?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&watchdog_probe, std::fs::Permissions::from_mode(0o700))?;
-        let mut guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        let guardian = FixtureGuardian(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
         let make_guardian = |child: &std::process::Child| -> io::Result<Guardian> {
             let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
             if raw < 0 {
@@ -906,8 +930,8 @@ mod tests {
             }
             unsafe { Guardian::from_authenticated_pidfd(OwnedFd::from_raw_fd(raw)) }
         };
-        let identity = make_guardian(&guardian)?;
-        let sender_guardian = make_guardian(&guardian)?;
+        let identity = make_guardian(&guardian.0)?;
+        let sender_guardian = make_guardian(&guardian.0)?;
         let (sender, receiver) = std::os::unix::net::UnixStream::pair()?;
         let mut authorization = AuthorizationReceiver::new(receiver);
         let authorizer = std::thread::spawn(move || {
@@ -966,8 +990,6 @@ mod tests {
                 .trim()
                 .is_empty()
         );
-        guardian.kill()?;
-        guardian.wait()?;
         eprintln!("EXTERNAL_ACTIVE_GATE_SCENARIO_PASSED=published-no-watchdog");
         unsafe { mounted.unmount() }?;
         Ok(())
