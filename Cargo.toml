@@ -38,6 +38,10 @@ path = "src/bin/storage_manager.rs"
 name = "backwrap-manager-observer"
 path = "src/bin/manager_observer.rs"
 
+[[bin]]
+name = "backwrap-recovery-custodian"
+path = "src/bin/recovery_custodian.rs"
+
 [[test]]
 name = "landlock_fixture_child"
 path = "tests/support/landlock_fixture_child.rs"
