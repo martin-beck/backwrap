@@ -70,6 +70,9 @@ pub struct GuardedManager {
     owner_without_identity: Option<Child>,
     owner_bootstrap: Option<UnixStream>,
     owner_attempted: bool,
+    custodian: Option<crate::recovery_custodian::CustodianProcess>,
+    custodian_identity: Option<crate::pidfd_lifecycle::ChildIdentity>,
+    custodian_attempted: bool,
     #[cfg(test)]
     recovery_attempted: bool,
     #[cfg(test)]
@@ -134,6 +137,9 @@ impl GuardedManager {
             owner_without_identity: None,
             owner_bootstrap: None,
             owner_attempted: false,
+            custodian: None,
+            custodian_identity: None,
+            custodian_attempted: false,
             #[cfg(test)]
             recovery_attempted: false,
             #[cfg(test)]
@@ -388,6 +394,100 @@ impl GuardedManager {
     /// bootstrap stream remains retained here and cannot deliver an intent.
     pub fn take_unidentified_no_journal_owner(&mut self) -> Option<Child> {
         self.owner_without_identity.take()
+    }
+
+    /// Retain the independent custodian and exact child identity. Its initial
+    /// readiness is not continuous supervision and cannot authorize intent or
+    /// payload delivery. Every post-spawn error retains the custodian here.
+    ///
+    /// # Safety
+    /// Authenticate executables, cgroup and all retained identities; protect
+    /// every channel and journal alias; exclude migration and competing waiters;
+    /// independently fence and recover on any participant or launcher death.
+    pub unsafe fn retain_custodian_once(
+        &mut self,
+        executable: &Path,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if self.custodian_attempted {
+            return Err(io::Error::other("custodian launch already attempted"));
+        }
+        self.custodian_attempted = true;
+        if !self.handed_off || self.fence_attempted || self.guardian_fence_attempted {
+            return Err(io::Error::other("guarded manager unavailable"));
+        }
+        let manager = self.manager.child.identity().as_fd().try_clone_to_owned()?;
+        let guardian = self
+            .guardian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("guardian identity missing"))?
+            .as_fd()
+            .try_clone_to_owned()?;
+        let owner = self
+            .owner
+            .as_ref()
+            .ok_or_else(|| io::Error::other("identified owner missing"))?
+            .identity()
+            .as_fd()
+            .try_clone_to_owned()?;
+        let watchdog = self
+            .watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?;
+        watchdog.death_monitor_live()?;
+        let watchdog_identity =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(watchdog.child_mut()) }?;
+        let watchdog = watchdog_identity.as_fd().try_clone_to_owned()?;
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let launcher = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        self.journal.verify_cgroup_identity(&self.cgroup)?;
+        let identities = crate::recovery_custodian::MonitoredIdentities {
+            manager: &manager,
+            guardian: &guardian,
+            launcher: &launcher,
+            owner: &owner,
+            watchdog: &watchdog,
+        };
+        let process = match unsafe {
+            crate::recovery_custodian::CustodianProcess::spawn(
+                executable,
+                &self.cgroup,
+                &identities,
+                timeout,
+            )
+        } {
+            Ok(process) => process,
+            Err(error) => match *error {
+                crate::recovery_custodian::StartError::BeforeSpawn(error) => return Err(error),
+                crate::recovery_custodian::StartError::AfterSpawn { error, process } => {
+                    self.custodian = Some(process);
+                    return Err(error);
+                }
+            },
+        };
+        self.custodian = Some(process);
+        let identity = unsafe {
+            self.custodian
+                .as_ref()
+                .expect("custodian retained")
+                .identity()
+        }?;
+        self.custodian_identity = Some(identity);
+        self.watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .death_monitor_live()?;
+        Ok(())
+    }
+
+    /// Borrow the exact retained custodian identity for independent monitoring.
+    pub fn custodian_identity(&self) -> Option<BorrowedFd<'_>> {
+        self.custodian_identity
+            .as_ref()
+            .map(|identity| identity.as_fd())
     }
 
     /// Fence and reap the retained owner without discarding it on failure.
@@ -1300,6 +1400,14 @@ mod tests {
 
     impl Drop for KillHandoffFixtureOnDrop {
         fn drop(&mut self) {
+            if self.0.owner.is_some() {
+                let _ = self.0.fence_no_journal_owner(Duration::from_secs(3));
+            }
+            if let Some(custodian) = self.0.custodian.take() {
+                let (mut child, channel) = custodian.into_parts();
+                drop(channel);
+                stop_test_child(&mut child);
+            }
             let _ = self.0.manager.child.kill();
             let _ = self.0.manager.child.wait(Duration::from_secs(3));
             let _ = self.0.cgroup.terminate_and_wait(Duration::from_secs(3));
@@ -2518,6 +2626,91 @@ mod tests {
                         Some(expected.previous.clone())
                     );
                     eprintln!("RETAINED_OWNER_FENCE=passed");
+                }
+                if scenario == "mismatch" && !manager_owned {
+                    let (retained_channel, retained_peer) = UnixStream::pair()?;
+                    unsafe {
+                        guarded.0.retain_no_journal_owner_once(
+                            Path::new("/backwrap-transaction-owner"),
+                            &retained_channel,
+                            &target,
+                            None,
+                        )?;
+                        guarded.0.retain_custodian_once(
+                            Path::new("/backwrap-recovery-custodian"),
+                            Duration::from_secs(8),
+                        )?;
+                    }
+                    drop(retained_channel);
+                    assert!(guarded.0.custodian_identity().is_some());
+                    assert!(
+                        unsafe {
+                            guarded.0.retain_custodian_once(
+                                Path::new("/backwrap-recovery-custodian"),
+                                Duration::from_secs(8),
+                            )
+                        }
+                        .is_err()
+                    );
+                    let mut ready = [0];
+                    guarded
+                        .0
+                        .owner_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .read_exact(&mut ready)?;
+                    assert_eq!(&ready, b"R");
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(expected.previous.clone())
+                    );
+                    guarded.0.fence_no_journal_owner(Duration::from_secs(3))?;
+                    drop(retained_peer);
+                    let (mut child, channel) = guarded.0.custodian.take().unwrap().into_parts();
+                    drop(channel);
+                    stop_and_reap_test_child(&mut child)?;
+                    eprintln!("GUARDED_CUSTODIAN_OWNER_RETAINED=passed");
+                }
+                if scenario == "wrong-root" && !manager_owned {
+                    let (retained_channel, retained_peer) = UnixStream::pair()?;
+                    unsafe {
+                        guarded.0.retain_no_journal_owner_once(
+                            Path::new("/backwrap-transaction-owner"),
+                            &retained_channel,
+                            &target,
+                            None,
+                        )?;
+                    }
+                    drop(retained_channel);
+                    let error = unsafe {
+                        guarded
+                            .0
+                            .retain_custodian_once(Path::new("/bin/true"), Duration::from_secs(8))
+                    }
+                    .unwrap_err();
+                    assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+                    assert!(guarded.0.custodian.is_some());
+                    assert!(guarded.0.custodian_identity().is_none());
+                    assert!(
+                        unsafe {
+                            guarded.0.retain_custodian_once(
+                                Path::new("/backwrap-recovery-custodian"),
+                                Duration::from_secs(8),
+                            )
+                        }
+                        .is_err()
+                    );
+                    assert!(guarded.0.no_journal_owner_identity().is_some());
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(expected.previous.clone())
+                    );
+                    guarded.0.fence_no_journal_owner(Duration::from_secs(3))?;
+                    drop(retained_peer);
+                    let (mut child, channel) = guarded.0.custodian.take().unwrap().into_parts();
+                    drop(channel);
+                    let _ = child.wait()?;
+                    eprintln!("GUARDED_CUSTODIAN_FAILED_START_RETAINED=passed");
                 }
                 let wrong_target = parent.path().join("wrong-target");
                 std::fs::create_dir(&wrong_target)?;
