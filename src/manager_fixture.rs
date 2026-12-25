@@ -1155,7 +1155,7 @@ mod tests {
             .map_err(|error| error.error)?;
         let mut calls = 0;
         let result = unsafe {
-            OfflinePayloadLaunch::observe_guarded_descriptor_external_once(
+            OfflinePayloadLaunch::observe_guarded_descriptor_external_monitored_once(
                 &mut mounted,
                 OfflineLaunchSpec {
                     supervisor: watchdog_probe,
@@ -1171,9 +1171,10 @@ mod tests {
                 "manager-observation",
                 identity,
                 &mut authorization,
-                &mut |actual| {
+                &mut |actual, observed_guardian| {
                     calls += 1;
                     assert_eq!(actual, &expected);
+                    observed_guardian.check()?;
                     publisher.append(State::Active).map_err(io::Error::other)?;
                     Ok(())
                 },
