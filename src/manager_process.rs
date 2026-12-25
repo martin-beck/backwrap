@@ -3537,7 +3537,17 @@ mod tests {
                     }
                     if scenario == "gated-worker-timeout" {
                         std::thread::sleep(Duration::from_millis(20));
-                        assert!(guarded.0.gated_worker.as_mut().unwrap().child.try_wait()?.is_none(), "worker exited before its setup deadline");
+                        assert!(
+                            guarded
+                                .0
+                                .gated_worker
+                                .as_mut()
+                                .unwrap()
+                                .child
+                                .try_wait()?
+                                .is_none(),
+                            "worker exited before its setup deadline"
+                        );
                         let deadline = Instant::now() + Duration::from_secs(3);
                         loop {
                             let mut descriptor = libc::pollfd {
