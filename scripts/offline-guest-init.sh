@@ -137,6 +137,15 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-mismatch.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_live_writer_fixture::interrupted_manager_preparation_is_fenced_before_inspection --nocapture > /tmp/manager-live-writer.log 2>&1 || result=$?
+        cat /tmp/manager-live-writer.log
+        grep -q "^test manager_live_writer_fixture::interrupted_manager_preparation_is_fenced_before_inspection ... ok$" /tmp/manager-live-writer.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-live-writer.log || result=1
+        for scenario in file directory; do
+            grep -q "^MANAGER_LIVE_WRITE_SCENARIO_PASSED=$scenario$" /tmp/manager-live-writer.log || result=1
+        done
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_fixture::tests::real_owner_proposal_is_recorded_but_denied --nocapture > /tmp/manager-owner-receipt.log 2>&1 || result=$?
         cat /tmp/manager-owner-receipt.log
         grep -q "^test manager_fixture::tests::real_owner_proposal_is_recorded_but_denied ... ok$" /tmp/manager-owner-receipt.log || result=1

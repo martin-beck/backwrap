@@ -159,6 +159,21 @@ impl StorageManager {
         Ok(())
     }
 
+    /// Exercise the actual preparation path with deterministic fixture faults.
+    #[cfg(test)]
+    pub(crate) unsafe fn prepare_layer_fixture(
+        &mut self,
+        parent: &impl AsFd,
+        name: &str,
+        publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.require(Phase::Initialized)?;
+        self.phase = Phase::Uncertain;
+        unsafe { self.owner.prepare_fixture(parent, name, publish) }.map_err(io::Error::other)?;
+        self.phase = Phase::LayerReady;
+        Ok(())
+    }
+
     /// Create the baseline and publish its identity once.
     ///
     /// # Safety
