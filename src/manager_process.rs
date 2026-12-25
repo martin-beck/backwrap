@@ -57,6 +57,8 @@ pub struct GuardedManager {
     cgroup: crate::process_lifecycle::Cgroup,
     manager: ManagerProcess,
     guardian: Option<crate::supervisor_recovery::ManagerGuardianProcess>,
+    guardian_identity: Option<crate::pidfd_lifecycle::ChildIdentity>,
+    watchdog: Option<crate::supervisor_recovery::ManagerRecoveryWatchdog>,
     attempted: bool,
     handed_off: bool,
 }
@@ -93,12 +95,14 @@ impl GuardedManager {
             cgroup,
             manager,
             guardian: None,
+            guardian_identity: None,
+            watchdog: None,
             attempted: false,
             handed_off: false,
         })
     }
 
-    /// Establish guardian custody before handing the journal to the manager.
+    /// Establish watchdog and guardian custody before handing off the journal.
     /// An error is ambiguous and retains all handles; this is never retried.
     ///
     /// # Safety
@@ -113,6 +117,19 @@ impl GuardedManager {
         }
         self.attempted = true;
         self.journal.verify_cgroup_identity(&self.cgroup)?;
+        let watchdog = unsafe {
+            crate::supervisor_recovery::ManagerRecoveryWatchdog::spawn(
+                executable,
+                &self.cgroup,
+                self.manager.child.identity().as_fd(),
+                timeout,
+            )
+        }?;
+        self.watchdog = Some(watchdog);
+        self.watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .readiness_once()?;
         let guardian = unsafe {
             crate::supervisor_recovery::ManagerGuardianProcess::spawn(
                 executable,
@@ -123,6 +140,26 @@ impl GuardedManager {
             )
         }?;
         self.guardian = Some(guardian);
+        let identity = unsafe {
+            crate::pidfd_lifecycle::ChildIdentity::open(
+                self.guardian
+                    .as_mut()
+                    .expect("guardian retained")
+                    .child_mut(),
+            )
+        }?;
+        self.guardian_identity = Some(identity);
+        unsafe {
+            self.watchdog
+                .as_mut()
+                .expect("watchdog retained")
+                .attach_guardian_once(
+                    self.guardian_identity
+                        .as_ref()
+                        .expect("identity retained")
+                        .as_fd(),
+                )
+        }?;
         self.guardian
             .as_mut()
             .expect("guardian retained")
@@ -1305,6 +1342,9 @@ mod tests {
         let guardian = guarded.guardian.as_mut().expect("guardian retained");
         guardian.child_mut().kill()?;
         guardian.child_mut().wait()?;
+        let watchdog = guarded.watchdog.as_mut().expect("watchdog retained");
+        watchdog.child_mut().kill()?;
+        watchdog.child_mut().wait()?;
         Ok(())
     }
 
