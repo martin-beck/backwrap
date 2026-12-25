@@ -134,7 +134,7 @@ impl GuardedManager {
             )
         }?;
         self.watchdog = Some(watchdog);
-        unsafe {
+        let installed = unsafe {
             self.watchdog
                 .as_mut()
                 .expect("watchdog retained")
@@ -143,7 +143,16 @@ impl GuardedManager {
                     self.manager.child.identity().as_fd(),
                     timeout,
                 )
-        }?;
+        };
+        if let Err(error) = installed {
+            let fencing = unsafe { self.fence_once(timeout) };
+            return match fencing {
+                Ok(()) => Err(error),
+                Err(fence) => Err(io::Error::other(format!(
+                    "watchdog monitor installation failed: {error}; manager fencing failed: {fence}"
+                ))),
+            };
+        }
         self.watchdog
             .as_mut()
             .expect("watchdog retained")
@@ -1441,7 +1450,19 @@ mod tests {
             group_dir.path().join("cgroup.procs"),
             payload.id().to_string(),
         )?;
-        guarded.manager.child.kill()?;
+        guarded
+            .watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .child_mut()
+            .kill()?;
+        let evidence = guarded
+            .watchdog
+            .as_ref()
+            .expect("watchdog retained")
+            .death_evidence(Duration::from_secs(8))?;
+        evidence.observation?;
+        evidence.fence?;
         guarded.manager.child.wait(Duration::from_secs(3))?;
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         while guarded.cgroup.populated()? {
@@ -1456,7 +1477,6 @@ mod tests {
         guardian.child_mut().kill()?;
         guardian.child_mut().wait()?;
         let watchdog = guarded.watchdog.as_mut().expect("watchdog retained");
-        watchdog.child_mut().kill()?;
         watchdog.child_mut().wait()?;
         Ok(())
     }
