@@ -332,6 +332,18 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/descriptor-owner-loss.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    for test in manager_guardian_rejects_invalid_input_without_releasing_journal manager_guardian_exec_failure_preserves_caller_lock manager_guardian_fences_real_process_and_retains_lock manager_guardian_fences_on_launcher_death_and_retains_lock; do
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact "supervisor_recovery::tests::$test" --nocapture > "/tmp/$test.log" 2>&1 || result=$?
+        cat "/tmp/$test.log"
+        grep -q "^test supervisor_recovery::tests::$test ... ok$" "/tmp/$test.log" || result=1
+    done
+fi
+if [ "$result" -eq 0 ] && [ -x /guardian-start-test ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /guardian-start-test --ignored --exact manager_start_tests::failed_start_fences_manager_and_populated_group --nocapture > /tmp/guardian-start-test.log 2>&1 || result=$?
+    cat /tmp/guardian-start-test.log
+    grep -q "^test manager_start_tests::failed_start_fences_manager_and_populated_group ... ok$" /tmp/guardian-start-test.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload --nocapture > /tmp/owner-guarded-payload.log 2>&1 || result=$?
     cat /tmp/owner-guarded-payload.log
     for scenario in composed-intent-denied composed-intent-disconnected composed-intent-full; do

@@ -36,6 +36,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut args = std::env::args_os().skip(1);
+    let first = args.next().ok_or("missing guardian mode or socket")?;
+    if first == "--manager-fence" {
+        return manager_fence(args);
+    }
     let parse_fd = |value: std::ffi::OsString| {
         value
             .to_str()
@@ -43,7 +47,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|v| *v >= 3)
             .ok_or("invalid guardian descriptor")
     };
-    let socket_fd = parse_fd(args.next().ok_or("missing socket descriptor")?)?;
+    let socket_fd = parse_fd(first)?;
     let group_fd = parse_fd(args.next().ok_or("missing cgroup descriptor")?)?;
     let owner_fd = parse_fd(args.next().ok_or("missing owner descriptor")?)?;
     if socket_fd == group_fd || socket_fd == owner_fd || group_fd == owner_fd {
@@ -214,6 +218,200 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         report!("unknown outcome publication failed: {error}; retaining recovery authority");
     }
     guardian.hold_recovery_authority();
+}
+
+/// Monitor a manager without receiving its journal or authorizing execution.
+#[cfg(target_os = "linux")]
+fn manager_fence(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use backwrap::process_lifecycle::Cgroup;
+    use backwrap::supervisor_recovery::{fence_guardian_owner, wait_for_owner_or_launcher};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Duration;
+
+    let parse_fd = |value: std::ffi::OsString| {
+        value
+            .to_str()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|v| *v >= 3)
+            .ok_or("invalid manager guardian descriptor")
+    };
+    let socket_fd = parse_fd(args.next().ok_or("missing socket")?)?;
+    let group_fd = parse_fd(args.next().ok_or("missing cgroup")?)?;
+    let manager_fd = parse_fd(args.next().ok_or("missing manager")?)?;
+    let launcher_fd = parse_fd(args.next().ok_or("missing launcher")?)?;
+    let lock_fd = parse_fd(args.next().ok_or("missing lock custody")?)?;
+    let timeout_ms = args
+        .next()
+        .ok_or("missing timeout")?
+        .into_string()
+        .map_err(|_| "invalid timeout")?
+        .parse::<u64>()?;
+    let fds = [socket_fd, group_fd, manager_fd, launcher_fd, lock_fd];
+    if timeout_ms == 0
+        || args.next().is_some()
+        || fds.iter().enumerate().any(|(i, fd)| fds[..i].contains(fd))
+    {
+        return Err("invalid manager guardian arguments".into());
+    }
+    let timeout = Duration::from_millis(timeout_ms);
+    // SAFETY: this dedicated helper owns the distinct inherited descriptors.
+    let (socket, group, manager, launcher, lock) = unsafe {
+        (
+            UnixDatagram::from_raw_fd(socket_fd),
+            OwnedFd::from_raw_fd(group_fd),
+            OwnedFd::from_raw_fd(manager_fd),
+            OwnedFd::from_raw_fd(launcher_fd),
+            OwnedFd::from_raw_fd(lock_fd),
+        )
+    };
+    // Future execs must not inherit these guardian custody descriptors.
+    let descriptor_setup_failed = fds.into_iter().fold(false, |failed, fd| {
+        // SAFETY: all descriptors are owned by this process and remain open.
+        let current = (unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }) < 0;
+        failed || current
+    });
+    let socket_setup_failed = socket.set_write_timeout(Some(timeout)).is_err();
+    // Retain the original group descriptor even when validation fails.
+    let group_copy = group.try_clone();
+    if descriptor_setup_failed || socket_setup_failed || group_copy.is_err() {
+        // SAFETY: the launcher authenticates the exact manager and group.
+        unsafe { fence_failed_manager_start(&manager, group_copy.ok(), timeout) };
+        loop {
+            std::thread::park();
+            std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
+        }
+    }
+    // SAFETY: the launcher must authenticate and protect the cgroup handle.
+    let validated_group = unsafe { Cgroup::from_owned_fd(group_copy.unwrap()) };
+    let group = match validated_group {
+        Ok(validated) => validated,
+        Err(_) => {
+            // SAFETY: the launcher authenticates the exact manager identity.
+            unsafe { fence_failed_manager_start(&manager, None, timeout) };
+            loop {
+                std::thread::park();
+                std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
+            }
+        }
+    };
+    match wait_for_owner_or_launcher(&manager, &launcher, Duration::from_millis(1)) {
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
+        _ => {
+            // SAFETY: the launcher authenticates the exact manager and group.
+            let _fenced = unsafe { fence_guardian_owner(&group, &manager, timeout) };
+            loop {
+                std::thread::park();
+                std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
+            }
+        }
+    }
+    if !matches!(socket.send(b"M"), Ok(1)) {
+        // A lost acknowledgement must not release custody or leave a manager live.
+        let _fenced = unsafe { fence_guardian_owner(&group, &manager, timeout) };
+        loop {
+            std::thread::park();
+            std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
+        }
+    }
+    loop {
+        match wait_for_owner_or_launcher(&manager, &launcher, timeout) {
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
+            _ => break,
+        }
+    }
+    // SAFETY: the launcher authenticates the exact manager and dedicated group.
+    let _fenced = unsafe { fence_guardian_owner(&group, &manager, timeout) };
+    loop {
+        std::thread::park();
+        std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
+    }
+}
+
+/// Best-effort fencing before readiness; failures retain independent recovery.
+#[cfg(target_os = "linux")]
+unsafe fn fence_failed_manager_start(
+    manager: &std::os::fd::OwnedFd,
+    group: Option<std::os::fd::OwnedFd>,
+    timeout: std::time::Duration,
+) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the caller authenticated this exact manager pidfd.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            manager.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        );
+    }
+    if let Some(group) = group {
+        // SAFETY: the caller authenticates and protects the dedicated cgroup.
+        if let Ok(group) = unsafe { backwrap::process_lifecycle::Cgroup::from_owned_fd(group) } {
+            let _ = group.terminate_and_wait(timeout);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod manager_start_tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn invalid_or_missing_group_still_signals_exact_manager() {
+        for invalid_group in [false, true] {
+            let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let identity =
+                unsafe { backwrap::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+            let manager = identity.as_fd().try_clone_to_owned().unwrap();
+            let group = invalid_group.then(|| std::fs::File::open("/dev/null").unwrap().into());
+            unsafe { super::fence_failed_manager_start(&manager, group, Duration::from_secs(1)) };
+            let status = child.wait().unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup"]
+    fn failed_start_fences_manager_and_populated_group() {
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("guardian-start-failure-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { backwrap::process_lifecycle::Cgroup::open(directory.path()) }.unwrap();
+        let mut manager = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        let identity = unsafe { backwrap::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+        let manager_fd = identity.as_fd().try_clone_to_owned().unwrap();
+        let mut payload = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            payload.id().to_string(),
+        )
+        .unwrap();
+        assert!(group.populated().unwrap());
+        unsafe {
+            super::fence_failed_manager_start(
+                &manager_fd,
+                Some(group.as_fd().try_clone_to_owned().unwrap()),
+                Duration::from_secs(3),
+            )
+        };
+        assert_eq!(manager.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(payload.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!group.populated().unwrap());
+    }
 }
 
 #[cfg(target_os = "linux")]
