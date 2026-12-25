@@ -12117,10 +12117,14 @@ mod tests {
                     monitor
                         .recovery
                         .journal
-                        .resolve_pending_transition_with(&intent, &mut |_| {
-                            Err(io::Error::other(
-                                "injected root sync failure after intent removal",
-                            ))
+                        .resolve_pending_transition_with(&intent, &mut |at| {
+                            if at == Stage::DirectorySync {
+                                Err(io::Error::other(
+                                    "injected root sync failure after intent removal",
+                                ))
+                            } else {
+                                Ok(())
+                            }
                         })
                 }
                 .is_err()
