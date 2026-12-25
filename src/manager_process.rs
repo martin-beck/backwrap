@@ -1187,6 +1187,11 @@ mod tests {
 
     #[test]
     fn managed_handoff_waits_for_ack_before_preparation() -> io::Result<()> {
+        if crate::test_process::run_isolated(
+            "manager_process::tests::managed_handoff_waits_for_ack_before_preparation",
+        )? {
+            return Ok(());
+        }
         use std::sync::mpsc;
         let journal_root = tempfile::tempdir()?;
         let journal_path = new_journal(journal_root.path(), "journal")?;
