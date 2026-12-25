@@ -3478,6 +3478,11 @@ mod tests {
                     guarded.0.worker_before_placement_fault =
                         scenario == "gated-worker-before-placement";
                     unsafe {
+                        guarded.0.retain_private_no_journal_owner_once(
+                            Path::new("/backwrap-transaction-owner"),
+                            &target,
+                            Some(&journal_path.join("lock")),
+                        )?;
                         guarded.0.retain_custodian_once(
                             Path::new("/backwrap-recovery-custodian"),
                             Duration::from_secs(8),
