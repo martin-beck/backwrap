@@ -2432,10 +2432,17 @@ mod tests {
             "disconnected",
             "manager-death-before-delivery",
             "guardian-death-before-delivery",
+            "custodian-success",
+            "custodian-failed-start",
         ] {
             for manager_owned in [false, true] {
                 if matches!(scenario, "probe-unavailable" | "landlock-unavailable")
                     && !manager_owned
+                {
+                    continue;
+                }
+                if matches!(scenario, "custodian-success" | "custodian-failed-start")
+                    && manager_owned
                 {
                     continue;
                 }
@@ -2627,7 +2634,7 @@ mod tests {
                     );
                     eprintln!("RETAINED_OWNER_FENCE=passed");
                 }
-                if scenario == "mismatch" && !manager_owned {
+                if scenario == "custodian-success" {
                     let (retained_channel, retained_peer) = UnixStream::pair()?;
                     unsafe {
                         guarded.0.retain_no_journal_owner_once(
@@ -2670,8 +2677,9 @@ mod tests {
                     drop(channel);
                     stop_and_reap_test_child(&mut child)?;
                     eprintln!("GUARDED_CUSTODIAN_OWNER_RETAINED=passed");
+                    continue;
                 }
-                if scenario == "wrong-root" && !manager_owned {
+                if scenario == "custodian-failed-start" {
                     let (retained_channel, retained_peer) = UnixStream::pair()?;
                     unsafe {
                         guarded.0.retain_no_journal_owner_once(
@@ -2711,6 +2719,7 @@ mod tests {
                     drop(channel);
                     let _ = child.wait()?;
                     eprintln!("GUARDED_CUSTODIAN_FAILED_START_RETAINED=passed");
+                    continue;
                 }
                 let wrong_target = parent.path().join("wrong-target");
                 std::fs::create_dir(&wrong_target)?;
