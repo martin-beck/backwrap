@@ -171,12 +171,20 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
     let bad_group = unsafe { Cgroup::open(bad_group_dir.path()) }?;
     let mut bad_manager = ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
     let mut bad_member = ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+    let mut bad_guardian =
+        ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+    let mut bad_owner = ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+    let mut bad_watchdog =
+        ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
     std::fs::write(
         bad_group_dir.path().join("cgroup.procs"),
         bad_member.0.id().to_string(),
     )?;
     assert!(bad_group.populated()?);
     let bad_manager_id = unsafe { ChildIdentity::open(&bad_manager.0) }?;
+    let bad_guardian_id = unsafe { ChildIdentity::open(&bad_guardian.0) }?;
+    let bad_owner_id = unsafe { ChildIdentity::open(&bad_owner.0) }?;
+    let bad_watchdog_id = unsafe { ChildIdentity::open(&bad_watchdog.0) }?;
     let bad_lock = std::fs::File::open("/dev/null")?;
     let (mut parent, child) = UnixStream::pair()?;
     parent.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -184,10 +192,10 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
         child.as_fd().as_raw_fd(),
         bad_group.as_fd().as_raw_fd(),
         bad_manager_id.as_fd().as_raw_fd(),
-        guardian_fd.as_raw_fd(),
+        bad_guardian_id.as_fd().as_raw_fd(),
         launcher_fd.as_raw_fd(),
-        owner_fd.as_raw_fd(),
-        watchdog_fd.as_raw_fd(),
+        bad_owner_id.as_fd().as_raw_fd(),
+        bad_watchdog_id.as_fd().as_raw_fd(),
         bad_lock.as_raw_fd(),
     ];
     let mut invalid_command = Command::new("/backwrap-recovery-custodian");
@@ -219,7 +227,13 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
     );
     assert!(invalid_custodian.0.try_wait()?.is_none());
     let deadline = Instant::now() + Duration::from_secs(3);
-    for process in [&mut bad_manager.0, &mut bad_member.0] {
+    for process in [
+        &mut bad_manager.0,
+        &mut bad_member.0,
+        &mut bad_guardian.0,
+        &mut bad_owner.0,
+        &mut bad_watchdog.0,
+    ] {
         loop {
             if let Some(status) = process.try_wait()? {
                 assert_eq!(status.signal(), Some(libc::SIGKILL));
