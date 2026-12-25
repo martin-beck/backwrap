@@ -10,6 +10,16 @@ authorization, or proof of quiescence. The caller must protect procfs, paths,
 namespace and exclusive wait ownership. The namespace handle does not retain
 the manager journal lock; independent recovery remains required after death.
 
+A separate managed diagnostic mode can adopt an outer-held journal lock over a
+private channel, acknowledge adoption and wait for a separate preparation gate.
+The caller must first arrange independent guardian custody of the same lock,
+manager identity and cgroup, exclude all other journal writers and fence them
+before reconciliation. A duplicate flock description does not serialize its
+holders. A failed transfer or acknowledgement is ambiguous and never retried;
+the caller retains authority and must fence the manager. This preliminary mode
+does not itself establish guardian custody, authenticate its channel, authorize
+execution or implement crash recovery.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,
