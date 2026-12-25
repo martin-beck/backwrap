@@ -161,10 +161,11 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
         watchdog: &watchdog_fd,
     };
     let custodian = unsafe {
-        CustodianProcess::spawn(
+        CustodianProcess::spawn_with_journal(
             Path::new("/backwrap-recovery-custodian"),
             &group,
             &identities,
+            &journal,
             Duration::from_secs(3),
         )
     };
@@ -180,7 +181,7 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
         },
     };
     let (child, mut control) = custodian.into_parts();
-    let _custodian = ChildCleanup(child);
+    let mut custodian = ChildCleanup(child);
     unsafe { manager.0.handoff_journal_once(&journal) }?;
     assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
     assert!(payload.0.try_wait()?.is_none());
@@ -210,6 +211,53 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
     assert_eq!(journal.head()?.unwrap(), initial);
     assert!(journal.pending_transition()?.is_none());
     assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+    drop(journal);
+    assert!(custodian.0.try_wait()?.is_none());
+    assert_eq!(
+        unsafe { libc::kill(custodian.0.id() as libc::pid_t, libc::SIGSTOP) },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut status = 0;
+        let observed = unsafe {
+            libc::waitpid(
+                custodian.0.id() as libc::pid_t,
+                &mut status,
+                libc::WUNTRACED | libc::WNOHANG,
+            )
+        };
+        if observed == custodian.0.id() as libc::pid_t && libc::WIFSTOPPED(status) {
+            break;
+        }
+        if observed < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "custodian not stopped",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+    custodian.0.kill()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if custodian.0.try_wait()?.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "custodian not reaped",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_ok());
+    eprintln!("CUSTODIAN_INDEPENDENT_JOURNAL_LOCK=passed");
     eprintln!("CUSTODIAN_REAL_MANAGER_GUARDIAN_FENCE=passed");
     Ok(())
 }
