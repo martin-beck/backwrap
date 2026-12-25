@@ -4253,6 +4253,42 @@ unsafe fn receive_journal_at_state_and_ack(
 ) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
     let lock = crate::supervisor_transfer::receive_descriptor(socket)
         .map_err(JournalHandoffError::Receive)?;
+    unsafe { adopt_journal_at_state_and_ack(socket, root, cgroup, transaction_id, expected, lock) }
+}
+
+/// Adopt a previously received preparing lock and acknowledge after validation.
+///
+/// # Safety
+/// The caller must meet the protected handoff obligations of
+/// receive_preparing_journal_and_ack and retain custody of the lock until
+/// this call transfers it into the returned journal or error.
+pub unsafe fn adopt_preparing_journal_and_ack(
+    socket: &std::os::unix::net::UnixDatagram,
+    root: &std::path::Path,
+    cgroup: &Cgroup,
+    transaction_id: &str,
+    lock: std::os::fd::OwnedFd,
+) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
+    unsafe {
+        adopt_journal_at_state_and_ack(
+            socket,
+            root,
+            cgroup,
+            transaction_id,
+            crate::transaction_record::State::Preparing,
+            lock,
+        )
+    }
+}
+
+unsafe fn adopt_journal_at_state_and_ack(
+    socket: &std::os::unix::net::UnixDatagram,
+    root: &std::path::Path,
+    cgroup: &Cgroup,
+    transaction_id: &str,
+    expected: crate::transaction_record::State,
+    lock: std::os::fd::OwnedFd,
+) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
     // SAFETY: the caller authenticates the transferred lock and protected path.
     let journal = unsafe { crate::transaction_record::ProtectedJournal::adopt_lock(root, lock) }
         .map_err(JournalHandoffError::Adopt)?;
