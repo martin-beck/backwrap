@@ -64,6 +64,8 @@ pub struct GuardedManager {
     handed_off: bool,
     fence_attempted: bool,
     fenced: bool,
+    guardian_fence_attempted: bool,
+    guardian_fenced: bool,
     #[cfg(test)]
     recovery_attempted: bool,
     #[cfg(test)]
@@ -122,6 +124,8 @@ impl GuardedManager {
             handed_off: false,
             fence_attempted: false,
             fenced: false,
+            guardian_fence_attempted: false,
+            guardian_fenced: false,
             #[cfg(test)]
             recovery_attempted: false,
             #[cfg(test)]
@@ -306,6 +310,40 @@ impl GuardedManager {
         Ok(())
     }
 
+    /// Attempt to stop the exact guardian which retained a duplicate lock.
+    /// Failure remains unresolved and retains every handle. Even success does
+    /// not exclude unknown lock holders or authorize journal recovery.
+    ///
+    /// # Safety
+    /// Authenticate the retained child and pidfd, exclude all other waiters
+    /// and reapers, protect journal paths and all other writers, and retain
+    /// independent recovery across manager, guardian, watchdog or launcher
+    /// death. The caller must independently fence any additional writers.
+    pub unsafe fn fence_guardian_once(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.guardian_fence_attempted || timeout.is_zero() {
+            return Err(io::Error::other(
+                "guardian fence unavailable or already attempted",
+            ));
+        }
+        self.guardian_fence_attempted = true;
+        let guardian = self
+            .guardian
+            .as_mut()
+            .ok_or_else(|| io::Error::other("guardian unavailable"))?;
+        let identity = self
+            .guardian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("guardian identity unavailable"))?;
+        match identity.kill() {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(error) => return Err(error),
+        }
+        identity.wait(guardian.child_mut(), timeout)?;
+        self.guardian_fenced = true;
+        Ok(())
+    }
+
     /// Fixture-only resolution of an authenticated intent after fencing.
     /// Any error is terminal and does not authorize subsequent publication.
     ///
@@ -318,7 +356,10 @@ impl GuardedManager {
         &mut self,
         expected: &crate::transaction_record::TransitionIntent,
     ) -> io::Result<crate::transaction_record::InterruptedTransition> {
-        if self.recovery_attempted || !self.fenced {
+        if self.recovery_attempted
+            || !self.fenced
+            || (self.guardian.is_some() && !self.guardian_fenced)
+        {
             return Err(io::Error::other(
                 "manager recovery not fenced or already attempted",
             ));
@@ -2466,6 +2507,152 @@ mod tests {
         assert!(unsafe { guarded.0.prepare_fixture_once() }.is_err());
         assert!(unsafe { guarded.0.fence_once(Duration::from_secs(3)) }.is_err());
         assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper, cgroup and disposable Btrfs guest"]
+    fn guardian_lock_holder_is_fenced_before_fixture_recovery() -> io::Result<()> {
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{
+            Backend, InterruptedTransition, ProtectedJournal, Record, Stage, State,
+        };
+        for scenario in ["normal", "missing-identity"] {
+            let parent = tempfile::Builder::new()
+                .prefix("writer-fence-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                        .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+                )?;
+            let group_dir = tempfile::Builder::new()
+                .prefix("writer-fence-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                        .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+                )?;
+            let group = unsafe { Cgroup::open(group_dir.path()) }?;
+            let journal_path = new_journal(parent.path(), "journal")?;
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            let initial = Record {
+                version: 1,
+                transaction_id: "writer-fence".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+            unsafe { journal.publish_cgroup_identity("writer-fence", &group) }
+                .map_err(io::Error::other)?;
+            assert!(
+                unsafe {
+                    journal.append_with(State::Active, &mut |stage| {
+                        if stage == Stage::Write {
+                            Err(io::Error::other("injected"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+                .is_err()
+            );
+            let intent = journal
+                .pending_transition()?
+                .ok_or_else(|| io::Error::other("missing intent"))?;
+            let paths = ManagerPaths {
+                journal: &journal_path,
+                source: parent.path(),
+                parent: parent.path(),
+                target: parent.path(),
+                transaction: "writer-fence",
+            };
+            let manager = match unsafe {
+                ManagerProcess::spawn_initialized(
+                    Path::new("/backwrap-storage-manager"),
+                    &paths,
+                    Duration::from_secs(3),
+                )
+            } {
+                Ok(manager) => manager,
+                Err(_) => panic!("manager spawn failed"),
+            };
+            let mut guarded = KillHandoffFixtureOnDrop(
+                match unsafe { GuardedManager::new(journal, group, manager) } {
+                    Ok(guarded) => guarded,
+                    Err(_) => panic!("manager custody rejected"),
+                },
+            );
+            let guardian = unsafe {
+                crate::supervisor_recovery::ManagerGuardianProcess::spawn(
+                    Path::new("/backwrap-transaction-guardian"),
+                    &guarded.0.cgroup,
+                    &guarded.0.journal,
+                    guarded.0.manager.child.identity().as_fd(),
+                    Duration::from_secs(3),
+                )
+            }?;
+            guarded.0.guardian = Some(guardian);
+            let identity = unsafe {
+                crate::pidfd_lifecycle::ChildIdentity::open(
+                    guarded.0.guardian.as_mut().expect("retained").child_mut(),
+                )
+            }?;
+            guarded.0.guardian_identity = Some(identity);
+            guarded
+                .0
+                .guardian
+                .as_mut()
+                .expect("retained")
+                .readiness_once()?;
+            assert_eq!(
+                guarded
+                    .0
+                    .guardian_identity
+                    .as_ref()
+                    .expect("retained")
+                    .wait(
+                        guarded.0.guardian.as_mut().expect("retained").child_mut(),
+                        Duration::from_millis(10)
+                    )
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+            if scenario == "missing-identity" {
+                guarded.0.guardian_identity = None;
+                assert!(unsafe { guarded.0.fence_guardian_once(Duration::from_secs(3)) }.is_err());
+                assert!(unsafe { guarded.0.fence_guardian_once(Duration::from_secs(3)) }.is_err());
+                unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+                assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+                assert!(guarded.0.journal.pending_transition()?.is_some());
+                eprintln!("MANAGER_GUARDIAN_IDENTITY_FAILURE=passed");
+                continue;
+            }
+            unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+            assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+            assert!(guarded.0.journal.pending_transition()?.is_some());
+            assert_eq!(
+                guarded
+                    .0
+                    .guardian_identity
+                    .as_ref()
+                    .expect("retained")
+                    .wait(
+                        guarded.0.guardian.as_mut().expect("retained").child_mut(),
+                        Duration::from_millis(10)
+                    )
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+            unsafe { guarded.0.fence_guardian_once(Duration::from_secs(3)) }?;
+            assert!(unsafe { guarded.0.fence_guardian_once(Duration::from_secs(3)) }.is_err());
+            assert_eq!(
+                unsafe { guarded.0.resolve_fenced_intent_once(&intent) }?,
+                InterruptedTransition::Previous
+            );
+            assert!(guarded.0.journal.pending_transition()?.is_none());
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            eprintln!("MANAGER_GUARDIAN_WRITER_FENCE=passed");
+        }
         Ok(())
     }
 

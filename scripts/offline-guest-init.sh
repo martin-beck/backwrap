@@ -162,6 +162,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::fenced_manager_reconciles_exact_interrupted_intent --nocapture > /tmp/manager-reconcile.log 2>&1 || result=$?
         cat /tmp/manager-reconcile.log
         grep -q "^test manager_process::tests::fenced_manager_reconciles_exact_interrupted_intent ... ok$" /tmp/manager-reconcile.log || result=1
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::guardian_lock_holder_is_fenced_before_fixture_recovery --nocapture > /tmp/guardian-writer-fence.log 2>&1 || result=$?
+        cat /tmp/guardian-writer-fence.log
+        grep -q "^test manager_process::tests::guardian_lock_holder_is_fenced_before_fixture_recovery ... ok$" /tmp/guardian-writer-fence.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-writer-fence.log || result=1
+        grep -q "^MANAGER_GUARDIAN_WRITER_FENCE=passed$" /tmp/guardian-writer-fence.log || result=1
+        grep -q "^MANAGER_GUARDIAN_IDENTITY_FAILURE=passed$" /tmp/guardian-writer-fence.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-reconcile.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
