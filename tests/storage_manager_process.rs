@@ -54,6 +54,18 @@ fn executable_rejects_wrong_descriptor_types() {
 
 #[test]
 fn malformed_journal_transfer_stays_held_by_actual_manager() -> io::Result<()> {
+    for (marker, count, parent_retains) in [
+        (b'X', 1, false),
+        (b'P', 2, false),
+        (b'P', 80, false),
+        (b'X', 1, true),
+    ] {
+        malformed_transfer_scenario(marker, count, parent_retains)?;
+    }
+    Ok(())
+}
+
+fn malformed_transfer_scenario(marker: u8, count: usize, parent_retains: bool) -> io::Result<()> {
     use backwrap::transaction_record::ProtectedJournal;
     let root = tempfile::tempdir()?;
     std::fs::create_dir(root.path().join("entries"))?;
@@ -89,26 +101,30 @@ fn malformed_journal_transfer_stays_held_by_actual_manager() -> io::Result<()> {
     }
     let mut manager = ChildGuard(command.spawn()?);
     drop(child);
-    let mut byte = b'X';
+    let mut byte = marker;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
         iov_len: 1,
     };
-    let mut control = [0usize; 8];
+    let mut control = vec![0usize; 128];
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut iov;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen =
-        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+        unsafe { libc::CMSG_SPACE((count * std::mem::size_of::<libc::c_int>()) as u32) } as usize;
     unsafe {
         let header = libc::CMSG_FIRSTHDR(&message);
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as usize;
-        libc::CMSG_DATA(header)
-            .cast::<libc::c_int>()
-            .write_unaligned(lock.as_raw_fd());
+        (*header).cmsg_len =
+            libc::CMSG_LEN((count * std::mem::size_of::<libc::c_int>()) as u32) as usize;
+        for index in 0..count {
+            libc::CMSG_DATA(header)
+                .cast::<libc::c_int>()
+                .add(index)
+                .write_unaligned(lock.as_raw_fd());
+        }
         assert_eq!(
             libc::sendmsg(parent.as_raw_fd(), &message, libc::MSG_NOSIGNAL),
             1
@@ -117,11 +133,20 @@ fn malformed_journal_transfer_stays_held_by_actual_manager() -> io::Result<()> {
     let mut status = [0u8; 1];
     assert_eq!(parent.recv(&mut status)?, 1);
     assert_eq!(&status, b"U");
-    drop((journal, lock));
+    drop(parent);
+    drop(lock);
+    let mut retained = Some(journal);
+    if !parent_retains {
+        drop(retained.take());
+    }
     assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
     assert!(manager.0.try_wait()?.is_none());
     manager.0.kill()?;
     manager.0.wait()?;
+    if parent_retains {
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(retained.take());
+    }
     assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
     Ok(())
 }
