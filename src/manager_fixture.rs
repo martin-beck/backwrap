@@ -781,17 +781,25 @@ mod tests {
     #[test]
     #[ignore = "requires disposable Btrfs, cgroup and real owner executables"]
     fn real_owner_external_exchange_stays_gated() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::execution_authorization::Guardian;
         use crate::intent_exchange::IntentResponder;
         use crate::isolation_plan::SocketPolicy;
         use crate::offline_launch::OfflineLaunchSpec;
         use crate::process_lifecycle::Cgroup;
         use crate::transaction_owner::{DescriptorWorkspaceSpec, GatedOwnerLaunch};
         use crate::transaction_record::ProtectedJournal;
+        use std::os::fd::FromRawFd;
         use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
         use std::process::Command;
 
-        for scenario in ["published", "rejected", "lost-response", "retained-error"] {
+        for scenario in [
+            "published",
+            "rejected",
+            "lost-response",
+            "retained-error",
+            "manager-death-held-peer",
+        ] {
             let group_dir = tempfile::Builder::new()
                 .prefix("external-owner-group-")
                 .tempdir_in(
@@ -841,6 +849,15 @@ mod tests {
             let source_fd = std::fs::File::open(&source)?;
             let parent_fd = std::fs::File::open(parent.path())?;
             let (manager, owner_channel) = UnixStream::pair()?;
+            let mut manager_child =
+                FixtureGuardian(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+            let raw =
+                unsafe { libc::syscall(libc::SYS_pidfd_open, manager_child.0.id(), 0) as i32 };
+            if raw < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            let manager_identity =
+                unsafe { Guardian::from_authenticated_pidfd(OwnedFd::from_raw_fd(raw)) }?;
             let launch = unsafe {
                 GatedOwnerLaunch::spawn_descriptor_workspace_with_external_intent(
                     Path::new("/backwrap-transaction-owner"),
@@ -868,6 +885,7 @@ mod tests {
                         socket_policy: SocketPolicy::SeccompOffline,
                     },
                     &owner_channel,
+                    &manager_identity,
                 )
             }
             .map_err(|_| io::Error::other("owner start failed"))?;
@@ -901,6 +919,36 @@ mod tests {
                 }
             }
             let launch = retained.0.as_mut().expect("prepared owner");
+            if scenario == "manager-death-held-peer" {
+                use std::io::Read;
+                manager.set_read_timeout(Some(Duration::from_secs(8)))?;
+                let mut peer = manager;
+                let mut header = [0; 4];
+                peer.read_exact(&mut header)?;
+                let len = u32::from_be_bytes(header) as usize;
+                assert!((1..=16_384).contains(&len));
+                let mut body = vec![0; len];
+                peer.read_exact(&mut body)?;
+                assert_eq!(serde_json::from_slice::<TransitionIntent>(&body)?, expected);
+                let mut eof = [0];
+                assert_eq!(peer.read(&mut eof)?, 0);
+                let killed_at = std::time::Instant::now();
+                manager_child.0.kill()?;
+                launch.fixture_expect_owner_unresolved(Duration::from_secs(3))?;
+                assert!(killed_at.elapsed() < Duration::from_secs(3));
+                assert!(!marker.exists());
+                assert_eq!(
+                    launch.journal().head_position()?,
+                    Some(expected.previous.clone())
+                );
+                assert!(launch.journal().pending_transition()?.is_none());
+                assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+                assert!(launch.guardian_alive()?);
+                drop(peer);
+                retained.cleanup()?;
+                eprintln!("EXTERNAL_OWNER_SCENARIO_PASSED={scenario}");
+                continue;
+            }
             let mut responder = IntentResponder::new(manager);
             let response = responder.respond(&expected, Duration::from_secs(8), &mut |_| {
                 if scenario == "rejected" {
