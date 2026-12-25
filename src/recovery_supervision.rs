@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use crate::process_lifecycle::Cgroup;
-use crate::supervisor_recovery::{fence_guardian_owner, validate_owner_pidfd};
+use crate::supervisor_recovery::validate_owner_pidfd;
 
 /// Retained exact identities, including the process supervising the transaction.
 pub struct RetainedCustodianSet {
@@ -72,15 +72,17 @@ impl RetainedCustodianSet {
                 failure.get_or_insert(error);
             }
         }
-        // SAFETY: the retained authenticated manager and protected group are
-        // covered by the caller contract. This attempts group cleanup even if
-        // another signal failed.
-        if let Err(error) =
-            unsafe { fence_guardian_owner(&self.group, &self.manager, remaining(deadline)) }
-        {
+        // Attempt group cleanup even if every retained process id is invalid.
+        if let Err(error) = self.group.terminate_and_wait(remaining(deadline)) {
             failure.get_or_insert(error);
         }
-        for id in [&self.custodian, &self.guardian, &self.owner, &self.watchdog] {
+        for id in [
+            &self.custodian,
+            &self.manager,
+            &self.guardian,
+            &self.owner,
+            &self.watchdog,
+        ] {
             if let Err(error) = wait_exited(id, remaining(deadline)) {
                 failure.get_or_insert(error);
             }
@@ -202,11 +204,23 @@ mod tests {
     }
 
     #[test]
+    fn waits_share_one_deadline_for_multiple_live_processes() {
+        let (_first, first) = child();
+        let (_second, second) = child();
+        let budget = Duration::from_millis(150);
+        let start = Instant::now();
+        let deadline = start + budget;
+        assert!(wait_exited(&first, remaining(deadline)).is_err());
+        assert!(wait_exited(&second, remaining(deadline)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(280));
+    }
+
+    #[test]
     #[ignore = "requires dedicated disposable cgroup"]
     fn custodian_death_fences_all_retained_processes_and_group() -> io::Result<()> {
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
             .ok_or_else(|| io::Error::other("missing cgroup parent"))?;
-        for scenario in ["dead", "live", "invalid"] {
+        for scenario in ["dead", "live", "invalid-guardian", "invalid-manager"] {
             let group_dir = tempfile::Builder::new()
                 .prefix("custodian-supervision-")
                 .tempdir_in(&parent)?;
@@ -216,19 +230,25 @@ mod tests {
             let (mut guardian, guardian_fd) = child();
             let (mut owner, owner_fd) = child();
             let (mut watchdog, watchdog_fd) = child();
+            let (mut member, _member_fd) = child();
             std::fs::write(
                 group_dir.path().join("cgroup.procs"),
-                manager.0.id().to_string(),
+                member.0.id().to_string(),
             )?;
             assert!(group.populated()?);
             if scenario != "live" {
                 custodian.0.kill()?;
                 wait_exited(&custodian_fd, Duration::from_secs(3))?;
             }
-            let guardian_fd = if scenario == "invalid" {
+            let guardian_fd = if scenario == "invalid-guardian" {
                 std::fs::File::open("/dev/null")?.into()
             } else {
                 guardian_fd
+            };
+            let manager_fd = if scenario == "invalid-manager" {
+                std::fs::File::open("/dev/null")?.into()
+            } else {
+                manager_fd
             };
             let retained = unsafe {
                 RetainedCustodianSet::new(
@@ -245,10 +265,13 @@ mod tests {
             assert_eq!(outcome.is_ok(), scenario == "dead");
             assert!(started.elapsed() < Duration::from_secs(5));
             assert!(!retained.group.populated()?);
-            for process in [&mut custodian, &mut manager, &mut owner, &mut watchdog] {
+            for process in [&mut custodian, &mut owner, &mut watchdog, &mut member] {
                 assert!(process.0.try_wait()?.is_some());
             }
-            if scenario != "invalid" {
+            if scenario != "invalid-manager" {
+                assert!(manager.0.try_wait()?.is_some());
+            }
+            if scenario != "invalid-guardian" {
                 assert!(guardian.0.try_wait()?.is_some());
             }
             eprintln!("CUSTODIAN_SUPERVISION_SCENARIO={scenario}");
