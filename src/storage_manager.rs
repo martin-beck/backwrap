@@ -30,7 +30,42 @@ pub struct StorageManager {
     phase: Phase,
 }
 
+/// A rejected manager construction retains the protected journal.
+#[must_use = "retain journal authority after construction failure"]
+pub struct ManagerConstructionError {
+    pub error: io::Error,
+    pub journal: ProtectedJournal,
+}
+
 impl StorageManager {
+    /// Retain an existing journal as the sole manager writer.
+    ///
+    /// # Safety
+    /// Authenticate and protect the journal and its paths. Exclude all other
+    /// writers while this manager may mutate; a shared lock description does
+    /// not serialize its holders. Preserve independent custody and fence all
+    /// writers before any subsequent reconciliation or publication.
+    pub unsafe fn from_protected_journal(
+        journal: ProtectedJournal,
+        transaction: String,
+    ) -> Result<Self, ManagerConstructionError> {
+        let record = Record {
+            version: 1,
+            transaction_id: transaction.clone(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        if let Err(error) = record.validate() {
+            return Err(ManagerConstructionError { error, journal });
+        }
+        let owner = unsafe { DescriptorStorageOwner::new(journal, transaction.clone()) };
+        Ok(Self {
+            owner,
+            transaction,
+            phase: Phase::Uninitialized,
+        })
+    }
+
     /// Open an existing private journal for one new transaction.
     ///
     /// # Safety
@@ -172,6 +207,39 @@ mod tests {
         std::fs::create_dir(root.path().join("staging"))?;
         std::fs::write(root.path().join("lock"), b"")?;
         Ok(root)
+    }
+
+    #[test]
+    fn adopted_manager_writes_while_outer_retains_lock() -> io::Result<()> {
+        let root = root()?;
+        let outer = unsafe { ProtectedJournal::open(root.path()) }?;
+        let duplicate = outer.duplicate_lock_for_guardian()?;
+        let adopted = unsafe { ProtectedJournal::adopt_lock(root.path(), duplicate) }
+            .map_err(|error| error.error)?;
+        let mut manager =
+            unsafe { StorageManager::from_protected_journal(adopted, "managed".into()) }
+                .map_err(|failure| failure.error)?;
+        manager.initialize()?;
+        assert_eq!(outer.head()?.unwrap().state, State::Preparing);
+        drop(manager);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(outer);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_manager_construction_returns_locked_journal() -> io::Result<()> {
+        let root = root()?;
+        let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+        let failure = match unsafe { StorageManager::from_protected_journal(journal, "".into()) } {
+            Ok(_) => panic!("invalid transaction accepted"),
+            Err(failure) => failure,
+        };
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(failure.journal);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
+        Ok(())
     }
 
     #[test]
