@@ -4,8 +4,8 @@
 //! Non-executing storage-manager diagnostic. This is not recovery authority.
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixDatagram;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -47,6 +47,7 @@ pub struct ManagerProcess {
     initialized: bool,
     handoff_attempted: bool,
     adopted: bool,
+    publication_attempted: bool,
 }
 
 /// Retains the launcher-owned manager, guardian, cgroup and journal together.
@@ -469,6 +470,7 @@ impl ManagerProcess {
             initialized,
             handoff_attempted: false,
             adopted: false,
+            publication_attempted: false,
         })
     }
 
@@ -540,6 +542,37 @@ impl ManagerProcess {
             &self.channel,
         )?);
         self.observe_mount(Path::new("/proc"))
+    }
+
+    /// Send a private responder endpoint and cgroup to the retained manager.
+    /// Any outcome consumes this attempt and does not authorize execution.
+    ///
+    /// # Safety
+    /// Authenticate and protect the peer, cgroup, journal, manager and paths;
+    /// exclude all competing writers and retain independent fencing and
+    /// recovery across manager, launcher or peer failure. A successful send
+    /// is not evidence that publication occurred or that a peer is trusted.
+    pub unsafe fn begin_active_response_once(
+        &mut self,
+        peer: &UnixStream,
+        cgroup: &crate::process_lifecycle::Cgroup,
+    ) -> io::Result<()> {
+        if self.publication_attempted {
+            return Err(io::Error::other("manager publication already attempted"));
+        }
+        self.publication_attempted = true;
+        validate_stream_descriptor(peer.as_fd())?;
+        if !self.initialized || !self.adopted || self.root.is_none() || self.namespace.is_none() {
+            return Err(io::Error::other("manager workspace not observed"));
+        }
+        self.channel
+            .set_read_timeout(Some(Duration::from_secs(5)))?;
+        self.channel
+            .set_write_timeout(Some(Duration::from_secs(5)))?;
+        ensure_manager_live(&self.child)?;
+        crate::supervisor_transfer::send_descriptor(&self.channel, cgroup.as_fd())?;
+        crate::supervisor_transfer::send_descriptor(&self.channel, peer.as_fd())?;
+        ensure_manager_live(&self.child)
     }
 
     fn observe_mount(&mut self, proc_path: &Path) -> io::Result<()> {
@@ -725,6 +758,50 @@ fn duplicate_channel(fd: i32) -> io::Result<UnixDatagram> {
         ));
     }
     Ok(UnixDatagram::from(descriptor))
+}
+
+fn validate_stream_descriptor(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let mut socket_type: libc::c_int = 0;
+    let mut length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut socket_type as *mut libc::c_int).cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of_val(&socket_type) || socket_type != libc::SOCK_STREAM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected stream socket",
+        ));
+    }
+    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of_val(&peer) as libc::socklen_t;
+    if unsafe {
+        libc::getpeername(
+            fd.as_raw_fd(),
+            (&mut peer as *mut libc::sockaddr_storage).cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if (length as usize) < std::mem::size_of::<libc::sa_family_t>()
+        || peer.ss_family as libc::c_int != libc::AF_UNIX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected connected local socket",
+        ));
+    }
+    Ok(())
 }
 
 /// Entry point for the internal helper. It never launches a payload.
@@ -918,7 +995,7 @@ pub fn child_main() -> io::Result<()> {
         let _ = channel.send(b"U");
         hold(&manager);
     }
-    let mounted = match unsafe { manager.mount(&namespace, &target) } {
+    let mut mounted = match unsafe { manager.mount(&namespace, &target) } {
         Ok(mounted) => mounted,
         Err(_) => {
             let _ = channel.send(b"U");
@@ -934,6 +1011,41 @@ pub fn child_main() -> io::Result<()> {
         .is_err()
     {
         hold(&mounted);
+    }
+    if initialized {
+        let group = match crate::supervisor_transfer::receive_descriptor_retaining(&channel) {
+            Ok(group) => group,
+            Err(failure) => hold(&(mounted, failure)),
+        };
+        let peer = match crate::supervisor_transfer::receive_descriptor_retaining(&channel) {
+            Ok(peer) => peer,
+            Err(failure) => hold(&(mounted, group, failure)),
+        };
+        let retained_group = match group.try_clone() {
+            Ok(retained) => retained,
+            Err(_) => hold(&(mounted, group, peer)),
+        };
+        // SAFETY: the launcher must authenticate and protect both descriptors.
+        let group = match unsafe { crate::process_lifecycle::Cgroup::from_owned_fd(group) } {
+            Ok(group) => group,
+            Err(_) => hold(&(mounted, retained_group, peer)),
+        };
+        if validate_stream_descriptor(peer.as_fd()).is_err() {
+            hold(&(mounted, group, retained_group, peer));
+        }
+        let peer = UnixStream::from(peer);
+        let mut responder = crate::intent_exchange::IntentResponder::new(peer);
+        // SAFETY: these obligations are imposed on the trusted launcher.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            mounted.respond_active_once(&mut responder, &group, Duration::from_secs(30))
+        }));
+        let disposition = match result {
+            Ok(Ok(())) => b"S",
+            Ok(Err(_)) => b"E",
+            Err(_) => b"P",
+        };
+        let _ = channel.send(disposition);
+        hold(&(mounted, group, retained_group, responder));
     }
     hold(&mounted)
 }
@@ -1136,6 +1248,7 @@ mod tests {
                 initialized: true,
                 handoff_attempted: false,
                 adopted: false,
+                publication_attempted: false,
             },
             barrier,
         ))
@@ -1314,6 +1427,7 @@ mod tests {
             initialized: false,
             handoff_attempted: false,
             adopted: false,
+            publication_attempted: false,
         });
         assert!(manager.0.prepare_once().is_err());
         assert!(manager.0.root().is_none());
@@ -1327,6 +1441,21 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn responder_requires_a_connected_local_stream() -> io::Result<()> {
+        let (stream, _other) = UnixStream::pair()?;
+        validate_stream_descriptor(stream.as_fd())?;
+        let (datagram, _other) = UnixDatagram::pair()?;
+        assert!(validate_stream_descriptor(datagram.as_fd()).is_err());
+        let file = std::fs::File::open("/")?;
+        assert!(validate_stream_descriptor(file.as_fd()).is_err());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let tcp = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let (_accepted, _) = listener.accept()?;
+        assert!(validate_stream_descriptor(tcp.as_fd()).is_err());
+        Ok(())
     }
 
     fn observation_manager(target: &Path) -> io::Result<KillOnDrop> {
@@ -1356,6 +1485,7 @@ mod tests {
             initialized: false,
             handoff_attempted: false,
             adopted: false,
+            publication_attempted: false,
         }))
     }
 
@@ -1537,6 +1667,180 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
         drop(guardian_lock);
         assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper and disposable Btrfs guest"]
+    fn initialized_manager_responds_once_and_retains_workspace() -> io::Result<()> {
+        use crate::intent_exchange::IntentRequester;
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{
+            Backend, JournalPosition, ProtectedJournal, Record, State, TransitionIntent,
+        };
+        use std::io::Write;
+        use std::net::Shutdown;
+
+        for scenario in [
+            "success",
+            "mismatch",
+            "wrong-cgroup",
+            "disconnect",
+            "lost-response",
+            "partial-transfer",
+        ] {
+            let parent = tempfile::Builder::new()
+                .prefix("manager-response-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                        .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+                )?;
+            let cgroup_parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                .ok_or_else(|| io::Error::other("missing cgroup parent"))?;
+            let group_dir = tempfile::Builder::new()
+                .prefix("manager-response-")
+                .tempdir_in(&cgroup_parent)?;
+            let other_dir = tempfile::Builder::new()
+                .prefix("manager-other-")
+                .tempdir_in(&cgroup_parent)?;
+            let group = unsafe { Cgroup::open(group_dir.path()) }?;
+            let other = unsafe { Cgroup::open(other_dir.path()) }?;
+            let source = parent.path().join("source");
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()?
+                    .success()
+            );
+            std::fs::write(source.join("file"), b"baseline")?;
+            let target = parent.path().join("target");
+            std::fs::create_dir(&target)?;
+            let journal_path = new_journal(parent.path(), "journal")?;
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            let initial = Record {
+                version: 1,
+                transaction_id: "response".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+            unsafe { journal.publish_cgroup_identity("response", &group) }
+                .map_err(io::Error::other)?;
+            let previous = JournalPosition {
+                sequence: 0,
+                record: initial.clone(),
+            };
+            let expected = TransitionIntent {
+                version: 1,
+                target: JournalPosition {
+                    sequence: 1,
+                    record: initial.transition(State::Active)?,
+                },
+                previous,
+                recovery: false,
+            };
+            let paths = ManagerPaths {
+                journal: &journal_path,
+                source: &source,
+                parent: parent.path(),
+                target: &target,
+                transaction: "response",
+            };
+            let mut manager = KillOnDrop(
+                match unsafe {
+                    ManagerProcess::spawn_initialized(
+                        Path::new("/backwrap-storage-manager"),
+                        &paths,
+                        Duration::from_secs(10),
+                    )
+                } {
+                    Ok(manager) => manager,
+                    Err(_) => panic!("initialized manager spawn failed"),
+                },
+            );
+            unsafe { manager.0.handoff_journal_once(&journal) }?;
+            manager.0.prepare_once()?;
+            let (owner, manager_peer) = UnixStream::pair()?;
+            let selected_group = if scenario == "wrong-cgroup" {
+                &other
+            } else {
+                &group
+            };
+            if scenario == "partial-transfer" {
+                crate::supervisor_transfer::send_descriptor(&manager.0.channel, group.as_fd())?;
+                drop(journal);
+                assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+                assert_eq!(
+                    manager
+                        .0
+                        .child_mut()
+                        .wait(Duration::from_millis(10))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::TimedOut
+                );
+                manager.0.child_mut().kill()?;
+                manager.0.child_mut().wait(Duration::from_secs(3))?;
+                assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_ok());
+                eprintln!("MANAGER_RESPONSE_SCENARIO_PASSED={scenario}");
+                continue;
+            }
+            unsafe {
+                manager
+                    .0
+                    .begin_active_response_once(&manager_peer, selected_group)
+            }?;
+            assert!(
+                unsafe { manager.0.begin_active_response_once(&manager_peer, &group) }.is_err()
+            );
+            drop(manager_peer);
+            if scenario == "disconnect" {
+                drop(owner);
+            } else if scenario == "lost-response" {
+                let mut owner = owner;
+                let encoded = serde_json::to_vec(&expected).map_err(io::Error::other)?;
+                owner.write_all(&(encoded.len() as u32).to_be_bytes())?;
+                owner.write_all(&encoded)?;
+                owner.shutdown(Shutdown::Both)?;
+            } else {
+                let mut proposal = expected.clone();
+                if scenario == "mismatch" {
+                    proposal.previous.record.transaction_id = "different".into();
+                    proposal.target.record.transaction_id = "different".into();
+                }
+                let result = IntentRequester::new(owner).request(&proposal, Duration::from_secs(3));
+                assert_eq!(result.is_ok(), scenario == "success", "{scenario}");
+            }
+            let mut processed = [0u8; 1];
+            assert_eq!(manager.0.channel.recv(&mut processed)?, 1);
+            assert_eq!(&processed, if scenario == "success" { b"S" } else { b"E" });
+            assert_eq!(
+                journal.head_position()?,
+                Some(if matches!(scenario, "success" | "lost-response") {
+                    expected.target
+                } else {
+                    expected.previous
+                })
+            );
+            assert!(journal.pending_transition()?.is_none());
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            assert_eq!(
+                manager
+                    .0
+                    .child_mut()
+                    .wait(Duration::from_millis(10))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+            drop(journal);
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            manager.0.child_mut().kill()?;
+            manager.0.child_mut().wait(Duration::from_secs(3))?;
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_ok());
+            eprintln!("MANAGER_RESPONSE_SCENARIO_PASSED={scenario}");
+        }
         Ok(())
     }
 
