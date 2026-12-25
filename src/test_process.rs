@@ -30,19 +30,9 @@ impl Run {
 }
 
 pub(crate) fn run_isolated(name: &str) -> io::Result<Run> {
-    let fd_env = std::env::var(ISOLATED_FD);
-    let pid_env = std::env::var(ISOLATED_PID);
-    if fd_env.is_ok() != pid_env.is_ok() {
-        return Err(io::Error::other("incomplete isolated test handshake"));
-    }
-    if let (Ok(raw_fd), Ok(parent_pid)) = (fd_env, pid_env) {
-        let fd: i32 = raw_fd.parse().map_err(io::Error::other)?;
-        let parent: libc::pid_t = parent_pid.parse().map_err(io::Error::other)?;
-        if fd < 3 || unsafe { libc::getppid() } != parent {
-            return Err(io::Error::other("invalid isolated test parent"));
-        }
-        // SAFETY: the isolated launcher supplies this dedicated descriptor.
-        let mut channel = unsafe { UnixStream::from_raw_fd(fd) };
+    let fd_env = std::env::var(ISOLATED_FD).ok();
+    let pid_env = std::env::var(ISOLATED_PID).ok();
+    if let Some(mut channel) = inherited_channel(fd_env.as_deref(), pid_env.as_deref())? {
         channel.set_read_timeout(Some(Duration::from_secs(3)))?;
         let mut marker = [0; 1];
         channel.read_exact(&mut marker)?;
@@ -104,13 +94,62 @@ pub(crate) fn run_isolated(name: &str) -> io::Result<Run> {
     }
 }
 
+fn inherited_channel(
+    fd_env: Option<&str>,
+    pid_env: Option<&str>,
+) -> io::Result<Option<UnixStream>> {
+    if fd_env.is_some() != pid_env.is_some() {
+        return Err(io::Error::other("incomplete isolated test handshake"));
+    }
+    if let (Some(raw_fd), Some(parent_pid)) = (fd_env, pid_env) {
+        let fd: i32 = raw_fd.parse().map_err(io::Error::other)?;
+        let parent: libc::pid_t = parent_pid.parse().map_err(io::Error::other)?;
+        if fd < 3 || unsafe { libc::getppid() } != parent {
+            return Err(io::Error::other("invalid isolated test parent"));
+        }
+        // SAFETY: fcntl duplicates an open descriptor without taking ownership
+        // of the ambient descriptor, and returns a new owned descriptor.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if duplicate < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: duplicate is a newly-owned descriptor; conversion validates
+        // neither its type nor its peer, so check the socket type below.
+        let channel = unsafe { UnixStream::from_raw_fd(duplicate) };
+        let mut socket_type = 0i32;
+        let mut length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                duplicate,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut socket_type as *mut i32).cast(),
+                &mut length,
+            )
+        };
+        if result != 0 || socket_type != libc::SOCK_STREAM {
+            return Err(io::Error::other(
+                "isolated test descriptor is not a stream socket",
+            ));
+        }
+        return Ok(Some(channel));
+    }
+    Ok(None)
+}
+
 struct SpawnGuard(Option<std::process::Child>);
 
 impl Drop for SpawnGuard {
     fn drop(&mut self) {
         if let Some(child) = self.0.as_mut() {
             let _ = child.kill();
-            let _ = child.wait();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
         }
     }
 }
@@ -171,6 +210,24 @@ fn forked_child_retains_cloexec_lock_until_exit() -> io::Result<()> {
 #[test]
 fn isolated_unknown_test_cannot_succeed() {
     assert!(run_isolated("test_process::no_such_test").is_err());
+}
+
+#[test]
+fn isolated_channel_rejects_bad_environment_without_stealing_descriptors() {
+    let parent = unsafe { libc::getppid() }.to_string();
+    assert!(inherited_channel(Some("3"), None).is_err());
+    assert!(inherited_channel(Some("999999"), Some(&parent)).is_err());
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let fd = stream.as_raw_fd().to_string();
+    assert!(inherited_channel(Some(&fd), Some("0")).is_err());
+    let duplicated = inherited_channel(Some(&fd), Some(&parent))
+        .unwrap()
+        .unwrap();
+    drop(duplicated);
+    assert!(stream.local_addr().is_ok());
+    let file = std::fs::File::open("/dev/null").unwrap();
+    assert!(inherited_channel(Some(&file.as_raw_fd().to_string()), Some(&parent)).is_err());
+    assert!(file.metadata().is_ok());
 }
 
 #[cfg(test)]
