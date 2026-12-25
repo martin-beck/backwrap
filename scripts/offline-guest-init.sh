@@ -146,9 +146,11 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        [ -x /backwrap-recovery-custodian ] || result=1
         if [ -x /backwrap-recovery-custodian ]; then
             BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact recovery_custodian::tests::execed_custodian_fences_process_after_observed_guardian_exit --nocapture > /tmp/custodian.log 2>&1 || result=$?
             cat /tmp/custodian.log
+            grep -q "^test recovery_custodian::tests::execed_custodian_fences_process_after_observed_guardian_exit ... ok$" /tmp/custodian.log || result=1
             grep -q "^CUSTODIAN_EXECED_FENCE=passed$" /tmp/custodian.log || result=1
             grep -q "test result: ok. 1 passed; 0 failed" /tmp/custodian.log || result=1
         fi

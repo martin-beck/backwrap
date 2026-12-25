@@ -63,6 +63,8 @@ cp "$owner" "$root/backwrap-transaction-owner"
 cp "$offline_supervisor" "$root/backwrap-offline-supervisor"
 cp "$storage_manager" "$root/backwrap-storage-manager"
 cp "$manager_observer" "$root/backwrap-manager-observer"
+: "${BACKWRAP_RECOVERY_CUSTODIAN:?set BACKWRAP_RECOVERY_CUSTODIAN to the built custodian binary}"
+[ -x "$BACKWRAP_RECOVERY_CUSTODIAN" ] || exit 1
 if [ -n "${BACKWRAP_RECOVERY_CUSTODIAN:-}" ]; then
     cp "$BACKWRAP_RECOVERY_CUSTODIAN" "$root/backwrap-recovery-custodian"
 fi

@@ -334,8 +334,30 @@ mod tests {
         fn drop(&mut self) {
             if matches!(self.0.try_wait(), Ok(None)) {
                 let _ = self.0.kill();
-                let _ = self.0.wait();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    match self.0.try_wait() {
+                        Ok(Some(_)) | Err(_) => return,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
             }
+        }
+    }
+
+    fn wait_child(child: &mut Child) -> io::Result<std::process::ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "child did not exit",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -373,7 +395,7 @@ mod tests {
                 _ => &mut launcher,
             };
             victim.0.kill().unwrap();
-            victim.0.wait().unwrap();
+            wait_child(&mut victim.0).unwrap();
             monitor.join().unwrap().unwrap();
         }
     }
@@ -382,7 +404,7 @@ mod tests {
     fn dead_or_invalid_identity_never_reports_ready() {
         let (mut process, fd) = child();
         process.0.kill().unwrap();
-        process.0.wait().unwrap();
+        wait_child(&mut process.0).unwrap();
         let (_other, other_fd) = child();
         let (_third, third_fd) = child();
         let (reader, mut writer) = UnixStream::pair().unwrap();
@@ -491,6 +513,30 @@ mod tests {
             group_dir.path().join("cgroup.procs"),
             manager.0.id().to_string(),
         )?;
+        match unsafe {
+            CustodianProcess::spawn(
+                Path::new("/bin/busybox"),
+                &group,
+                &manager_fd,
+                &guardian_fd,
+                &launcher_fd,
+                Duration::from_secs(3),
+            )
+        } {
+            Err(error) => match *error {
+                StartError::AfterSpawn { process, .. } => {
+                    let (child, _channel) = process.into_parts();
+                    let mut retained = Process(child);
+                    wait_child(&mut retained.0)?;
+                }
+                StartError::BeforeSpawn(error) => return Err(error),
+            },
+            Ok(process) => {
+                let (child, _channel) = process.into_parts();
+                let _retained = Process(child);
+                return Err(io::Error::other("invalid custodian unexpectedly ready"));
+            }
+        }
         let custodian = match unsafe {
             CustodianProcess::spawn(
                 Path::new("/backwrap-recovery-custodian"),
@@ -513,15 +559,15 @@ mod tests {
         let (custodian_child, mut control) = custodian.into_parts();
         let mut cleanup = Process(custodian_child);
         guardian.0.kill()?;
-        guardian.0.wait()?;
+        wait_child(&mut guardian.0)?;
         let mut status = [0];
         control.set_read_timeout(Some(Duration::from_secs(5)))?;
         control.read_exact(&mut status)?;
         assert_eq!(status, *b"F");
-        assert!(manager.0.wait()?.signal().is_some());
+        assert!(wait_child(&mut manager.0)?.signal().is_some());
         assert!(!group.populated()?);
         cleanup.0.kill()?;
-        cleanup.0.wait()?;
+        wait_child(&mut cleanup.0)?;
         eprintln!("CUSTODIAN_EXECED_FENCE=passed");
         Ok(())
     }
