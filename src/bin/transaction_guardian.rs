@@ -271,7 +271,7 @@ fn manager_recovery_watchdog(
     let group_copy = group.try_clone();
     if setup_failed || group_copy.is_err() {
         unsafe { fence_failed_manager_start(&manager, group_copy.ok(), timeout) };
-        let _ = socket.send(b"U");
+        send_watchdog_status(&socket, b'U');
         loop {
             std::thread::park();
             std::hint::black_box((&socket, &group, &manager, &launcher));
@@ -284,7 +284,7 @@ fn manager_recovery_watchdog(
         Ok(group) => group,
         Err(_) => {
             unsafe { fence_failed_manager_start(&manager, None, timeout) };
-            let _ = socket.send(b"U");
+            send_watchdog_status(&socket, b'U');
             loop {
                 std::thread::park();
                 std::hint::black_box((&socket, &group, &manager, &launcher));
@@ -297,10 +297,24 @@ fn manager_recovery_watchdog(
             &socket, &validated, &manager, &launcher, timeout,
         )
     };
-    let _ = socket.send(if fenced.is_ok() { b"F" } else { b"U" });
+    send_watchdog_status(&socket, if fenced.is_ok() { b'F' } else { b'U' });
     loop {
         std::thread::park();
         std::hint::black_box((&socket, &group, &validated, &manager, &launcher));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_watchdog_status(socket: &std::os::unix::net::UnixDatagram, status: u8) {
+    use std::os::fd::AsRawFd;
+    // Never block recovery custody on a full or abandoned status channel.
+    unsafe {
+        libc::send(
+            socket.as_raw_fd(),
+            (&status as *const u8).cast(),
+            1,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        );
     }
 }
 
@@ -575,8 +589,32 @@ fn serve_status_once(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::io::Read;
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
     use std::time::Duration;
+
+    #[test]
+    fn watchdog_status_is_best_effort_on_full_or_closed_socket() {
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        super::send_watchdog_status(&sender, b'F');
+        let mut status = [0];
+        receiver.recv(&mut status).unwrap();
+        assert_eq!(status, *b"F");
+
+        sender.set_nonblocking(true).unwrap();
+        loop {
+            match sender.send(b"x") {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("unexpected datagram error: {error}"),
+            }
+        }
+        sender.set_nonblocking(false).unwrap();
+        let started = std::time::Instant::now();
+        super::send_watchdog_status(&sender, b'U');
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(receiver);
+        super::send_watchdog_status(&sender, b'U');
+    }
 
     #[test]
     fn status_listener_survives_disconnect_and_never_grants_recovery() {
