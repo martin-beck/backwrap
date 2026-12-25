@@ -14185,6 +14185,7 @@ mod tests {
             std::fs::create_dir(root.join("entries")).unwrap();
             std::fs::create_dir(root.join("staging")).unwrap();
             std::fs::write(root.join("lock"), b"").unwrap();
+            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             // SAFETY: this disposable guest protects all test paths and journal access.
             let journal = unsafe { ProtectedJournal::open(&root) }.unwrap();
             unsafe {
@@ -14203,7 +14204,6 @@ mod tests {
             let (journal, layer) = storage_owner.prepared_parts().unwrap();
             let target = storage.join("merged");
             std::fs::create_dir(&target).unwrap();
-            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let _mount = namespace
                 .mount_overlay(&storage.join("baseline"), layer, &target)
                 .unwrap();
@@ -14905,6 +14905,7 @@ mod tests {
             std::fs::create_dir(root.join("entries")).unwrap();
             std::fs::create_dir(root.join("staging")).unwrap();
             std::fs::write(root.join("lock"), b"").unwrap();
+            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let mut journal =
                 unsafe { crate::transaction_record::ProtectedJournal::open(&root) }.unwrap();
             let record = crate::transaction_record::Record {
@@ -14929,7 +14930,6 @@ mod tests {
             unsafe { layer.bind_btrfs_journal(&journal, "owner-mounted") }.unwrap();
             let target = storage.join("merged");
             std::fs::create_dir(&target).unwrap();
-            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let _mount = namespace
                 .mount_overlay(&storage.join("baseline"), &mut layer, &target)
                 .unwrap();

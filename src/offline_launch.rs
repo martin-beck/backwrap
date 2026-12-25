@@ -1539,6 +1539,7 @@ mod tests {
         std::fs::create_dir(root.path().join("entries"))?;
         std::fs::create_dir(root.path().join("staging"))?;
         std::fs::write(root.path().join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         // SAFETY: this disposable guest owns and protects the journal and cgroup.
         let journal = unsafe { ProtectedJournal::open(root.path()) }?;
         unsafe {
@@ -1556,7 +1557,6 @@ mod tests {
         std::fs::create_dir(&group_path)?;
         let mut storage = unsafe { PreparingStorageOwner::new(journal, "offline-payload".into()) };
         unsafe { storage.prepare(&source, parent.path()) }?;
-        let namespace = PrivateMountNamespace::enter()?;
         // Open and associate the cgroup in the same mount namespace as the launcher.
         let group = unsafe { Cgroup::open(&group_path) }?;
         unsafe {
@@ -1905,6 +1905,7 @@ mod tests {
         std::fs::create_dir(root.path().join("entries"))?;
         std::fs::create_dir(root.path().join("staging"))?;
         std::fs::write(root.path().join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         let journal = unsafe { ProtectedJournal::open(root.path()) }?;
         unsafe {
             journal.initialize(&Record {
@@ -1921,7 +1922,6 @@ mod tests {
         std::fs::create_dir(&group_path)?;
         let mut storage = unsafe { PreparingStorageOwner::new(journal, "inactive-mount".into()) };
         unsafe { storage.prepare(&source, parent.path()) }?;
-        let namespace = PrivateMountNamespace::enter()?;
         let group = unsafe { Cgroup::open(&group_path) }?;
         unsafe {
             storage
@@ -2033,6 +2033,7 @@ mod tests {
         std::fs::create_dir(root.path().join("entries"))?;
         std::fs::create_dir(root.path().join("staging"))?;
         std::fs::write(root.path().join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         let journal = unsafe { ProtectedJournal::open(root.path()) }?;
         unsafe {
             journal.initialize(&Record {
@@ -2049,7 +2050,6 @@ mod tests {
         std::fs::create_dir(&group_path)?;
         let mut storage = unsafe { PreparingStorageOwner::new(journal, "guarded-mounted".into()) };
         unsafe { storage.prepare(&source, parent.path()) }?;
-        let namespace = PrivateMountNamespace::enter()?;
         let group = unsafe { Cgroup::open(&group_path) }?;
         unsafe {
             storage
@@ -2217,6 +2217,7 @@ mod tests {
         std::fs::create_dir(root.path().join("entries"))?;
         std::fs::create_dir(root.path().join("staging"))?;
         std::fs::write(root.path().join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         let journal = unsafe { ProtectedJournal::open(root.path()) }?;
         unsafe {
             journal.initialize(&Record {
@@ -2231,7 +2232,6 @@ mod tests {
         )
         .join("guarded-descriptor");
         std::fs::create_dir(&group_path)?;
-        let namespace = PrivateMountNamespace::enter()?;
         let parent_fd = std::fs::File::open(parent.path())?;
         let source_fd = std::fs::File::open(&source)?;
         let mut storage =
