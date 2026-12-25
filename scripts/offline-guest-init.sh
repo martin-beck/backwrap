@@ -127,6 +127,15 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^EXTERNAL_ACTIVE_GATE_SCENARIO_PASSED=published-no-watchdog$" /tmp/manager-observation.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::initialized_manager_responds_once_and_retains_workspace --nocapture > /tmp/manager-response.log 2>&1 || result=$?
+        cat /tmp/manager-response.log
+        grep -q "^test manager_process::tests::initialized_manager_responds_once_and_retains_workspace ... ok$" /tmp/manager-response.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-response.log || result=1
+        for scenario in success mismatch wrong-cgroup disconnect lost-response partial-transfer; do
+            grep -q "^MANAGER_RESPONSE_SCENARIO_PASSED=$scenario$" /tmp/manager-response.log || result=1
+        done
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::guarded_initialized_manager_fences_after_manager_death --nocapture > /tmp/guarded-manager.log 2>&1 || result=$?
         cat /tmp/guarded-manager.log
         grep -q "^test manager_process::tests::guarded_initialized_manager_fences_after_manager_death ... ok$" /tmp/guarded-manager.log || result=1

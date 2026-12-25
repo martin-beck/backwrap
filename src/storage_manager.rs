@@ -6,11 +6,17 @@
 use std::io;
 use std::os::fd::AsFd;
 use std::path::Path;
+use std::time::Duration;
 
+use crate::intent_exchange::IntentResponder;
 use crate::overlay_mount::PrivateMountNamespace;
+use crate::process_lifecycle::Cgroup;
 use crate::storage::DescriptorStorageOwner;
 use crate::storage_workspace::MountedDescriptorWorkspace;
-use crate::transaction_record::{Backend, JournalPosition, ProtectedJournal, Record, State};
+use crate::transaction_record::{
+    Backend, JournalPosition, OneShotTransitionAuthorizer, ProtectedJournal, Record, State,
+    TransitionIntent,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -214,7 +220,10 @@ impl StorageManager {
         self.phase = Phase::Uncertain;
         let mounted =
             unsafe { MountedDescriptorWorkspace::mount(&mut self.owner, namespace, target) }?;
-        Ok(ManagedWorkspace { mounted })
+        Ok(ManagedWorkspace {
+            mounted,
+            active_attempted: false,
+        })
     }
 
     fn require(&self, phase: Phase) -> io::Result<()> {
@@ -227,10 +236,11 @@ impl StorageManager {
     }
 }
 
-/// A manager-retained mount with no journal mutation or lock transfer API.
+/// A manager-retained mount with no journal lock transfer API.
 #[must_use = "retain the workspace until all users stop and unmount succeeds"]
 pub struct ManagedWorkspace<'a> {
     mounted: MountedDescriptorWorkspace<'a>,
+    active_attempted: bool,
 }
 
 impl ManagedWorkspace<'_> {
@@ -243,6 +253,69 @@ impl ManagedWorkspace<'_> {
     /// Observe the retained overlay root, without authorizing execution.
     pub fn verify_active_root(&self) -> io::Result<()> {
         self.mounted.verify_active_root()
+    }
+
+    /// Attempt the owner request once while retaining the mount and journal.
+    /// An error or panic consumes the attempt and requires independent recovery.
+    /// A response is not authority to execute, clean up, or release custody.
+    ///
+    /// # Safety
+    /// Authenticate and protect the peer, cgroup, journal, mount and paths;
+    /// establish operation completion and authorization independently, exclude
+    /// all other journal writers, and retain independent fencing and recovery
+    /// across all failures, including manager or responder death. Observations
+    /// of the mount and cgroup do not establish these obligations.
+    pub unsafe fn respond_active_once(
+        &mut self,
+        responder: &mut IntentResponder,
+        cgroup: &Cgroup,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if self.active_attempted {
+            return Err(io::Error::other("active publication already attempted"));
+        }
+        self.active_attempted = true;
+        self.verify_active_root()?;
+        let journal = self.mounted.journal();
+        journal.verify_cgroup_identity(cgroup)?;
+        if journal.pending_transition()?.is_some() {
+            return Err(io::Error::other("pending transition requires recovery"));
+        }
+        let previous = journal
+            .head_position()?
+            .ok_or_else(|| io::Error::other("missing preparing journal"))?;
+        if previous.sequence != 0 || previous.record.state != State::Preparing {
+            return Err(io::Error::other("unexpected preparing journal position"));
+        }
+        let expected = TransitionIntent {
+            version: 1,
+            target: JournalPosition {
+                sequence: previous.sequence + 1,
+                record: previous.record.transition(State::Active)?,
+            },
+            previous,
+            recovery: false,
+        };
+        responder.respond(&expected, timeout, &mut |proposal| {
+            self.mounted.verify_active_root()?;
+            let journal = self.mounted.journal();
+            journal.verify_cgroup_identity(cgroup)?;
+            let mut authorizer = OneShotTransitionAuthorizer::new(|actual: &TransitionIntent| {
+                if actual != proposal {
+                    return Err(io::Error::other("journal transition differs from proposal"));
+                }
+                Ok(())
+            });
+            // SAFETY: this method retains the caller publication obligations.
+            unsafe { journal.append_authorized_once(State::Active, &mut authorizer) }
+                .map_err(io::Error::other)?;
+            if journal.head_position()?.as_ref() != Some(&expected.target)
+                || journal.pending_transition()?.is_some()
+            {
+                return Err(io::Error::other("active publication remains uncertain"));
+            }
+            Ok(())
+        })
     }
 
     /// Unmount after independently establishing all users have stopped.
