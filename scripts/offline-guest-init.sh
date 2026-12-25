@@ -66,6 +66,13 @@ export BACKWRAP_FIXTURE_HELPER=/backwrap-exec-helper
 export BACKWRAP_FIXTURE_RUNNER=/offline-fixture-child
 /offline-fixture-test --exact offline_fixture_in_disposable_guest --ignored --nocapture
 result=$?
+if [ "$result" -eq 0 ] && [ -x /manager-custody-test ]; then
+    BACKWRAP_CUSTODY_TEST_MANAGER=/backwrap-storage-manager /manager-custody-test --exact malformed_journal_transfer_stays_held_by_actual_manager --nocapture > /tmp/manager-custody.log 2>&1 || result=$?
+    cat /tmp/manager-custody.log
+    grep -q "^test malformed_journal_transfer_stays_held_by_actual_manager ... ok$" /tmp/manager-custody.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-custody.log || result=1
+    if [ "$result" -eq 0 ]; then echo "MANAGER_CUSTODY_EXECUTABLE_TEST=passed"; fi
+fi
 if [ "$result" -eq 0 ] && [ ! -x /usr/bin/btrfs ]; then
     mount -t cgroup2 cgroup2 /sys/fs/cgroup || result=$?
     mkdir /sys/fs/cgroup/backwrap-test-parent || result=$?

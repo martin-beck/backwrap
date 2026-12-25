@@ -244,6 +244,21 @@ pub fn receive(socket: &UnixDatagram) -> io::Result<OwnedFd> {
 
 /// Receive one descriptor without authenticating its sender or identity.
 pub(crate) fn receive_descriptor(socket: &UnixDatagram) -> io::Result<OwnedFd> {
+    receive_descriptor_retaining(socket).map_err(|failure| failure.error)
+}
+
+/// A malformed custody transfer retains every descriptor installed by recvmsg.
+/// This does not authenticate any descriptor or establish recovery authority.
+#[derive(Debug)]
+#[must_use = "retain received descriptors until independent custody is established"]
+pub(crate) struct DescriptorReceiveError {
+    pub error: io::Error,
+    pub descriptors: Vec<OwnedFd>,
+}
+
+pub(crate) fn receive_descriptor_retaining(
+    socket: &UnixDatagram,
+) -> Result<OwnedFd, DescriptorReceiveError> {
     let mut byte = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -259,9 +274,14 @@ pub(crate) fn receive_descriptor(socket: &UnixDatagram) -> io::Result<OwnedFd> {
     // SAFETY: all message pointers and buffers are valid for this call.
     let count = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
     if count < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(DescriptorReceiveError {
+            error: io::Error::last_os_error(),
+            descriptors: Vec::new(),
+        });
     }
     let mut fds = Vec::new();
+    let mut invalid_control = false;
+    let mut rights_headers = 0usize;
     // SAFETY: recvmsg initialized the ancillary buffer and CMSG macros bound iteration.
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&msg);
@@ -272,7 +292,9 @@ pub(crate) fn receive_descriptor(socket: &UnixDatagram) -> io::Result<OwnedFd> {
                 && (*header).cmsg_type == libc::SCM_RIGHTS
                 && len >= base
             {
+                rights_headers += 1;
                 let bytes = len - base;
+                invalid_control |= bytes == 0 || bytes % mem::size_of::<libc::c_int>() != 0;
                 for index in 0..bytes / mem::size_of::<libc::c_int>() {
                     let fd = libc::CMSG_DATA(header)
                         .cast::<libc::c_int>()
@@ -280,6 +302,8 @@ pub(crate) fn receive_descriptor(socket: &UnixDatagram) -> io::Result<OwnedFd> {
                         .read_unaligned();
                     fds.push(OwnedFd::from_raw_fd(fd));
                 }
+            } else {
+                invalid_control = true;
             }
             header = libc::CMSG_NXTHDR(&msg, header);
         }
@@ -287,12 +311,14 @@ pub(crate) fn receive_descriptor(socket: &UnixDatagram) -> io::Result<OwnedFd> {
     if count != 1
         || byte != b'P'
         || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
+        || invalid_control
+        || rights_headers != 1
         || fds.len() != 1
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid descriptor transfer",
-        ));
+        return Err(DescriptorReceiveError {
+            error: io::Error::new(io::ErrorKind::InvalidData, "invalid descriptor transfer"),
+            descriptors: fds,
+        });
     }
     Ok(fds.pop().unwrap())
 }
@@ -462,6 +488,145 @@ mod tests {
         retained.read_to_string(&mut text).unwrap();
         assert_eq!(text, "retained");
         assert_eq!(file.stream_position().unwrap(), 8);
+    }
+
+    #[test]
+    fn malformed_custody_transfer_retains_installed_lock_descriptors() -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let run = crate::test_process::run_isolated(
+            "supervisor_transfer::tests::malformed_custody_transfer_retains_installed_lock_descriptors",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+
+        for (marker, count, truncated) in [(b'X', 1, false), (b'P', 2, false), (b'P', 80, true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("lock");
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            let (receiver, sender) = UnixDatagram::pair().unwrap();
+            let mut byte = marker;
+            let mut iov = libc::iovec {
+                iov_base: (&mut byte as *mut u8).cast(),
+                iov_len: 1,
+            };
+            let mut control = vec![0usize; 128];
+            let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen =
+                unsafe { libc::CMSG_SPACE((count * mem::size_of::<libc::c_int>()) as u32) }
+                    as usize;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len =
+                    libc::CMSG_LEN((count * mem::size_of::<libc::c_int>()) as u32) as usize;
+                for index in 0..count {
+                    libc::CMSG_DATA(cmsg)
+                        .cast::<libc::c_int>()
+                        .add(index)
+                        .write_unaligned(file.as_raw_fd());
+                }
+                assert_eq!(
+                    libc::sendmsg(sender.as_raw_fd(), &msg, libc::MSG_NOSIGNAL),
+                    1
+                );
+            }
+            let failure = receive_descriptor_retaining(&receiver).unwrap_err();
+            assert_eq!(failure.error.kind(), io::ErrorKind::InvalidData);
+            assert!(!failure.descriptors.is_empty());
+            for descriptor in &failure.descriptors {
+                assert_ne!(
+                    unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFD) }
+                        & libc::FD_CLOEXEC,
+                    0
+                );
+            }
+            if truncated {
+                assert!(failure.descriptors.len() < count);
+            } else {
+                assert_eq!(failure.descriptors.len(), count);
+            }
+            drop(file);
+            let contender = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(&path)
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                -1
+            );
+            assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+            drop(failure);
+            assert_eq!(
+                unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+        }
+        run.finish()
+    }
+
+    #[test]
+    fn custody_transfer_rejects_unexpected_kernel_credentials_and_retains_lock() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "supervisor_transfer::tests::custody_transfer_rejects_unexpected_kernel_credentials_and_retains_lock",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        let enabled: libc::c_int = 1;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    receiver.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PASSCRED,
+                    (&enabled as *const libc::c_int).cast(),
+                    mem::size_of_val(&enabled) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        send_descriptor(&sender, file.as_fd()).unwrap();
+        let failure = receive_descriptor_retaining(&receiver).unwrap_err();
+        assert_eq!(failure.error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(failure.descriptors.len(), 1);
+        drop(file);
+        let contender = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        drop(failure);
+        assert_eq!(
+            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        run.finish()
     }
 
     #[test]
