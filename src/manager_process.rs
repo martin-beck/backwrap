@@ -1085,6 +1085,8 @@ mod tests {
     #[test]
     fn status_and_root_transfer_report_disconnected_peer() -> io::Result<()> {
         let (sender, peer) = UnixDatagram::pair()?;
+        // A concurrently forked child can transiently retain a peer duplicate.
+        peer.shutdown(std::net::Shutdown::Read)?;
         drop(peer);
         assert!(send_status(&sender).is_err());
         let (sender, peer) = UnixDatagram::pair()?;
@@ -1096,6 +1098,17 @@ mod tests {
         drop(peer);
         let root = std::fs::File::open("/")?;
         assert!(send_root(&sender, root.as_fd()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_rejects_status_even_if_peer_descriptor_is_retained() -> io::Result<()> {
+        let (sender, peer) = UnixDatagram::pair()?;
+        let retained = peer.try_clone()?;
+        drop(peer);
+        send_status(&sender)?;
+        retained.shutdown(std::net::Shutdown::Read)?;
+        assert!(send_status(&sender).is_err());
         Ok(())
     }
 
@@ -1344,6 +1357,7 @@ mod tests {
         let mut mounted = unsafe { manager.mount(&namespace, &target) }?;
         mounted.verify_active_root()?;
         let (sender, peer) = UnixDatagram::pair()?;
+        peer.shutdown(std::net::Shutdown::Read)?;
         drop(peer);
         assert!(send_status(&sender).is_err());
         assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&journal) }.is_err());
