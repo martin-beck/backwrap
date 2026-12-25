@@ -222,6 +222,9 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_OBSERVER_SCENARIO_PASSED=landlock-unavailable owner=true$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_OWNER_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_PREPARATION_POST_FAILURE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        for scenario in success owner-stall manager-stall partial-write lost-ack monitor-loss; do
+            grep -q "^RETAINED_OWNER_MANAGER_INTENT=retained-intent-$scenario$" /tmp/guarded-observer.log || result=1
+        done
         grep -q "^GUARDED_CUSTODIAN_DEATH_FENCED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_MONITOR_PANIC_FENCED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_MONITOR_DISCONNECTED=passed$" /tmp/guarded-observer.log || result=1
