@@ -75,7 +75,7 @@ impl ManagerProcess {
         paths: &ManagerPaths<'_>,
         timeout: Duration,
     ) -> Result<Self, StartError> {
-        unsafe { Self::spawn_inner(executable, paths, timeout, false) }
+        unsafe { Self::spawn_inner(executable, paths, timeout, false, false) }
     }
 
     /// Spawn a manager waiting for an independently guarded journal lock.
@@ -88,7 +88,20 @@ impl ManagerProcess {
         paths: &ManagerPaths<'_>,
         timeout: Duration,
     ) -> Result<Self, StartError> {
-        unsafe { Self::spawn_inner(executable, paths, timeout, true) }
+        unsafe { Self::spawn_inner(executable, paths, timeout, true, false) }
+    }
+
+    /// Spawn a manager for a guardian-held, already initialized journal.
+    ///
+    /// # Safety
+    /// Satisfy `spawn_managed` and `StorageManager::from_initialized_journal`.
+    /// The caller must fence all writers on any ambiguous handoff.
+    pub unsafe fn spawn_initialized(
+        executable: &Path,
+        paths: &ManagerPaths<'_>,
+        timeout: Duration,
+    ) -> Result<Self, StartError> {
+        unsafe { Self::spawn_inner(executable, paths, timeout, true, true) }
     }
 
     unsafe fn spawn_inner(
@@ -96,6 +109,7 @@ impl ManagerProcess {
         paths: &ManagerPaths<'_>,
         timeout: Duration,
         managed: bool,
+        initialized: bool,
     ) -> Result<Self, StartError> {
         if timeout.is_zero()
             || !executable.is_absolute()
@@ -150,7 +164,9 @@ impl ManagerProcess {
                 Ok(())
             });
         }
-        if managed {
+        if initialized {
+            command.arg("--initialized-journal");
+        } else if managed {
             command.arg("--managed-journal");
         }
         let child = command.spawn().map_err(StartError::BeforeSpawn)?;
@@ -470,9 +486,10 @@ pub fn child_main() -> io::Result<()> {
         .and_then(|v| v.into_string().ok())
         .filter(|v| !v.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid transaction"))?;
-    let managed = match args.next() {
-        None => false,
-        Some(value) if value == "--managed-journal" => true,
+    let (managed, initialized) = match args.next() {
+        None => (false, false),
+        Some(value) if value == "--managed-journal" => (true, false),
+        Some(value) if value == "--initialized-journal" => (true, true),
         Some(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -505,14 +522,17 @@ pub fn child_main() -> io::Result<()> {
                 hold(&failure);
             }
         };
-        let manager =
-            match unsafe { StorageManager::from_protected_journal(adopted, transaction.clone()) } {
-                Ok(manager) => manager,
-                Err(failure) => {
-                    let _ = channel.send(b"U");
-                    hold(&failure);
-                }
-            };
+        let manager = match if initialized {
+            unsafe { StorageManager::from_initialized_journal(adopted, transaction.clone()) }
+        } else {
+            unsafe { StorageManager::from_protected_journal(adopted, transaction.clone()) }
+        } {
+            Ok(manager) => manager,
+            Err(failure) => {
+                let _ = channel.send(b"U");
+                hold(&failure);
+            }
+        };
         if !matches!(channel.send(b"A"), Ok(1)) {
             hold(&manager);
         }
@@ -595,7 +615,7 @@ pub fn child_main() -> io::Result<()> {
             }
         },
     };
-    if manager.initialize().is_err()
+    if (!initialized && manager.initialize().is_err())
         || unsafe { manager.prepare_layer(&parent, "overlay") }.is_err()
         || unsafe { manager.prepare_baseline(&source, "baseline") }.is_err()
     {
@@ -979,6 +999,69 @@ mod tests {
         assert!(
             unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }.is_ok()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper and disposable Btrfs guest"]
+    fn initialized_manager_prepares_after_adopting_existing_journal() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::Builder::new()
+            .prefix("initialized-manager-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"baseline")?;
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target)?;
+        let journal_path = new_journal(parent.path(), "journal")?;
+        let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "initialized".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+        let guardian_lock = journal.duplicate_lock_for_guardian()?;
+        let paths = ManagerPaths {
+            journal: &journal_path,
+            source: &source,
+            parent: parent.path(),
+            target: &target,
+            transaction: "initialized",
+        };
+        let mut manager = KillOnDrop(
+            match unsafe {
+                ManagerProcess::spawn_initialized(
+                    Path::new("/backwrap-storage-manager"),
+                    &paths,
+                    Duration::from_secs(10),
+                )
+            } {
+                Ok(manager) => manager,
+                Err(_) => panic!("initialized manager spawn failed"),
+            },
+        );
+        unsafe { manager.0.handoff_journal_once(&journal) }?;
+        manager.0.prepare_once()?;
+        assert_eq!(journal.head_position()?.unwrap().record, initial);
+        assert_eq!(journal.head_position()?.unwrap().sequence, 0);
+        manager.0.child_mut().kill()?;
+        manager.0.child_mut().wait(Duration::from_secs(3))?;
+        drop(journal);
+        assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+        drop(guardian_lock);
+        assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_ok());
         Ok(())
     }
 
