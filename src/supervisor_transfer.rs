@@ -251,12 +251,12 @@ pub(crate) fn receive_descriptor(socket: &UnixDatagram) -> io::Result<OwnedFd> {
 /// This does not authenticate any descriptor or establish recovery authority.
 #[derive(Debug)]
 #[must_use = "retain received descriptors until independent custody is established"]
-pub(crate) struct DescriptorReceiveError {
+pub struct DescriptorReceiveError {
     pub error: io::Error,
     pub descriptors: Vec<OwnedFd>,
 }
 
-pub(crate) fn receive_descriptor_retaining(
+pub fn receive_descriptor_retaining(
     socket: &UnixDatagram,
 ) -> Result<OwnedFd, DescriptorReceiveError> {
     let mut byte = 0u8;

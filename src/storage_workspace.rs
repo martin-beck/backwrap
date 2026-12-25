@@ -399,6 +399,7 @@ mod tests {
         std::fs::create_dir(journal_root.path().join("entries"))?;
         std::fs::create_dir(journal_root.path().join("staging"))?;
         std::fs::write(journal_root.path().join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         let journal = unsafe { ProtectedJournal::open(journal_root.path()) }?;
         unsafe {
             journal.initialize(&Record {
@@ -408,7 +409,6 @@ mod tests {
                 state: State::Preparing,
             })
         }?;
-        let namespace = PrivateMountNamespace::enter()?;
         let open = |path: &Path| {
             fs::open(
                 path,
@@ -495,6 +495,7 @@ mod tests {
         std::fs::create_dir(root.path().join("entries"))?;
         std::fs::create_dir(root.path().join("staging"))?;
         std::fs::write(root.path().join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         // SAFETY: this disposable guest owns and protects the journal.
         let journal = unsafe { ProtectedJournal::open(root.path()) }?;
         unsafe {
@@ -506,7 +507,6 @@ mod tests {
             })
         }?;
         let mut owner = unsafe { PreparingStorageOwner::new(journal, "workspace".into()) };
-        let namespace = PrivateMountNamespace::enter()?;
         let target = parent.path().join("merged");
         std::fs::create_dir(&target)?;
         assert!(

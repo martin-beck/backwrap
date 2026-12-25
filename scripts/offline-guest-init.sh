@@ -66,16 +66,21 @@ export BACKWRAP_FIXTURE_HELPER=/backwrap-exec-helper
 export BACKWRAP_FIXTURE_RUNNER=/offline-fixture-child
 /offline-fixture-test --exact offline_fixture_in_disposable_guest --ignored --nocapture
 result=$?
+if [ "$result" -eq 0 ]; then
+    mount -t cgroup2 cgroup2 /sys/fs/cgroup || result=$?
+    mkdir /sys/fs/cgroup/backwrap-test-parent || result=$?
+fi
 if [ "$result" -eq 0 ] && [ -x /manager-custody-test ]; then
-    BACKWRAP_CUSTODY_TEST_MANAGER=/backwrap-storage-manager /manager-custody-test --exact malformed_journal_transfer_stays_held_by_actual_manager --nocapture > /tmp/manager-custody.log 2>&1 || result=$?
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_CUSTODY_TEST_MANAGER=/backwrap-storage-manager BACKWRAP_CUSTODY_PRIVILEGED=1 /manager-custody-test --exact malformed_journal_transfer_stays_held_by_actual_manager --nocapture > /tmp/manager-custody.log 2>&1 || result=$?
     cat /tmp/manager-custody.log
     grep -q "^test malformed_journal_transfer_stays_held_by_actual_manager ... ok$" /tmp/manager-custody.log || result=1
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-custody.log || result=1
+    grep -q "^MANAGER_NAMESPACE_FAILURE_CUSTODY=passed$" /tmp/manager-custody.log || result=1
+    grep -q "^MANAGER_POST_ADOPTION_CUSTODY_BOTH_STATES=passed$" /tmp/manager-custody.log || result=1
+    grep -q "^OWNER_NAMESPACE_FAILURE_CUSTODY=passed$" /tmp/manager-custody.log || result=1
     if [ "$result" -eq 0 ]; then echo "MANAGER_CUSTODY_EXECUTABLE_TEST=passed"; fi
 fi
 if [ "$result" -eq 0 ] && [ ! -x /usr/bin/btrfs ]; then
-    mount -t cgroup2 cgroup2 /sys/fs/cgroup || result=$?
-    mkdir /sys/fs/cgroup/backwrap-test-parent || result=$?
     mkdir /btrfs || result=$?
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
@@ -93,12 +98,6 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     if [ "$result" -eq 0 ]; then
         mkdir /btrfs/identity-test || result=$?
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs/identity-test /identity-test --exact storage_snapshot::tests::btrfs_snapshot_retains_tree_and_rejects_nested_subvolume --ignored --nocapture || result=$?
-    fi
-    if [ "$result" -eq 0 ]; then
-        mount -t cgroup2 cgroup2 /sys/fs/cgroup || result=$?
-    fi
-    if [ "$result" -eq 0 ]; then
-        mkdir /sys/fs/cgroup/backwrap-test-parent || result=$?
     fi
     if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact offline_launch::tests::restricted_workspace_payload_executes_without_host_workspace_changes --nocapture > /tmp/offline-payload-test.log 2>&1 || result=$?
@@ -160,6 +159,13 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         for scenario in file directory; do
             grep -q "^MANAGER_LIVE_WRITE_SCENARIO_PASSED=$scenario$" /tmp/manager-live-writer.log || result=1
         done
+    fi
+    if [ "$result" -eq 0 ]; then
+        /identity-test --ignored --exact transaction_record::tests::pinned_journal_rejects_cross_namespace_and_bind_substitution --nocapture > /tmp/journal-namespace.log 2>&1 || result=$?
+        cat /tmp/journal-namespace.log
+        grep -q "^test transaction_record::tests::pinned_journal_rejects_cross_namespace_and_bind_substitution ... ok$" /tmp/journal-namespace.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/journal-namespace.log || result=1
+        grep -q "^PINNED_JOURNAL_NAMESPACE_AND_BIND=passed$" /tmp/journal-namespace.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_fixture::tests::real_owner_proposal_is_recorded_but_denied --nocapture > /tmp/manager-owner-receipt.log 2>&1 || result=$?

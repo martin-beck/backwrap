@@ -96,7 +96,7 @@ fn main() {
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use backwrap::process_lifecycle::Cgroup;
-    use backwrap::supervisor_recovery::{JournalHandoffError, receive_preparing_journal_and_ack};
+    use backwrap::supervisor_recovery::{JournalHandoffError, adopt_preparing_journal_and_ack};
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::net::UnixDatagram;
@@ -267,28 +267,51 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     socket.set_write_timeout(Some(timeout))?;
     // SAFETY: the launcher protects the selected cgroup and journal paths.
     let group = unsafe { Cgroup::open(&group_path) }?;
-    let journal =
-        match unsafe { receive_preparing_journal_and_ack(&socket, &root, &group, &transaction) } {
-            Ok(journal) => journal,
-            Err(JournalHandoffError::Receive(error)) => return Err(error.into()),
-            Err(JournalHandoffError::Adopt(error)) => {
-                eprintln!(
-                    "journal adoption failed; retaining received lock: {}",
-                    error.error
-                );
+    let lock = match backwrap::supervisor_transfer::receive_descriptor_retaining(&socket) {
+        Ok(lock) => lock,
+        Err(failure) if failure.descriptors.is_empty() => return Err(failure.error.into()),
+        Err(failure) => loop {
+            std::thread::park();
+            std::hint::black_box(&failure);
+        },
+    };
+    let namespace = if workspace.is_some() {
+        match backwrap::overlay_mount::PrivateMountNamespace::enter() {
+            Ok(namespace) => Some(namespace),
+            Err(error) => {
+                eprintln!("owner namespace setup failed; retaining received lock: {error}");
                 loop {
                     std::thread::park();
-                    std::hint::black_box(&error.lock);
+                    std::hint::black_box((&lock, &group));
                 }
             }
-            Err(JournalHandoffError::Retained { error, journal }) => {
-                eprintln!("journal acknowledgement failed; retaining journal: {error}");
-                loop {
-                    std::thread::park();
-                    std::hint::black_box(&journal);
-                }
+        }
+    } else {
+        None
+    };
+    let journal = match unsafe {
+        adopt_preparing_journal_and_ack(&socket, &root, &group, &transaction, lock)
+    } {
+        Ok(journal) => journal,
+        Err(JournalHandoffError::Receive(error)) => return Err(error.into()),
+        Err(JournalHandoffError::Adopt(error)) => {
+            eprintln!(
+                "journal adoption failed; retaining received lock: {}",
+                error.error
+            );
+            loop {
+                std::thread::park();
+                std::hint::black_box(&error.lock);
             }
-        };
+        }
+        Err(JournalHandoffError::Retained { error, journal }) => {
+            eprintln!("journal acknowledgement failed; retaining journal: {error}");
+            loop {
+                std::thread::park();
+                std::hint::black_box(&journal);
+            }
+        }
+    };
     let mut byte = [0u8; 1];
     if let Err(error) = gate.read_exact(&mut byte) {
         eprintln!("owner gate closed: {error}; retaining journal");
@@ -320,16 +343,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     std::fs::File::from_raw_fd(parent_fd),
                 )
             };
-            let namespace = match backwrap::overlay_mount::PrivateMountNamespace::enter() {
-                Ok(namespace) => namespace,
-                Err(_) => {
-                    let _ = socket.send(b"F");
-                    loop {
-                        std::thread::park();
-                        std::hint::black_box((&journal, &group, &source_handle, &parent_handle));
-                    }
-                }
-            };
+            let namespace = namespace.as_ref().expect("workspace namespace is present");
             // Resolve caller-protected paths in this namespace and verify the
             // same objects remain associated with the inherited descriptors.
             let reopen = |path: &std::path::Path, old: &std::fs::File| {
@@ -381,7 +395,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mounted = unsafe {
                 backwrap::storage_workspace::MountedDescriptorWorkspace::mount(
                     &mut storage,
-                    &namespace,
+                    namespace,
                     &target,
                 )
             };
@@ -479,21 +493,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::hint::black_box((&storage, &group));
             }
         }
-        let namespace = match backwrap::overlay_mount::PrivateMountNamespace::enter() {
-            Ok(namespace) => namespace,
-            Err(_) => {
-                let _ = socket.send(b"F");
-                loop {
-                    std::thread::park();
-                    std::hint::black_box((&storage, &group));
-                }
-            }
-        };
+        let namespace = namespace.as_ref().expect("workspace namespace is present");
         // SAFETY: the trusted launcher protects these paths and retains recovery.
         let mounted = unsafe {
             backwrap::storage_workspace::MountedWorkspace::mount(
                 &mut storage,
-                &namespace,
+                namespace,
                 &parent,
                 &target,
             )

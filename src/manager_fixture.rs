@@ -975,6 +975,7 @@ mod tests {
         std::fs::create_dir(root.path().join("entries"))?;
         std::fs::create_dir(root.path().join("staging"))?;
         std::fs::write(root.path().join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         let journal = unsafe { ProtectedJournal::open(root.path()) }?;
         let mut expected = intent();
         expected.previous.record.transaction_id = "manager-observation".into();
@@ -985,7 +986,6 @@ mod tests {
         )
         .join("manager-observation");
         std::fs::create_dir(&group_path)?;
-        let namespace = PrivateMountNamespace::enter()?;
         let parent_fd = std::fs::File::open(parent.path())?;
         let source_fd = std::fs::File::open(&source)?;
         let mut storage =

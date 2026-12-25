@@ -1697,6 +1697,8 @@ mod tests {
         std::fs::create_dir(checked_root.join("entries"))?;
         std::fs::create_dir(checked_root.join("staging"))?;
         std::fs::write(checked_root.join("lock"), b"")?;
+        // SAFETY: this test is a dedicated single-threaded disposable guest.
+        let namespace = crate::overlay_mount::PrivateMountNamespace::enter()?;
         // SAFETY: this disposable guest exclusively owns the test journal.
         let mut checked_journal = unsafe { ProtectedJournal::open(&checked_root) }?;
         let checked_record = crate::transaction_record::Record {
@@ -1722,8 +1724,6 @@ mod tests {
         .map_err(io::Error::other)?;
         // SAFETY: preparing is not an unresolved finalization state.
         assert!(unsafe { inspect_finalizing_baseline(&parent, &mut checked_journal) }.is_err());
-        // SAFETY: this test is a dedicated single-threaded disposable guest.
-        let namespace = crate::overlay_mount::PrivateMountNamespace::enter()?;
         let mut layer =
             crate::storage::StorageBackend::prepare(&crate::storage::OverlayStorage, &parent)?;
         let target = parent.join("checked-target");

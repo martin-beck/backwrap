@@ -51,6 +51,8 @@ pub struct GatedOwnerLaunch {
     workspace_requested: bool,
     workspace_parent: Option<std::path::PathBuf>,
     workspace_parent_handle: Option<std::fs::File>,
+    workspace_source: Option<std::path::PathBuf>,
+    workspace_source_handle: Option<std::fs::File>,
     preparation_result_attempted: bool,
     workspace_mounted: bool,
     guardian_pidfd: Option<std::os::fd::OwnedFd>,
@@ -80,6 +82,7 @@ type StartedOwner = (
     Child,
     std::fs::File,
     UnixDatagram,
+    Option<std::fs::File>,
     Option<std::fs::File>,
     Option<UnixStream>,
 );
@@ -604,6 +607,9 @@ impl GatedOwnerLaunch {
                     "workspace parent must be an existing directory",
                 ));
             }
+            let source_handle = descriptors
+                .map(|(source, _)| source.try_clone())
+                .transpose()?;
             let (reader, writer) = crate::supervisor::create_gate()?;
             let (parent, child_channel) = UnixDatagram::pair()?;
             let streams = if payload.is_some() {
@@ -739,9 +745,16 @@ impl GatedOwnerLaunch {
                 drop(child);
                 parent
             });
-            Ok((child, writer, parent, parent_handle, parent_stream))
+            Ok((
+                child,
+                writer,
+                parent,
+                parent_handle,
+                source_handle,
+                parent_stream,
+            ))
         })();
-        let (child, writer, parent, parent_handle, parent_stream) = match started {
+        let (child, writer, parent, parent_handle, source_handle, parent_stream) = match started {
             Ok(started) => started,
             Err(error) => {
                 return Err(Box::new(StartError::BeforeSpawn {
@@ -780,6 +793,14 @@ impl GatedOwnerLaunch {
             workspace_requested: workspace.is_some(),
             workspace_parent: workspace.as_ref().map(|paths| paths.parent.to_owned()),
             workspace_parent_handle: parent_handle,
+            workspace_source: descriptors.map(|_| {
+                workspace
+                    .as_ref()
+                    .expect("descriptor workspace")
+                    .source
+                    .to_owned()
+            }),
+            workspace_source_handle: source_handle,
             preparation_result_attempted: false,
             workspace_mounted: false,
             guardian_pidfd: None,
@@ -960,7 +981,9 @@ impl GatedOwnerLaunch {
     ///
     /// # Safety
     /// The caller must independently verify guardian liveness and all protected
-    /// authority immediately before release, and retain recovery across races.
+    /// authority immediately before release, protect paths and mounts through
+    /// the check-to-gate interval, and retain recovery across races. Descriptor
+    /// workspaces check source identity here; path workspaces have no such witness.
     /// This does not authorize payload execution or establish isolation.
     pub unsafe fn release_preparation(&mut self) -> io::Result<()> {
         if self.release_attempted || !self.authority.handed_off() {
@@ -993,6 +1016,20 @@ impl GatedOwnerLaunch {
                 self.gate.take();
                 return Err(io::Error::other(
                     "workspace parent identity changed before release; retain authority",
+                ));
+            }
+        }
+        if let (Some(expected), Some(path)) =
+            (&self.workspace_source_handle, &self.workspace_source)
+        {
+            let matches = std::fs::File::open(path).and_then(|observed| {
+                crate::overlay_mount::same_live_directory(expected, &observed)
+            });
+            if !matches.unwrap_or(false) {
+                self.release_attempted = true;
+                self.gate.take();
+                return Err(io::Error::other(
+                    "workspace source identity changed before release; retain authority",
                 ));
             }
         }
@@ -2941,10 +2978,11 @@ mod tests {
                 std::fs::rename(&source, parent.path().join("original")).unwrap();
                 std::fs::rename(&replacement, &source).unwrap();
             }
-            unsafe { launch.release_preparation() }.unwrap();
-            assert_eq!(
-                launch.workspace_preparation().unwrap(),
-                WorkspacePreparation::Failed
+            let error = unsafe { launch.release_preparation() }.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("workspace source identity changed before release")
             );
             assert_eq!(
                 launch.journal().head().unwrap().unwrap().state,
