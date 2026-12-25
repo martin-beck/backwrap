@@ -983,6 +983,7 @@ mod tests {
         let mut mounted = unsafe { manager.mount(&namespace, &target) }?;
         mounted.verify_active_root()?;
         let (sender, peer) = UnixDatagram::pair()?;
+        peer.shutdown(std::net::Shutdown::Read)?;
         drop(peer);
         assert!(send_status(&sender).is_err());
         assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&journal) }.is_err());
