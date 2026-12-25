@@ -1305,6 +1305,45 @@ mod tests {
             Ok(guarded) => guarded,
             Err(_) => panic!("manager was not gated"),
         };
+        assert!(
+            unsafe { guarded.handoff_once(Path::new("/missing-guardian"), Duration::from_secs(3)) }
+                .is_err()
+        );
+        assert!(guarded.attempted);
+        assert!(!guarded.handed_off);
+        assert!(guarded.guardian.is_none());
+        assert!(guarded.watchdog.is_none());
+        assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+        assert!(guarded.cgroup.matches_path(group_dir.path())?);
+        assert!(unsafe { guarded.prepare_fixture_once() }.is_err());
+        assert!(
+            unsafe {
+                guarded.handoff_once(
+                    Path::new("/backwrap-transaction-guardian"),
+                    Duration::from_secs(3),
+                )
+            }
+            .is_err()
+        );
+        guarded.manager.child.kill()?;
+        guarded.manager.child.wait(Duration::from_secs(3))?;
+        let manager = match unsafe {
+            ManagerProcess::spawn_initialized(
+                Path::new("/backwrap-storage-manager"),
+                &paths,
+                Duration::from_secs(10),
+            )
+        } {
+            Ok(manager) => manager,
+            Err(_) => panic!("replacement manager spawn failed"),
+        };
+        let GuardedManager {
+            journal, cgroup, ..
+        } = guarded;
+        let mut guarded = match unsafe { GuardedManager::new(journal, cgroup, manager) } {
+            Ok(guarded) => guarded,
+            Err(_) => panic!("replacement manager was not gated"),
+        };
         assert!(unsafe { guarded.prepare_fixture_once() }.is_err());
         unsafe {
             guarded.handoff_once(
