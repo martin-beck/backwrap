@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Fail-closed monitor for an independently retained manager and cgroup.
-//! This does not hold a journal or authorize recovery or payload execution.
+//! An optional retained journal lock preserves cooperative lock custody; it
+//! does not exclude other writers or authorize recovery or payload execution.
 
 use std::io;
 use std::os::fd::AsFd;
@@ -62,13 +63,44 @@ impl CustodianProcess {
         identities: &MonitoredIdentities<'_>,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
+        unsafe { Self::spawn_inner(executable, group, identities, None, timeout) }
+    }
+
+    /// Spawn a custodian retaining a duplicate of the existing journal lock.
+    /// Readiness confirms startup only; it is not writer exclusion or authority.
+    ///
+    /// # Safety
+    /// Satisfy `spawn` and authenticate and protect the journal and all aliases.
+    /// No holder may unlock the shared description; retain independent recovery
+    /// across all failures, including launcher or custodian death. A successful
+    /// spawn transfers a duplicate of the lock, not exclusive writer authority.
+    pub unsafe fn spawn_with_journal(
+        executable: &Path,
+        group: &Cgroup,
+        identities: &MonitoredIdentities<'_>,
+        journal: &crate::transaction_record::ProtectedJournal,
+        timeout: Duration,
+    ) -> Result<Self, Box<StartError>> {
+        let lock = journal
+            .duplicate_lock_for_guardian()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        unsafe { Self::spawn_inner(executable, group, identities, Some(lock), timeout) }
+    }
+
+    unsafe fn spawn_inner(
+        executable: &Path,
+        group: &Cgroup,
+        identities: &MonitoredIdentities<'_>,
+        lock: Option<OwnedFd>,
+        timeout: Duration,
+    ) -> Result<Self, Box<StartError>> {
         use std::io::Read;
         if timeout.is_zero() {
             return Err(Box::new(StartError::BeforeSpawn(io::Error::other(
                 "zero timeout",
             ))));
         }
-        let (mut channel, child_channel) =
+        let (channel, child_channel) =
             UnixStream::pair().map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
         channel
             .set_read_timeout(Some(timeout))
@@ -82,8 +114,11 @@ impl CustodianProcess {
             identities.owner.as_fd(),
             identities.watchdog.as_fd(),
         ];
-        let raw = descriptors.map(|fd| fd.as_raw_fd());
-        let mut preserve = raw;
+        let mut raw = descriptors.map(|fd| fd.as_raw_fd()).to_vec();
+        if let Some(lock) = &lock {
+            raw.push(lock.as_raw_fd());
+        }
+        let mut preserve = raw.clone();
         preserve.sort_unstable();
         if preserve[0] < 3 || preserve.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(Box::new(StartError::BeforeSpawn(io::Error::other(
@@ -92,7 +127,8 @@ impl CustodianProcess {
         }
         let mut command = Command::new(executable);
         command
-            .args(raw.map(|fd| fd.to_string()))
+            .args(raw.iter().map(|fd| fd.to_string()))
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -110,7 +146,7 @@ impl CustodianProcess {
                 {
                     return Err(io::Error::last_os_error());
                 }
-                for fd in raw {
+                for &fd in &raw {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                         return Err(io::Error::last_os_error());
@@ -122,19 +158,25 @@ impl CustodianProcess {
         let child = command
             .spawn()
             .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
-        drop(child_channel);
-        let mut ready = [0];
-        let received = channel.read_exact(&mut ready).and_then(|()| {
-            if ready == *b"R" {
-                Ok(())
-            } else {
-                Err(io::Error::other("invalid custodian readiness"))
-            }
-        });
+        drop((child_channel, lock));
+        // Retain both the child and socket before the first fallible read.
         let process = Self {
             child,
             channel: Some(channel),
         };
+        let mut ready = [0];
+        let received = process
+            .channel
+            .as_ref()
+            .expect("control retained")
+            .read_exact(&mut ready)
+            .and_then(|()| {
+                if ready == *b"R" {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("invalid custodian readiness"))
+                }
+            });
         if let Err(error) = received {
             return Err(Box::new(StartError::AfterSpawn { error, process }));
         }
@@ -168,8 +210,8 @@ impl CustodianProcess {
 
 /// Monitor retained identities and fence the manager on any observed failure.
 /// After fencing, this function deliberately retains all handles indefinitely,
-/// including on an error. It does not fence the guardian or prove that other
-/// journal writers have stopped.
+/// including on an error. This legacy entry point holds no journal; neither it
+/// nor the lock-retaining child path proves that other writers have stopped.
 ///
 /// # Safety
 /// The caller must authenticate every descriptor and the dedicated protected
@@ -179,6 +221,16 @@ pub unsafe fn monitor_and_hold(
     channel: UnixStream,
     group: Cgroup,
     identities: [OwnedFd; 5],
+    timeout: Duration,
+) -> ! {
+    unsafe { monitor_and_hold_with_lock(channel, group, identities, None, timeout) }
+}
+
+unsafe fn monitor_and_hold_with_lock(
+    channel: UnixStream,
+    group: Cgroup,
+    identities: [OwnedFd; 5],
+    lock: Option<OwnedFd>,
     timeout: Duration,
 ) -> ! {
     let _observed = observe(&channel, identities.each_ref(), timeout);
@@ -196,7 +248,7 @@ pub unsafe fn monitor_and_hold(
     };
     loop {
         std::thread::park();
-        std::hint::black_box((&channel, &group, &identities));
+        std::hint::black_box((&channel, &group, &identities, &lock));
     }
 }
 
@@ -303,14 +355,14 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// Entry point for the internal executable.
 ///
 /// # Safety
-/// An authenticated, single-threaded launcher must supply seven distinct open
+/// An authenticated, single-threaded launcher must supply seven or eight distinct open
 /// descriptors and exclude all other threads, descriptor changes and waiters.
 /// The launcher must protect the exact identities and dedicated cgroup and
-/// retain independent recovery across startup failure and custodian death.
+/// retain independent recovery across startup failure and custodian death. If
+/// supplied, the eighth descriptor is the authenticated shared journal lock.
 pub unsafe fn child_main() -> io::Result<()> {
     let values = std::env::args_os()
         .skip(1)
-        .take(8)
         .map(|arg| {
             arg.to_str()
                 .and_then(|value| value.parse::<i32>().ok())
@@ -318,13 +370,13 @@ pub unsafe fn child_main() -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("invalid descriptor"))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    if values.len() != 7
+    if values.len() < 7
         || values
             .iter()
             .enumerate()
             .any(|(i, value)| values[..i].contains(value))
     {
-        return Err(io::Error::other("expected seven distinct descriptors"));
+        return Err(io::Error::other("expected distinct custodian descriptors"));
     }
     // SAFETY: the internal launcher owns and explicitly transfers these descriptors.
     let (channel, group, manager, guardian, launcher, owner, watchdog) = unsafe {
@@ -338,14 +390,70 @@ pub unsafe fn child_main() -> io::Result<()> {
             OwnedFd::from_raw_fd(values[6]),
         )
     };
+    let locks: Vec<OwnedFd> = values[7..]
+        .iter()
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
+        .collect();
+    let mut setup_failed = locks.len() > 1;
+    for fd in &values {
+        if unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            setup_failed = true;
+        }
+    }
+    for lock in &locks {
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(lock.as_raw_fd(), metadata.as_mut_ptr()) } < 0 {
+            setup_failed = true;
+        } else {
+            let metadata = unsafe { metadata.assume_init() };
+            if metadata.st_mode & libc::S_IFMT != libc::S_IFREG {
+                setup_failed = true;
+            }
+        }
+    }
     // SAFETY: the launcher must supply a protected dedicated cgroup.
-    let group = unsafe { Cgroup::from_owned_fd(group) }?;
+    let validated = group
+        .try_clone()
+        .and_then(|fd| unsafe { Cgroup::from_owned_fd(fd) });
+    let validated = match validated {
+        Ok(validated) => validated,
+        Err(_) => {
+            let _ = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    manager.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            loop {
+                std::thread::park();
+                std::hint::black_box((
+                    &channel, &group, &manager, &guardian, &launcher, &owner, &watchdog, &locks,
+                ));
+            }
+        }
+    };
+    if setup_failed {
+        let _ = unsafe { fence_guardian_owner(&validated, &manager, Duration::from_secs(30)) };
+        loop {
+            std::thread::park();
+            std::hint::black_box((
+                &channel, &group, &validated, &manager, &guardian, &launcher, &owner, &watchdog,
+                &locks,
+            ));
+        }
+    }
+    drop(group);
+    let lock = locks.into_iter().next();
     // SAFETY: the launcher is responsible for the complete custody contract.
     unsafe {
-        monitor_and_hold(
+        monitor_and_hold_with_lock(
             channel,
-            group,
+            validated,
             [manager, guardian, launcher, owner, watchdog],
+            lock,
             Duration::from_secs(30),
         )
     }
@@ -667,6 +775,82 @@ mod tests {
             owner: &owner_fd,
             watchdog: &watchdog_fd,
         };
+        let journal_root = tempfile::Builder::new()
+            .prefix("custodian-journal-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        std::fs::create_dir(journal_root.path().join("entries"))?;
+        std::fs::create_dir(journal_root.path().join("staging"))?;
+        std::fs::write(journal_root.path().join("lock"), b"")?;
+        let journal =
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }?;
+        let lock = journal.duplicate_lock_for_guardian()?;
+        assert!(
+            unsafe {
+                CustodianProcess::spawn_inner(
+                    Path::new("/backwrap-recovery-custodian"),
+                    &group,
+                    &identities,
+                    Some(lock),
+                    Duration::ZERO,
+                )
+            }
+            .is_err()
+        );
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .is_err()
+        );
+        let failed_lock = journal.duplicate_lock_for_guardian()?;
+        let invalid_identity: OwnedFd = std::fs::File::open("/dev/null")?.into();
+        let (_failed_manager, failed_manager_fd) = child();
+        let failed_group_dir = tempfile::Builder::new()
+            .prefix("custodian-failed-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                    .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+            )?;
+        let failed_group = unsafe { Cgroup::open(failed_group_dir.path()) }?;
+        let bad_identities = MonitoredIdentities {
+            manager: &failed_manager_fd,
+            guardian: &invalid_identity,
+            launcher: &launcher_fd,
+            owner: &owner_fd,
+            watchdog: &watchdog_fd,
+        };
+        let failed = unsafe {
+            CustodianProcess::spawn_inner(
+                Path::new("/backwrap-recovery-custodian"),
+                &failed_group,
+                &bad_identities,
+                Some(failed_lock),
+                Duration::from_millis(100),
+            )
+        };
+        let failed = match failed {
+            Err(error) => match *error {
+                StartError::AfterSpawn { process, .. } => process,
+                StartError::BeforeSpawn(error) => return Err(error),
+            },
+            Ok(_) => return Err(io::Error::other("invalid identities unexpectedly ready")),
+        };
+        let (failed_child, _failed_channel) = failed.into_parts();
+        let mut failed = Process(failed_child);
+        assert!(failed.0.try_wait()?.is_none());
+        drop(journal);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .is_err()
+        );
+        failed.0.kill()?;
+        wait_child(&mut failed.0)?;
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .is_ok()
+        );
+        eprintln!("CUSTODIAN_FAILED_START_JOURNAL_RETAINED=passed");
         std::fs::write(
             group_dir.path().join("cgroup.procs"),
             manager.0.id().to_string(),

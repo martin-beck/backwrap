@@ -515,10 +515,11 @@ impl GuardedManager {
             watchdog: &watchdog,
         };
         let started = unsafe {
-            crate::recovery_custodian::CustodianProcess::spawn(
+            crate::recovery_custodian::CustodianProcess::spawn_with_journal(
                 executable,
                 &self.cgroup,
                 &identities,
+                &self.journal,
                 timeout,
             )
         };
@@ -3440,6 +3441,259 @@ mod tests {
                 assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
                 eprintln!("GUARDED_OBSERVER_SCENARIO_PASSED={scenario} owner={manager_owned}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ptrace, execed helpers, cgroup and disposable Btrfs guest"]
+    fn interrupted_manager_publication_retains_journal_after_fencing() -> io::Result<()> {
+        use crate::intent_exchange::IntentRequester;
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{
+            Backend, InterruptedTransition, JournalPosition, ProtectedJournal, Record, State,
+            TransitionIntent,
+        };
+
+        fn trace_stop(pid: libc::pid_t, timeout: Duration) -> io::Result<libc::c_int> {
+            let started = std::time::Instant::now();
+            loop {
+                let mut status = 0;
+                let result =
+                    unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+                if result == pid {
+                    return Ok(status);
+                }
+                if result < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+                if started.elapsed() >= timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "manager trace timed out",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        struct TraceCleanup {
+            pid: libc::pid_t,
+            identity: OwnedFd,
+        }
+        impl Drop for TraceCleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        self.identity.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    );
+                    libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, libc::SIGKILL);
+                }
+            }
+        }
+        struct RequestCleanup {
+            request: Option<std::thread::JoinHandle<io::Result<()>>>,
+            identity: OwnedFd,
+        }
+        impl Drop for RequestCleanup {
+            fn drop(&mut self) {
+                if let Some(request) = self.request.take() {
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            self.identity.as_raw_fd(),
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        );
+                    }
+                    let _ = request.join();
+                }
+            }
+        }
+
+        for expected_position in [
+            InterruptedTransition::Previous,
+            InterruptedTransition::Target,
+        ] {
+            let parent = tempfile::Builder::new()
+                .prefix("manager-interrupt-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                        .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+                )?;
+            let group_dir = tempfile::Builder::new()
+                .prefix("manager-interrupt-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                        .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+                )?;
+            let group = unsafe { Cgroup::open(group_dir.path()) }?;
+            let source = parent.path().join("source");
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()?
+                    .success()
+            );
+            std::fs::write(source.join("file"), b"baseline")?;
+            let target = parent.path().join("target");
+            std::fs::create_dir(&target)?;
+            let journal_path = new_journal(parent.path(), "journal")?;
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            let initial = Record {
+                version: 1,
+                transaction_id: "manager-interrupt".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+            unsafe { journal.publish_cgroup_identity("manager-interrupt", &group) }
+                .map_err(io::Error::other)?;
+            let expected = TransitionIntent {
+                version: 1,
+                previous: JournalPosition {
+                    sequence: 0,
+                    record: initial.clone(),
+                },
+                target: JournalPosition {
+                    sequence: 1,
+                    record: initial.transition(State::Active)?,
+                },
+                recovery: false,
+            };
+            let paths = ManagerPaths {
+                journal: &journal_path,
+                source: &source,
+                parent: parent.path(),
+                target: &target,
+                transaction: "manager-interrupt",
+            };
+            let manager = unsafe {
+                ManagerProcess::spawn_initialized(
+                    Path::new("/backwrap-storage-manager"),
+                    &paths,
+                    Duration::from_secs(10),
+                )
+            }
+            .map_err(|_| io::Error::other("manager spawn failed"))?;
+            let mut guarded = KillHandoffFixtureOnDrop(
+                unsafe { GuardedManager::new(journal, group, manager) }
+                    .map_err(|_| io::Error::other("manager custody rejected"))?,
+            );
+            unsafe {
+                guarded.0.handoff_once(
+                    Path::new("/backwrap-transaction-guardian"),
+                    Duration::from_secs(8),
+                )
+            }?;
+            unsafe { guarded.0.prepare_fixture_once() }?;
+            let (owner, manager_peer) = UnixStream::pair()?;
+            unsafe {
+                guarded
+                    .0
+                    .manager
+                    .begin_active_response_once(&manager_peer, &guarded.0.cgroup)
+            }?;
+            drop(manager_peer);
+
+            let pid = guarded.0.manager.child.unreaped_pid()? as libc::pid_t;
+            let trace_identity = guarded
+                .0
+                .manager
+                .child
+                .identity()
+                .as_fd()
+                .try_clone_to_owned()?;
+            let options = libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL;
+            if unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, options) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _trace = TraceCleanup {
+                pid,
+                identity: trace_identity,
+            };
+            if unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let initial_stop = trace_stop(pid, Duration::from_secs(5))?;
+            if !libc::WIFSTOPPED(initial_stop) {
+                return Err(io::Error::other("manager did not enter tracing stop"));
+            }
+            let request = expected.clone();
+            let mut requester = RequestCleanup {
+                identity: guarded
+                    .0
+                    .manager
+                    .child
+                    .identity()
+                    .as_fd()
+                    .try_clone_to_owned()?,
+                request: Some(std::thread::spawn(move || {
+                    IntentRequester::new(owner).request(&request, Duration::from_secs(30))
+                })),
+            };
+            let started = std::time::Instant::now();
+            loop {
+                if started.elapsed() >= Duration::from_secs(25) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "manager publication boundary not observed",
+                    ));
+                }
+                if unsafe { libc::ptrace(libc::PTRACE_SYSCALL, pid, 0, 0) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let status = trace_stop(pid, Duration::from_secs(5))?;
+                if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != (libc::SIGTRAP | 0x80) {
+                    return Err(io::Error::other("unexpected manager trace stop"));
+                }
+                if guarded.0.journal.pending_transition()?.as_ref() == Some(&expected)
+                    && guarded.0.journal.inspect_pending_transition()? == Some(expected_position)
+                {
+                    break;
+                }
+            }
+            guarded.0.manager.child.kill()?;
+            guarded.0.manager.child.wait(Duration::from_secs(5))?;
+            let request_result = requester
+                .request
+                .take()
+                .expect("request retained")
+                .join()
+                .map_err(|_| io::Error::other("requester panicked"))?;
+            assert!(request_result.is_err());
+            assert_eq!(
+                guarded.0.journal.pending_transition()?.as_ref(),
+                Some(&expected)
+            );
+            assert_eq!(
+                guarded.0.journal.inspect_pending_transition()?,
+                Some(expected_position)
+            );
+            assert!(unsafe { guarded.0.resolve_fenced_intent_once(&expected) }.is_err());
+            unsafe { guarded.0.fence_once(Duration::from_secs(8)) }?;
+            assert!(unsafe { guarded.0.resolve_fenced_intent_once(&expected) }.is_err());
+            unsafe { guarded.0.fence_guardian_once(Duration::from_secs(8)) }?;
+            assert_eq!(
+                guarded.0.journal.pending_transition()?.as_ref(),
+                Some(&expected)
+            );
+            assert_eq!(
+                guarded.0.journal.inspect_pending_transition()?,
+                Some(expected_position)
+            );
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            guarded.cleanup_checked()?;
+            eprintln!("MANAGER_INTERRUPTED_PUBLICATION={expected_position:?}");
         }
         Ok(())
     }
