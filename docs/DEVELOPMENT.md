@@ -67,7 +67,10 @@ Btrfs extent-buffer warnings during final unmount; the same fixture on Proxmox
 is a limited comparison, not a universal kernel requirement or proof that any
 warning is harmless. The guest log checker continues to reject these warnings
 even when the test result is successful. Preserve the console and investigate
-any failure rather than suppressing it.
+any failure rather than suppressing it. For this observed Ubuntu build, use a
+trusted supported kernel and its matching modules that pass the same guest
+checks; the Proxmox build above is one tested comparison, not a blanket
+recommendation or guarantee for other distributions or versions.
 
 A separate, small same-kernel control exercised a Btrfs loop image, snapshot,
 overlay mount, unmount and read-only payload reopen on `7.0.0-44-generic`.
@@ -79,7 +82,9 @@ distribution binary. This observation is limited to that fixture and does not
 establish general durability, kernel compatibility or warning harmlessness. Use
 a kernel and matching modules from a trusted supported build, retain the full
 guest console and images, and investigate any warnings. Do not substitute an
-experimental module or accept a warning as a qualification workaround.
+experimental module or accept a warning as a qualification workaround. The
+standalone `scripts/btrfs-teardown-control.sh` applies the same warning gate:
+its internal result marker alone is not a successful qualification.
 
 The current coordinator version only supports direct-child worktree paths for
 optional execution envelopes, while this environment uses Git-created worktrees
