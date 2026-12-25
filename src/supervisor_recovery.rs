@@ -8600,6 +8600,7 @@ mod tests {
         std::fs::create_dir(root.path().join("entries")).unwrap();
         std::fs::create_dir(root.path().join("staging")).unwrap();
         std::fs::write(root.path().join("lock"), b"").unwrap();
+        let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
         // SAFETY: this disposable guest protects the journal, storage and cgroups.
         let mut journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
         let initial = Record {
@@ -8624,7 +8625,6 @@ mod tests {
         unsafe { layer.bind_btrfs_journal(&journal, "nested-mounted") }.unwrap();
         let target = storage.path().join("merged");
         std::fs::create_dir(&target).unwrap();
-        let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
         let mount = namespace
             .mount_overlay(&storage.path().join("baseline"), &mut layer, &target)
             .unwrap();
