@@ -63,6 +63,7 @@ pub struct GuardedManager {
     watchdog: Option<crate::supervisor_recovery::ManagerRecoveryWatchdog>,
     attempted: bool,
     handed_off: bool,
+    preparation_attempted: bool,
     fence_attempted: bool,
     fenced: bool,
     guardian_fence_attempted: bool,
@@ -85,6 +86,8 @@ pub struct GuardedManager {
     custodian_monitor_before_observe_fault: Option<Receiver<()>>,
     #[cfg(test)]
     custodian_monitor_fail_spawn: bool,
+    #[cfg(test)]
+    preparation_post_fault: bool,
     #[cfg(test)]
     custodian_die_before_monitor: bool,
     #[cfg(test)]
@@ -177,6 +180,7 @@ impl GuardedManager {
             watchdog: None,
             attempted: false,
             handed_off: false,
+            preparation_attempted: false,
             fence_attempted: false,
             fenced: false,
             guardian_fence_attempted: false,
@@ -199,6 +203,8 @@ impl GuardedManager {
             custodian_monitor_before_observe_fault: None,
             #[cfg(test)]
             custodian_monitor_fail_spawn: false,
+            #[cfg(test)]
+            preparation_post_fault: false,
             #[cfg(test)]
             custodian_die_before_monitor: false,
             #[cfg(test)]
@@ -336,12 +342,35 @@ impl GuardedManager {
         Ok(())
     }
 
-    /// Fixture-only preparation cannot authorize payload execution or cleanup.
-    #[cfg(test)]
-    unsafe fn prepare_fixture_once(&mut self) -> io::Result<()> {
-        if !self.handed_off || self.fence_attempted || self.recovery_attempted {
+    /// Prepare and observe the retained workspace once, without permitting
+    /// owner intents, payload execution, recovery or cleanup. A failed gate,
+    /// preparation, or observation leaves the retained state unresolved and
+    /// consumes the sole attempt, including calls made before handoff.
+    ///
+    /// # Safety
+    /// Preserve the constructor and handoff contracts, including independent
+    /// fencing, authenticated custody and protection of every journal path.
+    /// Liveness observations here are not launch authorization or proof that
+    /// any participant cannot fail immediately after observation.
+    pub unsafe fn prepare_gated_workspace_once(&mut self) -> io::Result<()> {
+        if self.preparation_attempted {
+            return Err(io::Error::other(
+                "guarded workspace preparation already attempted",
+            ));
+        }
+        self.preparation_attempted = true;
+        unsafe { self.prepare_gated_workspace_inner() }
+    }
+
+    unsafe fn prepare_gated_workspace_inner(&mut self) -> io::Result<()> {
+        if !self.handed_off || self.fence_attempted || self.guardian_fence_attempted {
             return Err(io::Error::other("guarded manager handoff incomplete"));
         }
+        let watchdog = self
+            .watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog unavailable"))?;
+        watchdog.death_monitor_live()?;
         let guardian = self
             .guardian
             .as_mut()
@@ -349,7 +378,28 @@ impl GuardedManager {
         if guardian.child_mut().try_wait()?.is_some() {
             return Err(io::Error::other("guardian exited before preparation"));
         }
-        self.manager.prepare_once()
+        self.manager.prepare_once()?;
+        #[cfg(test)]
+        if self.preparation_post_fault {
+            return Err(io::Error::other(
+                "injected post-preparation observation failure",
+            ));
+        }
+        self.watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .death_monitor_live()?;
+        if self
+            .guardian
+            .as_mut()
+            .expect("guardian retained")
+            .child_mut()
+            .try_wait()?
+            .is_some()
+        {
+            return Err(io::Error::other("guardian exited during preparation"));
+        }
+        Ok(())
     }
 
     /// Fixture-only observer launch; it conveys no recovery or execution authority.
@@ -2804,6 +2854,7 @@ mod tests {
             "disconnected",
             "manager-death-before-delivery",
             "guardian-death-before-delivery",
+            "preparation-post-fault",
             "custodian-success",
             "custodian-loss",
             "custodian-monitor-fault",
@@ -2907,7 +2958,36 @@ mod tests {
                         Duration::from_secs(8),
                     )
                 }?;
-                unsafe { guarded.0.prepare_fixture_once() }?;
+                guarded.0.preparation_post_fault = scenario == "preparation-post-fault";
+                let prepared = unsafe { guarded.0.prepare_gated_workspace_once() };
+                if scenario == "preparation-post-fault" {
+                    assert!(
+                        prepared
+                            .unwrap_err()
+                            .to_string()
+                            .contains("post-preparation")
+                    );
+                    assert!(guarded.0.manager.root().is_some());
+                    assert!(guarded.0.manager.namespace().is_some());
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(expected.previous.clone())
+                    );
+                    match unsafe { ProtectedJournal::open(&journal_path) } {
+                        Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                        Ok(_) => panic!("retained journal lock was unexpectedly available"),
+                    }
+                    assert!(
+                        unsafe { guarded.0.prepare_gated_workspace_once() }
+                            .unwrap_err()
+                            .to_string()
+                            .contains("already attempted")
+                    );
+                    guarded.cleanup_checked()?;
+                    eprintln!("GUARDED_PREPARATION_POST_FAILURE_RETAINED=passed");
+                    continue;
+                }
+                prepared?;
                 let (observer_channel, manager_peer) = UnixStream::pair()?;
                 let (mut launcher, observer_bootstrap) = UnixStream::pair()?;
                 if scenario == "mismatch" && manager_owned {
@@ -3633,7 +3713,7 @@ mod tests {
                     Duration::from_secs(8),
                 )
             }?;
-            unsafe { guarded.0.prepare_fixture_once() }?;
+            unsafe { guarded.0.prepare_gated_workspace_once() }?;
             let (owner, manager_peer) = UnixStream::pair()?;
             unsafe {
                 guarded
@@ -3847,7 +3927,15 @@ mod tests {
         assert!(guarded.fenced);
         assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
         assert!(guarded.cgroup.matches_path(group_dir.path())?);
-        assert!(unsafe { guarded.prepare_fixture_once() }.is_err());
+        assert!(unsafe { guarded.prepare_gated_workspace_once() }.is_err());
+        assert!(guarded.preparation_attempted);
+        assert!(!guarded.manager.attempted);
+        assert!(
+            unsafe { guarded.prepare_gated_workspace_once() }
+                .unwrap_err()
+                .to_string()
+                .contains("already attempted")
+        );
         assert!(
             unsafe {
                 guarded.handoff_once(
@@ -3874,7 +3962,6 @@ mod tests {
             Ok(guarded) => guarded,
             Err(_) => panic!("replacement manager was not gated"),
         };
-        assert!(unsafe { guarded.prepare_fixture_once() }.is_err());
         unsafe {
             guarded.handoff_once(
                 Path::new("/backwrap-transaction-guardian"),
@@ -3890,8 +3977,12 @@ mod tests {
             }
             .is_err()
         );
-        unsafe { guarded.prepare_fixture_once() }?;
+        unsafe { guarded.prepare_gated_workspace_once() }?;
         assert_eq!(guarded.journal.head_position()?.unwrap().record, initial);
+        assert!(unsafe { guarded.prepare_gated_workspace_once() }.is_err());
+        assert!(guarded.manager.root().is_some());
+        assert!(guarded.manager.namespace().is_some());
+        assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
         let mut payload = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
         std::fs::write(
             group_dir.path().join("cgroup.procs"),
@@ -4134,7 +4225,7 @@ mod tests {
         assert!(!guarded.0.cgroup.populated()?);
         assert!(guarded.0.journal.pending_transition()?.is_none());
         assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
-        assert!(unsafe { guarded.0.prepare_fixture_once() }.is_err());
+        assert!(unsafe { guarded.0.prepare_gated_workspace_once() }.is_err());
         assert!(unsafe { guarded.0.fence_once(Duration::from_secs(3)) }.is_err());
         assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
         Ok(())
