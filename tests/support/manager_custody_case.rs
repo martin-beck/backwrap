@@ -51,7 +51,7 @@ fn malformed_transfer_peer_disconnect() -> io::Result<()> {
     let parent = std::fs::File::open(root.path())?;
     let (sender, receiver) = UnixDatagram::pair()?;
     let fds = [receiver.as_raw_fd(), source.as_raw_fd(), parent.as_raw_fd()];
-    let mut command = Command::new(env!("CARGO_BIN_EXE_backwrap-storage-manager"));
+    let mut command = manager_command();
     command
         .args(fds.map(|fd| fd.to_string()))
         .args([root.path(), root.path(), root.path(), root.path()])
@@ -133,7 +133,7 @@ fn malformed_transfer_scenario(marker: u8, count: usize, parent_retains: bool) -
         directory.as_raw_fd(),
         parent_directory.as_raw_fd(),
     ];
-    let mut command = Command::new(env!("CARGO_BIN_EXE_backwrap-storage-manager"));
+    let mut command = manager_command();
     command
         .arg(fds[0].to_string())
         .arg(fds[1].to_string())
@@ -212,4 +212,11 @@ fn malformed_transfer_scenario(marker: u8, count: usize, parent_retains: bool) -
     }
     assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
     Ok(())
+}
+
+fn manager_command() -> Command {
+    Command::new(
+        std::env::var_os("BACKWRAP_CUSTODY_TEST_MANAGER")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_backwrap-storage-manager").into()),
+    )
 }
