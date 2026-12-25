@@ -43,6 +43,9 @@ pub struct ManagerProcess {
     target: PathBuf,
     pinned_source: std::fs::File,
     pinned_parent: std::fs::File,
+    managed: bool,
+    handoff_attempted: bool,
+    adopted: bool,
 }
 
 fn send_status(channel: &UnixDatagram) -> io::Result<()> {
@@ -71,6 +74,28 @@ impl ManagerProcess {
         executable: &Path,
         paths: &ManagerPaths<'_>,
         timeout: Duration,
+    ) -> Result<Self, StartError> {
+        unsafe { Self::spawn_inner(executable, paths, timeout, false) }
+    }
+
+    /// Spawn a manager waiting for an independently guarded journal lock.
+    ///
+    /// # Safety
+    /// Satisfy the spawn contract and establish guardian custody and fencing
+    /// before transferring the journal descriptor.
+    pub unsafe fn spawn_managed(
+        executable: &Path,
+        paths: &ManagerPaths<'_>,
+        timeout: Duration,
+    ) -> Result<Self, StartError> {
+        unsafe { Self::spawn_inner(executable, paths, timeout, true) }
+    }
+
+    unsafe fn spawn_inner(
+        executable: &Path,
+        paths: &ManagerPaths<'_>,
+        timeout: Duration,
+        managed: bool,
     ) -> Result<Self, StartError> {
         if timeout.is_zero()
             || !executable.is_absolute()
@@ -125,6 +150,9 @@ impl ManagerProcess {
                 Ok(())
             });
         }
+        if managed {
+            command.arg("--managed-journal");
+        }
         let child = command.spawn().map_err(StartError::BeforeSpawn)?;
         drop(peer);
         // SAFETY: the caller accepts exclusive child and wait ownership.
@@ -142,13 +170,54 @@ impl ManagerProcess {
             target: paths.target.to_owned(),
             pinned_source,
             pinned_parent,
+            managed,
+            handoff_attempted: false,
+            adopted: false,
         })
+    }
+
+    /// Send a duplicate lock and wait for adoption once. Failure is ambiguous;
+    /// retain this process and journal for independent fencing.
+    ///
+    /// # Safety
+    /// The guardian must already hold the same lock, manager identity and
+    /// cgroup. Exclude every other writer until fencing and reconciliation.
+    /// An acknowledgement is not launch authorization.
+    pub unsafe fn handoff_journal_once(
+        &mut self,
+        journal: &crate::transaction_record::ProtectedJournal,
+    ) -> io::Result<()> {
+        if !self.managed || self.handoff_attempted || self.attempted {
+            return Err(io::Error::other("manager journal handoff unavailable"));
+        }
+        self.handoff_attempted = true;
+        ensure_manager_live(&self.child)?;
+        let lock = journal.duplicate_lock_for_guardian()?;
+        crate::supervisor_transfer::send_descriptor(&self.channel, lock.as_fd())?;
+        let mut acknowledgement = [0u8; 1];
+        let count = unsafe {
+            libc::recv(
+                self.channel.as_raw_fd(),
+                acknowledgement.as_mut_ptr().cast(),
+                1,
+                libc::MSG_TRUNC,
+            )
+        };
+        if count != 1 || acknowledgement != *b"A" {
+            return Err(io::Error::other("manager journal handoff unresolved"));
+        }
+        ensure_manager_live(&self.child)?;
+        self.adopted = true;
+        Ok(())
     }
 
     /// Attempt preparation once. Any error is unresolved and the child stays
     /// retained. Observations are sequential, not an atomic namespace snapshot
     /// or proof of construction, and never confer launch or cleanup authority.
     pub fn prepare_once(&mut self) -> io::Result<()> {
+        if self.managed && !self.adopted {
+            return Err(io::Error::other("manager journal handoff not acknowledged"));
+        }
         if self.attempted {
             return Err(io::Error::other("manager preparation already attempted"));
         }
@@ -401,6 +470,16 @@ pub fn child_main() -> io::Result<()> {
         .and_then(|v| v.into_string().ok())
         .filter(|v| !v.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid transaction"))?;
+    let managed = match args.next() {
+        None => false,
+        Some(value) if value == "--managed-journal" => true,
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected manager arguments",
+            ));
+        }
+    };
     if args.next().is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -415,6 +494,32 @@ pub fn child_main() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+    let mut managed_journal = if managed {
+        let lock = crate::supervisor_transfer::receive_descriptor(&channel)?;
+        let adopted = match unsafe {
+            crate::transaction_record::ProtectedJournal::adopt_lock(&journal, lock)
+        } {
+            Ok(journal) => journal,
+            Err(failure) => {
+                let _ = channel.send(b"U");
+                hold(&failure);
+            }
+        };
+        let manager =
+            match unsafe { StorageManager::from_protected_journal(adopted, transaction.clone()) } {
+                Ok(manager) => manager,
+                Err(failure) => {
+                    let _ = channel.send(b"U");
+                    hold(&failure);
+                }
+            };
+        if !matches!(channel.send(b"A"), Ok(1)) {
+            hold(&manager);
+        }
+        Some(manager)
+    } else {
+        None
+    };
     let mut gate = [0u8; 1];
     let count = unsafe {
         libc::recv(
@@ -425,12 +530,18 @@ pub fn child_main() -> io::Result<()> {
         )
     };
     if count != 1 || gate != *b"G" {
+        if let Some(manager) = &managed_journal {
+            hold(manager);
+        }
         return Err(io::Error::other("invalid manager gate"));
     }
     let namespace = match crate::overlay_mount::PrivateMountNamespace::enter() {
         Ok(namespace) => namespace,
         Err(_) => {
             let _ = channel.send(b"U");
+            if let Some(manager) = &managed_journal {
+                hold(manager);
+            }
             return Ok(());
         }
     };
@@ -438,6 +549,9 @@ pub fn child_main() -> io::Result<()> {
         Ok(source) => source,
         Err(_) => {
             let _ = channel.send(b"U");
+            if let Some(manager) = &managed_journal {
+                hold(manager);
+            }
             return Ok(());
         }
     };
@@ -445,6 +559,9 @@ pub fn child_main() -> io::Result<()> {
         Ok(parent) => parent,
         Err(_) => {
             let _ = channel.send(b"U");
+            if let Some(manager) = &managed_journal {
+                hold(manager);
+            }
             return Ok(());
         }
     };
@@ -454,17 +571,29 @@ pub fn child_main() -> io::Result<()> {
         let new = new.metadata()?;
         Ok(old.is_dir() && new.is_dir() && (old.dev(), old.ino()) == (new.dev(), new.ino()))
     };
-    if !same_input(&pinned_source, &source)? || !same_input(&pinned_parent, &parent)? {
+    let inputs_match = same_input(&pinned_source, &source)
+        .and_then(|source_matches| {
+            same_input(&pinned_parent, &parent)
+                .map(|parent_matches| source_matches && parent_matches)
+        })
+        .unwrap_or(false);
+    if !inputs_match {
         let _ = channel.send(b"U");
+        if let Some(manager) = &managed_journal {
+            hold(manager);
+        }
         return Ok(());
     }
     // SAFETY: this helper relies on the trusted caller path and recovery contract.
-    let mut manager = match unsafe { StorageManager::open(&journal, transaction) } {
-        Ok(manager) => manager,
-        Err(_) => {
-            let _ = channel.send(b"U");
-            return Ok(());
-        }
+    let mut manager = match managed_journal.take() {
+        Some(manager) => manager,
+        None => match unsafe { StorageManager::open(&journal, transaction) } {
+            Ok(manager) => manager,
+            Err(_) => {
+                let _ = channel.send(b"U");
+                return Ok(());
+            }
+        },
     };
     if manager.initialize().is_err()
         || unsafe { manager.prepare_layer(&parent, "overlay") }.is_err()
@@ -563,6 +692,97 @@ mod tests {
     }
 
     #[test]
+    fn managed_handoff_is_required_and_failed_transfer_is_not_retried() -> io::Result<()> {
+        let journal_root = tempfile::tempdir()?;
+        let journal_path = new_journal(journal_root.path(), "journal")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }?;
+        let valid = paths(Path::new("/"));
+        let mut manager = match unsafe {
+            ManagerProcess::spawn_managed(Path::new("/bin/true"), &valid, Duration::from_secs(1))
+        } {
+            Ok(manager) => manager,
+            Err(_) => panic!("manager child could not be started"),
+        };
+        assert!(manager.prepare_once().is_err());
+        assert!(unsafe { manager.handoff_journal_once(&journal) }.is_err());
+        assert!(unsafe { manager.handoff_journal_once(&journal) }.is_err());
+        assert!(manager.prepare_once().is_err());
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }.is_err()
+        );
+        manager.child_mut().wait(Duration::from_secs(3))?;
+        Ok(())
+    }
+
+    #[test]
+    fn managed_handoff_waits_for_ack_before_preparation() -> io::Result<()> {
+        use std::sync::mpsc;
+        let journal_root = tempfile::tempdir()?;
+        let journal_path = new_journal(journal_root.path(), "journal")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }?;
+        let mut manager = observation_manager(Path::new("/"))?;
+        let (channel, peer) = UnixDatagram::pair()?;
+        channel.set_read_timeout(Some(Duration::from_secs(3)))?;
+        manager.0.channel = channel;
+        manager.0.managed = true;
+        manager.0.attempted = false;
+        let (finished, result) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let lock = crate::supervisor_transfer::receive_descriptor(&peer).unwrap();
+            peer.send(b"A").unwrap();
+            let mut gate = [0u8; 1];
+            peer.recv(&mut gate).unwrap();
+            finished.send((gate, lock)).unwrap();
+        });
+        unsafe { manager.0.handoff_journal_once(&journal) }?;
+        assert!(unsafe { manager.0.handoff_journal_once(&journal) }.is_err());
+        assert!(manager.0.prepare_once().is_err());
+        let (gate, lock) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(gate, *b"G");
+        thread.join().unwrap();
+        drop(journal);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }.is_err()
+        );
+        drop(lock);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }.is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_handoff_rejects_malformed_ack_without_sending_gate() -> io::Result<()> {
+        let journal_root = tempfile::tempdir()?;
+        let journal_path = new_journal(journal_root.path(), "journal")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }?;
+        let mut manager = observation_manager(Path::new("/"))?;
+        let (channel, peer) = UnixDatagram::pair()?;
+        channel.set_read_timeout(Some(Duration::from_secs(1)))?;
+        peer.set_read_timeout(Some(Duration::from_millis(100)))?;
+        manager.0.channel = channel;
+        manager.0.managed = true;
+        manager.0.attempted = false;
+        let thread = std::thread::spawn(move || {
+            let lock = crate::supervisor_transfer::receive_descriptor(&peer).unwrap();
+            peer.send(b"AA").unwrap();
+            let mut gate = [0u8; 1];
+            assert!(peer.recv(&mut gate).is_err());
+            lock
+        });
+        assert!(unsafe { manager.0.handoff_journal_once(&journal) }.is_err());
+        assert!(manager.0.prepare_once().is_err());
+        assert!(unsafe { manager.0.handoff_journal_once(&journal) }.is_err());
+        let lock = thread.join().unwrap();
+        drop(journal);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }.is_err()
+        );
+        drop(lock);
+        Ok(())
+    }
+
+    #[test]
     fn parent_traversal_target_is_rejected_before_spawn() {
         let mut valid = paths(Path::new("/"));
         valid.target = Path::new("/tmp/../other");
@@ -597,6 +817,9 @@ mod tests {
             target: PathBuf::from("/"),
             pinned_source: std::fs::File::open("/").unwrap(),
             pinned_parent: std::fs::File::open("/").unwrap(),
+            managed: false,
+            handoff_attempted: false,
+            adopted: false,
         });
         assert!(manager.0.prepare_once().is_err());
         assert!(manager.0.root().is_none());
@@ -635,6 +858,9 @@ mod tests {
             target: target.to_owned(),
             pinned_source,
             pinned_parent,
+            managed: false,
+            handoff_attempted: false,
+            adopted: false,
         }))
     }
 
@@ -688,6 +914,71 @@ mod tests {
         assert!(manager.0.observe_mount(Path::new("/proc")).is_err());
         assert!(manager.0.root().is_some());
         assert!(manager.0.namespace().is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper and disposable Btrfs guest"]
+    fn managed_manager_adopts_lock_before_gate_and_outer_retains_it_after_death() -> io::Result<()>
+    {
+        let parent = tempfile::Builder::new()
+            .prefix("managed-lock-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"baseline")?;
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target)?;
+        let journal_path = new_journal(parent.path(), "journal")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }?;
+        let guardian_lock = journal.duplicate_lock_for_guardian()?;
+        let paths = ManagerPaths {
+            journal: &journal_path,
+            source: &source,
+            parent: parent.path(),
+            target: &target,
+            transaction: "managed-lock",
+        };
+        let mut manager = KillOnDrop(
+            match unsafe {
+                ManagerProcess::spawn_managed(
+                    Path::new("/backwrap-storage-manager"),
+                    &paths,
+                    Duration::from_secs(10),
+                )
+            } {
+                Ok(manager) => manager,
+                Err(_) => panic!("managed manager spawn failed"),
+            },
+        );
+        assert!(manager.0.prepare_once().is_err());
+        unsafe { manager.0.handoff_journal_once(&journal) }?;
+        assert!(journal.head()?.is_none());
+        manager.0.prepare_once()?;
+        assert_eq!(
+            journal.head()?.unwrap().state,
+            crate::transaction_record::State::Preparing
+        );
+        assert!(unsafe { manager.0.handoff_journal_once(&journal) }.is_err());
+        manager.0.child_mut().kill()?;
+        manager.0.child_mut().wait(Duration::from_secs(3))?;
+        drop(journal);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }.is_err()
+        );
+        drop(guardian_lock);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }.is_ok()
+        );
         Ok(())
     }
 
