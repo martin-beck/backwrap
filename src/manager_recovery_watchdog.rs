@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::process_lifecycle::Cgroup;
 use crate::supervisor_recovery::{fence_guardian_owner, validate_owner_pidfd};
 
-/// Observe guardian installation, guardian death or launcher death, then fence.
+/// Observe guardian installation or a protected process exit, then fence.
 /// The returned error is unresolved even if the best-effort fence succeeds.
 ///
 /// # Safety
@@ -94,9 +94,13 @@ fn observe(
         return Err(io::Error::other("guardian transfer acknowledgement failed"));
     }
     loop {
-        let mut fds = [pollfd(launcher.as_raw_fd()), pollfd(guardian.as_raw_fd())];
+        let mut fds = [
+            pollfd(launcher.as_raw_fd()),
+            pollfd(guardian.as_raw_fd()),
+            pollfd(manager.as_raw_fd()),
+        ];
         poll(&mut fds, Duration::from_secs(1))?;
-        if signalled(&fds[0]) || signalled(&fds[1]) {
+        if fds.iter().any(signalled) {
             return Ok(());
         }
     }
@@ -183,6 +187,26 @@ mod tests {
     }
 
     #[test]
+    fn manager_exit_after_transfer_is_observed() {
+        let (mut manager, manager_fd) = child();
+        let (_launcher, launcher) = child();
+        let (_guardian, guardian_fd) = child();
+        let (observer, sender) = UnixDatagram::pair().unwrap();
+        let thread = std::thread::spawn(move || {
+            observe(&observer, &manager_fd, &launcher, Duration::from_secs(3))
+        });
+        let mut byte = [0];
+        assert_eq!(sender.recv(&mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"W");
+        crate::supervisor_transfer::send_descriptor(&sender, guardian_fd.as_fd()).unwrap();
+        assert_eq!(sender.recv(&mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"G");
+        manager.0.kill().unwrap();
+        manager.0.wait().unwrap();
+        thread.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn launcher_exit_before_transfer_is_unresolved() {
         let (_manager, manager) = child();
         let (mut launcher, launcher_fd) = child();
@@ -250,6 +274,47 @@ mod tests {
         guardian.0.wait().unwrap();
         thread.join().unwrap().unwrap();
         assert_eq!(manager.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(payload.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup"]
+    fn manager_exit_fences_populated_group() {
+        use std::os::unix::process::ExitStatusExt;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("recovery-watchdog-manager-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let (mut manager, manager_fd) = child();
+        let (_launcher, launcher_fd) = child();
+        let (_guardian, guardian_fd) = child();
+        let (mut payload, _) = child();
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            payload.0.id().to_string(),
+        )
+        .unwrap();
+        let (observer, sender) = UnixDatagram::pair().unwrap();
+        let thread = std::thread::spawn(move || unsafe {
+            monitor_and_fence(
+                &observer,
+                &group,
+                &manager_fd,
+                &launcher_fd,
+                Duration::from_secs(3),
+            )
+        });
+        let mut byte = [0];
+        assert_eq!(sender.recv(&mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"W");
+        crate::supervisor_transfer::send_descriptor(&sender, guardian_fd.as_fd()).unwrap();
+        assert_eq!(sender.recv(&mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"G");
+        manager.0.kill().unwrap();
+        manager.0.wait().unwrap();
+        thread.join().unwrap().unwrap();
         assert_eq!(payload.0.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 }
