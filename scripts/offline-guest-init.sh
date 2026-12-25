@@ -136,6 +136,17 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        if [ -x /backwrap-manager-observer ]; then
+            BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::execed_observer_exchanges_with_initialized_manager --nocapture > /tmp/manager-observer.log 2>&1 || result=$?
+            cat /tmp/manager-observer.log
+            grep -q "^test manager_process::tests::execed_observer_exchanges_with_initialized_manager ... ok$" /tmp/manager-observer.log || result=1
+            grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-observer.log || result=1
+            for scenario in success mismatch wrong-root; do
+                grep -q "^MANAGER_OBSERVER_SCENARIO_PASSED=$scenario$" /tmp/manager-observer.log || result=1
+            done
+        fi
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::guarded_initialized_manager_fences_after_manager_death --nocapture > /tmp/guarded-manager.log 2>&1 || result=$?
         cat /tmp/guarded-manager.log
         grep -q "^test manager_process::tests::guarded_initialized_manager_fences_after_manager_death ... ok$" /tmp/guarded-manager.log || result=1

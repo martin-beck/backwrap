@@ -34,6 +34,10 @@ path = "src/bin/transaction_owner.rs"
 name = "backwrap-storage-manager"
 path = "src/bin/storage_manager.rs"
 
+[[bin]]
+name = "backwrap-manager-observer"
+path = "src/bin/manager_observer.rs"
+
 [[test]]
 name = "landlock_fixture_child"
 path = "tests/support/landlock_fixture_child.rs"
