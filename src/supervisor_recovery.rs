@@ -2824,7 +2824,7 @@ pub unsafe fn fence_guardian_owner(
     signal.and(cleanup).and(exited)
 }
 
-fn validate_owner_pidfd(owner_pidfd: &std::os::fd::OwnedFd) -> io::Result<()> {
+pub(crate) fn validate_owner_pidfd(owner_pidfd: &std::os::fd::OwnedFd) -> io::Result<()> {
     // Signal zero checks the descriptor type without changing the process. A
     // dead or inaccessible process is still a valid pidfd to monitor.
     let result = unsafe {
@@ -2882,6 +2882,160 @@ pub struct ManagerGuardianProcess {
     child: Child,
     channel: std::os::unix::net::UnixDatagram,
     attempted: bool,
+}
+
+/// Independent monitor retained before manager-guardian handoff.
+#[must_use = "retain watchdog and independent recovery on every outcome"]
+pub struct ManagerRecoveryWatchdog {
+    child: Child,
+    channel: std::os::unix::net::UnixDatagram,
+    readiness_attempted: bool,
+    ready: bool,
+    attempted: bool,
+}
+
+impl ManagerRecoveryWatchdog {
+    /// Spawn before guardian startup; readiness never authorizes execution.
+    ///
+    /// # Safety
+    /// Authenticate all handles and the executable, protect cgroup membership,
+    /// keep execution gated and retain independent recovery on every outcome.
+    pub unsafe fn spawn(
+        executable: &std::path::Path,
+        cgroup: &Cgroup,
+        manager_pidfd: std::os::fd::BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        if !executable.is_absolute()
+            || timeout.as_millis() == 0
+            || timeout.as_millis() > u64::MAX as u128
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid recovery watchdog launch",
+            ));
+        }
+        let group = cgroup.as_fd().try_clone_to_owned()?;
+        let manager = manager_pidfd.try_clone_to_owned()?;
+        validate_owner_pidfd(&manager)?;
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let launcher = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+        let (parent, child) = std::os::unix::net::UnixDatagram::pair()?;
+        parent.set_read_timeout(Some(timeout))?;
+        parent.set_write_timeout(Some(timeout))?;
+        let fds = [
+            child.as_raw_fd(),
+            group.as_raw_fd(),
+            manager.as_raw_fd(),
+            launcher.as_raw_fd(),
+        ];
+        let mut command = guardian_command(executable);
+        command.arg("--manager-recovery-watchdog");
+        for fd in fds {
+            command.arg(fd.to_string());
+        }
+        command.arg(timeout.as_millis().to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                for fd in fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child_process = command.spawn()?;
+        drop((child, group, manager, launcher));
+        Ok(Self {
+            child: child_process,
+            channel: parent,
+            readiness_attempted: false,
+            ready: false,
+            attempted: false,
+        })
+    }
+
+    /// Observe startup once, before spawning the manager guardian.
+    pub fn readiness_once(&mut self) -> io::Result<()> {
+        if self.readiness_attempted {
+            return Err(io::Error::other("watchdog readiness already attempted"));
+        }
+        self.readiness_attempted = true;
+        receive_watchdog_byte(&self.channel, b"W")?;
+        if self.child.try_wait()?.is_some() {
+            return Err(io::Error::other("recovery watchdog exited during startup"));
+        }
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Install one guardian pidfd; all failures are ambiguous and terminal.
+    ///
+    /// # Safety
+    /// Authenticate the exact guardian, keep execution gated, and retain
+    /// independent recovery before and after this one-shot exchange.
+    pub unsafe fn attach_guardian_once(
+        &mut self,
+        guardian: std::os::fd::BorrowedFd<'_>,
+    ) -> io::Result<()> {
+        if self.attempted || !self.ready {
+            return Err(io::Error::other(
+                "watchdog not ready or transfer already attempted",
+            ));
+        }
+        self.attempted = true;
+        crate::supervisor_transfer::send_descriptor(&self.channel, guardian)?;
+        receive_watchdog_byte(&self.channel, b"G")?;
+        if self.child.try_wait()?.is_some() {
+            return Err(io::Error::other("recovery watchdog exited"));
+        }
+        Ok(())
+    }
+
+    /// Observe F (fence completed); any other result is unresolved.
+    pub fn outcome_once(&self) -> io::Result<()> {
+        receive_watchdog_byte(&self.channel, b"F")
+    }
+    pub fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+fn receive_watchdog_byte(
+    channel: &std::os::unix::net::UnixDatagram,
+    expected: &[u8; 1],
+) -> io::Result<()> {
+    let mut byte = [0u8; 1];
+    let count = unsafe {
+        libc::recv(
+            channel.as_raw_fd(),
+            byte.as_mut_ptr().cast(),
+            1,
+            libc::MSG_TRUNC,
+        )
+    };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count != 1 || &byte != expected {
+        return Err(io::Error::other("recovery watchdog outcome unresolved"));
+    }
+    Ok(())
 }
 
 impl ManagerGuardianProcess {
@@ -11912,6 +12066,164 @@ mod tests {
             .is_err()
         );
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and guardian executable"]
+    fn recovery_watchdog_process_fences_after_guardian_death() {
+        use std::os::unix::process::ExitStatusExt;
+        struct TestChild(Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("manager-watchdog-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut manager = TestChild(
+            Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap(),
+        );
+        let manager_id =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager.0) }.unwrap();
+        let mut guardian = TestChild(
+            Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap(),
+        );
+        let guardian_id =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&guardian.0) }.unwrap();
+        let mut payload = TestChild(
+            Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap(),
+        );
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            payload.0.id().to_string(),
+        )
+        .unwrap();
+        let mut watchdog = unsafe {
+            ManagerRecoveryWatchdog::spawn(
+                std::path::Path::new("/backwrap-transaction-guardian"),
+                &group,
+                manager_id.as_fd(),
+                Duration::from_secs(3),
+            )
+        }
+        .unwrap();
+        assert!(unsafe { watchdog.attach_guardian_once(guardian_id.as_fd()) }.is_err());
+        watchdog.readiness_once().unwrap();
+        assert!(watchdog.readiness_once().is_err());
+        unsafe { watchdog.attach_guardian_once(guardian_id.as_fd()) }.unwrap();
+        assert!(unsafe { watchdog.attach_guardian_once(guardian_id.as_fd()) }.is_err());
+        guardian.0.kill().unwrap();
+        guardian.0.wait().unwrap();
+        watchdog.outcome_once().unwrap();
+        assert_eq!(manager.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(payload.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!group.populated().unwrap());
+        watchdog.child.kill().unwrap();
+        watchdog.child.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup and guardian executable"]
+    fn recovery_watchdog_lost_transfer_fences_and_reports_unresolved() {
+        use std::os::unix::process::ExitStatusExt;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("watchdog-lost-transfer-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
+        let mut manager = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        let manager_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+        let mut payload = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            payload.id().to_string(),
+        )
+        .unwrap();
+        let mut watchdog = unsafe {
+            ManagerRecoveryWatchdog::spawn(
+                std::path::Path::new("/backwrap-transaction-guardian"),
+                &group,
+                manager_id.as_fd(),
+                Duration::from_secs(2),
+            )
+        }
+        .unwrap();
+        watchdog.readiness_once().unwrap();
+        std::thread::sleep(Duration::from_millis(2200));
+        assert!(watchdog.outcome_once().is_err());
+        assert_eq!(manager.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(payload.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!group.populated().unwrap());
+        watchdog.child.kill().unwrap();
+        watchdog.child.wait().unwrap();
+    }
+
+    #[test]
+    fn recovery_watchdog_rejects_bad_readiness_and_transfer_ack() {
+        use std::os::unix::net::UnixDatagram;
+        let (channel, peer) = UnixDatagram::pair().unwrap();
+        channel
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut watchdog = ManagerRecoveryWatchdog {
+            child,
+            channel,
+            readiness_attempted: false,
+            ready: false,
+            attempted: false,
+        };
+        peer.send(b"WW").unwrap();
+        assert!(watchdog.readiness_once().is_err());
+        assert!(watchdog.readiness_once().is_err());
+        watchdog.child.kill().unwrap();
+        watchdog.child.wait().unwrap();
+
+        let (channel, peer) = UnixDatagram::pair().unwrap();
+        channel
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut watchdog = ManagerRecoveryWatchdog {
+            child,
+            channel,
+            readiness_attempted: false,
+            ready: false,
+            attempted: false,
+        };
+        peer.send(b"W").unwrap();
+        watchdog.readiness_once().unwrap();
+        let descriptor = std::fs::File::open("/dev/null").unwrap();
+        let receiver = std::thread::spawn(move || {
+            let _received = crate::supervisor_transfer::receive_descriptor(&peer).unwrap();
+            peer.send(b"GG").unwrap();
+        });
+        assert!(unsafe { watchdog.attach_guardian_once(descriptor.as_fd()) }.is_err());
+        assert!(unsafe { watchdog.attach_guardian_once(descriptor.as_fd()) }.is_err());
+        receiver.join().unwrap();
+        watchdog.child.kill().unwrap();
+        watchdog.child.wait().unwrap();
     }
 
     #[test]

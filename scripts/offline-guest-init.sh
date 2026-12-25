@@ -349,6 +349,21 @@ if [ "$result" -eq 0 ] && [ -x /guardian-start-test ]; then
     grep -q "^test manager_start_tests::failed_start_fences_manager_and_populated_group ... ok$" /tmp/guardian-start-test.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_recovery_watchdog::tests::guardian_exit_fences_manager_and_populated_group --nocapture > /tmp/manager-recovery-watchdog.log 2>&1 || result=$?
+    cat /tmp/manager-recovery-watchdog.log
+    grep -q "^test manager_recovery_watchdog::tests::guardian_exit_fences_manager_and_populated_group ... ok$" /tmp/manager-recovery-watchdog.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::recovery_watchdog_process_fences_after_guardian_death --nocapture > /tmp/recovery-watchdog-process.log 2>&1 || result=$?
+    cat /tmp/recovery-watchdog-process.log
+    grep -q "^test supervisor_recovery::tests::recovery_watchdog_process_fences_after_guardian_death ... ok$" /tmp/recovery-watchdog-process.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::recovery_watchdog_lost_transfer_fences_and_reports_unresolved --nocapture > /tmp/recovery-watchdog-lost.log 2>&1 || result=$?
+    cat /tmp/recovery-watchdog-lost.log
+    grep -q "^test supervisor_recovery::tests::recovery_watchdog_lost_transfer_fences_and_reports_unresolved ... ok$" /tmp/recovery-watchdog-lost.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload --nocapture > /tmp/owner-guarded-payload.log 2>&1 || result=$?
     cat /tmp/owner-guarded-payload.log
     for scenario in composed-intent-denied composed-intent-disconnected composed-intent-full; do
