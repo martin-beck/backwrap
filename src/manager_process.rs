@@ -858,6 +858,24 @@ mod tests {
         }
     }
 
+    struct KillGuardedOnDrop(GuardedManager);
+
+    impl Drop for KillGuardedOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.manager.child.kill();
+            let _ = self.0.manager.child.wait(Duration::from_secs(3));
+        }
+    }
+
+    struct KillChildOnDrop(Child);
+
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     fn new_journal(parent: &Path, name: &str) -> io::Result<PathBuf> {
         let root = parent.join(name);
         std::fs::create_dir(&root)?;
@@ -1514,29 +1532,104 @@ mod tests {
             Ok(manager) => manager,
             Err(_) => panic!("manager spawn failed"),
         };
-        let mut guarded = match unsafe { GuardedManager::new(journal, group, manager) } {
-            Ok(guarded) => guarded,
-            Err(_) => panic!("manager custody rejected"),
-        };
+        let mut guarded = KillGuardedOnDrop(
+            match unsafe { GuardedManager::new(journal, group, manager) } {
+                Ok(guarded) => guarded,
+                Err(_) => panic!("manager custody rejected"),
+            },
+        );
         // The manager remains gated and has never received the pending journal.
-        assert!(unsafe { guarded.resolve_fenced_intent_once(&intent) }.is_err());
-        let mut payload = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        let mut payload =
+            KillChildOnDrop(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
         std::fs::write(
             group_dir.path().join("cgroup.procs"),
-            payload.id().to_string(),
+            payload.0.id().to_string(),
         )?;
-        unsafe { guarded.fence_once(Duration::from_secs(3)) }?;
+        unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
         assert_eq!(
-            unsafe { guarded.resolve_fenced_intent_once(&intent) }?,
+            unsafe { guarded.0.resolve_fenced_intent_once(&intent) }?,
             InterruptedTransition::Previous
         );
-        payload.wait()?;
-        assert!(!guarded.cgroup.populated()?);
-        assert!(guarded.journal.pending_transition()?.is_none());
+        payload.0.wait()?;
+        assert!(!guarded.0.cgroup.populated()?);
+        assert!(guarded.0.journal.pending_transition()?.is_none());
         assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
-        assert!(unsafe { guarded.prepare_fixture_once() }.is_err());
-        assert!(unsafe { guarded.fence_once(Duration::from_secs(3)) }.is_err());
-        assert!(unsafe { guarded.resolve_fenced_intent_once(&intent) }.is_err());
+        assert!(unsafe { guarded.0.prepare_fixture_once() }.is_err());
+        assert!(unsafe { guarded.0.fence_once(Duration::from_secs(3)) }.is_err());
+        assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper, cgroup and disposable Btrfs guest"]
+    fn mismatched_cgroup_fences_manager_without_touching_group_or_journal() -> io::Result<()> {
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::Builder::new()
+            .prefix("manager-mismatch-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let groups = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+            .ok_or_else(|| io::Error::other("missing cgroup parent"))?;
+        let actual_dir = tempfile::Builder::new()
+            .prefix("manager-actual-")
+            .tempdir_in(&groups)?;
+        let wrong_dir = tempfile::Builder::new()
+            .prefix("manager-wrong-")
+            .tempdir_in(&groups)?;
+        let actual = unsafe { Cgroup::open(actual_dir.path()) }?;
+        let wrong = unsafe { Cgroup::open(wrong_dir.path()) }?;
+        let journal_path = new_journal(parent.path(), "journal")?;
+        let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "mismatch".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+        unsafe { journal.publish_cgroup_identity("mismatch", &actual) }
+            .map_err(io::Error::other)?;
+        let before = journal.head_position()?;
+        let paths = ManagerPaths {
+            journal: &journal_path,
+            source: parent.path(),
+            parent: parent.path(),
+            target: parent.path(),
+            transaction: "mismatch",
+        };
+        let manager = match unsafe {
+            ManagerProcess::spawn_initialized(
+                Path::new("/backwrap-storage-manager"),
+                &paths,
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(manager) => manager,
+            Err(_) => panic!("manager spawn failed"),
+        };
+        let mut guarded = KillGuardedOnDrop(
+            match unsafe { GuardedManager::new(journal, wrong, manager) } {
+                Ok(guarded) => guarded,
+                Err(_) => panic!("manager custody rejected"),
+            },
+        );
+        let mut payload =
+            KillChildOnDrop(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+        std::fs::write(
+            wrong_dir.path().join("cgroup.procs"),
+            payload.0.id().to_string(),
+        )?;
+        assert!(unsafe { guarded.0.fence_once(Duration::from_secs(3)) }.is_err());
+        assert!(guarded.0.manager.child.wait(Duration::from_secs(3)).is_ok());
+        assert!(guarded.0.cgroup.populated()?);
+        assert!(payload.0.try_wait()?.is_none());
+        assert_eq!(guarded.0.journal.head_position()?, before);
+        assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+        assert!(unsafe { guarded.0.fence_once(Duration::from_secs(3)) }.is_err());
         Ok(())
     }
 
