@@ -283,6 +283,42 @@ impl GuardedManager {
         bootstrap: &UnixStream,
         target: &Path,
     ) -> io::Result<Child> {
+        unsafe {
+            self.spawn_no_journal_child(
+                Path::new("/backwrap-manager-observer"),
+                channel,
+                bootstrap,
+                target,
+                false,
+            )
+        }
+    }
+
+    /// Spawn a non-executing owner that never receives a journal descriptor.
+    /// Retaining and fencing the returned child remains the callers obligation.
+    ///
+    /// # Safety
+    /// Authenticate the executable and all inputs, protect the channels and
+    /// journal, exclude other writers, and retain independent recovery. This
+    /// does not authorize payload execution or establish complete fencing.
+    pub unsafe fn spawn_no_journal_owner(
+        &mut self,
+        executable: &Path,
+        channel: &UnixStream,
+        bootstrap: &UnixStream,
+        target: &Path,
+    ) -> io::Result<Child> {
+        unsafe { self.spawn_no_journal_child(executable, channel, bootstrap, target, true) }
+    }
+
+    unsafe fn spawn_no_journal_child(
+        &mut self,
+        executable: &Path,
+        channel: &UnixStream,
+        bootstrap: &UnixStream,
+        target: &Path,
+        manager_owned: bool,
+    ) -> io::Result<Child> {
         if !self.handed_off || self.fence_attempted || self.guardian_fence_attempted {
             return Err(io::Error::other("guarded manager unavailable"));
         }
@@ -296,12 +332,13 @@ impl GuardedManager {
             .ok_or_else(|| io::Error::other("guardian identity missing"))?;
         unsafe {
             crate::manager_observer_composition::spawn(
-                Path::new("/backwrap-manager-observer"),
+                executable,
                 &mut self.manager,
                 guardian.as_fd(),
                 channel,
                 bootstrap,
                 target,
+                manager_owned,
             )
         }
     }
@@ -2165,170 +2202,227 @@ mod tests {
         for scenario in [
             "success",
             "mismatch",
+            "wrong-root",
+            "bad-intent",
+            "disconnected",
             "manager-death-before-delivery",
             "guardian-death-before-delivery",
         ] {
-            let parent = tempfile::Builder::new()
-                .prefix("guarded-observer-")
-                .tempdir_in(
-                    std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
-                        .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
-                )?;
-            let group_dir = tempfile::Builder::new()
-                .prefix("guarded-observer-")
-                .tempdir_in(
-                    std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
-                        .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
-                )?;
-            let group = unsafe { Cgroup::open(group_dir.path()) }?;
-            let source = parent.path().join("source");
-            assert!(
-                Command::new("/usr/bin/btrfs")
-                    .args(["subvolume", "create"])
-                    .arg(&source)
-                    .status()?
-                    .success()
-            );
-            std::fs::write(source.join("file"), b"baseline")?;
-            let target = parent.path().join("target");
-            std::fs::create_dir(&target)?;
-            let journal_path = new_journal(parent.path(), "journal")?;
-            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
-            let initial = Record {
-                version: 1,
-                transaction_id: "guarded-observer".into(),
-                backend: Backend::BtrfsOverlay,
-                state: State::Preparing,
-            };
-            unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
-            unsafe { journal.publish_cgroup_identity("guarded-observer", &group) }
-                .map_err(io::Error::other)?;
-            let expected = TransitionIntent {
-                version: 1,
-                previous: JournalPosition {
-                    sequence: 0,
-                    record: initial.clone(),
-                },
-                target: JournalPosition {
-                    sequence: 1,
-                    record: initial.transition(State::Active)?,
-                },
-                recovery: false,
-            };
-            let paths = ManagerPaths {
-                journal: &journal_path,
-                source: &source,
-                parent: parent.path(),
-                target: &target,
-                transaction: "guarded-observer",
-            };
-            let manager = unsafe {
-                ManagerProcess::spawn_initialized(
-                    Path::new("/backwrap-storage-manager"),
-                    &paths,
-                    Duration::from_secs(10),
-                )
-            }
-            .map_err(|_| io::Error::other("manager spawn failed"))?;
-            let mut guarded = KillHandoffFixtureOnDrop(
-                unsafe { GuardedManager::new(journal, group, manager) }
-                    .map_err(|_| io::Error::other("guarded composition failed"))?,
-            );
-            unsafe {
-                guarded.0.handoff_once(
-                    Path::new("/backwrap-transaction-guardian"),
-                    Duration::from_secs(8),
-                )
-            }?;
-            unsafe { guarded.0.prepare_fixture_once() }?;
-            let (observer_channel, manager_peer) = UnixStream::pair()?;
-            let (mut launcher, observer_bootstrap) = UnixStream::pair()?;
-            launcher.set_read_timeout(Some(Duration::from_secs(12)))?;
-            let mut observer = BoundedObserver(unsafe {
-                guarded
-                    .0
-                    .spawn_fixture_observer(&observer_channel, &observer_bootstrap, &target)
-            }?);
-            drop(observer_channel);
-            drop(observer_bootstrap);
-            let mut ready = [0u8; 1];
-            launcher.read_exact(&mut ready)?;
-            assert_eq!(&ready, b"R");
-            assert!(observer.0.try_wait()?.is_none());
-            let lock = std::fs::metadata(journal_path.join("lock"))?;
-            use std::os::unix::fs::MetadataExt;
-            for entry in std::fs::read_dir(format!("/proc/{}/fd", observer.0.id()))? {
-                let metadata = std::fs::metadata(entry?.path())?;
+            for manager_owned in [false, true] {
+                let parent = tempfile::Builder::new()
+                    .prefix("guarded-observer-")
+                    .tempdir_in(
+                        std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                            .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+                    )?;
+                let group_dir = tempfile::Builder::new()
+                    .prefix("guarded-observer-")
+                    .tempdir_in(
+                        std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                            .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+                    )?;
+                let group = unsafe { Cgroup::open(group_dir.path()) }?;
+                let source = parent.path().join("source");
                 assert!(
-                    metadata.dev() != lock.dev() || metadata.ino() != lock.ino(),
-                    "observer inherited journal lock"
+                    Command::new("/usr/bin/btrfs")
+                        .args(["subvolume", "create"])
+                        .arg(&source)
+                        .status()?
+                        .success()
                 );
-            }
-            assert!(observer.0.try_wait()?.is_none());
-            if scenario == "manager-death-before-delivery" {
-                guarded.0.manager.child.kill()?;
-                guarded.0.manager.child.wait(Duration::from_secs(3))?;
-            } else if scenario == "guardian-death-before-delivery" {
-                let identity = guarded.0.guardian_identity.as_ref().unwrap();
-                identity.kill()?;
-                let guardian = guarded.0.guardian.as_mut().unwrap();
-                let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                while guardian.child_mut().try_wait()?.is_none() {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(io::Error::other("guardian did not exit"));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+                std::fs::write(source.join("file"), b"baseline")?;
+                let target = parent.path().join("target");
+                std::fs::create_dir(&target)?;
+                let journal_path = new_journal(parent.path(), "journal")?;
+                let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+                let initial = Record {
+                    version: 1,
+                    transaction_id: "guarded-observer".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                };
+                unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+                unsafe { journal.publish_cgroup_identity("guarded-observer", &group) }
+                    .map_err(io::Error::other)?;
+                let expected = TransitionIntent {
+                    version: 1,
+                    previous: JournalPosition {
+                        sequence: 0,
+                        record: initial.clone(),
+                    },
+                    target: JournalPosition {
+                        sequence: 1,
+                        record: initial.transition(State::Active)?,
+                    },
+                    recovery: false,
+                };
+                let paths = ManagerPaths {
+                    journal: &journal_path,
+                    source: &source,
+                    parent: parent.path(),
+                    target: &target,
+                    transaction: "guarded-observer",
+                };
+                let manager = unsafe {
+                    ManagerProcess::spawn_initialized(
+                        Path::new("/backwrap-storage-manager"),
+                        &paths,
+                        Duration::from_secs(10),
+                    )
                 }
-            } else {
+                .map_err(|_| io::Error::other("manager spawn failed"))?;
+                let mut guarded = KillHandoffFixtureOnDrop(
+                    unsafe { GuardedManager::new(journal, group, manager) }
+                        .map_err(|_| io::Error::other("guarded composition failed"))?,
+                );
                 unsafe {
-                    guarded
-                        .0
-                        .manager
-                        .begin_active_response_once(&manager_peer, &guarded.0.cgroup)
+                    guarded.0.handoff_once(
+                        Path::new("/backwrap-transaction-guardian"),
+                        Duration::from_secs(8),
+                    )
                 }?;
-            }
-            drop(manager_peer);
-            let mut proposal = expected.clone();
-            if scenario == "mismatch" {
-                proposal.previous.record.transaction_id = "different".into();
-                proposal.target.record.transaction_id = "different".into();
-            }
-            launcher.write_all(&serde_json::to_vec(&proposal).map_err(io::Error::other)?)?;
-            launcher.shutdown(Shutdown::Write)?;
-            let mut reply = [0u8; 1];
-            if matches!(scenario, "success" | "mismatch") {
-                launcher.read_exact(&mut reply)?;
-                assert_eq!(&reply, if scenario == "success" { b"O" } else { b"U" });
-                let mut processed = [0u8; 1];
-                assert_eq!(guarded.0.manager.channel.recv(&mut processed)?, 1);
-                assert_eq!(&processed, if scenario == "success" { b"S" } else { b"E" });
-                assert_eq!(
-                    guarded.0.journal.head_position()?,
-                    Some(if scenario == "success" {
-                        expected.target
+                unsafe { guarded.0.prepare_fixture_once() }?;
+                let (observer_channel, manager_peer) = UnixStream::pair()?;
+                let (mut launcher, observer_bootstrap) = UnixStream::pair()?;
+                let wrong_target = parent.path().join("wrong-target");
+                std::fs::create_dir(&wrong_target)?;
+                let selected_target = if scenario == "wrong-root" {
+                    &wrong_target
+                } else {
+                    &target
+                };
+                let inherited_probe = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(journal_path.join("lock"))?;
+                use std::os::fd::AsRawFd;
+                if unsafe { libc::fcntl(inherited_probe.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let sentinel_fd = inherited_probe.as_raw_fd();
+                launcher.set_read_timeout(Some(Duration::from_secs(12)))?;
+                let mut observer = BoundedObserver(unsafe {
+                    if manager_owned {
+                        guarded.0.spawn_no_journal_owner(
+                            Path::new("/backwrap-transaction-owner"),
+                            &observer_channel,
+                            &observer_bootstrap,
+                            selected_target,
+                        )
                     } else {
-                        expected.previous
-                    })
+                        guarded.0.spawn_fixture_observer(
+                            &observer_channel,
+                            &observer_bootstrap,
+                            selected_target,
+                        )
+                    }
+                }?);
+                drop(inherited_probe);
+                drop(observer_channel);
+                drop(observer_bootstrap);
+                let mut ready = [0u8; 1];
+                launcher.read_exact(&mut ready)?;
+                assert_eq!(&ready, b"R");
+                assert!(
+                    !Path::new(&format!("/proc/{}/fd/{sentinel_fd}", observer.0.id())).exists()
                 );
                 assert!(observer.0.try_wait()?.is_none());
-            } else {
-                assert_eq!(launcher.read(&mut reply)?, 0);
-                let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                loop {
-                    if let Some(status) = observer.0.try_wait()? {
-                        assert!(!status.success());
-                        break;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(io::Error::other("observer survived failed monitor"));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+                let lock = std::fs::metadata(journal_path.join("lock"))?;
+                use std::os::unix::fs::MetadataExt;
+                for entry in std::fs::read_dir(format!("/proc/{}/fd", observer.0.id()))? {
+                    let metadata = std::fs::metadata(entry?.path())?;
+                    assert!(
+                        metadata.dev() != lock.dev() || metadata.ino() != lock.ino(),
+                        "observer inherited journal lock"
+                    );
                 }
-                assert_eq!(guarded.0.journal.head_position()?, Some(expected.previous));
-                assert!(guarded.0.journal.pending_transition()?.is_none());
+                assert!(observer.0.try_wait()?.is_none());
+                if scenario == "manager-death-before-delivery" {
+                    guarded.0.manager.child.kill()?;
+                    guarded.0.manager.child.wait(Duration::from_secs(3))?;
+                } else if scenario == "guardian-death-before-delivery" {
+                    let identity = guarded.0.guardian_identity.as_ref().unwrap();
+                    identity.kill()?;
+                    let guardian = guarded.0.guardian.as_mut().unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while guardian.child_mut().try_wait()?.is_none() {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(io::Error::other("guardian did not exit"));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                } else if matches!(
+                    scenario,
+                    "success" | "mismatch" | "wrong-root" | "bad-intent"
+                ) {
+                    unsafe {
+                        guarded
+                            .0
+                            .manager
+                            .begin_active_response_once(&manager_peer, &guarded.0.cgroup)
+                    }?;
+                }
+                drop(manager_peer);
+                let mut proposal = expected.clone();
+                if scenario == "mismatch" {
+                    proposal.previous.record.transaction_id = "different".into();
+                    proposal.target.record.transaction_id = "different".into();
+                }
+                let bytes = if scenario == "bad-intent" {
+                    b"invalid".to_vec()
+                } else {
+                    serde_json::to_vec(&proposal).map_err(io::Error::other)?
+                };
+                launcher.write_all(&bytes)?;
+                launcher.shutdown(Shutdown::Write)?;
+                let mut reply = [0u8; 1];
+                if matches!(scenario, "success" | "mismatch") {
+                    if manager_owned {
+                        launcher.read_exact(&mut reply)?;
+                        assert_eq!(&reply, b"L", "write denial must precede publication");
+                    }
+                    launcher.read_exact(&mut reply)?;
+                    assert_eq!(&reply, if scenario == "success" { b"O" } else { b"U" });
+                    let mut processed = [0u8; 1];
+                    assert_eq!(guarded.0.manager.channel.recv(&mut processed)?, 1);
+                    assert_eq!(&processed, if scenario == "success" { b"S" } else { b"E" });
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(if scenario == "success" {
+                            expected.target
+                        } else {
+                            expected.previous
+                        })
+                    );
+                    assert!(observer.0.try_wait()?.is_none());
+                } else {
+                    if scenario == "disconnected" {
+                        if manager_owned {
+                            launcher.read_exact(&mut reply)?;
+                            assert_eq!(&reply, b"L");
+                        }
+                        launcher.read_exact(&mut reply)?;
+                        assert_eq!(&reply, b"U");
+                        assert!(observer.0.try_wait()?.is_none());
+                    } else {
+                        assert_eq!(launcher.read(&mut reply)?, 0);
+                        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                        loop {
+                            if let Some(status) = observer.0.try_wait()? {
+                                assert!(!status.success());
+                                break;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                return Err(io::Error::other("observer survived failed monitor"));
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    assert_eq!(guarded.0.journal.head_position()?, Some(expected.previous));
+                    assert!(guarded.0.journal.pending_transition()?.is_none());
+                }
+                assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+                eprintln!("GUARDED_OBSERVER_SCENARIO_PASSED={scenario} owner={manager_owned}");
             }
-            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
-            eprintln!("GUARDED_OBSERVER_SCENARIO_PASSED={scenario}");
         }
         Ok(())
     }

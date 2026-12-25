@@ -103,6 +103,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--manager-owned-no-journal"))
+    {
+        return backwrap::manager_observer::manager_owned_child_main().map_err(Into::into);
+    }
+
     let mut args = std::env::args_os().skip(1);
     let parse_fd = |value: std::ffi::OsString| {
         value

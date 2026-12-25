@@ -146,12 +146,17 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_REQUIRE_LANDLOCK_V5=1 /identity-test --exact manager_observer::tests::write_denial_blocks_aliases_and_rename_but_not_inherited_fd --nocapture > /tmp/owner-write-denial.log 2>&1 || result=$?
+        cat /tmp/owner-write-denial.log
+        grep -q "^test manager_observer::tests::write_denial_blocks_aliases_and_rename_but_not_inherited_fd ... ok$" /tmp/owner-write-denial.log || result=1
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::real_guardian_manager_observer_stays_gated --nocapture > /tmp/guarded-observer.log 2>&1 || result=$?
         cat /tmp/guarded-observer.log
         grep -q "^test manager_process::tests::real_guardian_manager_observer_stays_gated ... ok$" /tmp/guarded-observer.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guarded-observer.log || result=1
-        for scenario in success mismatch manager-death-before-delivery guardian-death-before-delivery; do
-            grep -q "^GUARDED_OBSERVER_SCENARIO_PASSED=$scenario$" /tmp/guarded-observer.log || result=1
+        for scenario in success mismatch wrong-root bad-intent disconnected manager-death-before-delivery guardian-death-before-delivery; do
+            for owner in false true; do
+                grep -q "^GUARDED_OBSERVER_SCENARIO_PASSED=$scenario owner=$owner$" /tmp/guarded-observer.log || result=1
+            done
         done
     fi
     if [ "$result" -eq 0 ]; then

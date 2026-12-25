@@ -39,6 +39,7 @@ pub(crate) unsafe fn spawn(
     channel: &UnixStream,
     bootstrap: &UnixStream,
     target: &Path,
+    manager_owned: bool,
 ) -> io::Result<Child> {
     validate_paths(executable, target)?;
     let namespace = manager
@@ -67,6 +68,9 @@ pub(crate) unsafe fn spawn(
         bootstrap.as_raw_fd(),
     ];
     let mut command = Command::new(executable);
+    if manager_owned {
+        command.arg("--manager-owned-no-journal");
+    }
     for fd in fds {
         command.arg(fd.to_string());
     }
@@ -98,6 +102,7 @@ pub(crate) unsafe fn spawn(
     command.spawn()
 }
 
+#[cfg(test)]
 #[test]
 fn rejects_relative_executable_or_target() {
     assert!(validate_paths(Path::new("/helper"), Path::new("/target")).is_ok());
