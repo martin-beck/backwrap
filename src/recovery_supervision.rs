@@ -52,14 +52,33 @@ impl RetainedCustodianSet {
     /// # Safety
     /// The constructor contract must remain true throughout observation and
     /// fencing. This is diagnostic only and never permits journal reconciliation.
+    /// The deadline bounds userspace polling; blocking kernel cgroup I/O and
+    /// scheduling delay cannot be given a hard wall-clock guarantee.
     pub unsafe fn fence_after_custodian_loss(&self, timeout: Duration) -> io::Result<()> {
+        self.fence_with(
+            timeout,
+            Instant::now,
+            send_kill,
+            |group, budget| group.terminate_and_wait(budget),
+            wait_exited,
+        )
+    }
+
+    fn fence_with(
+        &self,
+        timeout: Duration,
+        mut now: impl FnMut() -> Instant,
+        mut signal: impl FnMut(&OwnedFd) -> io::Result<()>,
+        mut terminate: impl FnMut(&Cgroup, Duration) -> io::Result<()>,
+        mut wait: impl FnMut(&OwnedFd, Duration) -> io::Result<()>,
+    ) -> io::Result<()> {
         if timeout.is_zero() {
             return Err(io::Error::other("zero custodian fence timeout"));
         }
-        let deadline = Instant::now()
+        let deadline = now()
             .checked_add(timeout)
             .ok_or_else(|| io::Error::other("custodian fence deadline overflow"))?;
-        let observed = wait_exited(&self.custodian, Duration::ZERO);
+        let observed = wait(&self.custodian, Duration::ZERO);
         let mut failure = observed.err();
         for id in [
             &self.custodian,
@@ -68,12 +87,12 @@ impl RetainedCustodianSet {
             &self.owner,
             &self.watchdog,
         ] {
-            if let Err(error) = send_kill(id) {
+            if let Err(error) = signal(id) {
                 failure.get_or_insert(error);
             }
         }
         // Attempt group cleanup even if every retained process id is invalid.
-        if let Err(error) = self.group.terminate_and_wait(remaining(deadline)) {
+        if let Err(error) = terminate(&self.group, deadline.saturating_duration_since(now())) {
             failure.get_or_insert(error);
         }
         for id in [
@@ -83,7 +102,7 @@ impl RetainedCustodianSet {
             &self.owner,
             &self.watchdog,
         ] {
-            if let Err(error) = wait_exited(id, remaining(deadline)) {
+            if let Err(error) = wait(id, deadline.saturating_duration_since(now())) {
                 failure.get_or_insert(error);
             }
         }
@@ -93,10 +112,6 @@ impl RetainedCustodianSet {
             Ok(())
         }
     }
-}
-
-fn remaining(deadline: Instant) -> Duration {
-    deadline.saturating_duration_since(Instant::now())
 }
 
 fn send_kill(id: &OwnedFd) -> io::Result<()> {
@@ -204,15 +219,55 @@ mod tests {
     }
 
     #[test]
-    fn waits_share_one_deadline_for_multiple_live_processes() {
-        let (_first, first) = child();
-        let (_second, second) = child();
-        let budget = Duration::from_millis(150);
+    fn orchestration_recomputes_one_shared_deadline_after_errors() {
+        use std::cell::{Cell, RefCell};
+        let group = unsafe { Cgroup::open(std::path::Path::new("/sys/fs/cgroup")) }.unwrap();
+        let fd = || -> OwnedFd { std::fs::File::open("/dev/null").unwrap().into() };
+        let retained = unsafe { RetainedCustodianSet::new(fd(), fd(), fd(), fd(), fd(), group) };
         let start = Instant::now();
-        let deadline = start + budget;
-        assert!(wait_exited(&first, remaining(deadline)).is_err());
-        assert!(wait_exited(&second, remaining(deadline)).is_err());
-        assert!(start.elapsed() < Duration::from_millis(280));
+        let ticks = Cell::new(0u64);
+        let signals = Cell::new(0);
+        let group_budgets = RefCell::new(Vec::new());
+        let wait_budgets = RefCell::new(Vec::new());
+        let outcome = retained.fence_with(
+            Duration::from_millis(100),
+            || {
+                let tick = ticks.get();
+                ticks.set(tick + 1);
+                start + Duration::from_millis(tick * 20)
+            },
+            |_| {
+                let count = signals.get();
+                signals.set(count + 1);
+                if count == 0 {
+                    Err(io::Error::other("signal failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_, budget| {
+                group_budgets.borrow_mut().push(budget);
+                Err(io::Error::other("group failed"))
+            },
+            |_, budget| {
+                wait_budgets.borrow_mut().push(budget);
+                Ok(())
+            },
+        );
+        assert!(outcome.is_err());
+        assert_eq!(signals.get(), 5);
+        assert_eq!(*group_budgets.borrow(), vec![Duration::from_millis(80)]);
+        assert_eq!(
+            *wait_budgets.borrow(),
+            vec![
+                Duration::ZERO,
+                Duration::from_millis(60),
+                Duration::from_millis(40),
+                Duration::from_millis(20),
+                Duration::ZERO,
+                Duration::ZERO
+            ]
+        );
     }
 
     #[test]
