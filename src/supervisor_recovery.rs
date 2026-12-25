@@ -12079,6 +12079,13 @@ mod tests {
                 let _ = self.0.wait();
             }
         }
+        struct TestWatchdog(ManagerRecoveryWatchdog);
+        impl Drop for TestWatchdog {
+            fn drop(&mut self) {
+                let _ = self.0.child.kill();
+                let _ = self.0.child.wait();
+            }
+        }
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
         let directory = tempfile::Builder::new()
             .prefix("manager-watchdog-")
@@ -12112,71 +12119,96 @@ mod tests {
             payload.0.id().to_string(),
         )
         .unwrap();
-        let mut watchdog = unsafe {
-            ManagerRecoveryWatchdog::spawn(
-                std::path::Path::new("/backwrap-transaction-guardian"),
-                &group,
-                manager_id.as_fd(),
-                Duration::from_secs(3),
-            )
-        }
-        .unwrap();
-        assert!(unsafe { watchdog.attach_guardian_once(guardian_id.as_fd()) }.is_err());
-        watchdog.readiness_once().unwrap();
-        assert!(watchdog.readiness_once().is_err());
-        unsafe { watchdog.attach_guardian_once(guardian_id.as_fd()) }.unwrap();
-        assert!(unsafe { watchdog.attach_guardian_once(guardian_id.as_fd()) }.is_err());
+        let mut watchdog = TestWatchdog(
+            unsafe {
+                ManagerRecoveryWatchdog::spawn(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    &group,
+                    manager_id.as_fd(),
+                    Duration::from_secs(3),
+                )
+            }
+            .unwrap(),
+        );
+        assert!(unsafe { watchdog.0.attach_guardian_once(guardian_id.as_fd()) }.is_err());
+        watchdog.0.readiness_once().unwrap();
+        assert!(watchdog.0.readiness_once().is_err());
+        unsafe { watchdog.0.attach_guardian_once(guardian_id.as_fd()) }.unwrap();
+        assert!(unsafe { watchdog.0.attach_guardian_once(guardian_id.as_fd()) }.is_err());
         guardian.0.kill().unwrap();
         guardian.0.wait().unwrap();
-        watchdog.outcome_once().unwrap();
+        watchdog.0.outcome_once().unwrap();
         assert_eq!(manager.0.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert_eq!(payload.0.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(!group.populated().unwrap());
-        watchdog.child.kill().unwrap();
-        watchdog.child.wait().unwrap();
     }
 
     #[test]
     #[ignore = "requires disposable cgroup and guardian executable"]
     fn recovery_watchdog_lost_transfer_fences_and_reports_unresolved() {
         use std::os::unix::process::ExitStatusExt;
+        struct TestChild(Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        struct TestWatchdog(ManagerRecoveryWatchdog);
+        impl Drop for TestWatchdog {
+            fn drop(&mut self) {
+                let _ = self.0.child.kill();
+                let _ = self.0.child.wait();
+            }
+        }
         let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
         let directory = tempfile::Builder::new()
             .prefix("watchdog-lost-transfer-")
             .tempdir_in(parent)
             .unwrap();
         let group = unsafe { Cgroup::open(directory.path()) }.unwrap();
-        let mut manager = Command::new("/bin/busybox")
-            .args(["sleep", "30"])
-            .spawn()
-            .unwrap();
-        let manager_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
-        let mut payload = Command::new("/bin/busybox")
-            .args(["sleep", "30"])
-            .spawn()
-            .unwrap();
+        let mut manager = TestChild(
+            Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap(),
+        );
+        let manager_id =
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&manager.0) }.unwrap();
+        let mut payload = TestChild(
+            Command::new("/bin/busybox")
+                .args(["sleep", "30"])
+                .spawn()
+                .unwrap(),
+        );
         std::fs::write(
             directory.path().join("cgroup.procs"),
-            payload.id().to_string(),
+            payload.0.id().to_string(),
         )
         .unwrap();
-        let mut watchdog = unsafe {
-            ManagerRecoveryWatchdog::spawn(
-                std::path::Path::new("/backwrap-transaction-guardian"),
-                &group,
-                manager_id.as_fd(),
-                Duration::from_secs(2),
-            )
-        }
-        .unwrap();
-        watchdog.readiness_once().unwrap();
-        std::thread::sleep(Duration::from_millis(2200));
-        assert!(watchdog.outcome_once().is_err());
-        assert_eq!(manager.wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert_eq!(payload.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let mut watchdog = TestWatchdog(
+            unsafe {
+                ManagerRecoveryWatchdog::spawn(
+                    std::path::Path::new("/backwrap-transaction-guardian"),
+                    &group,
+                    manager_id.as_fd(),
+                    Duration::from_secs(2),
+                )
+            }
+            .unwrap(),
+        );
+        watchdog.0.readiness_once().unwrap();
+        watchdog
+            .0
+            .channel
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut outcome = [0];
+        assert_eq!(watchdog.0.channel.recv(&mut outcome).unwrap(), 1);
+        assert_eq!(outcome, *b"U");
+        assert_eq!(manager.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(payload.0.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(!group.populated().unwrap());
-        watchdog.child.kill().unwrap();
-        watchdog.child.wait().unwrap();
     }
 
     #[test]
