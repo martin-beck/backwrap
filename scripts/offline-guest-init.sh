@@ -125,6 +125,14 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test manager_process::tests::guarded_initialized_manager_fences_after_manager_death ... ok$" /tmp/guarded-manager.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::monitor_disconnect_fences_during_fixture_manager_handoff --nocapture > /tmp/manager-monitor-transfer.log 2>&1 || result=$?
+        cat /tmp/manager-monitor-transfer.log
+        grep -q "^test manager_process::tests::monitor_disconnect_fences_during_fixture_manager_handoff ... ok$" /tmp/manager-monitor-transfer.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-monitor-transfer.log || result=1
+        grep -q "^MANAGER_MONITOR_TRANSFER_SCENARIO=before-delivery$" /tmp/manager-monitor-transfer.log || result=1
+        grep -q "^MANAGER_MONITOR_TRANSFER_SCENARIO=adopted-before-ack$" /tmp/manager-monitor-transfer.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::fenced_manager_reconciles_exact_interrupted_intent --nocapture > /tmp/manager-reconcile.log 2>&1 || result=$?
         cat /tmp/manager-reconcile.log
         grep -q "^test manager_process::tests::fenced_manager_reconciles_exact_interrupted_intent ... ok$" /tmp/manager-reconcile.log || result=1
@@ -383,6 +391,11 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::recovery_watchdog_process_fences_after_guardian_death --nocapture > /tmp/recovery-watchdog-process.log 2>&1 || result=$?
     cat /tmp/recovery-watchdog-process.log
     grep -q "^test supervisor_recovery::tests::recovery_watchdog_process_fences_after_guardian_death ... ok$" /tmp/recovery-watchdog-process.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::recovery_watchdog_death_triggers_launcher_fence --nocapture > /tmp/recovery-watchdog-death.log 2>&1 || result=$?
+    cat /tmp/recovery-watchdog-death.log
+    grep -q "^test supervisor_recovery::tests::recovery_watchdog_death_triggers_launcher_fence ... ok$" /tmp/recovery-watchdog-death.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::recovery_watchdog_lost_transfer_fences_and_reports_unresolved --nocapture > /tmp/recovery-watchdog-lost.log 2>&1 || result=$?
