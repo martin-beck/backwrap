@@ -546,6 +546,59 @@ mod tests {
         let (_owner, owner) = child();
         let (_watchdog, watchdog) = child();
         let (reader, writer) = UnixStream::pair().unwrap();
+        // Shutdown affects every duplicate of this endpoint, including handles
+        // temporarily inherited by unrelated concurrent fork/exec children.
+        writer.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(writer);
+        assert!(
+            observe(
+                &reader,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn inherited_control_peer_delays_disconnect_observation() {
+        use std::io::Read;
+        let (_manager, manager) = child();
+        let (_guardian, guardian) = child();
+        let (_launcher, launcher) = child();
+        let (_owner, owner) = child();
+        let (_watchdog, watchdog) = child();
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let mut inherited = writer.try_clone().unwrap();
+        drop(writer);
+        inherited
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let monitor = std::thread::spawn(move || {
+            observe(
+                &reader,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                Duration::from_secs(1),
+            )
+        });
+        let mut ready = [0];
+        inherited.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, *b"R");
+        inherited.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(inherited);
+        monitor.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn shutdown_disconnects_even_when_peer_handle_is_inherited() {
+        let (_manager, manager) = child();
+        let (_guardian, guardian) = child();
+        let (_launcher, launcher) = child();
+        let (_owner, owner) = child();
+        let (_watchdog, watchdog) = child();
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let _inherited = writer.try_clone().unwrap();
+        writer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(writer);
         assert!(
             observe(
