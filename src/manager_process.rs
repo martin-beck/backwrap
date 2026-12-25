@@ -1237,7 +1237,7 @@ mod tests {
         for scenario in ["unmanaged", "handoff", "attempted"] {
             let mut invalid = match unsafe {
                 ManagerProcess::spawn(
-                    Path::new("/bin/true"),
+                    Path::new("/backwrap-storage-manager"),
                     &invalid_paths,
                     Duration::from_secs(3),
                 )
@@ -1254,6 +1254,7 @@ mod tests {
             };
             assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
             assert!(failure.cgroup.matches_path(group_dir.path())?);
+            failure.manager.child.kill()?;
             failure.manager.child.wait(Duration::from_secs(3))?;
             let GuardedManagerError {
                 journal: returned_journal,
