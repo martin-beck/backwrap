@@ -3333,6 +3333,36 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires a disposable guest with mount namespace privileges"]
+    fn pinned_journal_rejects_cross_namespace_and_bind_substitution() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let inherited = unsafe { ProtectedJournal::open(&root) }?;
+        assert!(inherited.head()?.is_none());
+        let _namespace = crate::overlay_mount::PrivateMountNamespace::enter()?;
+        assert!(inherited.head().is_err());
+        let lock = inherited.duplicate_lock_for_guardian()?;
+        let journal = unsafe { ProtectedJournal::adopt_lock(&root, lock) }
+            .map_err(|failure| failure.error)?;
+        assert!(journal.head()?.is_none());
+        rustix::mount::mount_bind(root.join("entries"), root.join("entries"))?;
+        assert!(journal.head().is_err());
+        rustix::mount::unmount(root.join("entries"), rustix::mount::UnmountFlags::empty())?;
+        assert!(journal.head()?.is_none());
+        rustix::mount::mount_bind(&root, &root)?;
+        assert!(journal.head().is_err());
+        rustix::mount::unmount(&root, rustix::mount::UnmountFlags::empty())?;
+        assert!(journal.head()?.is_none());
+        eprintln!("PINNED_JOURNAL_NAMESPACE_AND_BIND=passed");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn pinned_journal_head_rejects_nonregular_and_malformed_entries() -> io::Result<()> {
         let parent = tempfile::tempdir()?;
         let root = parent.path().join("journal");

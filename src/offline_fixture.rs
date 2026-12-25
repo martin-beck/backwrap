@@ -2259,6 +2259,7 @@ mod tests {
         std::fs::create_dir(journal_root.join("entries"))?;
         std::fs::create_dir(journal_root.join("staging"))?;
         std::fs::write(journal_root.join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         // SAFETY: this test owns the disposable journal and namespace.
         let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
         let initial = Record {
@@ -2270,7 +2271,6 @@ mod tests {
         // SAFETY: this is a private synthetic journal.
         unsafe { journal.initialize(&initial) }?;
         let mut layer = OverlayStorage.prepare(root)?;
-        let namespace = PrivateMountNamespace::enter()?;
         let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
         // SAFETY: all paths and users are private to the disposable test.
         let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
@@ -2716,6 +2716,7 @@ mod tests {
         std::fs::create_dir(journal_root.join("entries"))?;
         std::fs::create_dir(journal_root.join("staging"))?;
         std::fs::write(journal_root.join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         // SAFETY: this test owns the journal and the disposable namespace.
         let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
         let initial = Record {
@@ -2727,7 +2728,6 @@ mod tests {
         // SAFETY: this test owns the synthetic journal.
         unsafe { journal.initialize(&initial) }?;
         let mut layer = OverlayStorage.prepare(root)?;
-        let namespace = PrivateMountNamespace::enter()?;
         let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
         // SAFETY: both handles are protected by this disposable test.
         let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };

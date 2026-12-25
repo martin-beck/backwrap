@@ -791,6 +791,7 @@ pub fn child_main() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+    let mut namespace = None;
     let mut managed_journal = if managed {
         let lock = match crate::supervisor_transfer::receive_descriptor_retaining(&channel) {
             Ok(lock) => lock,
@@ -798,6 +799,13 @@ pub fn child_main() -> io::Result<()> {
             Err(failure) => {
                 let _ = channel.send(b"U");
                 hold(&failure);
+            }
+        };
+        let private_namespace = match crate::overlay_mount::PrivateMountNamespace::enter() {
+            Ok(namespace) => namespace,
+            Err(_) => {
+                let _ = channel.send(b"U");
+                hold(&lock);
             }
         };
         let adopted = match unsafe {
@@ -823,6 +831,7 @@ pub fn child_main() -> io::Result<()> {
         if !matches!(channel.send(b"A"), Ok(1)) {
             hold(&manager);
         }
+        namespace = Some(private_namespace);
         Some(manager)
     } else {
         None
@@ -842,15 +851,15 @@ pub fn child_main() -> io::Result<()> {
         }
         return Err(io::Error::other("invalid manager gate"));
     }
-    let namespace = match crate::overlay_mount::PrivateMountNamespace::enter() {
-        Ok(namespace) => namespace,
-        Err(_) => {
-            let _ = channel.send(b"U");
-            if let Some(manager) = &managed_journal {
-                hold(manager);
+    let namespace = match namespace {
+        Some(namespace) => namespace,
+        None => match crate::overlay_mount::PrivateMountNamespace::enter() {
+            Ok(namespace) => namespace,
+            Err(_) => {
+                let _ = channel.send(b"U");
+                return Ok(());
             }
-            return Ok(());
-        }
+        },
     };
     let source = match open_directory(&source) {
         Ok(source) => source,

@@ -161,6 +161,13 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        /identity-test --ignored --exact transaction_record::tests::pinned_journal_rejects_cross_namespace_and_bind_substitution --nocapture > /tmp/journal-namespace.log 2>&1 || result=$?
+        cat /tmp/journal-namespace.log
+        grep -q "^test transaction_record::tests::pinned_journal_rejects_cross_namespace_and_bind_substitution ... ok$" /tmp/journal-namespace.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/journal-namespace.log || result=1
+        grep -q "^PINNED_JOURNAL_NAMESPACE_AND_BIND=passed$" /tmp/journal-namespace.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_fixture::tests::real_owner_proposal_is_recorded_but_denied --nocapture > /tmp/manager-owner-receipt.log 2>&1 || result=$?
         cat /tmp/manager-owner-receipt.log
         grep -q "^test manager_fixture::tests::real_owner_proposal_is_recorded_but_denied ... ok$" /tmp/manager-owner-receipt.log || result=1
