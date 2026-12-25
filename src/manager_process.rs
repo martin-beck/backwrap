@@ -61,6 +61,10 @@ pub struct GuardedManager {
     watchdog: Option<crate::supervisor_recovery::ManagerRecoveryWatchdog>,
     attempted: bool,
     handed_off: bool,
+    fence_attempted: bool,
+    fenced: bool,
+    #[cfg(test)]
+    recovery_attempted: bool,
 }
 
 /// A rejected composition returns all original custody to the caller.
@@ -99,6 +103,10 @@ impl GuardedManager {
             watchdog: None,
             attempted: false,
             handed_off: false,
+            fence_attempted: false,
+            fenced: false,
+            #[cfg(test)]
+            recovery_attempted: false,
         })
     }
 
@@ -172,7 +180,7 @@ impl GuardedManager {
     /// Fixture-only preparation cannot authorize payload execution or cleanup.
     #[cfg(test)]
     unsafe fn prepare_fixture_once(&mut self) -> io::Result<()> {
-        if !self.handed_off {
+        if !self.handed_off || self.fence_attempted || self.recovery_attempted {
             return Err(io::Error::other("guarded manager handoff incomplete"));
         }
         let guardian = self
@@ -183,6 +191,62 @@ impl GuardedManager {
             return Err(io::Error::other("guardian exited before preparation"));
         }
         self.manager.prepare_once()
+    }
+
+    /// Attempt to fence the exact manager and associated cgroup even when
+    /// handoff is ambiguous. Any failure is terminal and retains authority.
+    ///
+    /// # Safety
+    /// Protect all journal and cgroup paths and aliases, prevent migration and
+    /// competing reapers or writers, and retain independent recovery if this
+    /// process or either monitor dies. This does not authorize journal writes,
+    /// payload execution, cleanup or release of retained authority.
+    pub unsafe fn fence_once(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.fence_attempted {
+            return Err(io::Error::other("manager fencing already attempted"));
+        }
+        self.fence_attempted = true;
+        let association = self.journal.verify_cgroup_identity(&self.cgroup);
+        let signal = self.manager.child.kill();
+        let cleanup = match &association {
+            Ok(()) => self.cgroup.terminate_and_wait(timeout),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                "cgroup association unresolved",
+            )),
+        };
+        let exited = self.manager.child.wait(timeout);
+        if let Err(error) = signal {
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        association?;
+        cleanup?;
+        exited?;
+        self.fenced = true;
+        Ok(())
+    }
+
+    /// Fixture-only resolution of an authenticated intent after fencing.
+    /// Any error is terminal and does not authorize subsequent publication.
+    ///
+    /// # Safety
+    /// Maintain all `fence_once` obligations, independently authenticate the
+    /// expected intent and resolve its represented operation and all earlier
+    /// ambiguous publications. Observation alone is not recovery authority.
+    #[cfg(test)]
+    unsafe fn resolve_fenced_intent_once(
+        &mut self,
+        expected: &crate::transaction_record::TransitionIntent,
+    ) -> io::Result<crate::transaction_record::InterruptedTransition> {
+        if self.recovery_attempted || !self.fenced {
+            return Err(io::Error::other(
+                "manager recovery not fenced or already attempted",
+            ));
+        }
+        self.recovery_attempted = true;
+        unsafe { self.journal.resolve_pending_transition(expected) }
     }
 }
 
@@ -794,6 +858,24 @@ mod tests {
         }
     }
 
+    struct KillGuardedOnDrop(GuardedManager);
+
+    impl Drop for KillGuardedOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.manager.child.kill();
+            let _ = self.0.manager.child.wait(Duration::from_secs(3));
+        }
+    }
+
+    struct KillChildOnDrop(Child);
+
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     fn new_journal(parent: &Path, name: &str) -> io::Result<PathBuf> {
         let root = parent.join(name);
         std::fs::create_dir(&root)?;
@@ -1384,6 +1466,170 @@ mod tests {
         let watchdog = guarded.watchdog.as_mut().expect("watchdog retained");
         watchdog.child_mut().kill()?;
         watchdog.child_mut().wait()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper, cgroup and disposable Btrfs guest"]
+    fn fenced_manager_reconciles_exact_interrupted_intent() -> io::Result<()> {
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{
+            Backend, InterruptedTransition, ProtectedJournal, Record, Stage, State,
+        };
+        let parent = tempfile::Builder::new()
+            .prefix("manager-recovery-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let group_dir = tempfile::Builder::new()
+            .prefix("manager-recovery-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                    .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+            )?;
+        let group = unsafe { Cgroup::open(group_dir.path()) }?;
+        let journal_path = new_journal(parent.path(), "journal")?;
+        let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "manager-recovery".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+        unsafe { journal.publish_cgroup_identity("manager-recovery", &group) }
+            .map_err(io::Error::other)?;
+        assert!(
+            unsafe {
+                journal.append_with(State::Active, &mut |stage| {
+                    if stage == Stage::Write {
+                        Err(io::Error::other("injected interrupted publication"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            .is_err()
+        );
+        let intent = journal
+            .pending_transition()?
+            .ok_or_else(|| io::Error::other("missing interrupted transition"))?;
+        let paths = ManagerPaths {
+            journal: &journal_path,
+            source: parent.path(),
+            parent: parent.path(),
+            target: parent.path(),
+            transaction: "manager-recovery",
+        };
+        let manager = match unsafe {
+            ManagerProcess::spawn_initialized(
+                Path::new("/backwrap-storage-manager"),
+                &paths,
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(manager) => manager,
+            Err(_) => panic!("manager spawn failed"),
+        };
+        let mut guarded = KillGuardedOnDrop(
+            match unsafe { GuardedManager::new(journal, group, manager) } {
+                Ok(guarded) => guarded,
+                Err(_) => panic!("manager custody rejected"),
+            },
+        );
+        // The manager remains gated and has never received the pending journal.
+        assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        let mut payload =
+            KillChildOnDrop(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+        std::fs::write(
+            group_dir.path().join("cgroup.procs"),
+            payload.0.id().to_string(),
+        )?;
+        unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+        assert_eq!(
+            unsafe { guarded.0.resolve_fenced_intent_once(&intent) }?,
+            InterruptedTransition::Previous
+        );
+        payload.0.wait()?;
+        assert!(!guarded.0.cgroup.populated()?);
+        assert!(guarded.0.journal.pending_transition()?.is_none());
+        assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+        assert!(unsafe { guarded.0.prepare_fixture_once() }.is_err());
+        assert!(unsafe { guarded.0.fence_once(Duration::from_secs(3)) }.is_err());
+        assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper, cgroup and disposable Btrfs guest"]
+    fn mismatched_cgroup_fences_manager_without_touching_group_or_journal() -> io::Result<()> {
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::Builder::new()
+            .prefix("manager-mismatch-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let groups = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+            .ok_or_else(|| io::Error::other("missing cgroup parent"))?;
+        let actual_dir = tempfile::Builder::new()
+            .prefix("manager-actual-")
+            .tempdir_in(&groups)?;
+        let wrong_dir = tempfile::Builder::new()
+            .prefix("manager-wrong-")
+            .tempdir_in(&groups)?;
+        let actual = unsafe { Cgroup::open(actual_dir.path()) }?;
+        let wrong = unsafe { Cgroup::open(wrong_dir.path()) }?;
+        let journal_path = new_journal(parent.path(), "journal")?;
+        let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "mismatch".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+        unsafe { journal.publish_cgroup_identity("mismatch", &actual) }
+            .map_err(io::Error::other)?;
+        let before = journal.head_position()?;
+        let paths = ManagerPaths {
+            journal: &journal_path,
+            source: parent.path(),
+            parent: parent.path(),
+            target: parent.path(),
+            transaction: "mismatch",
+        };
+        let manager = match unsafe {
+            ManagerProcess::spawn_initialized(
+                Path::new("/backwrap-storage-manager"),
+                &paths,
+                Duration::from_secs(3),
+            )
+        } {
+            Ok(manager) => manager,
+            Err(_) => panic!("manager spawn failed"),
+        };
+        let mut guarded = KillGuardedOnDrop(
+            match unsafe { GuardedManager::new(journal, wrong, manager) } {
+                Ok(guarded) => guarded,
+                Err(_) => panic!("manager custody rejected"),
+            },
+        );
+        let mut payload =
+            KillChildOnDrop(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+        std::fs::write(
+            wrong_dir.path().join("cgroup.procs"),
+            payload.0.id().to_string(),
+        )?;
+        assert!(unsafe { guarded.0.fence_once(Duration::from_secs(3)) }.is_err());
+        assert!(guarded.0.manager.child.wait(Duration::from_secs(3)).is_ok());
+        assert!(guarded.0.cgroup.populated()?);
+        assert!(payload.0.try_wait()?.is_none());
+        assert_eq!(guarded.0.journal.head_position()?, before);
+        assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+        assert!(unsafe { guarded.0.fence_once(Duration::from_secs(3)) }.is_err());
         Ok(())
     }
 

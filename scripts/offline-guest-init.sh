@@ -125,6 +125,18 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test manager_process::tests::guarded_initialized_manager_fences_after_manager_death ... ok$" /tmp/guarded-manager.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::fenced_manager_reconciles_exact_interrupted_intent --nocapture > /tmp/manager-reconcile.log 2>&1 || result=$?
+        cat /tmp/manager-reconcile.log
+        grep -q "^test manager_process::tests::fenced_manager_reconciles_exact_interrupted_intent ... ok$" /tmp/manager-reconcile.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-reconcile.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::mismatched_cgroup_fences_manager_without_touching_group_or_journal --nocapture > /tmp/manager-mismatch.log 2>&1 || result=$?
+        cat /tmp/manager-mismatch.log
+        grep -q "^test manager_process::tests::mismatched_cgroup_fences_manager_without_touching_group_or_journal ... ok$" /tmp/manager-mismatch.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-mismatch.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_fixture::tests::real_owner_proposal_is_recorded_but_denied --nocapture > /tmp/manager-owner-receipt.log 2>&1 || result=$?
         cat /tmp/manager-owner-receipt.log
         grep -q "^test manager_fixture::tests::real_owner_proposal_is_recorded_but_denied ... ok$" /tmp/manager-owner-receipt.log || result=1
