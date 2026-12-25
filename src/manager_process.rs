@@ -2307,6 +2307,9 @@ mod tests {
                 } else {
                     journal_path.join("lock")
                 };
+                if manager_owned && scenario != "probe-unavailable" {
+                    drop(std::fs::OpenOptions::new().write(true).open(&probe)?);
+                }
                 let selected_target = if scenario == "wrong-root" {
                     &wrong_target
                 } else {
@@ -2388,12 +2391,7 @@ mod tests {
                     }
                 } else if matches!(
                     scenario,
-                    "success"
-                        | "mismatch"
-                        | "wrong-root"
-                        | "bad-intent"
-                        | "probe-unavailable"
-                        | "landlock-unavailable"
+                    "success" | "mismatch" | "wrong-root" | "bad-intent" | "probe-unavailable"
                 ) {
                     unsafe {
                         guarded
@@ -2402,7 +2400,12 @@ mod tests {
                             .begin_active_response_once(&manager_peer, &guarded.0.cgroup)
                     }?;
                 }
-                drop(manager_peer);
+                let mut held_peer = if scenario == "landlock-unavailable" {
+                    Some(manager_peer)
+                } else {
+                    drop(manager_peer);
+                    None
+                };
                 let mut proposal = expected.clone();
                 if scenario == "mismatch" {
                     proposal.previous.record.transaction_id = "different".into();
@@ -2460,6 +2463,14 @@ mod tests {
                     }
                     assert_eq!(guarded.0.journal.head_position()?, Some(expected.previous));
                     assert!(guarded.0.journal.pending_transition()?.is_none());
+                    if let Some(peer) = held_peer.as_mut() {
+                        peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+                        assert_eq!(
+                            peer.read(&mut reply)?,
+                            0,
+                            "owner sent an intent despite failed Landlock"
+                        );
+                    }
                 }
                 assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
                 eprintln!("GUARDED_OBSERVER_SCENARIO_PASSED={scenario} owner={manager_owned}");
