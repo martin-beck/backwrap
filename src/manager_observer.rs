@@ -92,6 +92,7 @@ pub fn child_main() -> io::Result<()> {
     let mut bootstrap = UnixStream::from(bootstrap);
     bootstrap.set_read_timeout(Some(Duration::from_secs(8)))?;
     bootstrap.set_write_timeout(Some(Duration::from_secs(8)))?;
+    bootstrap.write_all(b"R")?;
     let mut bytes = Vec::new();
     Read::by_ref(&mut bootstrap)
         .take(MAX_BOOTSTRAP + 1)

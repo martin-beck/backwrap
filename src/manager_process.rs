@@ -1856,6 +1856,18 @@ mod tests {
         use std::net::Shutdown;
         use std::os::unix::process::CommandExt;
 
+        struct BoundedChild(Child);
+        impl Drop for BoundedChild {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                if let Err(error) = stop_and_reap_test_child(&mut self.0) {
+                    eprintln!("fixture child cleanup incomplete: {error}");
+                }
+            }
+        }
+
         for scenario in ["success", "mismatch", "wrong-root"] {
             let parent = tempfile::Builder::new()
                 .prefix("observer-manager-")
@@ -1923,7 +1935,7 @@ mod tests {
             );
             unsafe { manager.0.handoff_journal_once(&journal) }?;
             manager.0.prepare_once()?;
-            let mut guardian = KillChildOnDrop(Command::new("/bin/sleep").arg("120").spawn()?);
+            let mut guardian = BoundedChild(Command::new("/bin/sleep").arg("120").spawn()?);
             let guardian_identity = unsafe { ChildIdentity::open(&guardian.0) }?;
             let manager_pidfd = manager
                 .0
@@ -1977,19 +1989,22 @@ mod tests {
                     Ok(())
                 });
             }
-            let mut observer = KillChildOnDrop(command.spawn()?);
+            let mut observer = BoundedChild(command.spawn()?);
+            let mut ready = [0u8; 1];
+            launcher.read_exact(&mut ready)?;
+            assert_eq!(&ready, b"R");
+            assert!(observer.0.try_wait()?.is_none());
             let lock = std::fs::metadata(journal_path.join("lock"))?;
             use std::os::unix::fs::MetadataExt;
             for entry in std::fs::read_dir(format!("/proc/{}/fd", observer.0.id()))? {
                 let entry = entry?;
-                let Ok(metadata) = std::fs::metadata(entry.path()) else {
-                    continue;
-                };
+                let metadata = std::fs::metadata(entry.path())?;
                 assert!(
                     metadata.dev() != lock.dev() || metadata.ino() != lock.ino(),
                     "observer inherited journal lock"
                 );
             }
+            assert!(observer.0.try_wait()?.is_none());
             drop(observer_channel);
             drop(observer_bootstrap);
             unsafe { manager.0.begin_active_response_once(&manager_peer, &group) }?;
@@ -2004,7 +2019,17 @@ mod tests {
             let mut reply = [0u8; 1];
             if scenario == "wrong-root" {
                 assert_eq!(launcher.read(&mut reply)?, 0);
-                assert!(!observer.0.wait()?.success());
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Some(status) = observer.0.try_wait()? {
+                        assert!(!status.success());
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::other("observer did not exit after wrong root"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             } else {
                 launcher.read_exact(&mut reply)?;
                 assert_eq!(&reply, if scenario == "success" { b"O" } else { b"U" });
