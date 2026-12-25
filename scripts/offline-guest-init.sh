@@ -354,6 +354,11 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     grep -q "^test manager_recovery_watchdog::tests::guardian_exit_fences_manager_and_populated_group ... ok$" /tmp/manager-recovery-watchdog.log || result=1
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_recovery_watchdog::tests::manager_exit_fences_populated_group --nocapture > /tmp/manager-exit-watchdog.log 2>&1 || result=$?
+    cat /tmp/manager-exit-watchdog.log
+    grep -q "^test manager_recovery_watchdog::tests::manager_exit_fences_populated_group ... ok$" /tmp/manager-exit-watchdog.log || result=1
+fi
+if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::recovery_watchdog_process_fences_after_guardian_death --nocapture > /tmp/recovery-watchdog-process.log 2>&1 || result=$?
     cat /tmp/recovery-watchdog-process.log
     grep -q "^test supervisor_recovery::tests::recovery_watchdog_process_fences_after_guardian_death ... ok$" /tmp/recovery-watchdog-process.log || result=1
