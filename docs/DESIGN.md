@@ -20,6 +20,14 @@ the caller retains authority and must fence the manager. This preliminary mode
 does not itself establish guardian custody, authenticate its channel, authorize
 execution or implement crash recovery.
 
+A separate initialized-manager mode accepts an already initialized preparing
+journal only at the expected initial sequence and rejects any unresolved
+transition. It adopts the transferred lock without publishing another initial
+record. The launcher must establish durable initialization and cgroup binding,
+guardian custody and exclusive writer fencing before handoff; observations of
+the journal do not prove these obligations. This mode does not connect the
+guardian or independently establish recovery authority.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,

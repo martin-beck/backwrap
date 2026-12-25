@@ -103,7 +103,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact storage_manager::tests::manager_prepares_real_storage_without_transferring_journal --nocapture > /tmp/storage-manager.log 2>&1 || result=$?
         cat /tmp/storage-manager.log
         grep -q "^test storage_manager::tests::manager_prepares_real_storage_without_transferring_journal ... ok$" /tmp/storage-manager.log || result=1
-        for test in execed_manager_keeps_lock_and_real_mount_until_death execed_manager_retains_uncertain_preparation_and_lock execed_manager_retains_lock_when_observer_disconnects mounted_manager_retains_lock_after_each_failed_transfer managed_manager_adopts_lock_before_gate_and_outer_retains_it_after_death; do
+        for test in execed_manager_keeps_lock_and_real_mount_until_death execed_manager_retains_uncertain_preparation_and_lock execed_manager_retains_lock_when_observer_disconnects mounted_manager_retains_lock_after_each_failed_transfer managed_manager_adopts_lock_before_gate_and_outer_retains_it_after_death initialized_manager_prepares_after_adopting_existing_journal; do
             BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --ignored --exact "manager_process::tests::$test" --nocapture > "/tmp/$test.log" 2>&1 || result=$?
             cat "/tmp/$test.log"
             grep -q "^test manager_process::tests::$test ... ok$" "/tmp/$test.log" || result=1
