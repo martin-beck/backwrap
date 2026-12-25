@@ -715,7 +715,14 @@ pub fn child_main() -> io::Result<()> {
         }
     }
     let mut managed_journal = if managed {
-        let lock = crate::supervisor_transfer::receive_descriptor(&channel)?;
+        let lock = match crate::supervisor_transfer::receive_descriptor_retaining(&channel) {
+            Ok(lock) => lock,
+            Err(failure) if failure.descriptors.is_empty() => return Err(failure.error),
+            Err(failure) => {
+                let _ = channel.send(b"U");
+                hold(&failure);
+            }
+        };
         let adopted = match unsafe {
             crate::transaction_record::ProtectedJournal::adopt_lock(&journal, lock)
         } {
