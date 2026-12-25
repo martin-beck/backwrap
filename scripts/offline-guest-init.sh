@@ -136,6 +136,16 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        [ -x /backwrap-storage-manager ] || result=1
+        [ -x /backwrap-transaction-guardian ] || result=1
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::interrupted_manager_publication_retains_journal_after_fencing --nocapture > /tmp/manager-interrupted-publication.log 2>&1 || result=$?
+        cat /tmp/manager-interrupted-publication.log
+        grep -q "^test manager_process::tests::interrupted_manager_publication_retains_journal_after_fencing ... ok$" /tmp/manager-interrupted-publication.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-interrupted-publication.log || result=1
+        grep -q "^MANAGER_INTERRUPTED_PUBLICATION=Previous$" /tmp/manager-interrupted-publication.log || result=1
+        grep -q "^MANAGER_INTERRUPTED_PUBLICATION=Target$" /tmp/manager-interrupted-publication.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         [ -x /backwrap-manager-observer ] || result=1
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::execed_observer_exchanges_with_initialized_manager --nocapture > /tmp/manager-observer.log 2>&1 || result=$?
         cat /tmp/manager-observer.log
@@ -148,10 +158,11 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     if [ "$result" -eq 0 ]; then
         [ -x /backwrap-recovery-custodian ] || result=1
         if [ -x /backwrap-recovery-custodian ]; then
-            BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact recovery_custodian::tests::execed_custodian_fences_process_after_observed_guardian_exit --nocapture > /tmp/custodian.log 2>&1 || result=$?
+            BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact recovery_custodian::tests::execed_custodian_fences_process_after_observed_guardian_exit --nocapture > /tmp/custodian.log 2>&1 || result=$?
             cat /tmp/custodian.log
             grep -q "^test recovery_custodian::tests::execed_custodian_fences_process_after_observed_guardian_exit ... ok$" /tmp/custodian.log || result=1
             grep -q "^CUSTODIAN_EXECED_FENCE=passed$" /tmp/custodian.log || result=1
+            grep -q "^CUSTODIAN_FAILED_START_JOURNAL_RETAINED=passed$" /tmp/custodian.log || result=1
             grep -q "test result: ok. 1 passed; 0 failed" /tmp/custodian.log || result=1
         fi
     fi
@@ -171,6 +182,8 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
             cat /tmp/custodian-manager.log
             grep -q "^test custodian_fences_real_manager_after_real_guardian_exit ... ok$" /tmp/custodian-manager.log || result=1
             grep -q "^CUSTODIAN_REAL_MANAGER_GUARDIAN_FENCE=passed$" /tmp/custodian-manager.log || result=1
+        grep -q "^CUSTODIAN_INDEPENDENT_JOURNAL_LOCK=passed$" /tmp/custodian-manager.log || result=1
+        grep -q "^CUSTODIAN_WRONG_LOCK_REJECTED=passed$" /tmp/custodian-manager.log || result=1
             grep -q "test result: ok. 1 passed; 0 failed" /tmp/custodian-manager.log || result=1
         fi
     fi
