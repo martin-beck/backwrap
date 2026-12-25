@@ -154,19 +154,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let intent_fd = if next.as_deref() == Some(std::ffi::OsStr::new("--intent-channel")) {
-        let fd = parse_fd(args.next().ok_or("missing intent channel descriptor")?)?;
-        if descriptors.is_none()
-            || [gate_fd, socket_fd].contains(&fd)
-            || descriptors.is_some_and(|(source, parent)| fd == source || fd == parent)
-        {
-            return Err("invalid intent channel descriptor".into());
-        }
-        next = args.next();
-        Some(fd)
-    } else {
-        None
-    };
+    let external_intent =
+        next.as_deref() == Some(std::ffi::OsStr::new("--external-intent-channel"));
+    let intent_fd =
+        if external_intent || next.as_deref() == Some(std::ffi::OsStr::new("--intent-channel")) {
+            let fd = parse_fd(args.next().ok_or("missing intent channel descriptor")?)?;
+            if descriptors.is_none()
+                || [gate_fd, socket_fd].contains(&fd)
+                || descriptors.is_some_and(|(source, parent)| fd == source || fd == parent)
+            {
+                return Err("invalid intent channel descriptor".into());
+            }
+            next = args.next();
+            Some(fd)
+        } else {
+            None
+        };
     let payload = match next {
         None => None,
         Some(marker) => {
@@ -402,8 +405,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                          guardian,
                          authorization,
                          intent: &mut Option<std::os::unix::net::UnixStream>| {
-                            match intent {
-                                Some(stream) => {
+                            match intent.take() {
+                                Some(mut stream) => {
+                                    if external_intent {
+                                        let mut requester = backwrap::intent_exchange::IntentRequester::new(stream);
+                                        return backwrap::offline_launch::OfflinePayloadLaunch::observe_guarded_descriptor_external_once(
+                                            workspace, spec, group, transaction, guardian, authorization,
+                                            &mut |proposal| requester.request(proposal, timeout),
+                                        );
+                                    }
                                     let mut publish = |proposal: &backwrap::transaction_record::TransitionIntent| {
                                         use std::io::Write;
                                         let bytes = serde_json::to_vec(proposal)?;

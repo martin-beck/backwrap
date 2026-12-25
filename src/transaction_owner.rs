@@ -466,7 +466,48 @@ impl GatedOwnerLaunch {
                 Some(paths),
                 Some(payload),
                 Some((workspace.source, workspace.parent)),
-                Some(intent_channel),
+                Some((intent_channel, false)),
+            )
+        }
+    }
+
+    /// Start a diagnostic owner that exchanges an external publication proposal
+    /// but keeps the payload gated regardless of the response.
+    ///
+    /// # Safety
+    /// Satisfy the intent-channel launch obligations, including independent
+    /// peer authentication, writer fencing and recovery for uncertain outcomes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn spawn_descriptor_workspace_with_external_intent(
+        executable: &Path,
+        journal_root: &Path,
+        cgroup_path: &Path,
+        transaction_id: &str,
+        timeout: Duration,
+        journal: ProtectedJournal,
+        cgroup: Cgroup,
+        workspace: DescriptorWorkspaceSpec<'_>,
+        payload: crate::offline_launch::OfflineLaunchSpec,
+        intent_channel: &UnixStream,
+    ) -> Result<Self, Box<StartError>> {
+        let paths = WorkspaceSpec {
+            source: workspace.source_path,
+            parent: workspace.parent_path,
+            target: workspace.target,
+        };
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                journal_root,
+                cgroup_path,
+                transaction_id,
+                timeout,
+                journal,
+                cgroup,
+                Some(paths),
+                Some(payload),
+                Some((workspace.source, workspace.parent)),
+                Some((intent_channel, true)),
             )
         }
     }
@@ -483,7 +524,7 @@ impl GatedOwnerLaunch {
         workspace: Option<WorkspaceSpec<'_>>,
         payload: Option<crate::offline_launch::OfflineLaunchSpec>,
         descriptors: Option<(&std::fs::File, &std::fs::File)>,
-        intent_channel: Option<&UnixStream>,
+        intent_channel: Option<(&UnixStream, bool)>,
     ) -> Result<Self, Box<StartError>> {
         let started = (|| -> io::Result<StartedOwner> {
             if !executable.is_absolute()
@@ -577,7 +618,7 @@ impl GatedOwnerLaunch {
             let payload_fd = streams.as_ref().map(|(_, child)| child.as_raw_fd());
             let descriptor_fds =
                 descriptors.map(|(source, parent)| (source.as_raw_fd(), parent.as_raw_fd()));
-            let intent_fd = intent_channel.map(AsRawFd::as_raw_fd);
+            let intent_fd = intent_channel.map(|(channel, _)| channel.as_raw_fd());
             let private_fds = [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd];
             if [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd]
                 .iter()
@@ -631,7 +672,13 @@ impl GatedOwnerLaunch {
                     .arg(parent.to_string());
             }
             if let Some(fd) = intent_fd {
-                command.arg("--intent-channel").arg(fd.to_string());
+                command
+                    .arg(if intent_channel.is_some_and(|(_, external)| external) {
+                        "--external-intent-channel"
+                    } else {
+                        "--intent-channel"
+                    })
+                    .arg(fd.to_string());
             }
             if let Some(spec) = &payload {
                 use std::fmt::Write as _;
@@ -1044,6 +1091,84 @@ impl GatedOwnerLaunch {
             ManagedGuardedPayloadObservation::Existing(observation) => Ok(observation),
             ManagedGuardedPayloadObservation::ManagerExited => {
                 unreachable!("no manager was supplied")
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_expect_owner_unresolved(&mut self, timeout: Duration) -> io::Result<()> {
+        if !self.authorization_attempted || self.payload_result_attempted {
+            return Err(io::Error::other("fixture result unavailable"));
+        }
+        self.payload_result_attempted = true;
+        let guardian = self
+            .guardian_pidfd
+            .as_ref()
+            .ok_or_else(|| io::Error::other("guardian unavailable"))?;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .filter(|_| !timeout.is_zero())
+            .ok_or_else(|| io::Error::other("invalid timeout"))?;
+        let mut fds = [
+            libc::pollfd {
+                fd: guardian.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.authority.owner_mut().identity().as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.owner_channel.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let left = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "fixture owner response timed out")
+                })?;
+            let ready = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    fds.len() as libc::nfds_t,
+                    left.as_millis().clamp(1, i32::MAX as u128) as i32,
+                )
+            };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if fds[0].revents != 0
+                || fds[1].revents != 0
+                || fds[2].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+            {
+                return Err(io::Error::other("fixture owner or guardian exited"));
+            }
+            if fds[2].revents & libc::POLLIN != 0 {
+                let mut bytes = [0; 2];
+                let size = unsafe {
+                    libc::recv(
+                        self.owner_channel.as_raw_fd(),
+                        bytes.as_mut_ptr().cast(),
+                        bytes.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if size == 1 && bytes[0] == b'U' {
+                    return Ok(());
+                }
+                return Err(io::Error::other(
+                    "fixture expected explicit unresolved response",
+                ));
             }
         }
     }

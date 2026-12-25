@@ -152,6 +152,37 @@ mod tests {
 
     struct FixtureGuardian(std::process::Child);
 
+    struct FixtureOwner(Option<crate::transaction_owner::GatedOwnerLaunch>);
+
+    impl Drop for FixtureOwner {
+        fn drop(&mut self) {
+            let Some(launch) = self.0.as_mut() else {
+                return;
+            };
+            if let Some(guardian) = launch.guardian_mut() {
+                let child = guardian.child_mut();
+                let _ = child.kill();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        result => {
+                            eprintln!("fixture guardian cleanup unresolved: {result:?}");
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = launch.owner_mut().kill();
+            if let Err(error) = launch.owner_mut().wait(Duration::from_secs(3)) {
+                eprintln!("fixture owner cleanup unresolved: {error}");
+            }
+        }
+    }
+
     impl Drop for FixtureGuardian {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -723,6 +754,151 @@ mod tests {
             launch.owner_mut().kill()?;
             launch.owner_mut().wait(Duration::from_secs(3))?;
             eprintln!("MANAGER_OWNER_RECEIPT_SCENARIO_PASSED={fault:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs, cgroup and real owner executables"]
+    fn real_owner_external_exchange_stays_gated() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::intent_exchange::IntentResponder;
+        use crate::isolation_plan::SocketPolicy;
+        use crate::offline_launch::OfflineLaunchSpec;
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_owner::{DescriptorWorkspaceSpec, GatedOwnerLaunch};
+        use crate::transaction_record::ProtectedJournal;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::process::Command;
+
+        for scenario in ["published", "rejected", "lost-response"] {
+            let group_dir = tempfile::Builder::new()
+                .prefix("external-owner-group-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").ok_or("missing cgroup")?,
+                )?;
+            let parent = tempfile::Builder::new()
+                .prefix("external-owner-storage-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT").ok_or("missing Btrfs")?,
+                )?;
+            let source = parent.path().join("source");
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()?
+                    .success()
+            );
+            std::fs::write(source.join("file"), b"before")?;
+            std::fs::copy(
+                "/backwrap-restricted-payload",
+                source.join("restricted-payload"),
+            )?;
+            let marker = parent.path().join("watchdog-executed");
+            let watchdog = parent.path().join("watchdog-probe");
+            std::fs::write(
+                &watchdog,
+                format!("#!/bin/sh\n: > {}\nexit 97\n", marker.display()),
+            )?;
+            std::fs::set_permissions(&watchdog, std::fs::Permissions::from_mode(0o700))?;
+            let target = parent.path().join("merged");
+            std::fs::create_dir(&target)?;
+            let root = tempfile::tempdir()?;
+            std::fs::create_dir(root.path().join("entries"))?;
+            std::fs::create_dir(root.path().join("staging"))?;
+            std::fs::write(root.path().join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+            let mut expected = intent();
+            expected.previous.record.transaction_id = "external-owner".into();
+            expected.target.record.transaction_id = "external-owner".into();
+            unsafe { journal.initialize(&expected.previous.record) }?;
+            let group = unsafe { Cgroup::open(group_dir.path()) }?;
+            unsafe { journal.publish_cgroup_identity("external-owner", &group) }?;
+            let publisher_lock = journal.duplicate_lock_for_guardian()?;
+            let publisher = unsafe { ProtectedJournal::adopt_lock(root.path(), publisher_lock) }
+                .map_err(|error| error.error)?;
+            let source_fd = std::fs::File::open(&source)?;
+            let parent_fd = std::fs::File::open(parent.path())?;
+            let (manager, owner_channel) = UnixStream::pair()?;
+            let launch = unsafe {
+                GatedOwnerLaunch::spawn_descriptor_workspace_with_external_intent(
+                    Path::new("/backwrap-transaction-owner"),
+                    root.path(),
+                    group_dir.path(),
+                    "external-owner",
+                    Duration::from_secs(20),
+                    journal,
+                    group,
+                    DescriptorWorkspaceSpec {
+                        source: &source_fd,
+                        source_path: &source,
+                        parent: &parent_fd,
+                        parent_path: parent.path(),
+                        target: &target,
+                    },
+                    OfflineLaunchSpec {
+                        supervisor: watchdog,
+                        cgroup_path: group_dir.path().to_owned(),
+                        helper: "/backwrap-exec-helper".into(),
+                        executable: "/work/restricted-payload".into(),
+                        arguments: vec!["--probe".into(), "/work/file".into()],
+                        timeout: Duration::from_secs(12),
+                        nonce: [19; 16],
+                        socket_policy: SocketPolicy::SeccompOffline,
+                    },
+                    &owner_channel,
+                )
+            }
+            .map_err(|_| io::Error::other("owner start failed"))?;
+            let mut retained = FixtureOwner(Some(launch));
+            drop(owner_channel);
+            let launch = retained.0.take().expect("retained owner");
+            let prepared = unsafe {
+                launch.prepare_and_authorize(
+                    Path::new("/backwrap-transaction-guardian"),
+                    parent.path(),
+                    Duration::from_secs(12),
+                )
+            };
+            match prepared {
+                Ok(launch) => retained.0 = Some(launch),
+                Err(error) => {
+                    let message = format!("owner preparation: {}", error.error);
+                    retained.0 = Some(*error.launch);
+                    return Err(io::Error::other(message).into());
+                }
+            }
+            let launch = retained.0.as_mut().expect("prepared owner");
+            let mut responder = IntentResponder::new(manager);
+            let response = responder.respond(&expected, Duration::from_secs(8), &mut |_| {
+                if scenario == "rejected" {
+                    return Err(io::Error::other("rejected"));
+                }
+                unsafe { publisher.append(State::Active) }.map_err(io::Error::other)?;
+                if scenario == "lost-response" {
+                    return Err(io::Error::other("lost response"));
+                }
+                Ok(())
+            });
+            assert_eq!(response.is_ok(), scenario == "published");
+            drop(responder);
+            launch.fixture_expect_owner_unresolved(Duration::from_secs(8))?;
+            assert!(!marker.exists());
+            let observed = launch.journal().head_position()?.ok_or("missing head")?;
+            assert_eq!(
+                observed,
+                if scenario == "rejected" {
+                    expected.previous.clone()
+                } else {
+                    expected.target.clone()
+                }
+            );
+            assert!(launch.journal().pending_transition()?.is_none());
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            assert_eq!(std::fs::read(source.join("file"))?, b"before");
+            assert!(launch.guardian_alive()?);
+            eprintln!("EXTERNAL_OWNER_SCENARIO_PASSED={scenario}");
         }
         Ok(())
     }
