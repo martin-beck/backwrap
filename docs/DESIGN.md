@@ -49,6 +49,15 @@ descriptors, exclude and fence every writer, and retain independent recovery.
 Neither a successful reply nor any of these observations authorizes payload
 execution, proves continuous custody, or establishes a recovery protocol.
 
+A guarded manager may retain a trusted worker placed in its retained cgroup
+with the manager namespace and root descriptors inherited. Both the worker
+setup channel and helper execution gate remain closed; this stage never starts
+a helper or payload. The worker has not entered or verified the mount while
+blocked, and its setup timeout may cause it to exit. Spawn precedes cgroup
+placement and requires an authenticated worker that obeys the setup protocol.
+An after-spawn error retains even an unidentified worker for bounded fencing;
+launcher death and independent custodian coverage are not yet solved.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,
