@@ -56,6 +56,8 @@ pub mod process_lifecycle;
 #[cfg(target_os = "linux")]
 pub mod recovery_custodian;
 #[cfg(target_os = "linux")]
+pub mod recovery_supervision;
+#[cfg(target_os = "linux")]
 pub mod result_image;
 #[cfg(target_os = "linux")]
 pub mod socket_filter;
