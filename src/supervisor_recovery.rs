@@ -14555,6 +14555,7 @@ mod tests {
             socket
                 .set_write_timeout(Some(Duration::from_secs(12)))
                 .unwrap();
+            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let group = unsafe { Cgroup::open(&group_path) }.unwrap();
             let journal = unsafe { receive_preparing_journal_and_ack(&socket, &root, &group, ID) }
                 .unwrap_or_else(|_| panic!("owner journal handoff failed"));
@@ -14564,7 +14565,6 @@ mod tests {
             let (journal, layer) = storage_owner.prepared_parts().unwrap();
             let target = storage.join("merged");
             std::fs::create_dir(&target).unwrap();
-            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let _mount = namespace
                 .mount_overlay(&storage.join("baseline"), layer, &target)
                 .unwrap();
