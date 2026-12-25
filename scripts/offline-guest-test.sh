@@ -63,6 +63,9 @@ cp "$owner" "$root/backwrap-transaction-owner"
 cp "$offline_supervisor" "$root/backwrap-offline-supervisor"
 cp "$storage_manager" "$root/backwrap-storage-manager"
 cp "$manager_observer" "$root/backwrap-manager-observer"
+if [ -n "${BACKWRAP_RECOVERY_CUSTODIAN:-}" ]; then
+    cp "$BACKWRAP_RECOVERY_CUSTODIAN" "$root/backwrap-recovery-custodian"
+fi
 if [ -n "${BACKWRAP_MANAGER_CUSTODY_TEST:-}" ]; then
     cp "$BACKWRAP_MANAGER_CUSTODY_TEST" "$root/manager-custody-test"
 fi
