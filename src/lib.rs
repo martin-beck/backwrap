@@ -30,6 +30,8 @@ mod manager_fixture;
 #[cfg(target_os = "linux")]
 pub mod manager_process;
 #[cfg(target_os = "linux")]
+pub mod manager_recovery_watchdog;
+#[cfg(target_os = "linux")]
 pub mod offline_fixture;
 #[cfg(target_os = "linux")]
 pub mod offline_launch;
