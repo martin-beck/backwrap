@@ -491,8 +491,14 @@ mod tests {
     }
 
     #[test]
-    fn malformed_custody_transfer_retains_installed_lock_descriptors() {
+    fn malformed_custody_transfer_retains_installed_lock_descriptors() -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
+        let run = crate::test_process::run_isolated(
+            "supervisor_transfer::tests::malformed_custody_transfer_retains_installed_lock_descriptors",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
 
         for (marker, count, truncated) in [(b'X', 1, false), (b'P', 2, false), (b'P', 80, true)] {
             let directory = tempfile::tempdir().unwrap();
@@ -569,10 +575,17 @@ mod tests {
                 0
             );
         }
+        run.finish()
     }
 
     #[test]
-    fn custody_transfer_rejects_unexpected_kernel_credentials_and_retains_lock() {
+    fn custody_transfer_rejects_unexpected_kernel_credentials_and_retains_lock() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "supervisor_transfer::tests::custody_transfer_rejects_unexpected_kernel_credentials_and_retains_lock",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("lock");
         let file = std::fs::OpenOptions::new()
@@ -613,6 +626,7 @@ mod tests {
             unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
+        run.finish()
     }
 
     #[test]
