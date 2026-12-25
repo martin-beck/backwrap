@@ -186,6 +186,16 @@ impl DescriptorStorageOwner {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) unsafe fn prepare_fixture(
+        &mut self,
+        parent: &impl AsFd,
+        name: &str,
+        publish: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        unsafe { self.prepare_with(parent, name, &mut |_| Ok(()), publish) }
+    }
+
     pub fn journal(&self) -> &ProtectedJournal {
         &self.journal
     }
