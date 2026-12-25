@@ -8,7 +8,7 @@
 use std::io;
 use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -63,7 +63,7 @@ impl CustodianProcess {
         identities: &MonitoredIdentities<'_>,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
-        unsafe { Self::spawn_inner(executable, group, identities, None, timeout) }
+        unsafe { Self::spawn_inner(executable, group, identities, None, None, timeout) }
     }
 
     /// Spawn a custodian retaining a duplicate of the existing journal lock.
@@ -84,7 +84,43 @@ impl CustodianProcess {
         let lock = journal
             .duplicate_lock_for_guardian()
             .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
-        unsafe { Self::spawn_inner(executable, group, identities, Some(lock), timeout) }
+        unsafe { Self::spawn_inner(executable, group, identities, Some(lock), None, timeout) }
+    }
+
+    /// Spawn with a caller-protected listener for read-only failure status.
+    /// The listener and its pathname do not authenticate either endpoint.
+    ///
+    /// # Safety
+    /// Satisfy `spawn_with_journal`, authenticate and protect the listener,
+    /// all its aliases and clients, and retain separate recovery if the
+    /// custodian is lost. No alias may change its nonblocking status.
+    /// Status observations never authorize reconciliation or execution.
+    pub unsafe fn spawn_with_journal_status(
+        executable: &Path,
+        group: &Cgroup,
+        identities: &MonitoredIdentities<'_>,
+        journal: &crate::transaction_record::ProtectedJournal,
+        listener: &UnixListener,
+        timeout: Duration,
+    ) -> Result<Self, Box<StartError>> {
+        let lock = journal
+            .duplicate_lock_for_guardian()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let listener = listener
+            .try_clone()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        require_nonblocking_status(&listener)
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                group,
+                identities,
+                Some(lock),
+                Some(listener),
+                timeout,
+            )
+        }
     }
 
     unsafe fn spawn_inner(
@@ -92,6 +128,7 @@ impl CustodianProcess {
         group: &Cgroup,
         identities: &MonitoredIdentities<'_>,
         lock: Option<OwnedFd>,
+        listener: Option<UnixListener>,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
         use std::io::Read;
@@ -117,6 +154,9 @@ impl CustodianProcess {
         let mut raw = descriptors.map(|fd| fd.as_raw_fd()).to_vec();
         if let Some(lock) = &lock {
             raw.push(lock.as_raw_fd());
+        }
+        if let Some(listener) = &listener {
+            raw.push(listener.as_raw_fd());
         }
         let mut preserve = raw.clone();
         preserve.sort_unstable();
@@ -158,7 +198,7 @@ impl CustodianProcess {
         let child = command
             .spawn()
             .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
-        drop((child_channel, lock));
+        drop((child_channel, lock, listener));
         // Retain both the child and socket before the first fallible read.
         let process = Self {
             child,
@@ -208,6 +248,17 @@ impl CustodianProcess {
     }
 }
 
+fn require_nonblocking_status(listener: &UnixListener) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK == 0 {
+        return Err(io::Error::other("status listener must be nonblocking"));
+    }
+    Ok(())
+}
+
 /// Monitor retained identities and fence the manager on any observed failure.
 /// After fencing, this function deliberately retains all handles indefinitely,
 /// including on an error. This legacy entry point holds no journal; neither it
@@ -223,7 +274,7 @@ pub unsafe fn monitor_and_hold(
     identities: [OwnedFd; 5],
     timeout: Duration,
 ) -> ! {
-    unsafe { monitor_and_hold_with_lock(channel, group, identities, None, timeout) }
+    unsafe { monitor_and_hold_with_lock(channel, group, identities, None, None, timeout) }
 }
 
 unsafe fn monitor_and_hold_with_lock(
@@ -231,6 +282,7 @@ unsafe fn monitor_and_hold_with_lock(
     group: Cgroup,
     identities: [OwnedFd; 5],
     lock: Option<OwnedFd>,
+    listener: Option<UnixListener>,
     timeout: Duration,
 ) -> ! {
     let _observed = observe(&channel, identities.each_ref(), timeout);
@@ -246,9 +298,12 @@ unsafe fn monitor_and_hold_with_lock(
             libc::MSG_NOSIGNAL,
         )
     };
+    if let Some(listener) = &listener {
+        crate::custodian_recovery_status::serve_retained(listener, fenced.is_ok());
+    }
     loop {
         std::thread::park();
-        std::hint::black_box((&channel, &group, &identities, &lock));
+        std::hint::black_box((&channel, &group, &identities, &lock, &listener));
     }
 }
 
@@ -355,11 +410,12 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// Entry point for the internal executable.
 ///
 /// # Safety
-/// An authenticated, single-threaded launcher must supply seven or eight distinct open
-/// descriptors and exclude all other threads, descriptor changes and waiters.
+/// An authenticated, single-threaded launcher must supply seven to nine distinct
+/// open descriptors and exclude all other threads, descriptor changes and waiters.
 /// The launcher must protect the exact identities and dedicated cgroup and
 /// retain independent recovery across startup failure and custodian death. If
-/// supplied, the eighth descriptor is the authenticated shared journal lock.
+/// supplied, the eighth descriptor is the authenticated shared journal lock, and
+/// the ninth is a protected nonblocking Unix status listener.
 pub unsafe fn child_main() -> io::Result<()> {
     let values = std::env::args_os()
         .skip(1)
@@ -390,11 +446,15 @@ pub unsafe fn child_main() -> io::Result<()> {
             OwnedFd::from_raw_fd(values[6]),
         )
     };
-    let locks: Vec<OwnedFd> = values[7..]
+    let locks: Vec<OwnedFd> = values[7..values.len().min(8)]
         .iter()
         .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
         .collect();
-    let mut setup_failed = locks.len() > 1;
+    let listeners: Vec<OwnedFd> = values[values.len().min(8)..]
+        .iter()
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
+        .collect();
+    let mut setup_failed = listeners.len() > 1;
     for fd in &values {
         if unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             setup_failed = true;
@@ -409,6 +469,58 @@ pub unsafe fn child_main() -> io::Result<()> {
             if metadata.st_mode & libc::S_IFMT != libc::S_IFREG {
                 setup_failed = true;
             }
+        }
+    }
+    for listener in &listeners {
+        let mut socket_type: libc::c_int = 0;
+        let mut accept: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut socket_type as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        } != 0
+            || length as usize != std::mem::size_of::<libc::c_int>()
+            || socket_type != libc::SOCK_STREAM
+        {
+            setup_failed = true;
+        }
+        length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ACCEPTCONN,
+                (&mut accept as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        } != 0
+            || length as usize != std::mem::size_of::<libc::c_int>()
+            || accept != 1
+        {
+            setup_failed = true;
+        }
+        let flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 || flags & libc::O_NONBLOCK == 0 {
+            setup_failed = true;
+        }
+        let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+        if unsafe {
+            libc::getsockname(
+                listener.as_raw_fd(),
+                (&mut address as *mut libc::sockaddr_storage).cast(),
+                &mut length,
+            )
+        } != 0
+            || length < std::mem::size_of::<libc::sa_family_t>() as libc::socklen_t
+            || address.ss_family as libc::c_int != libc::AF_UNIX
+        {
+            setup_failed = true;
         }
     }
     // SAFETY: the launcher must supply a protected dedicated cgroup.
@@ -431,6 +543,7 @@ pub unsafe fn child_main() -> io::Result<()> {
                 std::thread::park();
                 std::hint::black_box((
                     &channel, &group, &manager, &guardian, &launcher, &owner, &watchdog, &locks,
+                    &listeners,
                 ));
             }
         }
@@ -441,12 +554,13 @@ pub unsafe fn child_main() -> io::Result<()> {
             std::thread::park();
             std::hint::black_box((
                 &channel, &group, &validated, &manager, &guardian, &launcher, &owner, &watchdog,
-                &locks,
+                &locks, &listeners,
             ));
         }
     }
     drop(group);
     let lock = locks.into_iter().next();
+    let listener = listeners.into_iter().next().map(UnixListener::from);
     // SAFETY: the launcher is responsible for the complete custody contract.
     unsafe {
         monitor_and_hold_with_lock(
@@ -454,6 +568,7 @@ pub unsafe fn child_main() -> io::Result<()> {
             validated,
             [manager, guardian, launcher, owner, watchdog],
             lock,
+            listener,
             Duration::from_secs(30),
         )
     }
@@ -464,6 +579,21 @@ mod tests {
     use super::*;
     use crate::pidfd_lifecycle::ChildIdentity;
     use std::process::{Child, Command};
+
+    #[test]
+    fn status_listener_check_never_changes_shared_flags() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(directory.path().join("status.sock")).unwrap();
+        let alias = listener.try_clone().unwrap();
+        let flags = || unsafe { libc::fcntl(alias.as_raw_fd(), libc::F_GETFL) };
+        let before = flags();
+        assert!(require_nonblocking_status(&listener).is_err());
+        assert_eq!(flags(), before);
+        listener.set_nonblocking(true).unwrap();
+        let before = flags();
+        assert!(require_nonblocking_status(&listener).is_ok());
+        assert_eq!(flags(), before);
+    }
 
     struct Process(Child);
     impl Drop for Process {
@@ -794,6 +924,7 @@ mod tests {
                     &group,
                     &identities,
                     Some(lock),
+                    None,
                     Duration::ZERO,
                 )
             }
@@ -826,6 +957,7 @@ mod tests {
                 &failed_group,
                 &bad_identities,
                 Some(failed_lock),
+                None,
                 Duration::from_millis(100),
             )
         };
