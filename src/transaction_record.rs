@@ -24,6 +24,8 @@ pub struct JournalLock {
 /// Head observation uses a pinned entries descriptor; other operations remain
 /// path-based. This does not authenticate filesystem ownership, relax path
 /// protection requirements, or establish recovery or operation authority.
+/// Opening and observing require statx mount identity support and fail closed
+/// when the kernel or filesystem cannot supply it.
 #[cfg(target_os = "linux")]
 pub struct ProtectedJournal {
     lock: JournalLock,
@@ -3312,6 +3314,8 @@ mod tests {
         publish(&root.join("entries/00000000000000000000.json"), &record())
             .map_err(io::Error::other)?;
         let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert_eq!(journal.head()?, Some(record()));
+        assert_eq!(journal.head()?, Some(record()));
         std::fs::rename(root.join("entries"), root.join("old-entries"))?;
         std::fs::create_dir(root.join("entries"))?;
         assert!(journal.head().is_err());
@@ -3348,6 +3352,33 @@ mod tests {
         std::fs::remove_file(&entry)?;
         std::fs::write(&entry, b"invalid")?;
         assert!(journal.head().is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn adoption_failure_after_entry_pin_retains_lock() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let lock = journal.duplicate_lock_for_guardian()?;
+        std::fs::rename(root.join("staging"), root.join("old-staging"))?;
+        symlink("old-staging", root.join("staging"))?;
+        let failure = match unsafe { ProtectedJournal::adopt_lock(&root, lock) } {
+            Ok(_) => panic!("symlinked staging unexpectedly adopted"),
+            Err(error) => error,
+        };
+        drop(journal);
+        std::fs::remove_file(root.join("staging"))?;
+        std::fs::rename(root.join("old-staging"), root.join("staging"))?;
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        drop(failure);
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
         Ok(())
     }
 
