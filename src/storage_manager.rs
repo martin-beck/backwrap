@@ -268,9 +268,10 @@ mod tests {
 
     #[test]
     fn adopted_manager_writes_while_outer_retains_lock() -> io::Result<()> {
-        if crate::test_process::run_isolated(
+        let run = crate::test_process::run_isolated(
             "storage_manager::tests::adopted_manager_writes_while_outer_retains_lock",
-        )? {
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
             return Ok(());
         }
         let root = root()?;
@@ -287,14 +288,15 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         drop(outer);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
-        Ok(())
+        run.finish()
     }
 
     #[test]
     fn rejected_manager_construction_returns_locked_journal() -> io::Result<()> {
-        if crate::test_process::run_isolated(
+        let run = crate::test_process::run_isolated(
             "storage_manager::tests::rejected_manager_construction_returns_locked_journal",
-        )? {
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
             return Ok(());
         }
         let root = root()?;
@@ -306,7 +308,7 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         drop(failure.journal);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
-        Ok(())
+        run.finish()
     }
 
     #[test]

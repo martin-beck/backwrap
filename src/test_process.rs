@@ -4,41 +4,113 @@
 //! Isolate tests whose lock-release assertions require a process without unrelated forks.
 
 use std::io;
-use std::process::Command;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const ISOLATED_TEST: &str = "BACKWRAP_ISOLATED_LOCK_TEST";
+const ISOLATED_FD: &str = "BACKWRAP_ISOLATED_LOCK_TEST_FD";
+const ISOLATED_PID: &str = "BACKWRAP_ISOLATED_LOCK_TEST_PARENT";
+const READY: &[u8] = b"backwrap-isolated-test-ready-v1";
 
-pub(crate) fn run_isolated(name: &str) -> io::Result<bool> {
-    if std::env::var(ISOLATED_TEST).as_deref() == Ok(name) {
-        return Ok(false);
+pub(crate) enum Run {
+    Parent,
+    Child(UnixStream),
+}
+
+impl Run {
+    pub(crate) fn finish(self) -> io::Result<()> {
+        if let Self::Child(mut channel) = self {
+            channel.write_all(READY)?;
+        }
+        Ok(())
     }
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["--exact", name, "--nocapture"])
-        .env(ISOLATED_TEST, name)
-        .spawn()?;
+}
+
+pub(crate) fn run_isolated(name: &str) -> io::Result<Run> {
+    let fd_env = std::env::var(ISOLATED_FD);
+    let pid_env = std::env::var(ISOLATED_PID);
+    if fd_env.is_ok() != pid_env.is_ok() {
+        return Err(io::Error::other("incomplete isolated test handshake"));
+    }
+    if let (Ok(raw_fd), Ok(parent_pid)) = (fd_env, pid_env) {
+        let fd: i32 = raw_fd.parse().map_err(io::Error::other)?;
+        let parent: libc::pid_t = parent_pid.parse().map_err(io::Error::other)?;
+        if fd < 3 || unsafe { libc::getppid() } != parent {
+            return Err(io::Error::other("invalid isolated test parent"));
+        }
+        // SAFETY: the isolated launcher supplies this dedicated descriptor.
+        let mut channel = unsafe { UnixStream::from_raw_fd(fd) };
+        channel.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut marker = [0; 1];
+        channel.read_exact(&mut marker)?;
+        if marker != *b"I" {
+            return Err(io::Error::other("invalid isolated test handshake"));
+        }
+        return Ok(Run::Child(channel));
+    }
+    let (mut channel, child_channel) = UnixStream::pair()?;
+    channel.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let fd = child_channel.as_raw_fd();
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(ISOLATED_FD, fd.to_string())
+        .env(ISOLATED_PID, std::process::id().to_string())
+        .env_remove("RUST_TEST_SKIP")
+        .env_remove("RUST_TEST_INCLUDE_IGNORED")
+        .env_remove("RUST_TEST_THREADS")
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .stdin(Stdio::null());
+    // SAFETY: only the dedicated child copy is made inheritable before exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = SpawnGuard(Some(command.spawn()?));
+    drop(child_channel);
+    channel.write_all(b"I")?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match child.try_wait() {
+        match child.0.as_mut().unwrap().try_wait() {
             Ok(Some(status)) => {
+                child.0 = None;
                 if !status.success() {
                     return Err(io::Error::other("isolated lock test failed"));
                 }
-                return Ok(true);
+                let mut marker = vec![0; READY.len()];
+                channel.read_exact(&mut marker)?;
+                if marker != READY {
+                    return Err(io::Error::other(
+                        "isolated test did not acknowledge completion",
+                    ));
+                }
+                return Ok(Run::Parent);
             }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err(io::Error::other("isolated lock test timed out"));
             }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+struct SpawnGuard(Option<std::process::Child>);
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -48,7 +120,8 @@ fn forked_child_retains_cloexec_lock_until_exit() -> io::Result<()> {
     use crate::transaction_record::JournalLock;
     use std::os::unix::net::UnixDatagram;
 
-    if run_isolated("test_process::forked_child_retains_cloexec_lock_until_exit")? {
+    let run = run_isolated("test_process::forked_child_retains_cloexec_lock_until_exit")?;
+    if matches!(run, Run::Parent) {
         return Ok(());
     }
     let root = tempfile::tempdir()?;
@@ -92,7 +165,12 @@ fn forked_child_retains_cloexec_lock_until_exit() -> io::Result<()> {
     assert!(libc::WIFEXITED(status));
     assert_eq!(libc::WEXITSTATUS(status), 0);
     assert!(JournalLock::acquire(&path).is_ok());
-    Ok(())
+    run.finish()
+}
+
+#[test]
+fn isolated_unknown_test_cannot_succeed() {
+    assert!(run_isolated("test_process::no_such_test").is_err());
 }
 
 #[cfg(test)]

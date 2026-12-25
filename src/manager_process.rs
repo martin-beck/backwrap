@@ -1187,9 +1187,10 @@ mod tests {
 
     #[test]
     fn managed_handoff_waits_for_ack_before_preparation() -> io::Result<()> {
-        if crate::test_process::run_isolated(
+        let run = crate::test_process::run_isolated(
             "manager_process::tests::managed_handoff_waits_for_ack_before_preparation",
-        )? {
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
             return Ok(());
         }
         use std::sync::mpsc;
@@ -1224,7 +1225,7 @@ mod tests {
         assert!(
             unsafe { crate::transaction_record::ProtectedJournal::open(&journal_path) }.is_ok()
         );
-        Ok(())
+        run.finish()
     }
 
     #[test]
