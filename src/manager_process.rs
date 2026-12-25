@@ -760,7 +760,7 @@ fn duplicate_channel(fd: i32) -> io::Result<UnixDatagram> {
     Ok(UnixDatagram::from(descriptor))
 }
 
-fn validate_stream_descriptor(fd: BorrowedFd<'_>) -> io::Result<()> {
+pub(crate) fn validate_stream_descriptor(fd: BorrowedFd<'_>) -> io::Result<()> {
     let mut socket_type: libc::c_int = 0;
     let mut length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
     if unsafe {
@@ -1840,6 +1840,227 @@ mod tests {
             manager.0.child_mut().wait(Duration::from_secs(3))?;
             assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_ok());
             eprintln!("MANAGER_RESPONSE_SCENARIO_PASSED={scenario}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper, cgroup and disposable Btrfs guest"]
+    fn execed_observer_exchanges_with_initialized_manager() -> io::Result<()> {
+        use crate::pidfd_lifecycle::ChildIdentity;
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{
+            Backend, JournalPosition, ProtectedJournal, Record, State, TransitionIntent,
+        };
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::process::CommandExt;
+
+        struct BoundedChild(Child);
+        impl Drop for BoundedChild {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                if let Err(error) = stop_and_reap_test_child(&mut self.0) {
+                    eprintln!("fixture child cleanup incomplete: {error}");
+                }
+            }
+        }
+
+        for scenario in ["success", "mismatch", "wrong-root"] {
+            let parent = tempfile::Builder::new()
+                .prefix("observer-manager-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                        .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+                )?;
+            let group_dir = tempfile::Builder::new()
+                .prefix("observer-manager-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                        .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+                )?;
+            let group = unsafe { Cgroup::open(group_dir.path()) }?;
+            let source = parent.path().join("source");
+            assert!(
+                Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()?
+                    .success()
+            );
+            std::fs::write(source.join("file"), b"baseline")?;
+            let target = parent.path().join("target");
+            std::fs::create_dir(&target)?;
+            let journal_path = new_journal(parent.path(), "journal")?;
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            let initial = Record {
+                version: 1,
+                transaction_id: "observer".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+            unsafe { journal.publish_cgroup_identity("observer", &group) }
+                .map_err(io::Error::other)?;
+            let expected = TransitionIntent {
+                version: 1,
+                previous: JournalPosition {
+                    sequence: 0,
+                    record: initial.clone(),
+                },
+                target: JournalPosition {
+                    sequence: 1,
+                    record: initial.transition(State::Active)?,
+                },
+                recovery: false,
+            };
+            let paths = ManagerPaths {
+                journal: &journal_path,
+                source: &source,
+                parent: parent.path(),
+                target: &target,
+                transaction: "observer",
+            };
+            let mut manager = KillOnDrop(
+                unsafe {
+                    ManagerProcess::spawn_initialized(
+                        Path::new("/backwrap-storage-manager"),
+                        &paths,
+                        Duration::from_secs(10),
+                    )
+                }
+                .map_err(|_| io::Error::other("manager spawn failed"))?,
+            );
+            unsafe { manager.0.handoff_journal_once(&journal) }?;
+            manager.0.prepare_once()?;
+            let mut guardian = BoundedChild(Command::new("/bin/sleep").arg("120").spawn()?);
+            let guardian_identity = unsafe { ChildIdentity::open(&guardian.0) }?;
+            let manager_pidfd = manager
+                .0
+                .child_mut()
+                .identity()
+                .as_fd()
+                .try_clone_to_owned()?;
+            let namespace = manager.0.namespace().unwrap().try_clone_to_owned()?;
+            let root = manager.0.root().unwrap().try_clone_to_owned()?;
+            let (observer_channel, manager_peer) = UnixStream::pair()?;
+            let (mut launcher, observer_bootstrap) = UnixStream::pair()?;
+            launcher.set_read_timeout(Some(Duration::from_secs(12)))?;
+            let fds = [
+                namespace.as_raw_fd(),
+                root.as_raw_fd(),
+                guardian_identity.as_fd().as_raw_fd(),
+                manager_pidfd.as_raw_fd(),
+                observer_channel.as_raw_fd(),
+                observer_bootstrap.as_raw_fd(),
+            ];
+            let mut command = Command::new("/backwrap-manager-observer");
+            for fd in fds {
+                command.arg(fd.to_string());
+            }
+            command
+                .arg(if scenario == "wrong-root" {
+                    &source
+                } else {
+                    &target
+                })
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    for fd in fds {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let mut observer = BoundedChild(command.spawn()?);
+            let mut ready = [0u8; 1];
+            launcher.read_exact(&mut ready)?;
+            assert_eq!(&ready, b"R");
+            assert!(observer.0.try_wait()?.is_none());
+            let lock = std::fs::metadata(journal_path.join("lock"))?;
+            use std::os::unix::fs::MetadataExt;
+            for entry in std::fs::read_dir(format!("/proc/{}/fd", observer.0.id()))? {
+                let entry = entry?;
+                let metadata = std::fs::metadata(entry.path())?;
+                assert!(
+                    metadata.dev() != lock.dev() || metadata.ino() != lock.ino(),
+                    "observer inherited journal lock"
+                );
+            }
+            assert!(observer.0.try_wait()?.is_none());
+            drop(observer_channel);
+            drop(observer_bootstrap);
+            unsafe { manager.0.begin_active_response_once(&manager_peer, &group) }?;
+            drop(manager_peer);
+            let mut proposal = expected.clone();
+            if scenario == "mismatch" {
+                proposal.previous.record.transaction_id = "different".into();
+                proposal.target.record.transaction_id = "different".into();
+            }
+            launcher.write_all(&serde_json::to_vec(&proposal).map_err(io::Error::other)?)?;
+            launcher.shutdown(Shutdown::Write)?;
+            let mut reply = [0u8; 1];
+            if scenario == "wrong-root" {
+                assert_eq!(launcher.read(&mut reply)?, 0);
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Some(status) = observer.0.try_wait()? {
+                        assert!(!status.success());
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::other("observer did not exit after wrong root"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            } else {
+                launcher.read_exact(&mut reply)?;
+                assert_eq!(&reply, if scenario == "success" { b"O" } else { b"U" });
+            }
+            let mut processed = [0u8; 1];
+            assert_eq!(manager.0.channel.recv(&mut processed)?, 1);
+            assert_eq!(&processed, if scenario == "success" { b"S" } else { b"E" });
+            assert_eq!(
+                journal.head_position()?,
+                Some(if scenario == "success" {
+                    expected.target
+                } else {
+                    expected.previous
+                })
+            );
+            assert!(journal.pending_transition()?.is_none());
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            assert_eq!(
+                manager
+                    .0
+                    .child_mut()
+                    .wait(Duration::from_millis(10))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+            if scenario != "wrong-root" {
+                assert!(observer.0.try_wait()?.is_none());
+            }
+            let _ = guardian.0.try_wait()?;
+            eprintln!("MANAGER_OBSERVER_SCENARIO_PASSED={scenario}");
         }
         Ok(())
     }
