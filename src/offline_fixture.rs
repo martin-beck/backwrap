@@ -45,6 +45,7 @@ pub unsafe fn run_controlled_fixture(
             lower,
             merged,
             FixtureStorage::Discard,
+            None,
         )
     }
     .map(|_| ())
@@ -66,7 +67,17 @@ pub unsafe fn run_retained_fixture(
     merged: &Path,
 ) -> io::Result<std::path::PathBuf> {
     // SAFETY: the caller accepts the same disposable-fixture obligations.
-    unsafe { run_fixture(bwrap, helper, parent, lower, merged, FixtureStorage::Retain) }
+    unsafe {
+        run_fixture(
+            bwrap,
+            helper,
+            parent,
+            lower,
+            merged,
+            FixtureStorage::Retain,
+            None,
+        )
+    }
 }
 
 /// Run the retained controlled fixture using a dedicated Btrfs container.
@@ -90,6 +101,7 @@ pub unsafe fn run_btrfs_retained_fixture(
             lower,
             merged,
             FixtureStorage::Btrfs(None),
+            None,
         )
     }
 }
@@ -98,14 +110,18 @@ pub unsafe fn run_btrfs_retained_fixture(
 ///
 /// # Safety
 /// The caller must meet [`run_btrfs_retained_fixture`] requirements and protect
-/// the journal and its ancestors. This is a controlled fixture, not a lifecycle.
+/// the journal and its ancestors, and open it in the supplied private mount
+/// namespace. This is a controlled fixture, not a lifecycle.
 pub unsafe fn run_bound_btrfs_fixture(
     bwrap: &Path,
     helper: &Path,
     parent: &Path,
     lower: &Path,
     merged: &Path,
-    journal: &mut crate::transaction_record::ProtectedJournal,
+    binding: (
+        &PrivateMountNamespace,
+        &mut crate::transaction_record::ProtectedJournal,
+    ),
     transaction_id: &str,
 ) -> io::Result<std::path::PathBuf> {
     // SAFETY: the caller accepts the same fixture and journal obligations.
@@ -116,7 +132,8 @@ pub unsafe fn run_bound_btrfs_fixture(
             parent,
             lower,
             merged,
-            FixtureStorage::Btrfs(Some((journal, transaction_id))),
+            FixtureStorage::Btrfs(Some((binding.1, transaction_id))),
+            Some(binding.0),
         )
     }
 }
@@ -1784,6 +1801,7 @@ unsafe fn run_fixture(
     lower: &Path,
     merged: &Path,
     mut storage: FixtureStorage<'_>,
+    namespace: Option<&PrivateMountNamespace>,
 ) -> io::Result<std::path::PathBuf> {
     ensure_exclusive_reaping_disposition()?;
     for path in [bwrap, helper, parent, lower, merged] {
@@ -1804,7 +1822,14 @@ unsafe fn run_fixture(
         // SAFETY: the caller owns the protected disposable journal and container.
         unsafe { layer.bind_btrfs_journal(journal, transaction_id) }.map_err(io::Error::other)?;
     }
-    let namespace = PrivateMountNamespace::enter()?;
+    let owned_namespace;
+    let namespace = match namespace {
+        Some(namespace) => namespace,
+        None => {
+            owned_namespace = PrivateMountNamespace::enter()?;
+            &owned_namespace
+        }
+    };
     let mounted = namespace
         .mount_overlay(lower, &mut layer, merged)
         .map_err(|error| io::Error::new(error.kind(), format!("fixture overlay mount: {error}")))?;
@@ -2259,6 +2284,7 @@ mod tests {
         std::fs::create_dir(journal_root.join("entries"))?;
         std::fs::create_dir(journal_root.join("staging"))?;
         std::fs::write(journal_root.join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         // SAFETY: this test owns the disposable journal and namespace.
         let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
         let initial = Record {
@@ -2270,7 +2296,6 @@ mod tests {
         // SAFETY: this is a private synthetic journal.
         unsafe { journal.initialize(&initial) }?;
         let mut layer = OverlayStorage.prepare(root)?;
-        let namespace = PrivateMountNamespace::enter()?;
         let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
         // SAFETY: all paths and users are private to the disposable test.
         let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };
@@ -2716,6 +2741,7 @@ mod tests {
         std::fs::create_dir(journal_root.join("entries"))?;
         std::fs::create_dir(journal_root.join("staging"))?;
         std::fs::write(journal_root.join("lock"), b"")?;
+        let namespace = PrivateMountNamespace::enter()?;
         // SAFETY: this test owns the journal and the disposable namespace.
         let mut journal = unsafe { ProtectedJournal::open(&journal_root) }?;
         let initial = Record {
@@ -2727,7 +2753,6 @@ mod tests {
         // SAFETY: this test owns the synthetic journal.
         unsafe { journal.initialize(&initial) }?;
         let mut layer = OverlayStorage.prepare(root)?;
-        let namespace = PrivateMountNamespace::enter()?;
         let mount = namespace.mount_overlay(&lower, &mut layer, &target)?;
         // SAFETY: both handles are protected by this disposable test.
         let mut owner = unsafe { MountedFixtureOwner::new(&mut journal, mount) };

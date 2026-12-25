@@ -4253,6 +4253,42 @@ unsafe fn receive_journal_at_state_and_ack(
 ) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
     let lock = crate::supervisor_transfer::receive_descriptor(socket)
         .map_err(JournalHandoffError::Receive)?;
+    unsafe { adopt_journal_at_state_and_ack(socket, root, cgroup, transaction_id, expected, lock) }
+}
+
+/// Adopt a previously received preparing lock and acknowledge after validation.
+///
+/// # Safety
+/// The caller must meet the protected handoff obligations of
+/// receive_preparing_journal_and_ack and retain custody of the lock until
+/// this call transfers it into the returned journal or error.
+pub unsafe fn adopt_preparing_journal_and_ack(
+    socket: &std::os::unix::net::UnixDatagram,
+    root: &std::path::Path,
+    cgroup: &Cgroup,
+    transaction_id: &str,
+    lock: std::os::fd::OwnedFd,
+) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
+    unsafe {
+        adopt_journal_at_state_and_ack(
+            socket,
+            root,
+            cgroup,
+            transaction_id,
+            crate::transaction_record::State::Preparing,
+            lock,
+        )
+    }
+}
+
+unsafe fn adopt_journal_at_state_and_ack(
+    socket: &std::os::unix::net::UnixDatagram,
+    root: &std::path::Path,
+    cgroup: &Cgroup,
+    transaction_id: &str,
+    expected: crate::transaction_record::State,
+    lock: std::os::fd::OwnedFd,
+) -> Result<crate::transaction_record::ProtectedJournal, JournalHandoffError> {
     // SAFETY: the caller authenticates the transferred lock and protected path.
     let journal = unsafe { crate::transaction_record::ProtectedJournal::adopt_lock(root, lock) }
         .map_err(JournalHandoffError::Adopt)?;
@@ -8564,6 +8600,7 @@ mod tests {
         std::fs::create_dir(root.path().join("entries")).unwrap();
         std::fs::create_dir(root.path().join("staging")).unwrap();
         std::fs::write(root.path().join("lock"), b"").unwrap();
+        let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
         // SAFETY: this disposable guest protects the journal, storage and cgroups.
         let mut journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
         let initial = Record {
@@ -8588,7 +8625,6 @@ mod tests {
         unsafe { layer.bind_btrfs_journal(&journal, "nested-mounted") }.unwrap();
         let target = storage.path().join("merged");
         std::fs::create_dir(&target).unwrap();
-        let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
         let mount = namespace
             .mount_overlay(&storage.path().join("baseline"), &mut layer, &target)
             .unwrap();
@@ -14185,6 +14221,7 @@ mod tests {
             std::fs::create_dir(root.join("entries")).unwrap();
             std::fs::create_dir(root.join("staging")).unwrap();
             std::fs::write(root.join("lock"), b"").unwrap();
+            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             // SAFETY: this disposable guest protects all test paths and journal access.
             let journal = unsafe { ProtectedJournal::open(&root) }.unwrap();
             unsafe {
@@ -14203,7 +14240,6 @@ mod tests {
             let (journal, layer) = storage_owner.prepared_parts().unwrap();
             let target = storage.join("merged");
             std::fs::create_dir(&target).unwrap();
-            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let _mount = namespace
                 .mount_overlay(&storage.join("baseline"), layer, &target)
                 .unwrap();
@@ -14519,6 +14555,7 @@ mod tests {
             socket
                 .set_write_timeout(Some(Duration::from_secs(12)))
                 .unwrap();
+            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let group = unsafe { Cgroup::open(&group_path) }.unwrap();
             let journal = unsafe { receive_preparing_journal_and_ack(&socket, &root, &group, ID) }
                 .unwrap_or_else(|_| panic!("owner journal handoff failed"));
@@ -14528,7 +14565,6 @@ mod tests {
             let (journal, layer) = storage_owner.prepared_parts().unwrap();
             let target = storage.join("merged");
             std::fs::create_dir(&target).unwrap();
-            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let _mount = namespace
                 .mount_overlay(&storage.join("baseline"), layer, &target)
                 .unwrap();
@@ -14905,6 +14941,7 @@ mod tests {
             std::fs::create_dir(root.join("entries")).unwrap();
             std::fs::create_dir(root.join("staging")).unwrap();
             std::fs::write(root.join("lock"), b"").unwrap();
+            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let mut journal =
                 unsafe { crate::transaction_record::ProtectedJournal::open(&root) }.unwrap();
             let record = crate::transaction_record::Record {
@@ -14929,7 +14966,6 @@ mod tests {
             unsafe { layer.bind_btrfs_journal(&journal, "owner-mounted") }.unwrap();
             let target = storage.join("merged");
             std::fs::create_dir(&target).unwrap();
-            let namespace = crate::overlay_mount::PrivateMountNamespace::enter().unwrap();
             let _mount = namespace
                 .mount_overlay(&storage.join("baseline"), &mut layer, &target)
                 .unwrap();
