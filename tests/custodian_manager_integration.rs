@@ -4,7 +4,9 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{self, Read};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command};
@@ -160,6 +162,91 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
         owner: &owner_fd,
         watchdog: &watchdog_fd,
     };
+    let bad_group_dir = tempfile::Builder::new()
+        .prefix("custodian-bad-")
+        .tempdir_in(
+            std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+        )?;
+    let bad_group = unsafe { Cgroup::open(bad_group_dir.path()) }?;
+    let mut bad_manager = ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+    let mut bad_member = ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+    std::fs::write(
+        bad_group_dir.path().join("cgroup.procs"),
+        bad_member.0.id().to_string(),
+    )?;
+    assert!(bad_group.populated()?);
+    let bad_manager_id = unsafe { ChildIdentity::open(&bad_manager.0) }?;
+    let bad_lock = std::fs::File::open("/dev/null")?;
+    let (mut parent, child) = UnixStream::pair()?;
+    parent.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let fds = [
+        child.as_fd().as_raw_fd(),
+        bad_group.as_fd().as_raw_fd(),
+        bad_manager_id.as_fd().as_raw_fd(),
+        guardian_fd.as_raw_fd(),
+        launcher_fd.as_raw_fd(),
+        owner_fd.as_raw_fd(),
+        watchdog_fd.as_raw_fd(),
+        bad_lock.as_raw_fd(),
+    ];
+    let mut invalid_command = Command::new("/backwrap-recovery-custodian");
+    invalid_command.args(fds.map(|fd| fd.to_string()));
+    unsafe {
+        invalid_command.pre_exec(move || {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut invalid_custodian = ChildCleanup(invalid_command.spawn()?);
+    drop(child);
+    let mut unexpected = [0];
+    assert!(
+        matches!(parent.read(&mut unexpected), Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
+    );
+    assert!(invalid_custodian.0.try_wait()?.is_none());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for process in [&mut bad_manager.0, &mut bad_member.0] {
+        loop {
+            if let Some(status) = process.try_wait()? {
+                assert_eq!(status.signal(), Some(libc::SIGKILL));
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "bad setup not fenced",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(!bad_group.populated()?);
+    invalid_custodian.0.kill()?;
+    let invalid_deadline = Instant::now() + Duration::from_secs(3);
+    while invalid_custodian.0.try_wait()?.is_none() {
+        if Instant::now() >= invalid_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "invalid custodian not reaped",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    eprintln!("CUSTODIAN_WRONG_LOCK_REJECTED=passed");
     let custodian = unsafe {
         CustodianProcess::spawn_with_journal(
             Path::new("/backwrap-recovery-custodian"),

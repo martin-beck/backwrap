@@ -3300,6 +3300,45 @@ mod tests {
             }
         }
 
+        struct TraceCleanup {
+            pid: libc::pid_t,
+            identity: OwnedFd,
+        }
+        impl Drop for TraceCleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        self.identity.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    );
+                    libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, libc::SIGKILL);
+                }
+            }
+        }
+        struct RequestCleanup {
+            request: Option<std::thread::JoinHandle<io::Result<()>>>,
+            identity: OwnedFd,
+        }
+        impl Drop for RequestCleanup {
+            fn drop(&mut self) {
+                if let Some(request) = self.request.take() {
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            self.identity.as_raw_fd(),
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        );
+                    }
+                    let _ = request.join();
+                }
+            }
+        }
+
         for expected_position in [
             InterruptedTransition::Previous,
             InterruptedTransition::Target,
@@ -3387,10 +3426,21 @@ mod tests {
             drop(manager_peer);
 
             let pid = guarded.0.manager.child.unreaped_pid()? as libc::pid_t;
+            let trace_identity = guarded
+                .0
+                .manager
+                .child
+                .identity()
+                .as_fd()
+                .try_clone_to_owned()?;
             let options = libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL;
             if unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0, options) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            let _trace = TraceCleanup {
+                pid,
+                identity: trace_identity,
+            };
             if unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0) } < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -3399,9 +3449,18 @@ mod tests {
                 return Err(io::Error::other("manager did not enter tracing stop"));
             }
             let request = expected.clone();
-            let requester = std::thread::spawn(move || {
-                IntentRequester::new(owner).request(&request, Duration::from_secs(30))
-            });
+            let mut requester = RequestCleanup {
+                identity: guarded
+                    .0
+                    .manager
+                    .child
+                    .identity()
+                    .as_fd()
+                    .try_clone_to_owned()?,
+                request: Some(std::thread::spawn(move || {
+                    IntentRequester::new(owner).request(&request, Duration::from_secs(30))
+                })),
+            };
             let started = std::time::Instant::now();
             loop {
                 if started.elapsed() >= Duration::from_secs(25) {
@@ -3414,7 +3473,7 @@ mod tests {
                     return Err(io::Error::last_os_error());
                 }
                 let status = trace_stop(pid, Duration::from_secs(5))?;
-                if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGTRAP | 0x80 {
+                if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != (libc::SIGTRAP | 0x80) {
                     return Err(io::Error::other("unexpected manager trace stop"));
                 }
                 if guarded.0.journal.pending_transition()?.as_ref() == Some(&expected)
@@ -3426,6 +3485,9 @@ mod tests {
             guarded.0.manager.child.kill()?;
             guarded.0.manager.child.wait(Duration::from_secs(5))?;
             let request_result = requester
+                .request
+                .take()
+                .expect("request retained")
                 .join()
                 .map_err(|_| io::Error::other("requester panicked"))?;
             assert!(request_result.is_err());
