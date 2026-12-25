@@ -469,7 +469,7 @@ impl GatedOwnerLaunch {
                 Some(paths),
                 Some(payload),
                 Some((workspace.source, workspace.parent)),
-                Some((intent_channel, false)),
+                Some((intent_channel, false, None)),
             )
         }
     }
@@ -480,6 +480,8 @@ impl GatedOwnerLaunch {
     /// # Safety
     /// Satisfy the intent-channel launch obligations, including independent
     /// peer authentication, writer fencing and recovery for uncertain outcomes.
+    /// `manager` must be a live pidfd authenticated to the intended manager;
+    /// liveness monitoring does not establish custody or fencing.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn spawn_descriptor_workspace_with_external_intent(
         executable: &Path,
@@ -492,6 +494,7 @@ impl GatedOwnerLaunch {
         workspace: DescriptorWorkspaceSpec<'_>,
         payload: crate::offline_launch::OfflineLaunchSpec,
         intent_channel: &UnixStream,
+        manager: &crate::execution_authorization::Guardian,
     ) -> Result<Self, Box<StartError>> {
         let paths = WorkspaceSpec {
             source: workspace.source_path,
@@ -510,7 +513,7 @@ impl GatedOwnerLaunch {
                 Some(paths),
                 Some(payload),
                 Some((workspace.source, workspace.parent)),
-                Some((intent_channel, true)),
+                Some((intent_channel, true, Some(manager))),
             )
         }
     }
@@ -527,7 +530,11 @@ impl GatedOwnerLaunch {
         workspace: Option<WorkspaceSpec<'_>>,
         payload: Option<crate::offline_launch::OfflineLaunchSpec>,
         descriptors: Option<(&std::fs::File, &std::fs::File)>,
-        intent_channel: Option<(&UnixStream, bool)>,
+        intent_channel: Option<(
+            &UnixStream,
+            bool,
+            Option<&crate::execution_authorization::Guardian>,
+        )>,
     ) -> Result<Self, Box<StartError>> {
         let started = (|| -> io::Result<StartedOwner> {
             if !executable.is_absolute()
@@ -624,7 +631,9 @@ impl GatedOwnerLaunch {
             let payload_fd = streams.as_ref().map(|(_, child)| child.as_raw_fd());
             let descriptor_fds =
                 descriptors.map(|(source, parent)| (source.as_raw_fd(), parent.as_raw_fd()));
-            let intent_fd = intent_channel.map(|(channel, _)| channel.as_raw_fd());
+            let intent_fd = intent_channel.map(|(channel, _, _)| channel.as_raw_fd());
+            let manager_fd =
+                intent_channel.and_then(|(_, _, manager)| manager.map(AsRawFd::as_raw_fd));
             let private_fds = [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd];
             if [gate_fd, writer.as_raw_fd(), parent.as_raw_fd(), channel_fd]
                 .iter()
@@ -634,6 +643,14 @@ impl GatedOwnerLaunch {
                     fd < 3
                         || private_fds.contains(&fd)
                         || payload_fd == Some(fd)
+                        || descriptor_fds
+                            .is_some_and(|(source, parent)| fd == source || fd == parent)
+                })
+                || manager_fd.is_some_and(|fd| {
+                    fd < 3
+                        || private_fds.contains(&fd)
+                        || payload_fd == Some(fd)
+                        || intent_fd == Some(fd)
                         || descriptor_fds
                             .is_some_and(|(source, parent)| fd == source || fd == parent)
                 })
@@ -679,12 +696,15 @@ impl GatedOwnerLaunch {
             }
             if let Some(fd) = intent_fd {
                 command
-                    .arg(if intent_channel.is_some_and(|(_, external)| external) {
+                    .arg(if intent_channel.is_some_and(|(_, external, _)| external) {
                         "--external-intent-channel"
                     } else {
                         "--intent-channel"
                     })
                     .arg(fd.to_string());
+            }
+            if let Some(fd) = manager_fd {
+                command.arg("--intent-manager-pidfd").arg(fd.to_string());
             }
             if let Some(spec) = &payload {
                 use std::fmt::Write as _;
@@ -725,6 +745,11 @@ impl GatedOwnerLaunch {
                         }
                     }
                     if let Some(fd) = intent_fd {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    if let Some(fd) = manager_fd {
                         if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                             return Err(io::Error::last_os_error());
                         }

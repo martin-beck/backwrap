@@ -21,11 +21,17 @@ use crate::transaction_record::{Backend, PublishError, State};
 
 type IntentCallback<'a> =
     dyn FnMut(&crate::transaction_record::TransitionIntent) -> io::Result<()> + 'a;
+type GuardedIntentCallback<'a> = dyn FnMut(
+        &crate::transaction_record::TransitionIntent,
+        &crate::execution_authorization::Guardian,
+    ) -> io::Result<()>
+    + 'a;
 
 enum ActivePublication<'a> {
     Owner,
     Authorized(&'a mut IntentCallback<'a>),
     ExternalObservation(&'a mut IntentCallback<'a>),
+    ExternalGuardedObservation(&'a mut GuardedIntentCallback<'a>),
 }
 
 // Diagnostic only: a matching observation is not authentication, durability,
@@ -446,6 +452,35 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         }
     }
 
+    /// Observe external publication while making the authenticated guardian
+    /// available to the callback. This is diagnostic and never releases a payload.
+    ///
+    /// # Safety
+    /// The caller must satisfy `observe_guarded_descriptor_external_once` and
+    /// authenticate every additional process identity used by the callback.
+    /// Liveness checks alone do not provide independent fencing or recovery.
+    pub unsafe fn observe_guarded_descriptor_external_monitored_once(
+        workspace: &'a mut MountedDescriptorWorkspace<'mount>,
+        spec: OfflineLaunchSpec,
+        cgroup: &Cgroup,
+        transaction_id: &str,
+        guardian: crate::execution_authorization::Guardian,
+        authorization: &mut crate::execution_authorization::AuthorizationReceiver,
+        publish: &mut GuardedIntentCallback<'_>,
+    ) -> io::Result<Self> {
+        unsafe {
+            Self::spawn_guarded_inner(
+                LaunchWorkspace::Descriptor(workspace),
+                spec,
+                cgroup,
+                transaction_id,
+                guardian,
+                authorization,
+                ActivePublication::ExternalGuardedObservation(publish),
+            )
+        }
+    }
+
     unsafe fn spawn_guarded_inner(
         mut workspace: LaunchWorkspace<'a, 'mount>,
         spec: OfflineLaunchSpec,
@@ -486,6 +521,12 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         let active_record = match publication {
             ActivePublication::ExternalObservation(callback) => {
                 observe_external_active_once(workspace.journal(), transaction_id, callback)?;
+                unreachable!("external observation always retains the payload gate");
+            }
+            ActivePublication::ExternalGuardedObservation(callback) => {
+                observe_external_active_once(workspace.journal(), transaction_id, &mut |intent| {
+                    callback(intent, &guardian)
+                })?;
                 unreachable!("external observation always retains the payload gate");
             }
             ActivePublication::Authorized(callback) => {

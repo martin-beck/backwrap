@@ -170,6 +170,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+    let manager_fd = if next.as_deref() == Some(std::ffi::OsStr::new("--intent-manager-pidfd")) {
+        let fd = parse_fd(args.next().ok_or("missing manager pidfd")?)?;
+        if !external_intent
+            || [gate_fd, socket_fd].contains(&fd)
+            || intent_fd == Some(fd)
+            || descriptors.is_some_and(|(source, parent)| fd == source || fd == parent)
+        {
+            return Err("invalid manager pidfd".into());
+        }
+        next = args.next();
+        Some(fd)
+    } else {
+        None
+    };
+    if external_intent && manager_fd.is_none() {
+        return Err("external intent requires a manager pidfd".into());
+    }
     let payload = match next {
         None => None,
         Some(marker) => {
@@ -194,6 +211,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if fd == gate_fd
                 || fd == socket_fd
                 || intent_fd == Some(fd)
+                || manager_fd == Some(fd)
                 || descriptors.is_some_and(|(source, parent)| fd == source || fd == parent)
                 || duration == 0
                 || nonce.len() != 32
@@ -240,6 +258,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         descriptors.map(|(source, _)| source),
         descriptors.map(|(_, parent)| parent),
         intent_fd,
+        manager_fd,
     ]
     .into_iter()
     .flatten()
@@ -248,6 +267,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(std::io::Error::last_os_error().into());
         }
     }
+    let manager = manager_fd
+        .map(|fd| unsafe {
+            backwrap::execution_authorization::Guardian::from_authenticated_pidfd(
+                std::os::fd::OwnedFd::from_raw_fd(fd),
+            )
+        })
+        .transpose()?;
     let mut gate_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(gate.as_raw_fd(), gate_stat.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -423,9 +449,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 Some(mut stream) => {
                                     if external_intent {
                                         let mut requester = backwrap::intent_exchange::IntentRequester::new(stream);
-                                        return backwrap::offline_launch::OfflinePayloadLaunch::observe_guarded_descriptor_external_once(
+                                        let manager = manager.as_ref().ok_or_else(|| std::io::Error::other("manager unavailable"))?;
+                                        return backwrap::offline_launch::OfflinePayloadLaunch::observe_guarded_descriptor_external_monitored_once(
                                             workspace, spec, group, transaction, guardian, authorization,
-                                            &mut |proposal| requester.request(proposal, timeout),
+                                            &mut |proposal, guardian| requester.request_guarded(proposal, timeout, guardian, manager),
                                         );
                                     }
                                     let mut publish = |proposal: &backwrap::transaction_record::TransitionIntent| {
