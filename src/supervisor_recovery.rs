@@ -2900,7 +2900,9 @@ impl ManagerGuardianProcess {
     ) -> io::Result<Self> {
         use std::os::fd::FromRawFd;
         use std::os::unix::process::CommandExt;
-        if !executable.is_absolute() || timeout.is_zero() || timeout.as_millis() > u64::MAX as u128
+        if !executable.is_absolute()
+            || timeout.as_millis() == 0
+            || timeout.as_millis() > u64::MAX as u128
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -11873,6 +11875,18 @@ mod tests {
             .unwrap();
         let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
         let invalid = std::fs::File::open("/dev/null").unwrap();
+        assert!(
+            unsafe {
+                ManagerGuardianProcess::spawn(
+                    std::path::Path::new("/bin/true"),
+                    &group,
+                    &journal,
+                    invalid.as_fd(),
+                    Duration::from_nanos(1),
+                )
+            }
+            .is_err()
+        );
         assert!(
             unsafe {
                 ManagerGuardianProcess::spawn(

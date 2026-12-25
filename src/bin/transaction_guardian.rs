@@ -268,41 +268,35 @@ fn manager_fence(
         )
     };
     // Future execs must not inherit these guardian custody descriptors.
-    for fd in fds {
+    let descriptor_setup_failed = fds.into_iter().fold(false, |failed, fd| {
         // SAFETY: all descriptors are owned by this process and remain open.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            loop {
-                std::thread::park();
-                std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
-            }
-        }
-    }
-    let socket_setup = socket.set_write_timeout(Some(timeout));
-    // Keep an exact group descriptor even if validation fails: the lock must
-    // remain held while a separate recovery actor resolves the failed startup.
-    let group_custody = match group.try_clone() {
-        Ok(copy) => copy,
-        Err(_) => loop {
-            std::thread::park();
-            std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
-        },
-    };
-    // SAFETY: the launcher must authenticate and protect the cgroup handle.
-    let group = match unsafe { Cgroup::from_owned_fd(group) } {
-        Ok(group) => group,
-        Err(_) => loop {
-            std::thread::park();
-            std::hint::black_box((&socket, &group_custody, &manager, &launcher, &lock));
-        },
-    };
-    if socket_setup.is_err() {
+        let current = (unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }) < 0;
+        failed || current
+    });
+    let socket_setup_failed = socket.set_write_timeout(Some(timeout)).is_err();
+    // Retain the original group descriptor even when validation fails.
+    let group_copy = group.try_clone();
+    if descriptor_setup_failed || socket_setup_failed || group_copy.is_err() {
         // SAFETY: the launcher authenticates the exact manager and group.
-        let _fenced = unsafe { fence_guardian_owner(&group, &manager, timeout) };
+        unsafe { fence_failed_manager_start(&manager, group_copy.ok(), timeout) };
         loop {
             std::thread::park();
             std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
         }
     }
+    // SAFETY: the launcher must authenticate and protect the cgroup handle.
+    let validated_group = unsafe { Cgroup::from_owned_fd(group_copy.unwrap()) };
+    let group = match validated_group {
+        Ok(validated) => validated,
+        Err(_) => {
+            // SAFETY: the launcher authenticates the exact manager identity.
+            unsafe { fence_failed_manager_start(&manager, None, timeout) };
+            loop {
+                std::thread::park();
+                std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
+            }
+        }
+    };
     match wait_for_owner_or_launcher(&manager, &launcher, Duration::from_millis(1)) {
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
         _ => {
@@ -333,6 +327,90 @@ fn manager_fence(
     loop {
         std::thread::park();
         std::hint::black_box((&socket, &group, &manager, &launcher, &lock));
+    }
+}
+
+/// Best-effort fencing before readiness; failures retain independent recovery.
+#[cfg(target_os = "linux")]
+unsafe fn fence_failed_manager_start(
+    manager: &std::os::fd::OwnedFd,
+    group: Option<std::os::fd::OwnedFd>,
+    timeout: std::time::Duration,
+) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the caller authenticated this exact manager pidfd.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            manager.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        );
+    }
+    if let Some(group) = group {
+        // SAFETY: the caller authenticates and protects the dedicated cgroup.
+        if let Ok(group) = unsafe { backwrap::process_lifecycle::Cgroup::from_owned_fd(group) } {
+            let _ = group.terminate_and_wait(timeout);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod manager_start_tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn invalid_or_missing_group_still_signals_exact_manager() {
+        for invalid_group in [false, true] {
+            let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let identity =
+                unsafe { backwrap::pidfd_lifecycle::ChildIdentity::open(&child) }.unwrap();
+            let manager = identity.as_fd().try_clone_to_owned().unwrap();
+            let group = invalid_group.then(|| std::fs::File::open("/dev/null").unwrap().into());
+            unsafe { super::fence_failed_manager_start(&manager, group, Duration::from_secs(1)) };
+            let status = child.wait().unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup"]
+    fn failed_start_fences_manager_and_populated_group() {
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("guardian-start-failure-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { backwrap::process_lifecycle::Cgroup::open(directory.path()) }.unwrap();
+        let mut manager = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        let identity = unsafe { backwrap::pidfd_lifecycle::ChildIdentity::open(&manager) }.unwrap();
+        let manager_fd = identity.as_fd().try_clone_to_owned().unwrap();
+        let mut payload = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            payload.id().to_string(),
+        )
+        .unwrap();
+        assert!(group.populated().unwrap());
+        unsafe {
+            super::fence_failed_manager_start(
+                &manager_fd,
+                Some(group.as_fd().try_clone_to_owned().unwrap()),
+                Duration::from_secs(3),
+            )
+        };
+        assert_eq!(manager.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(payload.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!group.populated().unwrap());
     }
 }
 
