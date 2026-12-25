@@ -1614,6 +1614,10 @@ pub fn child_main() -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "manager_launcher_death_test.rs"]
+mod manager_launcher_death_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
