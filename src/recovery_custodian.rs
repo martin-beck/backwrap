@@ -584,6 +584,7 @@ mod tests {
         let mut ready = [0];
         inherited.read_exact(&mut ready).unwrap();
         assert_eq!(ready, *b"R");
+        inherited.shutdown(std::net::Shutdown::Both).unwrap();
         drop(inherited);
         monitor.join().unwrap().unwrap();
     }
