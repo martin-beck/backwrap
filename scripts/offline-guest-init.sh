@@ -194,6 +194,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_OBSERVER_SCENARIO_PASSED=landlock-unavailable owner=true$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_OWNER_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_DEATH_FENCED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_CUSTODIAN_MONITOR_PANIC_FENCED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_MONITOR_DISCONNECTED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_MONITOR_DISCONNECT_FENCED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_CUSTODIAN_POST_SPAWN_FENCED=passed$" /tmp/guarded-observer.log || result=1
