@@ -80,6 +80,8 @@ pub struct GuardedManager {
     #[cfg(test)]
     custodian_monitor_fault: Option<Receiver<()>>,
     #[cfg(test)]
+    custodian_after_observation_disconnect: Option<Receiver<()>>,
+    #[cfg(test)]
     custodian_monitor_before_observe_fault: Option<Receiver<()>>,
     #[cfg(test)]
     custodian_monitor_fail_spawn: bool,
@@ -191,6 +193,8 @@ impl GuardedManager {
             custodian_monitor_attempted: false,
             #[cfg(test)]
             custodian_monitor_fault: None,
+            #[cfg(test)]
+            custodian_after_observation_disconnect: None,
             #[cfg(test)]
             custodian_monitor_before_observe_fault: None,
             #[cfg(test)]
@@ -586,6 +590,8 @@ impl GuardedManager {
     /// death or observation failure. This launcher-owned thread is diagnostic:
     /// its loss, launcher loss and journal reconciliation require independent
     /// recovery and it cannot authorize delivery of an intent or payload.
+    /// An unwinding panic during observation attempts fencing, but aborts,
+    /// panics during fencing itself and launcher death are not covered.
     ///
     /// # Safety
     /// Authenticate all distinct identities and cgroup handles, prevent cgroup
@@ -646,6 +652,8 @@ impl GuardedManager {
         #[cfg(test)]
         let fault = self.custodian_monitor_fault.take();
         #[cfg(test)]
+        let after_observation_disconnect = self.custodian_after_observation_disconnect.take();
+        #[cfg(test)]
         let before_observe_fault = self.custodian_monitor_before_observe_fault.take();
         #[cfg(test)]
         if self.custodian_monitor_fail_spawn {
@@ -660,9 +668,18 @@ impl GuardedManager {
                     let _ = resume.recv();
                     return;
                 }
-                let observation = observe_custodian_exit(&watcher);
+                let observation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let result = observe_custodian_exit(&watcher);
+                    #[cfg(test)]
+                    if let Some(resume) = fault {
+                        let _ = resume.recv();
+                        panic!("injected monitor failure after observation");
+                    }
+                    result
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("custodian monitor panicked")));
                 #[cfg(test)]
-                if let Some(resume) = fault {
+                if let Some(resume) = after_observation_disconnect {
                     let _ = resume.recv();
                     return;
                 }
@@ -2756,6 +2773,7 @@ mod tests {
             "custodian-success",
             "custodian-loss",
             "custodian-monitor-fault",
+            "custodian-monitor-after-observation-disconnect",
             "custodian-monitor-fault-before-observe",
             "custodian-monitor-spawn-failure",
             "custodian-post-spawn-failure",
@@ -2773,6 +2791,7 @@ mod tests {
                     "custodian-success"
                         | "custodian-loss"
                         | "custodian-monitor-fault"
+                        | "custodian-monitor-after-observation-disconnect"
                         | "custodian-monitor-fault-before-observe"
                         | "custodian-monitor-spawn-failure"
                         | "custodian-post-spawn-failure"
@@ -2975,17 +2994,22 @@ mod tests {
                     "custodian-success"
                         | "custodian-loss"
                         | "custodian-monitor-fault"
+                        | "custodian-monitor-after-observation-disconnect"
                         | "custodian-monitor-fault-before-observe"
                         | "custodian-dead-before-monitor"
                 ) {
                     let (retained_channel, retained_peer) = UnixStream::pair()?;
                     let fault_resume = if matches!(
                         scenario,
-                        "custodian-monitor-fault" | "custodian-monitor-fault-before-observe"
+                        "custodian-monitor-fault"
+                            | "custodian-monitor-fault-before-observe"
+                            | "custodian-monitor-after-observation-disconnect"
                     ) {
                         let (sender, receiver) = mpsc::channel();
                         if scenario == "custodian-monitor-fault" {
                             guarded.0.custodian_monitor_fault = Some(receiver);
+                        } else if scenario == "custodian-monitor-after-observation-disconnect" {
+                            guarded.0.custodian_after_observation_disconnect = Some(receiver);
                         } else {
                             guarded.0.custodian_monitor_before_observe_fault = Some(receiver);
                         }
@@ -3039,35 +3063,55 @@ mod tests {
                         Some(expected.previous.clone())
                     );
                     if let Some(resume) = fault_resume {
-                        let mut group_member =
-                            if scenario == "custodian-monitor-fault-before-observe" {
-                                let process =
-                                    Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
-                                let cleanup = GroupMember(process);
-                                std::fs::write(
-                                    group_dir.path().join("cgroup.procs"),
-                                    cleanup.0.id().to_string(),
-                                )?;
-                                assert!(guarded.0.cgroup.populated()?);
-                                Some(cleanup)
-                            } else {
-                                None
-                            };
-                        if scenario == "custodian-monitor-fault" {
+                        let mut group_member = if matches!(
+                            scenario,
+                            "custodian-monitor-fault-before-observe" | "custodian-monitor-fault"
+                        ) {
+                            let process =
+                                Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+                            let cleanup = GroupMember(process);
+                            std::fs::write(
+                                group_dir.path().join("cgroup.procs"),
+                                cleanup.0.id().to_string(),
+                            )?;
+                            assert!(guarded.0.cgroup.populated()?);
+                            Some(cleanup)
+                        } else {
+                            None
+                        };
+                        if matches!(
+                            scenario,
+                            "custodian-monitor-fault"
+                                | "custodian-monitor-after-observation-disconnect"
+                        ) {
                             guarded.0.custodian_identity.as_ref().unwrap().kill()?;
                         }
                         resume.send(()).map_err(io::Error::other)?;
-                        let error = guarded
-                            .0
-                            .custodian_loss_evidence(Duration::from_secs(12))
-                            .unwrap_err();
-                        assert!(error.to_string().contains("disconnected"));
+                        if scenario == "custodian-monitor-fault" {
+                            let evidence =
+                                guarded.0.custodian_loss_evidence(Duration::from_secs(12))?;
+                            assert!(
+                                evidence
+                                    .observation
+                                    .as_ref()
+                                    .unwrap_err()
+                                    .to_string()
+                                    .contains("panicked")
+                            );
+                            assert!(evidence.fencing.is_ok(), "{:?}", evidence.fencing);
+                        } else {
+                            let error = guarded
+                                .0
+                                .custodian_loss_evidence(Duration::from_secs(12))
+                                .unwrap_err();
+                            assert!(error.to_string().contains("disconnected"));
+                        }
                         assert!(guarded.0.custodian_monitor_live().is_err());
-                        if scenario == "custodian-monitor-fault-before-observe" {
+                        if let Some(group_member) = &mut group_member {
                             guarded.0.manager.child.wait(Duration::from_secs(8))?;
                             use std::os::unix::process::ExitStatusExt;
                             let status = wait_test_child_bounded(
-                                &mut group_member.as_mut().unwrap().0,
+                                &mut group_member.0,
                                 Duration::from_secs(8),
                             )?;
                             assert_eq!(status.signal(), Some(libc::SIGKILL));
@@ -3081,6 +3125,8 @@ mod tests {
                         guarded.cleanup_checked()?;
                         if scenario == "custodian-monitor-fault-before-observe" {
                             eprintln!("GUARDED_MONITOR_DISCONNECT_FENCED=passed");
+                        } else if scenario == "custodian-monitor-fault" {
+                            eprintln!("GUARDED_CUSTODIAN_MONITOR_PANIC_FENCED=passed");
                         } else {
                             eprintln!("GUARDED_CUSTODIAN_MONITOR_DISCONNECTED=passed");
                         }
