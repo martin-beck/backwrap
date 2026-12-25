@@ -410,12 +410,10 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     };
     assert!(status.manager_and_group_fenced);
     eprintln!("CUSTODIAN_STATUS_AFTER_LAUNCHER_DEATH=passed");
-    stop_pidfd(&identities.0[3])?;
     wait_pidfd(&identities.0[3], Duration::from_secs(10))?;
-    stop_pidfd(&identities.0[4])?;
     wait_pidfd(&identities.0[4], Duration::from_secs(10))?;
-    stop_pidfd(&identities.0[5])?;
     wait_pidfd(&identities.0[5], Duration::from_secs(10))?;
+    eprintln!("CUSTODIAN_KNOWN_WRITERS_FENCED=passed");
     ensure_live(&identities.0[1])?;
     assert_eq!(
         unsafe { ProtectedJournal::open(&root.path().join("journal")) }

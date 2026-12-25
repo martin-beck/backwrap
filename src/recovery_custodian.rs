@@ -15,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::process_lifecycle::Cgroup;
-use crate::supervisor_recovery::{fence_guardian_owner, validate_owner_pidfd};
+use crate::supervisor_recovery::validate_owner_pidfd;
 
 /// A spawned diagnostic custodian and its control endpoint. Losing this value
 /// does not fence any process; the caller must retain independent supervision.
@@ -48,7 +48,8 @@ impl CustodianProcess {
     /// Spawn and await the initial monitor readiness byte.
     ///
     /// # Safety
-    /// Authenticate executable and every descriptor, protect the dedicated
+    /// Authenticate executable and every descriptor, ensure the launcher is
+    /// distinct from every writer identity, protect the dedicated
     /// cgroup and all paths, exclude signal handlers or threads sharing the
     /// post-fork descriptor table, exclude competing waiters, and retain
     /// separate recovery across all failures.
@@ -265,8 +266,9 @@ fn require_nonblocking_status(listener: &UnixListener) -> io::Result<()> {
 /// nor the lock-retaining child path proves that other writers have stopped.
 ///
 /// # Safety
-/// The caller must authenticate every descriptor and the dedicated protected
-/// cgroup, prevent process migration, and retain independent recovery if this
+/// The caller must authenticate every descriptor, ensure the launcher is
+/// distinct from every writer identity, protect the dedicated cgroup, prevent
+/// process migration, and retain independent recovery if this
 /// process dies. No journal mutation or payload operation is authorized.
 pub unsafe fn monitor_and_hold(
     channel: UnixStream,
@@ -287,7 +289,7 @@ unsafe fn monitor_and_hold_with_lock(
 ) -> ! {
     let _observed = observe(&channel, identities.each_ref(), timeout);
     // SAFETY: the caller authenticates and protects the retained handles.
-    let fenced = unsafe { fence_guardian_owner(&group, &identities[0], timeout) };
+    let fenced = unsafe { fence_known_writers(&group, &identities, timeout) };
     // F certifies only that the manager/cgroup fencing call succeeded.
     let status = if fenced.is_ok() { b"F" } else { b"E" };
     let _ = unsafe {
@@ -305,6 +307,64 @@ unsafe fn monitor_and_hold_with_lock(
         std::thread::park();
         std::hint::black_box((&channel, &group, &identities, &lock, &listener));
     }
+}
+
+/// Fence known writer processes and the protected cgroup; unknown aliases and
+/// writers remain an independent obligation and success grants no authority.
+unsafe fn fence_known_writers(
+    group: &Cgroup,
+    identities: &[OwnedFd; 5],
+    timeout: Duration,
+) -> io::Result<()> {
+    fence_known_writers_with(
+        identities,
+        timeout,
+        Instant::now,
+        crate::recovery_supervision::send_kill,
+        |remaining| group.terminate_and_wait(remaining),
+        crate::recovery_supervision::wait_exited,
+    )
+}
+
+fn fence_known_writers_with(
+    identities: &[OwnedFd; 5],
+    timeout: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut signal: impl FnMut(&OwnedFd) -> io::Result<()>,
+    mut terminate: impl FnMut(Duration) -> io::Result<()>,
+    mut wait: impl FnMut(&OwnedFd, Duration) -> io::Result<()>,
+) -> io::Result<()> {
+    if timeout.is_zero() {
+        return Err(io::Error::other("zero writer fence timeout"));
+    }
+    let deadline = now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("writer fence deadline overflow"))?;
+    let mut failure = None;
+    for id in [
+        &identities[0],
+        &identities[1],
+        &identities[3],
+        &identities[4],
+    ] {
+        if let Err(error) = signal(id) {
+            failure.get_or_insert(error);
+        }
+    }
+    if let Err(error) = terminate(deadline.saturating_duration_since(now())) {
+        failure.get_or_insert(error);
+    }
+    for id in [
+        &identities[0],
+        &identities[1],
+        &identities[3],
+        &identities[4],
+    ] {
+        if let Err(error) = wait(id, deadline.saturating_duration_since(now())) {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn observe(channel: &UnixStream, ids: [&OwnedFd; 5], timeout: Duration) -> io::Result<()> {
@@ -412,7 +472,8 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// # Safety
 /// An authenticated, single-threaded launcher must supply seven to nine distinct
 /// open descriptors and exclude all other threads, descriptor changes and waiters.
-/// The launcher must protect the exact identities and dedicated cgroup and
+/// The launcher must authenticate distinct launcher and writer identities,
+/// protect the exact identities and dedicated cgroup, and
 /// retain independent recovery across startup failure and custodian death. If
 /// supplied, the eighth descriptor is the authenticated shared journal lock, and
 /// the ninth is a protected nonblocking Unix status listener.
@@ -530,31 +591,33 @@ pub unsafe fn child_main() -> io::Result<()> {
     let validated = match validated {
         Ok(validated) => validated,
         Err(_) => {
-            let _ = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    manager.as_raw_fd(),
-                    libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0,
-                )
-            };
+            let identities = [manager, guardian, launcher, owner, watchdog];
+            let _ = fence_known_writers_with(
+                &identities,
+                Duration::from_secs(30),
+                Instant::now,
+                crate::recovery_supervision::send_kill,
+                |_| Err(io::Error::other("unvalidated custodian cgroup")),
+                crate::recovery_supervision::wait_exited,
+            );
             loop {
                 std::thread::park();
-                std::hint::black_box((
-                    &channel, &group, &manager, &guardian, &launcher, &owner, &watchdog, &locks,
-                    &listeners,
-                ));
+                std::hint::black_box((&channel, &group, &identities, &locks, &listeners));
             }
         }
     };
+    let identities = [manager, guardian, launcher, owner, watchdog];
     if setup_failed {
-        let _ = unsafe { fence_guardian_owner(&validated, &manager, Duration::from_secs(30)) };
+        let _ = unsafe { fence_known_writers(&validated, &identities, Duration::from_secs(30)) };
         loop {
             std::thread::park();
             std::hint::black_box((
-                &channel, &group, &validated, &manager, &guardian, &launcher, &owner, &watchdog,
-                &locks, &listeners,
+                &channel,
+                &group,
+                &validated,
+                &identities,
+                &locks,
+                &listeners,
             ));
         }
     }
@@ -566,7 +629,7 @@ pub unsafe fn child_main() -> io::Result<()> {
         monitor_and_hold_with_lock(
             channel,
             validated,
-            [manager, guardian, launcher, owner, watchdog],
+            identities,
             lock,
             listener,
             Duration::from_secs(30),
@@ -632,6 +695,53 @@ mod tests {
         let identity = unsafe { ChildIdentity::open(&process.0) }.unwrap();
         let descriptor = identity.as_fd().try_clone_to_owned().unwrap();
         (process, descriptor)
+    }
+
+    #[test]
+    fn writer_fence_attempts_every_identity_after_errors_with_one_deadline() {
+        use std::cell::{Cell, RefCell};
+        let identities: [OwnedFd; 5] =
+            std::array::from_fn(|_| std::fs::File::open("/dev/null").unwrap().into());
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let signalled = RefCell::new(Vec::new());
+        let waited = RefCell::new(Vec::new());
+        let group_budget = Cell::new(Duration::ZERO);
+        let result = fence_known_writers_with(
+            &identities,
+            Duration::from_secs(10),
+            || clock.get(),
+            |fd| {
+                signalled.borrow_mut().push(fd.as_raw_fd());
+                clock.set(clock.get() + Duration::from_secs(1));
+                if fd.as_raw_fd() == identities[1].as_raw_fd() {
+                    Err(io::Error::other("guardian signal failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |remaining| {
+                group_budget.set(remaining);
+                clock.set(clock.get() + Duration::from_secs(2));
+                Err(io::Error::other("group failed"))
+            },
+            |fd, remaining| {
+                waited.borrow_mut().push((fd.as_raw_fd(), remaining));
+                clock.set(clock.get() + Duration::from_secs(1));
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "guardian signal failed");
+        let expected = [0, 1, 3, 4].map(|index| identities[index].as_raw_fd());
+        assert_eq!(&*signalled.borrow(), &expected);
+        assert_eq!(group_budget.get(), Duration::from_secs(6));
+        assert_eq!(
+            *waited.borrow(),
+            expected
+                .into_iter()
+                .zip([4, 3, 2, 1].map(Duration::from_secs))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -895,9 +1005,9 @@ mod tests {
         let group = unsafe { Cgroup::open(group_dir.path()) }?;
         let (mut manager, manager_fd) = child();
         let (mut guardian, guardian_fd) = child();
-        let (_launcher, launcher_fd) = child();
-        let (_owner, owner_fd) = child();
-        let (_watchdog, watchdog_fd) = child();
+        let (mut launcher, launcher_fd) = child();
+        let (mut owner, owner_fd) = child();
+        let (mut watchdog, watchdog_fd) = child();
         let identities = MonitoredIdentities {
             manager: &manager_fd,
             guardian: &guardian_fd,
@@ -936,7 +1046,10 @@ mod tests {
         );
         let failed_lock = journal.duplicate_lock_for_guardian()?;
         let invalid_identity: OwnedFd = std::fs::File::open("/dev/null")?.into();
-        let (_failed_manager, failed_manager_fd) = child();
+        let (mut failed_manager, failed_manager_fd) = child();
+        let (mut failed_member, _) = child();
+        let (mut failed_owner, failed_owner_fd) = child();
+        let (mut failed_watchdog, failed_watchdog_fd) = child();
         let failed_group_dir = tempfile::Builder::new()
             .prefix("custodian-failed-")
             .tempdir_in(
@@ -944,12 +1057,16 @@ mod tests {
                     .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
             )?;
         let failed_group = unsafe { Cgroup::open(failed_group_dir.path()) }?;
+        std::fs::write(
+            failed_group_dir.path().join("cgroup.procs"),
+            failed_member.0.id().to_string(),
+        )?;
         let bad_identities = MonitoredIdentities {
             manager: &failed_manager_fd,
             guardian: &invalid_identity,
             launcher: &launcher_fd,
-            owner: &owner_fd,
-            watchdog: &watchdog_fd,
+            owner: &failed_owner_fd,
+            watchdog: &failed_watchdog_fd,
         };
         let failed = unsafe {
             CustodianProcess::spawn_inner(
@@ -971,6 +1088,15 @@ mod tests {
         let (failed_child, _failed_channel) = failed.into_parts();
         let mut failed = Process(failed_child);
         assert!(failed.0.try_wait()?.is_none());
+        for process in [
+            &mut failed_manager,
+            &mut failed_owner,
+            &mut failed_watchdog,
+            &mut failed_member,
+        ] {
+            assert_eq!(wait_child(&mut process.0)?.signal(), Some(libc::SIGKILL));
+        }
+        assert!(launcher.0.try_wait()?.is_none());
         drop(journal);
         assert!(
             unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
@@ -1029,6 +1155,10 @@ mod tests {
         let (custodian_child, control) = custodian.into_parts();
         let mut control = control.ok_or_else(|| io::Error::other("custodian control absent"))?;
         let mut cleanup = Process(custodian_child);
+        assert!(manager.0.try_wait()?.is_none());
+        assert!(guardian.0.try_wait()?.is_none());
+        assert!(owner.0.try_wait()?.is_none());
+        assert!(watchdog.0.try_wait()?.is_none());
         guardian.0.kill()?;
         wait_child(&mut guardian.0)?;
         let mut status = [0];
@@ -1036,6 +1166,9 @@ mod tests {
         control.read_exact(&mut status)?;
         assert_eq!(status, *b"F");
         assert!(wait_child(&mut manager.0)?.signal().is_some());
+        assert_eq!(wait_child(&mut owner.0)?.signal(), Some(libc::SIGKILL));
+        assert_eq!(wait_child(&mut watchdog.0)?.signal(), Some(libc::SIGKILL));
+        assert!(launcher.0.try_wait()?.is_none());
         assert!(!group.populated()?);
         cleanup.0.kill()?;
         wait_child(&mut cleanup.0)?;
