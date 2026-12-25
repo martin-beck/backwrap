@@ -2915,10 +2915,23 @@ mod tests {
                             &target,
                             None,
                         )?;
+                    }
+                    let mut ready = [0];
+                    guarded
+                        .0
+                        .owner_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .read_exact(&mut ready)?;
+                    assert_eq!(&ready, b"R");
+                    let startup = unsafe {
                         guarded.0.retain_custodian_once(
                             Path::new("/backwrap-recovery-custodian"),
                             Duration::from_secs(8),
-                        )?;
+                        )
+                    };
+                    if scenario != "custodian-dead-before-monitor" {
+                        startup?;
                     }
                     drop(retained_channel);
                     assert!(guarded.0.custodian_identity().is_some());
@@ -2934,14 +2947,6 @@ mod tests {
                         }
                         .is_err()
                     );
-                    let mut ready = [0];
-                    guarded
-                        .0
-                        .owner_bootstrap
-                        .as_mut()
-                        .unwrap()
-                        .read_exact(&mut ready)?;
-                    assert_eq!(&ready, b"R");
                     assert_eq!(
                         guarded.0.journal.head_position()?,
                         Some(expected.previous.clone())
