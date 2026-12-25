@@ -296,6 +296,13 @@ pub struct GatedWorker {
     identity: Option<crate::pidfd_lifecycle::ChildIdentity>,
 }
 
+impl GatedWorker {
+    /// Borrow the retained pidfd without transferring wait ownership.
+    pub(crate) fn identity(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.identity.as_ref().map(|identity| identity.as_fd())
+    }
+}
+
 /// A launch failure which retains a spawned worker and its gate when present.
 #[must_use = "terminate and reap any retained worker"]
 pub enum WorkerLaunchError {
@@ -315,6 +322,7 @@ pub struct WorkerLaunchSpec {
     args: Vec<std::ffi::OsString>,
     environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     retained_directories: Vec<std::fs::File>,
+    retained_manager_mount: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
 }
 
 impl WorkerLaunchSpec {
@@ -332,7 +340,31 @@ impl WorkerLaunchSpec {
             args: Vec::new(),
             environment: Vec::new(),
             retained_directories: Vec::new(),
+            retained_manager_mount: None,
         })
+    }
+
+    /// Retain the exact manager mount namespace and root for a trusted worker.
+    /// The worker must validate their binding and close them before payload exec.
+    pub(crate) fn retain_manager_mount(
+        &mut self,
+        namespace: std::os::fd::BorrowedFd<'_>,
+        root: std::os::fd::BorrowedFd<'_>,
+    ) -> io::Result<&mut Self> {
+        if self.retained_manager_mount.is_some() || !self.retained_directories.is_empty() {
+            return Err(io::Error::other(
+                "worker mount descriptors already configured",
+            ));
+        }
+        self.retained_manager_mount =
+            Some((namespace.try_clone_to_owned()?, root.try_clone_to_owned()?));
+        Ok(self)
+    }
+
+    pub(crate) fn manager_mount_fds(&self) -> Option<(i32, i32)> {
+        self.retained_manager_mount
+            .as_ref()
+            .map(|(namespace, root)| (namespace.as_raw_fd(), root.as_raw_fd()))
     }
 
     /// Retain two explicitly trusted directory descriptors for a copy worker.
@@ -343,6 +375,7 @@ impl WorkerLaunchSpec {
         destination: &std::fs::File,
     ) -> io::Result<&mut Self> {
         if !self.retained_directories.is_empty()
+            || self.retained_manager_mount.is_some()
             || !source.metadata()?.is_dir()
             || !destination.metadata()?.is_dir()
         {
@@ -445,6 +478,14 @@ pub unsafe fn spawn_gated_worker(
     cgroup: &Cgroup,
     spec: &WorkerLaunchSpec,
 ) -> Result<GatedWorker, WorkerLaunchError> {
+    unsafe { spawn_gated_worker_with(cgroup, spec, |_| Ok(())) }
+}
+
+unsafe fn spawn_gated_worker_with(
+    cgroup: &Cgroup,
+    spec: &WorkerLaunchSpec,
+    after_spawn: impl FnOnce(&mut GatedWorker) -> io::Result<()>,
+) -> Result<GatedWorker, WorkerLaunchError> {
     use std::os::unix::process::CommandExt;
     let mut command = spec.command();
     let (reader, writer) =
@@ -456,11 +497,14 @@ pub unsafe fn spawn_gated_worker(
     let reader_fd = reader.as_raw_fd();
     let channel_fd = child_channel.as_raw_fd();
     let transfer_fd = child_transfer.as_raw_fd();
-    let retained: Vec<i32> = spec
+    let mut retained: Vec<i32> = spec
         .retained_directories
         .iter()
         .map(AsRawFd::as_raw_fd)
         .collect();
+    if let Some((namespace, root)) = spec.manager_mount_fds() {
+        retained.extend([namespace, root]);
+    }
     if retained.iter().any(|fd| {
         *fd < 3
             || [
@@ -534,6 +578,9 @@ pub unsafe fn spawn_gated_worker(
         transfer,
         identity: None,
     };
+    if let Err(error) = after_spawn(&mut worker) {
+        return Err(WorkerLaunchError::AfterSpawn { error, worker });
+    }
     // SAFETY: this caller owns the unreaped child and the worker is gated.
     let identity = match unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&worker.child) } {
         Ok(identity) => identity,
@@ -547,6 +594,18 @@ pub unsafe fn spawn_gated_worker(
         return Err(WorkerLaunchError::AfterSpawn { error, worker });
     }
     Ok(worker)
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn spawn_gated_worker_before_placement_fault(
+    cgroup: &Cgroup,
+    spec: &WorkerLaunchSpec,
+) -> Result<GatedWorker, WorkerLaunchError> {
+    unsafe {
+        spawn_gated_worker_with(cgroup, spec, |_| {
+            Err(io::Error::other("injected before placement"))
+        })
+    }
 }
 
 /// Send the worker setup authorization after placement has been verified.
@@ -644,6 +703,17 @@ pub unsafe fn receive_worker_setup(
     std::os::unix::net::UnixStream,
     std::os::unix::net::UnixDatagram,
 )> {
+    unsafe { receive_worker_setup_inner(timeout, |_| Ok(())) }
+}
+
+unsafe fn receive_worker_setup_inner(
+    timeout: Duration,
+    before_wait: impl FnOnce(&mut std::os::unix::net::UnixStream) -> io::Result<()>,
+) -> io::Result<(
+    std::fs::File,
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixDatagram,
+)> {
     use std::os::fd::FromRawFd;
     fn descriptor(name: &str) -> io::Result<i32> {
         std::env::var(name)
@@ -675,6 +745,7 @@ pub unsafe fn receive_worker_setup(
             return Err(io::Error::last_os_error());
         }
     }
+    before_wait(&mut control)?;
     receive_worker_authorization(&mut control, timeout)?;
     Ok((gate, control, transfer))
 }
@@ -848,6 +919,51 @@ pub unsafe fn run_restricted_gated_worker(
             None,
         )
     }
+}
+
+/// Internal worker which remains blocked until its ancestor approves setup.
+/// It validates and enters the retained manager mount before creating a helper.
+///
+/// # Safety
+/// The caller must exclusively own the supplied descriptors and worker waits,
+/// authenticate their manager binding, and retain independent recovery.
+pub unsafe fn run_manager_gated_worker(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    timeout: Duration,
+    namespace: std::os::fd::OwnedFd,
+    root: std::os::fd::OwnedFd,
+    target: &std::path::Path,
+) -> io::Result<()> {
+    use std::io::Write;
+    if !helper.is_absolute()
+        || !executable.is_absolute()
+        || !target.is_absolute()
+        || timeout.is_zero()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid manager worker input",
+        ));
+    }
+    let (_gate, _control, _transfer) = unsafe {
+        receive_worker_setup_inner(timeout, |control| {
+            control.write_all(b"R")?;
+            Ok(())
+        })
+    }?;
+    let kind = unsafe { libc::ioctl(namespace.as_raw_fd(), 0xb703 as libc::c_ulong) };
+    if kind != libc::CLONE_NEWNS {
+        return Err(io::Error::other("invalid manager mount namespace"));
+    }
+    if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let observed = std::fs::File::open(target)?;
+    if !crate::overlay_mount::same_live_directory(&root, &observed)? {
+        return Err(io::Error::other("manager root mismatch"));
+    }
+    Err(io::Error::other("payload execution remains disabled"))
 }
 
 unsafe fn run_gated_worker_inner(
