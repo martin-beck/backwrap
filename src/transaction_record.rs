@@ -22,8 +22,10 @@ pub struct JournalLock {
 
 /// A cooperating-writer lock paired with a protected journal directory.
 /// Head observation uses a pinned entries descriptor; other operations remain
-/// path-based. This does not authenticate filesystem ownership, relax path
-/// protection requirements, or establish recovery or operation authority.
+/// path-based. Root, entries and staging must be readable for retained
+/// synchronization descriptors. This does not authenticate filesystem
+/// ownership, relax path protection requirements, or establish recovery or
+/// operation authority.
 /// Opening and observing require statx mount identity support and fail closed
 /// when the kernel or filesystem cannot supply it.
 #[cfg(target_os = "linux")]
@@ -34,6 +36,7 @@ pub struct ProtectedJournal {
     staging: std::path::PathBuf,
     root_fd: std::os::fd::OwnedFd,
     entries_fd: std::os::fd::OwnedFd,
+    staging_fd: std::os::fd::OwnedFd,
 }
 
 /// A durable description of a journal publication, not evidence that the
@@ -547,6 +550,17 @@ impl ProtectedJournal {
             rustix::fs::Mode::empty(),
             rustix::fs::ResolveFlags::NO_SYMLINKS,
         )?;
+        let root_fd = rustix::fs::openat(
+            &opened_root,
+            ".",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        if !crate::overlay_mount::same_live_directory(&opened_root, &root_fd)? {
+            return Err(io::Error::other("journal root changed during open"));
+        }
         let directory = root.join("entries");
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -573,10 +587,14 @@ impl ProtectedJournal {
         let lock = if let Some(inherited) = inherited {
             use std::os::unix::fs::MetadataExt;
             let file = std::fs::File::from(inherited);
-            let path_file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(root.join("lock"))?;
+            let path_file = std::fs::File::from(rustix::fs::openat(
+                &root_fd,
+                "lock",
+                rustix::fs::OFlags::PATH
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?);
             let supplied = file.metadata()?;
             let observed = path_file.metadata()?;
             if !supplied.is_file()
@@ -590,7 +608,26 @@ impl ProtectedJournal {
             }
             JournalLock { _file: file }
         } else {
-            JournalLock::acquire(&root.join("lock"))?
+            let file = std::fs::File::from(rustix::fs::openat(
+                &root_fd,
+                "lock",
+                rustix::fs::OFlags::RDWR
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?);
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "journal lock must be a regular file",
+                ));
+            }
+            rustix::fs::flock(
+                file.as_fd(),
+                rustix::fs::FlockOperation::NonBlockingLockExclusive,
+            )?;
+            JournalLock { _file: file }
         };
         let staging = root.join("staging");
         let stage = std::fs::OpenOptions::new()
@@ -624,14 +661,29 @@ impl ProtectedJournal {
                 "journal root must not alias entries or staging",
             ));
         }
-        Ok(Self {
+        let staging_fd = rustix::fs::openat(
+            &opened_root,
+            "staging",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        if !crate::overlay_mount::same_live_directory(&stage, &staging_fd)? {
+            return Err(io::Error::other("journal staging changed during open"));
+        }
+        let journal = Self {
             lock,
             root: root.to_owned(),
             directory,
             staging,
-            root_fd: opened_root,
+            root_fd,
             entries_fd,
-        })
+            staging_fd,
+        };
+        journal.verify_observed_directories()?;
+        Ok(journal)
     }
 
     /// Discover the structurally valid head under the paired lock.
@@ -655,6 +707,7 @@ impl ProtectedJournal {
     }
 
     fn verify_observed_directories(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
         let root = rustix::fs::openat2(
             rustix::fs::CWD,
             &self.root,
@@ -671,8 +724,28 @@ impl ProtectedJournal {
                 | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )?;
+        let staging = rustix::fs::openat(
+            &root,
+            "staging",
+            rustix::fs::OFlags::PATH
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let lock = std::fs::File::from(rustix::fs::openat(
+            &root,
+            "lock",
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
+        let actual_lock = self.lock._file.metadata()?;
+        let current_lock = lock.metadata()?;
         if !crate::overlay_mount::same_live_directory(&self.root_fd, &root)?
             || !crate::overlay_mount::same_live_directory(&self.entries_fd, &entries)?
+            || !crate::overlay_mount::same_live_directory(&self.staging_fd, &staging)?
+            || !current_lock.is_file()
+            || (actual_lock.dev(), actual_lock.ino()) != (current_lock.dev(), current_lock.ino())
         {
             return Err(io::Error::other(
                 "journal directories changed during observation",
@@ -683,16 +756,22 @@ impl ProtectedJournal {
 
     /// Read a bounded pending transition. Its contents are not authority.
     pub fn pending_transition(&self) -> io::Result<Option<TransitionIntent>> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = self.root.join("transition-intent.json");
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        self.verify_observed_directories()?;
+        let file = match rustix::fs::openat(
+            &self.root_fd,
+            "transition-intent.json",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(file) => std::fs::File::from(file),
+            Err(error) if error == rustix::io::Errno::NOENT => {
+                self.verify_observed_directories()?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
         };
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
@@ -711,6 +790,7 @@ impl ProtectedJournal {
         let intent: TransitionIntent = serde_json::from_slice(&bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid transition intent"))?;
         intent.validate()?;
+        self.verify_observed_directories()?;
         Ok(Some(intent))
     }
 
@@ -773,9 +853,17 @@ impl ProtectedJournal {
             InterruptedTransition::Target => &expected.target,
         };
         self.sync_expected_position(position)?;
-        std::fs::remove_file(self.root.join("transition-intent.json"))?;
+        inject(Stage::Publish)?;
+        // This recheck detects replacement but cannot make path protection atomic.
+        self.verify_observed_directories()?;
+        rustix::fs::unlinkat(
+            &self.root_fd,
+            "transition-intent.json",
+            rustix::fs::AtFlags::empty(),
+        )?;
         inject(Stage::DirectorySync)?;
-        std::fs::File::open(&self.root)?.sync_all()?;
+        rustix::fs::fsync(&self.root_fd)?;
+        self.verify_observed_directories()?;
         Ok(observed)
     }
 
@@ -806,7 +894,7 @@ impl ProtectedJournal {
         }
         self.sync_expected_position_with(expected, inject)?;
         inject(Stage::DirectorySync)?;
-        std::fs::File::open(&self.root)?.sync_all()?;
+        rustix::fs::fsync(&self.root_fd)?;
         if self.pending_transition()?.is_some() || self.head_position()?.as_ref() != Some(expected)
         {
             return Err(io::Error::other(
@@ -842,9 +930,10 @@ impl ProtectedJournal {
             ));
         }
         inject(Stage::DirectorySync)?;
-        std::fs::File::open(&self.directory)?.sync_all()?;
+        rustix::fs::fsync(&self.entries_fd)?;
         inject(Stage::StagingSync)?;
-        std::fs::File::open(&self.staging)?.sync_all()?;
+        rustix::fs::fsync(&self.staging_fd)?;
+        self.verify_observed_directories()?;
         Ok(())
     }
 
@@ -2034,6 +2123,176 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn interrupted_recovery_rejects_replaced_root_entries_and_staging()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for replaced in ["root", "entries", "staging", "lock"] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }?;
+            assert!(
+                unsafe {
+                    journal.append_with(State::Active, &mut |stage| {
+                        if stage == Stage::Write {
+                            Err(io::Error::other("interrupted"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+                .is_err()
+            );
+            let intent = journal.pending_transition()?.unwrap();
+            let original = if replaced == "root" {
+                root.clone()
+            } else {
+                root.join(replaced)
+            };
+            let moved = parent.path().join(format!("moved-{replaced}"));
+            std::fs::rename(&original, &moved)?;
+            if replaced == "lock" {
+                std::fs::write(&original, b"")?;
+            } else {
+                std::fs::create_dir(&original)?;
+            }
+            if replaced == "root" {
+                std::fs::create_dir(original.join("entries"))?;
+                std::fs::create_dir(original.join("staging"))?;
+            }
+            let retained_intent = if replaced == "root" {
+                moved.join("transition-intent.json")
+            } else {
+                root.join("transition-intent.json")
+            };
+            assert!(journal.pending_transition().is_err());
+            assert!(unsafe { journal.resolve_pending_transition(&intent) }.is_err());
+            assert!(
+                retained_intent.exists(),
+                "{replaced} replacement lost intent"
+            );
+            if replaced == "lock" {
+                assert!(JournalLock::acquire(&moved).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_recovery_detects_replacement_before_unlink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }?;
+        assert!(
+            unsafe {
+                journal.append_with(State::Active, &mut |stage| {
+                    if stage == Stage::Write {
+                        Err(io::Error::other("interrupted"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            .is_err()
+        );
+        let intent = journal.pending_transition()?.unwrap();
+        let moved = parent.path().join("old-journal");
+        let result = unsafe {
+            journal.resolve_pending_transition_with(&intent, &mut |stage| {
+                if stage == Stage::Publish {
+                    std::fs::rename(&root, &moved)?;
+                    std::fs::create_dir(&root)?;
+                    std::fs::write(root.join("transition-intent.json"), b"replacement")?;
+                }
+                Ok(())
+            })
+        };
+        assert!(result.is_err());
+        assert!(moved.join("transition-intent.json").exists());
+        assert_eq!(
+            std::fs::read(root.join("transition-intent.json"))?,
+            b"replacement"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_journal_nonregular_lock_preserves_invalid_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(root.join("lock").as_os_str().as_bytes())?;
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let error = match unsafe { ProtectedJournal::open(&root) } {
+            Ok(_) => panic!("FIFO lock was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_recovery_reports_directory_change_after_unlink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }?;
+        assert!(
+            unsafe {
+                journal.append_with(State::Active, &mut |stage| {
+                    if stage == Stage::Write {
+                        Err(io::Error::other("interrupted"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            .is_err()
+        );
+        let intent = journal.pending_transition()?.unwrap();
+        let moved = parent.path().join("old-journal");
+        let result = unsafe {
+            journal.resolve_pending_transition_with(&intent, &mut |stage| {
+                if stage == Stage::DirectorySync {
+                    std::fs::rename(&root, &moved)?;
+                    std::fs::create_dir(&root)?;
+                    std::fs::write(root.join("transition-intent.json"), b"replacement")?;
+                }
+                Ok(())
+            })
+        };
+        assert!(result.is_err());
+        assert!(!moved.join("transition-intent.json").exists());
+        assert_eq!(
+            std::fs::read(root.join("transition-intent.json"))?,
+            b"replacement"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn uncertain_intent_removal_requires_exact_fenced_absence_sync()
     -> Result<(), Box<dyn std::error::Error>> {
         for stage in [Stage::Write, Stage::DirectorySync] {
@@ -2067,8 +2326,12 @@ mod tests {
             std::fs::write(&intent_path, saved)?;
             assert!(
                 unsafe {
-                    journal.resolve_pending_transition_with(&intent, &mut |_| {
-                        Err(io::Error::other("root sync fault"))
+                    journal.resolve_pending_transition_with(&intent, &mut |at| {
+                        if at == Stage::DirectorySync {
+                            Err(io::Error::other("root sync fault"))
+                        } else {
+                            Ok(())
+                        }
                     })
                 }
                 .is_err()
