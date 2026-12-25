@@ -15,6 +15,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use landlock::{ABI, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetStatus};
+
 use crate::execution_authorization::Guardian;
 use crate::intent_exchange::IntentRequester;
 use crate::transaction_record::TransitionIntent;
@@ -40,7 +42,36 @@ fn validate_mount_namespace(namespace: &OwnedFd) -> io::Result<()> {
 /// Observe one request from a trusted launcher without opening a journal.
 /// No result authorizes payload execution or resource cleanup.
 pub fn child_main() -> io::Result<()> {
-    let mut args = std::env::args_os().skip(1);
+    child_main_with_mode(false)
+}
+
+/// Run the internal manager-owned owner without a journal descriptor or path.
+/// This denies the handled Landlock V5 filesystem mutation operations, not all
+/// metadata changes. It does not fence other writers, revoke writable
+/// descriptors, or authorize payload execution.
+pub fn manager_owned_child_main() -> io::Result<()> {
+    child_main_with_mode(true)
+}
+
+fn deny_handled_mutations() -> io::Result<()> {
+    let status = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_write(ABI::V5))
+        .map_err(io::Error::other)?
+        .create()
+        .map_err(io::Error::other)?
+        .restrict_self()
+        .map_err(io::Error::other)?;
+    if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+        return Err(io::Error::other(
+            "filesystem write denial not fully enforced",
+        ));
+    }
+    Ok(())
+}
+
+fn child_main_with_mode(manager_owned: bool) -> io::Result<()> {
+    let mut args = std::env::args_os().skip(if manager_owned { 2 } else { 1 });
     let mut parse_fd = || -> io::Result<i32> {
         args.next()
             .and_then(|value| value.into_string().ok())
@@ -59,6 +90,7 @@ pub fn child_main() -> io::Result<()> {
     let target = args
         .next()
         .ok_or_else(|| io::Error::other("missing target"))?;
+    let probe = if manager_owned { args.next() } else { None };
     if args.next().is_some() || fds.iter().enumerate().any(|(i, fd)| fds[..i].contains(fd)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -75,6 +107,16 @@ pub fn child_main() -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "invalid target",
         ));
+    }
+    if let Some(probe) = &probe {
+        let probe = Path::new(probe);
+        if !probe.is_absolute()
+            || probe
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::other("invalid diagnostic probe"));
+        }
     }
     for fd in fds {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -114,6 +156,16 @@ pub fn child_main() -> io::Result<()> {
     }
     guardian.check()?;
     manager.check()?;
+    if manager_owned {
+        deny_handled_mutations()?;
+        if let Some(probe) = probe {
+            if !matches!(std::fs::OpenOptions::new().write(true).open(probe), Err(error) if error.raw_os_error() == Some(libc::EACCES))
+            {
+                return Err(io::Error::other("diagnostic write probe was not denied"));
+            }
+        }
+        bootstrap.write_all(b"L")?;
+    }
     let mut requester = IntentRequester::new(UnixStream::from(channel));
     let observation =
         requester.request_guarded(&intent, Duration::from_secs(8), &guardian, &manager);
@@ -128,6 +180,58 @@ pub fn child_main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_denial_blocks_aliases_and_rename_but_not_inherited_fd() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let original = parent.path().join("journal");
+        let alias = parent.path().join("alias");
+        let renamed = parent.path().join("renamed");
+        std::fs::write(&original, b"before")?;
+        std::fs::hard_link(&original, &alias)?;
+        std::thread::spawn(move || -> io::Result<()> {
+            let mut inherited = std::fs::OpenOptions::new().write(true).open(&original)?;
+            match crate::landlock_probe::observe().classification {
+                crate::isolation_plan::LandlockProbe::Abi(version) if version >= 5 => {}
+                crate::isolation_plan::LandlockProbe::Abi(_)
+                | crate::isolation_plan::LandlockProbe::Unavailable
+                    if std::env::var_os("BACKWRAP_REQUIRE_LANDLOCK_V5").is_none() =>
+                {
+                    eprintln!("Landlock ABI V5 unavailable; no denial claimed");
+                    return Ok(());
+                }
+                _ => {
+                    return Err(io::Error::other(
+                        "Landlock ABI V5 probe failed or unavailable",
+                    ));
+                }
+            }
+            deny_handled_mutations()?;
+            assert_eq!(std::fs::read(&original)?, b"before");
+            for path in [&original, &alias] {
+                assert_eq!(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EACCES)
+                );
+            }
+            assert_eq!(
+                std::fs::rename(&original, &renamed)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EACCES)
+            );
+            inherited.write_all(b"after")?;
+            assert_eq!(std::fs::read(&original)?, b"aftere");
+            Ok(())
+        })
+        .join()
+        .map_err(|_| io::Error::other("write-denial thread panicked"))??;
+        Ok(())
+    }
 
     #[test]
     fn validates_mount_namespace_descriptor() -> io::Result<()> {
