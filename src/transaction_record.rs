@@ -3605,17 +3605,25 @@ mod tests {
     #[test]
     fn interrupted_authorized_writer_keeps_intent_until_explicit_recovery()
     -> Result<(), Box<dyn std::error::Error>> {
-        struct ChildGuard(std::process::Child);
+        struct ChildGuard(Option<std::process::Child>);
         impl Drop for ChildGuard {
             fn drop(&mut self) {
-                let _ = self.0.kill();
+                let Some(child) = self.0.as_mut() else { return };
+                if let Err(error) = child.kill() {
+                    eprintln!("failed to kill journal writer during cleanup: {error}");
+                }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
                 while std::time::Instant::now() < deadline {
-                    match self.0.try_wait() {
-                        Ok(Some(_)) | Err(_) => return,
+                    match child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Err(error) => {
+                            eprintln!("failed to reap journal writer during cleanup: {error}");
+                            return;
+                        }
                         Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
                     }
                 }
+                eprintln!("journal writer cleanup timed out");
             }
         }
         const CHILD: &str = "BACKWRAP_AUTHORIZED_CRASH_STAGE";
@@ -3665,17 +3673,18 @@ mod tests {
                 // SAFETY: this fixture has not previously initialized the journal.
                 unsafe { journal.initialize(&initial) }?;
             }
-            let mut child = ChildGuard(std::process::Command::new(std::env::current_exe()?)
+            let mut child = ChildGuard(Some(std::process::Command::new(std::env::current_exe()?)
                 .args([
                     "--exact",
                     "transaction_record::tests::interrupted_authorized_writer_keeps_intent_until_explicit_recovery",
                 ])
                 .env(CHILD, stage)
                 .env(ROOT, &root)
-                .spawn()?);
+                .spawn()?));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let status = loop {
-                if let Some(status) = child.0.try_wait()? {
+                if let Some(status) = child.0.as_mut().expect("child retained").try_wait()? {
+                    child.0 = None;
                     break status;
                 }
                 if std::time::Instant::now() >= deadline {
