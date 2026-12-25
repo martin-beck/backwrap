@@ -36,23 +36,38 @@ fn malformed_journal_transfer_stays_held_by_actual_manager() -> io::Result<()> {
         malformed_transfer_scenario(marker, count, parent_retains)?;
     }
     malformed_transfer_peer_disconnect()?;
-    valid_transfer_custody_scenario(true, false)?;
+    valid_transfer_custody_scenario(true, false, false)?;
     eprintln!("MANAGER_NAMESPACE_FAILURE_CUSTODY=passed");
     if std::env::var_os("BACKWRAP_CUSTODY_PRIVILEGED").is_some() {
-        valid_transfer_custody_scenario(false, false)?;
-        valid_transfer_custody_scenario(false, true)?;
-        eprintln!("MANAGER_POST_ADOPTION_CUSTODY=passed");
+        for initialized in [false, true] {
+            valid_transfer_custody_scenario(false, false, initialized)?;
+            valid_transfer_custody_scenario(false, true, initialized)?;
+        }
+        eprintln!("MANAGER_POST_ADOPTION_CUSTODY_BOTH_STATES=passed");
     }
     Ok(())
 }
 
-fn valid_transfer_custody_scenario(deny_namespace: bool, disconnect: bool) -> io::Result<()> {
-    use backwrap::transaction_record::ProtectedJournal;
+fn valid_transfer_custody_scenario(
+    deny_namespace: bool,
+    disconnect: bool,
+    initialized: bool,
+) -> io::Result<()> {
+    use backwrap::transaction_record::{Backend, ProtectedJournal, Record, State};
     let root = tempfile::tempdir()?;
     std::fs::create_dir(root.path().join("entries"))?;
     std::fs::create_dir(root.path().join("staging"))?;
     std::fs::write(root.path().join("lock"), b"")?;
     let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+    if initialized {
+        let record = Record {
+            version: 1,
+            transaction_id: "test".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&record) }.map_err(io::Error::other)?;
+    }
     let lock = journal.duplicate_lock_for_guardian()?;
     let directory = std::fs::File::open(root.path())?;
     let parent_directory = std::fs::File::open(root.path())?;
@@ -67,7 +82,14 @@ fn valid_transfer_custody_scenario(deny_namespace: bool, disconnect: bool) -> io
     command
         .args(fds.map(|fd| fd.to_string()))
         .args([root.path(), root.path(), root.path(), root.path()])
-        .args(["test", "--initialized-journal"]);
+        .args([
+            "test",
+            if initialized {
+                "--initialized-journal"
+            } else {
+                "--managed-journal"
+            },
+        ]);
     unsafe {
         command.pre_exec(move || {
             for fd in fds {
