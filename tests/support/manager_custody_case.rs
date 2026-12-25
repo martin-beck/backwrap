@@ -142,7 +142,12 @@ fn valid_transfer_custody_scenario(
     loop {
         assert!(manager.0.try_wait()?.is_none());
         let wait_channel = std::fs::read_to_string(&wait_channel_path)?;
-        if wait_channel.trim().starts_with("futex") {
+        let expected = if disconnect {
+            "__skb_wait_for_more_packets"
+        } else {
+            "futex"
+        };
+        if wait_channel.trim().starts_with(expected) {
             break;
         }
         if std::time::Instant::now() >= deadline {
