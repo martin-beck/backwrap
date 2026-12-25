@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use backwrap::manager_process::{ManagerPaths, ManagerProcess, StartError};
 use backwrap::pidfd_lifecycle::ChildIdentity;
 use backwrap::process_lifecycle::Cgroup;
-use backwrap::recovery_custodian::{CustodianProcess, StartError as CustodianStartError};
+use backwrap::recovery_custodian::{
+    CustodianProcess, MonitoredIdentities, StartError as CustodianStartError,
+};
 use backwrap::supervisor_recovery::ManagerGuardianProcess;
 use backwrap::transaction_record::{Backend, ProtectedJournal, Record, State};
 
@@ -145,13 +147,24 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let launcher_fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    let owner = ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+    let watchdog = ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+    let owner_id = unsafe { ChildIdentity::open(&owner.0) }?;
+    let watchdog_id = unsafe { ChildIdentity::open(&watchdog.0) }?;
+    let owner_fd = owner_id.as_fd().try_clone_to_owned()?;
+    let watchdog_fd = watchdog_id.as_fd().try_clone_to_owned()?;
+    let identities = MonitoredIdentities {
+        manager: &manager_fd,
+        guardian: &guardian_fd,
+        launcher: &launcher_fd,
+        owner: &owner_fd,
+        watchdog: &watchdog_fd,
+    };
     let custodian = unsafe {
         CustodianProcess::spawn(
             Path::new("/backwrap-recovery-custodian"),
             &group,
-            &manager_fd,
-            &guardian_fd,
-            &launcher_fd,
+            &identities,
             Duration::from_secs(3),
         )
     };

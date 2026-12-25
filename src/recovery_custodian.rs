@@ -34,6 +34,15 @@ pub enum StartError {
     },
 }
 
+/// Exact identities whose exit requires diagnostic fencing.
+pub struct MonitoredIdentities<'a> {
+    pub manager: &'a OwnedFd,
+    pub guardian: &'a OwnedFd,
+    pub launcher: &'a OwnedFd,
+    pub owner: &'a OwnedFd,
+    pub watchdog: &'a OwnedFd,
+}
+
 impl CustodianProcess {
     /// Spawn and await the initial monitor readiness byte.
     ///
@@ -50,9 +59,7 @@ impl CustodianProcess {
     pub unsafe fn spawn(
         executable: &Path,
         group: &Cgroup,
-        manager: &OwnedFd,
-        guardian: &OwnedFd,
-        launcher: &OwnedFd,
+        identities: &MonitoredIdentities<'_>,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
         use std::io::Read;
@@ -69,9 +76,11 @@ impl CustodianProcess {
         let descriptors = [
             child_channel.as_fd(),
             group.as_fd(),
-            manager.as_fd(),
-            guardian.as_fd(),
-            launcher.as_fd(),
+            identities.manager.as_fd(),
+            identities.guardian.as_fd(),
+            identities.launcher.as_fd(),
+            identities.owner.as_fd(),
+            identities.watchdog.as_fd(),
         ];
         let raw = descriptors.map(|fd| fd.as_raw_fd());
         let mut preserve = raw;
@@ -158,14 +167,12 @@ impl CustodianProcess {
 pub unsafe fn monitor_and_hold(
     channel: UnixStream,
     group: Cgroup,
-    manager: OwnedFd,
-    guardian: OwnedFd,
-    launcher: OwnedFd,
+    identities: [OwnedFd; 5],
     timeout: Duration,
 ) -> ! {
-    let _observed = observe(&channel, [&manager, &guardian, &launcher], timeout);
+    let _observed = observe(&channel, identities.each_ref(), timeout);
     // SAFETY: the caller authenticates and protects the retained handles.
-    let fenced = unsafe { fence_guardian_owner(&group, &manager, timeout) };
+    let fenced = unsafe { fence_guardian_owner(&group, &identities[0], timeout) };
     // F certifies only that the manager/cgroup fencing call succeeded.
     let status = if fenced.is_ok() { b"F" } else { b"E" };
     let _ = unsafe {
@@ -178,11 +185,11 @@ pub unsafe fn monitor_and_hold(
     };
     loop {
         std::thread::park();
-        std::hint::black_box((&channel, &group, &manager, &guardian, &launcher));
+        std::hint::black_box((&channel, &group, &identities));
     }
 }
 
-fn observe(channel: &UnixStream, ids: [&OwnedFd; 3], timeout: Duration) -> io::Result<()> {
+fn observe(channel: &UnixStream, ids: [&OwnedFd; 5], timeout: Duration) -> io::Result<()> {
     if timeout.is_zero() || timeout.as_millis() > i32::MAX as u128 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -207,6 +214,16 @@ fn observe(channel: &UnixStream, ids: [&OwnedFd; 3], timeout: Duration) -> io::R
         },
         libc::pollfd {
             fd: ids[2].as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: ids[3].as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: ids[4].as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -275,14 +292,14 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// Entry point for the internal executable.
 ///
 /// # Safety
-/// An authenticated, single-threaded launcher must supply five distinct open
+/// An authenticated, single-threaded launcher must supply seven distinct open
 /// descriptors and exclude all other threads, descriptor changes and waiters.
 /// The launcher must protect the exact identities and dedicated cgroup and
 /// retain independent recovery across startup failure and custodian death.
 pub unsafe fn child_main() -> io::Result<()> {
     let values = std::env::args_os()
         .skip(1)
-        .take(6)
+        .take(8)
         .map(|arg| {
             arg.to_str()
                 .and_then(|value| value.parse::<i32>().ok())
@@ -290,22 +307,24 @@ pub unsafe fn child_main() -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("invalid descriptor"))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    if values.len() != 5
+    if values.len() != 7
         || values
             .iter()
             .enumerate()
             .any(|(i, value)| values[..i].contains(value))
     {
-        return Err(io::Error::other("expected five distinct descriptors"));
+        return Err(io::Error::other("expected seven distinct descriptors"));
     }
     // SAFETY: the internal launcher owns and explicitly transfers these descriptors.
-    let (channel, group, manager, guardian, launcher) = unsafe {
+    let (channel, group, manager, guardian, launcher, owner, watchdog) = unsafe {
         (
             UnixStream::from_raw_fd(values[0]),
             OwnedFd::from_raw_fd(values[1]),
             OwnedFd::from_raw_fd(values[2]),
             OwnedFd::from_raw_fd(values[3]),
             OwnedFd::from_raw_fd(values[4]),
+            OwnedFd::from_raw_fd(values[5]),
+            OwnedFd::from_raw_fd(values[6]),
         )
     };
     // SAFETY: the launcher must supply a protected dedicated cgroup.
@@ -315,9 +334,7 @@ pub unsafe fn child_main() -> io::Result<()> {
         monitor_and_hold(
             channel,
             group,
-            manager,
-            guardian,
-            launcher,
+            [manager, guardian, launcher, owner, watchdog],
             Duration::from_secs(30),
         )
     }
@@ -370,10 +387,12 @@ mod tests {
 
     #[test]
     fn each_identity_exit_triggers_fencing_observation() {
-        for exited in 0..3 {
+        for exited in 0..5 {
             let (mut manager, manager_fd) = child();
             let (mut guardian, guardian_fd) = child();
             let (mut launcher, launcher_fd) = child();
+            let (mut owner, owner_fd) = child();
+            let (mut watchdog, watchdog_fd) = child();
             let (reader, mut writer) = UnixStream::pair().unwrap();
             use std::io::Read;
             writer
@@ -382,7 +401,13 @@ mod tests {
             let monitor = std::thread::spawn(move || {
                 observe(
                     &reader,
-                    [&manager_fd, &guardian_fd, &launcher_fd],
+                    [
+                        &manager_fd,
+                        &guardian_fd,
+                        &launcher_fd,
+                        &owner_fd,
+                        &watchdog_fd,
+                    ],
                     Duration::from_secs(1),
                 )
             });
@@ -392,7 +417,9 @@ mod tests {
             let victim = match exited {
                 0 => &mut manager,
                 1 => &mut guardian,
-                _ => &mut launcher,
+                2 => &mut launcher,
+                3 => &mut owner,
+                _ => &mut watchdog,
             };
             victim.0.kill().unwrap();
             wait_child(&mut victim.0).unwrap();
@@ -407,10 +434,19 @@ mod tests {
         wait_child(&mut process.0).unwrap();
         let (_other, other_fd) = child();
         let (_third, third_fd) = child();
+        let (_fourth, fourth_fd) = child();
+        let (_fifth, fifth_fd) = child();
         let (reader, mut writer) = UnixStream::pair().unwrap();
         use std::io::Read;
         writer.set_nonblocking(true).unwrap();
-        assert!(observe(&reader, [&fd, &other_fd, &third_fd], Duration::from_secs(1)).is_err());
+        assert!(
+            observe(
+                &reader,
+                [&fd, &other_fd, &third_fd, &fourth_fd, &fifth_fd],
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
         assert_eq!(
             writer.read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -420,7 +456,7 @@ mod tests {
         assert!(
             observe(
                 &reader,
-                [&invalid, &other_fd, &third_fd],
+                [&invalid, &other_fd, &third_fd, &fourth_fd, &fifth_fd],
                 Duration::from_secs(1)
             )
             .is_err()
@@ -432,11 +468,58 @@ mod tests {
     }
 
     #[test]
+    fn every_dead_or_invalid_identity_is_rejected_before_readiness() {
+        use std::io::Read;
+        for invalid_slot in 0..5 {
+            let identities = (0..5).map(|_| child()).collect::<Vec<_>>();
+            let invalid: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+            let mut fds = identities.iter().map(|(_, fd)| fd).collect::<Vec<_>>();
+            fds[invalid_slot] = &invalid;
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.set_nonblocking(true).unwrap();
+            assert!(
+                observe(
+                    &reader,
+                    [fds[0], fds[1], fds[2], fds[3], fds[4]],
+                    Duration::from_secs(1)
+                )
+                .is_err()
+            );
+            assert_eq!(
+                writer.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        for dead_slot in 0..5 {
+            let mut identities = (0..5).map(|_| child()).collect::<Vec<_>>();
+            identities[dead_slot].0.0.kill().unwrap();
+            wait_child(&mut identities[dead_slot].0.0).unwrap();
+            let fds = identities.iter().map(|(_, fd)| fd).collect::<Vec<_>>();
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.set_nonblocking(true).unwrap();
+            assert!(
+                observe(
+                    &reader,
+                    [fds[0], fds[1], fds[2], fds[3], fds[4]],
+                    Duration::from_secs(1)
+                )
+                .is_err()
+            );
+            assert_eq!(
+                writer.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
     fn disconnected_control_triggers_observation_with_all_identities_alive() {
         use std::io::Read;
         let (_manager, manager) = child();
         let (_guardian, guardian) = child();
         let (_launcher, launcher) = child();
+        let (_owner, owner) = child();
+        let (_watchdog, watchdog) = child();
         let (reader, mut writer) = UnixStream::pair().unwrap();
         writer
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -444,7 +527,7 @@ mod tests {
         let monitor = std::thread::spawn(move || {
             observe(
                 &reader,
-                [&manager, &guardian, &launcher],
+                [&manager, &guardian, &launcher, &owner, &watchdog],
                 Duration::from_secs(1),
             )
         });
@@ -460,12 +543,14 @@ mod tests {
         let (_manager, manager) = child();
         let (_guardian, guardian) = child();
         let (_launcher, launcher) = child();
+        let (_owner, owner) = child();
+        let (_watchdog, watchdog) = child();
         let (reader, writer) = UnixStream::pair().unwrap();
         drop(writer);
         assert!(
             observe(
                 &reader,
-                [&manager, &guardian, &launcher],
+                [&manager, &guardian, &launcher, &owner, &watchdog],
                 Duration::from_secs(1)
             )
             .is_err()
@@ -509,6 +594,15 @@ mod tests {
         let (mut manager, manager_fd) = child();
         let (mut guardian, guardian_fd) = child();
         let (_launcher, launcher_fd) = child();
+        let (_owner, owner_fd) = child();
+        let (_watchdog, watchdog_fd) = child();
+        let identities = MonitoredIdentities {
+            manager: &manager_fd,
+            guardian: &guardian_fd,
+            launcher: &launcher_fd,
+            owner: &owner_fd,
+            watchdog: &watchdog_fd,
+        };
         std::fs::write(
             group_dir.path().join("cgroup.procs"),
             manager.0.id().to_string(),
@@ -517,9 +611,7 @@ mod tests {
             CustodianProcess::spawn(
                 Path::new("/bin/busybox"),
                 &group,
-                &manager_fd,
-                &guardian_fd,
-                &launcher_fd,
+                &identities,
                 Duration::from_secs(3),
             )
         } {
@@ -541,9 +633,7 @@ mod tests {
             CustodianProcess::spawn(
                 Path::new("/backwrap-recovery-custodian"),
                 &group,
-                &manager_fd,
-                &guardian_fd,
-                &launcher_fd,
+                &identities,
                 Duration::from_secs(3),
             )
         } {
