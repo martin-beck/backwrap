@@ -15,6 +15,17 @@ use std::process::{Child, Command, Stdio};
 
 use crate::manager_process::ManagerProcess;
 
+pub(crate) enum OwnerMode<'a> {
+    Observer,
+    Restricted {
+        probe: Option<&'a Path>,
+    },
+    #[cfg(test)]
+    Unavailable {
+        probe: Option<&'a Path>,
+    },
+}
+
 fn validate_paths(executable: &Path, target: &Path) -> io::Result<()> {
     if !executable.is_absolute() || !target.is_absolute() {
         return Err(io::Error::new(
@@ -39,7 +50,7 @@ pub(crate) unsafe fn spawn(
     channel: &UnixStream,
     bootstrap: &UnixStream,
     target: &Path,
-    manager_owned: bool,
+    mode: OwnerMode<'_>,
 ) -> io::Result<Child> {
     validate_paths(executable, target)?;
     let namespace = manager
@@ -68,20 +79,69 @@ pub(crate) unsafe fn spawn(
         bootstrap.as_raw_fd(),
     ];
     let mut command = Command::new(executable);
-    if manager_owned {
+    #[cfg(test)]
+    let deny_landlock = matches!(mode, OwnerMode::Unavailable { .. });
+    #[cfg(not(test))]
+    let deny_landlock = false;
+    if !matches!(mode, OwnerMode::Observer) {
         command.arg("--manager-owned-no-journal");
     }
     for fd in fds {
         command.arg(fd.to_string());
     }
+    command.arg(target);
+    #[cfg(test)]
+    let mode = match mode {
+        OwnerMode::Unavailable { probe } => OwnerMode::Restricted { probe },
+        other => other,
+    };
+    if let OwnerMode::Restricted { probe: Some(probe) } = mode {
+        command.arg(probe);
+    }
     command
-        .arg(target)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     unsafe {
         command.pre_exec(move || {
+            if deny_landlock {
+                let filter = [
+                    libc::sock_filter {
+                        code: 0x20,
+                        jt: 0,
+                        jf: 0,
+                        k: 0,
+                    },
+                    libc::sock_filter {
+                        code: 0x15,
+                        jt: 0,
+                        jf: 1,
+                        k: libc::SYS_landlock_create_ruleset as u32,
+                    },
+                    libc::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: 0x00050000 | libc::ENOSYS as u32,
+                    },
+                    libc::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: 0x7fff0000,
+                    },
+                ];
+                let program = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_ptr() as *mut _,
+                };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                    || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             if libc::syscall(
                 libc::SYS_close_range,
                 3u32,

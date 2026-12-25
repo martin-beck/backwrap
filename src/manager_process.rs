@@ -290,6 +290,7 @@ impl GuardedManager {
                 bootstrap,
                 target,
                 false,
+                None,
             )
         }
     }
@@ -301,14 +302,17 @@ impl GuardedManager {
     /// Authenticate the executable and all inputs, protect the channels and
     /// journal, exclude other writers, and retain independent recovery. This
     /// does not authorize payload execution or establish complete fencing.
+    /// An optional diagnostic probe is opened for write only after Landlock is
+    /// installed, and must fail with EACCES before any intent is sent.
     pub unsafe fn spawn_no_journal_owner(
         &mut self,
         executable: &Path,
         channel: &UnixStream,
         bootstrap: &UnixStream,
         target: &Path,
+        probe: Option<&Path>,
     ) -> io::Result<Child> {
-        unsafe { self.spawn_no_journal_child(executable, channel, bootstrap, target, true) }
+        unsafe { self.spawn_no_journal_child(executable, channel, bootstrap, target, true, probe) }
     }
 
     unsafe fn spawn_no_journal_child(
@@ -318,6 +322,7 @@ impl GuardedManager {
         bootstrap: &UnixStream,
         target: &Path,
         manager_owned: bool,
+        probe: Option<&Path>,
     ) -> io::Result<Child> {
         if !self.handed_off || self.fence_attempted || self.guardian_fence_attempted {
             return Err(io::Error::other("guarded manager unavailable"));
@@ -338,7 +343,11 @@ impl GuardedManager {
                 channel,
                 bootstrap,
                 target,
-                manager_owned,
+                if manager_owned {
+                    crate::manager_observer_composition::OwnerMode::Restricted { probe }
+                } else {
+                    crate::manager_observer_composition::OwnerMode::Observer
+                },
             )
         }
     }
@@ -2204,11 +2213,18 @@ mod tests {
             "mismatch",
             "wrong-root",
             "bad-intent",
+            "probe-unavailable",
+            "landlock-unavailable",
             "disconnected",
             "manager-death-before-delivery",
             "guardian-death-before-delivery",
         ] {
             for manager_owned in [false, true] {
+                if matches!(scenario, "probe-unavailable" | "landlock-unavailable")
+                    && !manager_owned
+                {
+                    continue;
+                }
                 let parent = tempfile::Builder::new()
                     .prefix("guarded-observer-")
                     .tempdir_in(
@@ -2286,6 +2302,11 @@ mod tests {
                 let (mut launcher, observer_bootstrap) = UnixStream::pair()?;
                 let wrong_target = parent.path().join("wrong-target");
                 std::fs::create_dir(&wrong_target)?;
+                let probe = if scenario == "probe-unavailable" {
+                    parent.path().join("missing-probe")
+                } else {
+                    journal_path.join("lock")
+                };
                 let selected_target = if scenario == "wrong-root" {
                     &wrong_target
                 } else {
@@ -2298,15 +2319,27 @@ mod tests {
                 if unsafe { libc::fcntl(inherited_probe.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let sentinel_fd = inherited_probe.as_raw_fd();
                 launcher.set_read_timeout(Some(Duration::from_secs(12)))?;
                 let mut observer = BoundedObserver(unsafe {
-                    if manager_owned {
+                    if scenario == "landlock-unavailable" {
+                        crate::manager_observer_composition::spawn(
+                            Path::new("/backwrap-transaction-owner"),
+                            &mut guarded.0.manager,
+                            guarded.0.guardian_identity.as_ref().unwrap().as_fd(),
+                            &observer_channel,
+                            &observer_bootstrap,
+                            selected_target,
+                            crate::manager_observer_composition::OwnerMode::Unavailable {
+                                probe: Some(&probe),
+                            },
+                        )
+                    } else if manager_owned {
                         guarded.0.spawn_no_journal_owner(
                             Path::new("/backwrap-transaction-owner"),
                             &observer_channel,
                             &observer_bootstrap,
                             selected_target,
+                            Some(&probe),
                         )
                     } else {
                         guarded.0.spawn_fixture_observer(
@@ -2322,19 +2355,22 @@ mod tests {
                 let mut ready = [0u8; 1];
                 launcher.read_exact(&mut ready)?;
                 assert_eq!(&ready, b"R");
-                assert!(
-                    !Path::new(&format!("/proc/{}/fd/{sentinel_fd}", observer.0.id())).exists()
-                );
                 assert!(observer.0.try_wait()?.is_none());
                 let lock = std::fs::metadata(journal_path.join("lock"))?;
                 use std::os::unix::fs::MetadataExt;
+                let mut descriptor_count = 0;
                 for entry in std::fs::read_dir(format!("/proc/{}/fd", observer.0.id()))? {
                     let metadata = std::fs::metadata(entry?.path())?;
+                    descriptor_count += 1;
                     assert!(
                         metadata.dev() != lock.dev() || metadata.ino() != lock.ino(),
                         "observer inherited journal lock"
                     );
                 }
+                assert_eq!(
+                    descriptor_count, 9,
+                    "expected stdio and exactly six explicit descriptors"
+                );
                 assert!(observer.0.try_wait()?.is_none());
                 if scenario == "manager-death-before-delivery" {
                     guarded.0.manager.child.kill()?;
@@ -2352,7 +2388,12 @@ mod tests {
                     }
                 } else if matches!(
                     scenario,
-                    "success" | "mismatch" | "wrong-root" | "bad-intent"
+                    "success"
+                        | "mismatch"
+                        | "wrong-root"
+                        | "bad-intent"
+                        | "probe-unavailable"
+                        | "landlock-unavailable"
                 ) {
                     unsafe {
                         guarded

@@ -46,13 +46,14 @@ pub fn child_main() -> io::Result<()> {
 }
 
 /// Run the internal manager-owned owner without a journal descriptor or path.
-/// This denies pathname filesystem writes but does not fence other writers,
-/// revoke writable descriptors, or authorize payload execution.
+/// This denies the handled Landlock V5 filesystem mutation operations, not all
+/// metadata changes. It does not fence other writers, revoke writable
+/// descriptors, or authorize payload execution.
 pub fn manager_owned_child_main() -> io::Result<()> {
     child_main_with_mode(true)
 }
 
-fn deny_filesystem_writes() -> io::Result<()> {
+fn deny_handled_mutations() -> io::Result<()> {
     let status = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_write(ABI::V5))
@@ -89,6 +90,7 @@ fn child_main_with_mode(manager_owned: bool) -> io::Result<()> {
     let target = args
         .next()
         .ok_or_else(|| io::Error::other("missing target"))?;
+    let probe = if manager_owned { args.next() } else { None };
     if args.next().is_some() || fds.iter().enumerate().any(|(i, fd)| fds[..i].contains(fd)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -105,6 +107,16 @@ fn child_main_with_mode(manager_owned: bool) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "invalid target",
         ));
+    }
+    if let Some(probe) = &probe {
+        let probe = Path::new(probe);
+        if !probe.is_absolute()
+            || probe
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::other("invalid diagnostic probe"));
+        }
     }
     for fd in fds {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -145,7 +157,13 @@ fn child_main_with_mode(manager_owned: bool) -> io::Result<()> {
     guardian.check()?;
     manager.check()?;
     if manager_owned {
-        deny_filesystem_writes()?;
+        deny_handled_mutations()?;
+        if let Some(probe) = probe {
+            if !matches!(std::fs::OpenOptions::new().write(true).open(probe), Err(error) if error.raw_os_error() == Some(libc::EACCES))
+            {
+                return Err(io::Error::other("diagnostic write probe was not denied"));
+            }
+        }
         bootstrap.write_all(b"L")?;
     }
     let mut requester = IntentRequester::new(UnixStream::from(channel));
@@ -188,7 +206,7 @@ mod tests {
                     ));
                 }
             }
-            deny_filesystem_writes()?;
+            deny_handled_mutations()?;
             assert_eq!(std::fs::read(&original)?, b"before");
             for path in [&original, &alias] {
                 assert_eq!(
