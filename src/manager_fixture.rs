@@ -890,6 +890,85 @@ mod tests {
             guardian.wait()?;
             eprintln!("MANAGER_OBSERVATION_SCENARIO_PASSED={fault:?}");
         }
+        let watchdog_marker = parent.path().join("external-watchdog-executed");
+        let watchdog_probe = parent.path().join("external-watchdog-probe");
+        std::fs::write(
+            &watchdog_probe,
+            format!("#!/bin/sh\n: > {}\nexit 97\n", watchdog_marker.display()),
+        )?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&watchdog_probe, std::fs::Permissions::from_mode(0o700))?;
+        let mut guardian = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        let make_guardian = |child: &std::process::Child| -> io::Result<Guardian> {
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe { Guardian::from_authenticated_pidfd(OwnedFd::from_raw_fd(raw)) }
+        };
+        let identity = make_guardian(&guardian)?;
+        let sender_guardian = make_guardian(&guardian)?;
+        let (sender, receiver) = std::os::unix::net::UnixStream::pair()?;
+        let mut authorization = AuthorizationReceiver::new(receiver);
+        let authorizer = std::thread::spawn(move || {
+            AuthorizationSender::new(sender).authorize(
+                &sender_guardian,
+                [44; 16],
+                Duration::from_secs(12),
+            )
+        });
+        let publisher_journal = mounted.journal();
+        let publisher_lock = publisher_journal.duplicate_lock_for_guardian()?;
+        let publisher = unsafe { ProtectedJournal::adopt_lock(root.path(), publisher_lock) }
+            .map_err(|error| error.error)?;
+        let mut calls = 0;
+        let result = unsafe {
+            OfflinePayloadLaunch::observe_guarded_descriptor_external_once(
+                &mut mounted,
+                OfflineLaunchSpec {
+                    supervisor: watchdog_probe,
+                    cgroup_path: group_path.clone(),
+                    helper: "/backwrap-exec-helper".into(),
+                    executable: "/work/restricted-payload".into(),
+                    arguments: vec!["--probe".into(), "/work/file".into()],
+                    timeout: Duration::from_secs(12),
+                    nonce: [44; 16],
+                    socket_policy: SocketPolicy::SeccompOffline,
+                },
+                &group,
+                "manager-observation",
+                identity,
+                &mut authorization,
+                &mut |actual| {
+                    calls += 1;
+                    assert_eq!(actual, &expected);
+                    publisher.append(State::Active).map_err(io::Error::other)?;
+                    Ok(())
+                },
+            )
+        };
+        assert!(result.is_err());
+        drop(result);
+        authorizer
+            .join()
+            .map_err(|_| "authorization thread panicked")??;
+        assert_eq!(calls, 1);
+        assert_eq!(
+            mounted.journal().head_position()?,
+            Some(expected.target.clone())
+        );
+        assert!(mounted.journal().pending_transition()?.is_none());
+        assert!(!watchdog_marker.exists());
+        assert_eq!(std::fs::read(mounted.path().join("file"))?, b"before");
+        assert_eq!(std::fs::read(source.join("file"))?, b"before");
+        assert!(
+            std::fs::read_to_string(group_path.join("cgroup.procs"))?
+                .trim()
+                .is_empty()
+        );
+        guardian.kill()?;
+        guardian.wait()?;
+        eprintln!("EXTERNAL_ACTIVE_GATE_SCENARIO_PASSED=published-no-watchdog");
         unsafe { mounted.unmount() }?;
         Ok(())
     }

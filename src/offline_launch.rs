@@ -22,6 +22,61 @@ use crate::transaction_record::{Backend, PublishError, State};
 type IntentCallback<'a> =
     dyn FnMut(&crate::transaction_record::TransitionIntent) -> io::Result<()> + 'a;
 
+enum ActivePublication<'a> {
+    Owner,
+    Authorized(&'a mut IntentCallback<'a>),
+    ExternalObservation(&'a mut IntentCallback<'a>),
+}
+
+// Diagnostic only: a matching observation is not authentication, durability,
+// a fence, or permission to launch. The caller retains all recovery authority.
+fn observe_external_active_once(
+    journal: &crate::transaction_record::ProtectedJournal,
+    transaction: &str,
+    publish: &mut IntentCallback<'_>,
+) -> io::Result<()> {
+    use crate::transaction_record::{JournalPosition, TransitionIntent};
+
+    if journal.pending_transition()?.is_some() {
+        return Err(io::Error::other("unresolved transition; retain authority"));
+    }
+    let previous = journal
+        .head_position()?
+        .ok_or_else(|| io::Error::other("transaction journal is empty"))?;
+    if previous.record.transaction_id != transaction
+        || previous.record.backend != Backend::BtrfsOverlay
+        || previous.record.state != State::Preparing
+    {
+        return Err(io::Error::other("unexpected preparing transaction"));
+    }
+    let target = JournalPosition {
+        sequence: previous
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("journal sequence overflow"))?,
+        record: previous.record.transition(State::Active)?,
+    };
+    let intent = TransitionIntent {
+        version: 1,
+        previous,
+        target,
+        recovery: false,
+    };
+    intent.validate()?;
+    publish(&intent)?;
+    if journal.pending_transition()?.is_some()
+        || journal.head_position()?.as_ref() != Some(&intent.target)
+        || journal.pending_transition()?.is_some()
+    {
+        return Err(io::Error::other(
+            "external publication unresolved; retain authority",
+        ));
+    }
+    Err(io::Error::other(
+        "external publication observed; payload remains gated pending manager custody and fencing",
+    ))
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FinalizationFault {
@@ -300,7 +355,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
                 transaction_id,
                 guardian,
                 authorization,
-                None,
+                ActivePublication::Owner,
             )
         }
     }
@@ -327,7 +382,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
                 transaction_id,
                 guardian,
                 authorization,
-                None,
+                ActivePublication::Owner,
             )
         }
     }
@@ -358,7 +413,35 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
                 transaction_id,
                 guardian,
                 authorization,
-                Some(publish),
+                ActivePublication::Authorized(publish),
+            )
+        }
+    }
+
+    /// Observe an externally published Active transition but never release a payload.
+    ///
+    /// # Safety
+    /// Protect and authenticate all paths, processes and callback; retain and
+    /// fence all possible writers after every outcome. The observed head does
+    /// not prove durability, single-writer authority or crash recovery.
+    pub unsafe fn observe_guarded_descriptor_external_once(
+        workspace: &'a mut MountedDescriptorWorkspace<'mount>,
+        spec: OfflineLaunchSpec,
+        cgroup: &Cgroup,
+        transaction_id: &str,
+        guardian: crate::execution_authorization::Guardian,
+        authorization: &mut crate::execution_authorization::AuthorizationReceiver,
+        publish: &mut IntentCallback<'_>,
+    ) -> io::Result<Self> {
+        unsafe {
+            Self::spawn_guarded_inner(
+                LaunchWorkspace::Descriptor(workspace),
+                spec,
+                cgroup,
+                transaction_id,
+                guardian,
+                authorization,
+                ActivePublication::ExternalObservation(publish),
             )
         }
     }
@@ -370,7 +453,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         transaction_id: &str,
         guardian: crate::execution_authorization::Guardian,
         authorization: &mut crate::execution_authorization::AuthorizationReceiver,
-        publish: Option<&mut IntentCallback<'_>>,
+        publication: ActivePublication<'_>,
     ) -> io::Result<Self> {
         let command = spec.command(workspace.path())?;
         workspace.verify_active_root()?;
@@ -400,8 +483,12 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         // Record a conservative active state before any watchdog can release a
         // payload. A failed or ambiguous publication forbids spawn and must be
         // reconciled by independently retained recovery authority.
-        let active_record = match publish {
-            Some(callback) => {
+        let active_record = match publication {
+            ActivePublication::ExternalObservation(callback) => {
+                observe_external_active_once(workspace.journal(), transaction_id, callback)?;
+                unreachable!("external observation always retains the payload gate");
+            }
+            ActivePublication::Authorized(callback) => {
                 let mut authorizer =
                     crate::transaction_record::OneShotTransitionAuthorizer::new(callback);
                 unsafe {
@@ -410,7 +497,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
                         .append_authorized_once(State::Active, &mut authorizer)
                 }
             }
-            None => unsafe { workspace.journal_mut().append(State::Active) },
+            ActivePublication::Owner => unsafe { workspace.journal_mut().append(State::Active) },
         }
         .map_err(io::Error::other)?;
         let (writer, reader) = std::os::unix::net::UnixStream::pair()?;
@@ -889,6 +976,153 @@ mod tests {
             "gg010101010101010101010101010101",
         ] {
             assert!(parse_nonce(OsStr::new(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn external_active_observation_never_publishes_or_opens_the_payload_gate() {
+        use crate::transaction_record::{ProtectedJournal, Record};
+
+        fn new_journal() -> (tempfile::TempDir, ProtectedJournal) {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("entries")).unwrap();
+            std::fs::create_dir(root.path().join("staging")).unwrap();
+            std::fs::write(root.path().join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "case".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .unwrap();
+            (root, journal)
+        }
+
+        let (_root, journal) = new_journal();
+        let before = journal.head_position().unwrap().unwrap();
+        let mut calls = 0;
+        let error = observe_external_active_once(&journal, "case", &mut |intent| {
+            calls += 1;
+            assert_eq!(intent.previous, before);
+            assert_eq!(intent.target.record.state, State::Active);
+            unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("payload remains gated"));
+        assert_eq!(calls, 1);
+        assert_eq!(
+            journal.head_position().unwrap().unwrap().sequence,
+            before.sequence + 1
+        );
+        assert!(journal.pending_transition().unwrap().is_none());
+
+        let (_root, journal) = new_journal();
+        let error = observe_external_active_once(&journal, "case", &mut |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("publication unresolved"));
+        assert_eq!(
+            journal.head_position().unwrap().unwrap().record.state,
+            State::Preparing
+        );
+        let error =
+            observe_external_active_once(&journal, "other", &mut |_| panic!("called")).unwrap_err();
+        assert!(error.to_string().contains("unexpected preparing"));
+    }
+
+    #[test]
+    fn external_active_callback_failure_is_not_retried_or_treated_as_denial() {
+        use crate::transaction_record::{ProtectedJournal, Record};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "case".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .unwrap();
+        let mut calls = 0;
+        assert!(
+            observe_external_active_once(&journal, "case", &mut |_| {
+                calls += 1;
+                unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+                Err(io::Error::other("lost external response"))
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            journal.head_position().unwrap().unwrap().record.state,
+            State::Active
+        );
+        assert!(observe_external_active_once(&journal, "case", &mut |_| panic!("called")).is_err());
+    }
+
+    #[test]
+    fn external_active_rejects_pending_stale_and_panicking_publications() {
+        use crate::transaction_record::{ProtectedJournal, Record};
+
+        for scenario in ["pending-before", "pending-after", "stale", "panic"] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("entries")).unwrap();
+            std::fs::create_dir(root.path().join("staging")).unwrap();
+            std::fs::write(root.path().join("lock"), b"").unwrap();
+            let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "case".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .unwrap();
+            let intent_path = root.path().join("transition-intent.json");
+            if scenario == "pending-before" {
+                let previous = journal.head_position().unwrap().unwrap();
+                let intent = crate::transaction_record::TransitionIntent {
+                    version: 1,
+                    target: crate::transaction_record::JournalPosition {
+                        sequence: previous.sequence + 1,
+                        record: previous.record.transition(State::Active).unwrap(),
+                    },
+                    previous,
+                    recovery: false,
+                };
+                std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+            }
+            let mut calls = 0;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observe_external_active_once(&journal, "case", &mut |intent| {
+                    calls += 1;
+                    if scenario == "panic" {
+                        panic!("publisher lost during response");
+                    }
+                    unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+                    if scenario == "stale" {
+                        unsafe { journal.append(State::Finalizing) }.map_err(io::Error::other)?;
+                    }
+                    if scenario == "pending-after" {
+                        std::fs::write(&intent_path, serde_json::to_vec(intent)?)?;
+                    }
+                    Ok(())
+                })
+            }));
+            if scenario == "panic" {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().is_err());
+            }
+            assert_eq!(calls, usize::from(scenario != "pending-before"));
         }
     }
 
