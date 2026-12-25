@@ -21,7 +21,7 @@ use crate::supervisor_recovery::{fence_guardian_owner, validate_owner_pidfd};
 #[must_use = "retain the custodian and independently resolve any failure"]
 pub struct CustodianProcess {
     child: Child,
-    channel: UnixStream,
+    channel: Option<UnixStream>,
 }
 
 /// A failure after spawn returns the child and channel instead of discarding them.
@@ -131,7 +131,10 @@ impl CustodianProcess {
                 Err(io::Error::other("invalid custodian readiness"))
             }
         });
-        let process = Self { child, channel };
+        let process = Self {
+            child,
+            channel: Some(channel),
+        };
         if let Err(error) = received {
             return Err(Box::new(StartError::AfterSpawn { error, process }));
         }
@@ -139,8 +142,16 @@ impl CustodianProcess {
     }
 
     /// Retain the child and control channel across an unresolved outcome.
-    pub fn into_parts(self) -> (Child, UnixStream) {
+    pub fn into_parts(self) -> (Child, Option<UnixStream>) {
         (self.child, self.channel)
+    }
+
+    /// Transfer the sole launcher control endpoint to the monitor. Dropping it
+    /// wakes the custodian; this is not evidence that fencing completed.
+    pub fn take_control(&mut self) -> io::Result<UnixStream> {
+        self.channel
+            .take()
+            .ok_or_else(|| io::Error::other("custodian control already taken"))
     }
 
     /// Monitor the exact child without transferring wait ownership. The caller
@@ -699,7 +710,8 @@ mod tests {
                 return Err(io::Error::other("custodian startup failed"));
             }
         };
-        let (custodian_child, mut control) = custodian.into_parts();
+        let (custodian_child, control) = custodian.into_parts();
+        let mut control = control.ok_or_else(|| io::Error::other("custodian control absent"))?;
         let mut cleanup = Process(custodian_child);
         guardian.0.kill()?;
         wait_child(&mut guardian.0)?;

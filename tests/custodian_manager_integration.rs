@@ -179,7 +179,8 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
             }
         },
     };
-    let (child, mut control) = custodian.into_parts();
+    let (child, control) = custodian.into_parts();
+    let mut control = control.ok_or_else(|| io::Error::other("custodian control absent"))?;
     let _custodian = ChildCleanup(child);
     unsafe { manager.0.handoff_journal_once(&journal) }?;
     assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
