@@ -68,6 +68,7 @@ pub struct GuardedManager {
     guardian_fenced: bool,
     owner: Option<OwnedChild>,
     owner_without_identity: Option<Child>,
+    owner_bootstrap: Option<UnixStream>,
     owner_attempted: bool,
     #[cfg(test)]
     recovery_attempted: bool,
@@ -131,6 +132,7 @@ impl GuardedManager {
             guardian_fenced: false,
             owner: None,
             owner_without_identity: None,
+            owner_bootstrap: None,
             owner_attempted: false,
             #[cfg(test)]
             recovery_attempted: false,
@@ -321,9 +323,10 @@ impl GuardedManager {
         unsafe { self.spawn_no_journal_child(executable, channel, bootstrap, target, true, probe) }
     }
 
-    /// Retain the exact no-journal owner and its pidfd before any bootstrap.
-    /// Identity acquisition failure retains the raw child, never an empty slot.
-    /// This does not start the independent custodian or authorize an intent.
+    /// Retain the exact no-journal owner, pidfd and private bootstrap stream.
+    /// Identity acquisition failure retains the raw child and bootstrap, never
+    /// an empty slot. No public method can deliver an intent on that stream;
+    /// this does not start the independent custodian or authorize an intent.
     ///
     /// # Safety
     /// In addition to the spawn contract, exclude SIGCHLD auto-reaping and all
@@ -332,19 +335,13 @@ impl GuardedManager {
         &mut self,
         executable: &Path,
         channel: &UnixStream,
-        bootstrap: &UnixStream,
         target: &Path,
         probe: Option<&Path>,
     ) -> io::Result<()> {
         unsafe {
-            self.retain_no_journal_owner_with(
-                executable,
-                channel,
-                bootstrap,
-                target,
-                probe,
-                |child| OwnedChild::acquire(child),
-            )
+            self.retain_no_journal_owner_with(executable, channel, target, probe, |child| {
+                OwnedChild::acquire(child)
+            })
         }
     }
 
@@ -352,7 +349,6 @@ impl GuardedManager {
         &mut self,
         executable: &Path,
         channel: &UnixStream,
-        bootstrap: &UnixStream,
         target: &Path,
         probe: Option<&Path>,
         acquire: impl FnOnce(Child) -> Result<OwnedChild, crate::pidfd_lifecycle::AcquireError>,
@@ -363,8 +359,13 @@ impl GuardedManager {
             ));
         }
         self.owner_attempted = true;
-        let child =
-            unsafe { self.spawn_no_journal_owner(executable, channel, bootstrap, target, probe) }?;
+        let (bootstrap, child_bootstrap) = UnixStream::pair()?;
+        bootstrap.set_read_timeout(Some(Duration::from_secs(8)))?;
+        bootstrap.set_write_timeout(Some(Duration::from_secs(8)))?;
+        let child = unsafe {
+            self.spawn_no_journal_owner(executable, channel, &child_bootstrap, target, probe)
+        }?;
+        self.owner_bootstrap = Some(bootstrap);
         match acquire(child) {
             Ok(child) => {
                 self.owner = Some(child);
@@ -383,7 +384,8 @@ impl GuardedManager {
     }
 
     /// Recover the raw child when pidfd acquisition failed. The caller must
-    /// retain wait ownership and independently resolve its lifecycle.
+    /// retain wait ownership and independently resolve its lifecycle; the
+    /// bootstrap stream remains retained here and cannot deliver an intent.
     pub fn take_unidentified_no_journal_owner(&mut self) -> Option<Child> {
         self.owner_without_identity.take()
     }
@@ -415,6 +417,7 @@ impl GuardedManager {
         }
         wait(owner, timeout)?;
         self.owner = None;
+        self.owner_bootstrap = None;
         Ok(())
     }
 
@@ -2405,13 +2408,10 @@ mod tests {
                 let (mut launcher, observer_bootstrap) = UnixStream::pair()?;
                 if scenario == "mismatch" && manager_owned {
                     let (failed_channel, failed_peer) = UnixStream::pair()?;
-                    let (mut failed_launcher, failed_bootstrap) = UnixStream::pair()?;
-                    failed_launcher.set_read_timeout(Some(Duration::from_secs(8)))?;
                     let error = unsafe {
                         guarded.0.retain_no_journal_owner_with(
                             Path::new("/backwrap-transaction-owner"),
                             &failed_channel,
-                            &failed_bootstrap,
                             &target,
                             None,
                             |child| {
@@ -2425,10 +2425,31 @@ mod tests {
                     .unwrap_err();
                     assert_eq!(error.to_string(), "injected pidfd failure");
                     drop(failed_channel);
-                    drop(failed_bootstrap);
                     let mut ready = [0];
-                    failed_launcher.read_exact(&mut ready)?;
+                    guarded
+                        .0
+                        .owner_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .read_exact(&mut ready)?;
                     assert_eq!(&ready, b"R");
+                    guarded
+                        .0
+                        .owner_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .set_read_timeout(Some(Duration::from_millis(100)))?;
+                    let error = guarded
+                        .0
+                        .owner_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .read_exact(&mut ready)
+                        .unwrap_err();
+                    assert!(matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ));
                     let mut raw = BoundedObserver(
                         guarded
                             .0
@@ -2446,21 +2467,22 @@ mod tests {
                 }
                 if scenario == "success" && manager_owned {
                     let (retained_channel, retained_peer) = UnixStream::pair()?;
-                    let (mut retained_launcher, retained_bootstrap) = UnixStream::pair()?;
-                    retained_launcher.set_read_timeout(Some(Duration::from_secs(8)))?;
                     unsafe {
                         guarded.0.retain_no_journal_owner_once(
                             Path::new("/backwrap-transaction-owner"),
                             &retained_channel,
-                            &retained_bootstrap,
                             &target,
                             None,
                         )?
                     };
                     drop(retained_channel);
-                    drop(retained_bootstrap);
                     let mut ready = [0];
-                    retained_launcher.read_exact(&mut ready)?;
+                    guarded
+                        .0
+                        .owner_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .read_exact(&mut ready)?;
                     assert_eq!(&ready, b"R");
                     assert!(guarded.0.no_journal_owner_identity().is_some());
                     let error = guarded
@@ -2483,7 +2505,6 @@ mod tests {
                             guarded.0.retain_no_journal_owner_once(
                                 Path::new("/backwrap-transaction-owner"),
                                 &retained_peer,
-                                &retained_launcher,
                                 &target,
                                 None,
                             )
