@@ -80,9 +80,13 @@ pub struct GuardedManager {
     #[cfg(test)]
     custodian_monitor_fault: Option<Receiver<()>>,
     #[cfg(test)]
+    custodian_monitor_before_observe_fault: Option<Receiver<()>>,
+    #[cfg(test)]
     custodian_monitor_fail_spawn: bool,
     #[cfg(test)]
     custodian_die_before_monitor: bool,
+    #[cfg(test)]
+    custodian_fail_after_spawn: bool,
     #[cfg(test)]
     recovery_attempted: bool,
     #[cfg(test)]
@@ -188,9 +192,13 @@ impl GuardedManager {
             #[cfg(test)]
             custodian_monitor_fault: None,
             #[cfg(test)]
+            custodian_monitor_before_observe_fault: None,
+            #[cfg(test)]
             custodian_monitor_fail_spawn: false,
             #[cfg(test)]
             custodian_die_before_monitor: false,
+            #[cfg(test)]
+            custodian_fail_after_spawn: false,
             #[cfg(test)]
             recovery_attempted: false,
             #[cfg(test)]
@@ -502,24 +510,48 @@ impl GuardedManager {
             owner: &owner,
             watchdog: &watchdog,
         };
-        let process = match unsafe {
+        let started = unsafe {
             crate::recovery_custodian::CustodianProcess::spawn(
                 executable,
                 &self.cgroup,
                 &identities,
                 timeout,
             )
-        } {
+        };
+        #[cfg(test)]
+        let started = if self.custodian_fail_after_spawn {
+            started.and_then(|process| {
+                Err(Box::new(
+                    crate::recovery_custodian::StartError::AfterSpawn {
+                        error: io::Error::other("injected post-spawn readiness failure"),
+                        process,
+                    },
+                ))
+            })
+        } else {
+            started
+        };
+        let process = match started {
             Ok(process) => process,
             Err(error) => match *error {
                 crate::recovery_custodian::StartError::BeforeSpawn(error) => return Err(error),
-                crate::recovery_custodian::StartError::AfterSpawn { error, process } => {
+                crate::recovery_custodian::StartError::AfterSpawn { error, mut process } => {
+                    // Closing the sole endpoint wakes any started custodian;
+                    // retaining the child does not imply fencing succeeded.
+                    drop(process.take_control());
                     self.custodian = Some(process);
                     return Err(error);
                 }
             },
         };
         self.custodian = Some(process);
+        // Take control before pidfd acquisition: any subsequent error closes
+        // the only endpoint while the custodian child itself remains retained.
+        let control = self
+            .custodian
+            .as_mut()
+            .expect("custodian retained")
+            .take_control()?;
         let identity = unsafe {
             self.custodian
                 .as_ref()
@@ -537,7 +569,7 @@ impl GuardedManager {
             .as_mut()
             .expect("watchdog retained")
             .death_monitor_live()?;
-        unsafe { self.install_custodian_monitor_once(timeout) }?;
+        unsafe { self.install_custodian_monitor_once(control, timeout) }?;
         self.custodian_monitor_live()?;
         Ok(())
     }
@@ -558,7 +590,11 @@ impl GuardedManager {
     /// Authenticate all distinct identities and cgroup handles, prevent cgroup
     /// migration, exclude other reapers, protect journal aliases and retain
     /// independent recovery throughout startup and every failure outcome.
-    pub unsafe fn install_custodian_monitor_once(&mut self, timeout: Duration) -> io::Result<()> {
+    unsafe fn install_custodian_monitor_once(
+        &mut self,
+        control: UnixStream,
+        timeout: Duration,
+    ) -> io::Result<()> {
         if self.custodian_monitor_attempted || timeout.is_zero() {
             return Err(io::Error::other(
                 "custodian monitor already attempted or invalid",
@@ -609,12 +645,20 @@ impl GuardedManager {
         #[cfg(test)]
         let fault = self.custodian_monitor_fault.take();
         #[cfg(test)]
+        let before_observe_fault = self.custodian_monitor_before_observe_fault.take();
+        #[cfg(test)]
         if self.custodian_monitor_fail_spawn {
             return Err(io::Error::other("injected custodian monitor spawn failure"));
         }
         std::thread::Builder::new()
             .name("custodian-loss-monitor".into())
             .spawn(move || {
+                let _control = control;
+                #[cfg(test)]
+                if let Some(resume) = before_observe_fault {
+                    let _ = resume.recv();
+                    return;
+                }
                 let observation = observe_custodian_exit(&watcher);
                 #[cfg(test)]
                 if let Some(resume) = fault {
@@ -1608,6 +1652,13 @@ mod tests {
 
     struct KillHandoffFixtureOnDrop(GuardedManager);
 
+    struct GroupMember(Child);
+    impl Drop for GroupMember {
+        fn drop(&mut self) {
+            stop_test_child(&mut self.0);
+        }
+    }
+
     impl KillHandoffFixtureOnDrop {
         fn cleanup_checked(&mut self) -> io::Result<()> {
             if self.0.owner.is_some() {
@@ -1668,6 +1719,25 @@ mod tests {
                 }
                 Ok(None) => return,
             }
+        }
+    }
+
+    fn wait_test_child_bounded(
+        child: &mut Child,
+        timeout: Duration,
+    ) -> io::Result<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "group member did not exit",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -2681,7 +2751,9 @@ mod tests {
             "custodian-success",
             "custodian-loss",
             "custodian-monitor-fault",
+            "custodian-monitor-fault-before-observe",
             "custodian-monitor-spawn-failure",
+            "custodian-post-spawn-failure",
             "custodian-dead-before-monitor",
             "custodian-failed-start",
         ] {
@@ -2696,7 +2768,9 @@ mod tests {
                     "custodian-success"
                         | "custodian-loss"
                         | "custodian-monitor-fault"
+                        | "custodian-monitor-fault-before-observe"
                         | "custodian-monitor-spawn-failure"
+                        | "custodian-post-spawn-failure"
                         | "custodian-dead-before-monitor"
                         | "custodian-failed-start"
                 ) && manager_owned
@@ -2896,12 +2970,20 @@ mod tests {
                     "custodian-success"
                         | "custodian-loss"
                         | "custodian-monitor-fault"
+                        | "custodian-monitor-fault-before-observe"
                         | "custodian-dead-before-monitor"
                 ) {
                     let (retained_channel, retained_peer) = UnixStream::pair()?;
-                    let fault_resume = if scenario == "custodian-monitor-fault" {
+                    let fault_resume = if matches!(
+                        scenario,
+                        "custodian-monitor-fault" | "custodian-monitor-fault-before-observe"
+                    ) {
                         let (sender, receiver) = mpsc::channel();
-                        guarded.0.custodian_monitor_fault = Some(receiver);
+                        if scenario == "custodian-monitor-fault" {
+                            guarded.0.custodian_monitor_fault = Some(receiver);
+                        } else {
+                            guarded.0.custodian_monitor_before_observe_fault = Some(receiver);
+                        }
                         Some(sender)
                     } else {
                         None
@@ -2952,7 +3034,23 @@ mod tests {
                         Some(expected.previous.clone())
                     );
                     if let Some(resume) = fault_resume {
-                        guarded.0.custodian_identity.as_ref().unwrap().kill()?;
+                        let mut group_member =
+                            if scenario == "custodian-monitor-fault-before-observe" {
+                                let process =
+                                    Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+                                let cleanup = GroupMember(process);
+                                std::fs::write(
+                                    group_dir.path().join("cgroup.procs"),
+                                    cleanup.0.id().to_string(),
+                                )?;
+                                assert!(guarded.0.cgroup.populated()?);
+                                Some(cleanup)
+                            } else {
+                                None
+                            };
+                        if scenario == "custodian-monitor-fault" {
+                            guarded.0.custodian_identity.as_ref().unwrap().kill()?;
+                        }
                         resume.send(()).map_err(io::Error::other)?;
                         let error = guarded
                             .0
@@ -2960,13 +3058,27 @@ mod tests {
                             .unwrap_err();
                         assert!(error.to_string().contains("disconnected"));
                         assert!(guarded.0.custodian_monitor_live().is_err());
+                        if scenario == "custodian-monitor-fault-before-observe" {
+                            guarded.0.manager.child.wait(Duration::from_secs(8))?;
+                            use std::os::unix::process::ExitStatusExt;
+                            let status = wait_test_child_bounded(
+                                &mut group_member.as_mut().unwrap().0,
+                                Duration::from_secs(8),
+                            )?;
+                            assert_eq!(status.signal(), Some(libc::SIGKILL));
+                            assert!(!guarded.0.cgroup.populated()?);
+                        }
                         assert_eq!(
                             guarded.0.journal.head_position()?,
                             Some(expected.previous.clone())
                         );
                         drop(retained_peer);
                         guarded.cleanup_checked()?;
-                        eprintln!("GUARDED_CUSTODIAN_MONITOR_DISCONNECTED=passed");
+                        if scenario == "custodian-monitor-fault-before-observe" {
+                            eprintln!("GUARDED_MONITOR_DISCONNECT_FENCED=passed");
+                        } else {
+                            eprintln!("GUARDED_CUSTODIAN_MONITOR_DISCONNECTED=passed");
+                        }
                         continue;
                     }
                     if matches!(scenario, "custodian-loss" | "custodian-dead-before-monitor") {
@@ -3003,7 +3115,10 @@ mod tests {
                     }
                     continue;
                 }
-                if scenario == "custodian-monitor-spawn-failure" {
+                if matches!(
+                    scenario,
+                    "custodian-monitor-spawn-failure" | "custodian-post-spawn-failure"
+                ) {
                     let (retained_channel, retained_peer) = UnixStream::pair()?;
                     unsafe {
                         guarded.0.retain_no_journal_owner_once(
@@ -3013,7 +3128,17 @@ mod tests {
                             None,
                         )?;
                     }
-                    guarded.0.custodian_monitor_fail_spawn = true;
+                    let mut group_member =
+                        GroupMember(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+                    std::fs::write(
+                        group_dir.path().join("cgroup.procs"),
+                        group_member.0.id().to_string(),
+                    )?;
+                    assert!(guarded.0.cgroup.populated()?);
+                    guarded.0.custodian_monitor_fail_spawn =
+                        scenario == "custodian-monitor-spawn-failure";
+                    guarded.0.custodian_fail_after_spawn =
+                        scenario == "custodian-post-spawn-failure";
                     let error = unsafe {
                         guarded.0.retain_custodian_once(
                             Path::new("/backwrap-recovery-custodian"),
@@ -3021,29 +3146,38 @@ mod tests {
                         )
                     }
                     .unwrap_err();
-                    assert!(
-                        error
-                            .to_string()
-                            .contains("injected custodian monitor spawn failure")
-                    );
-                    assert!(guarded.0.custodian.is_some());
-                    assert!(guarded.0.custodian_identity().is_some());
-                    assert!(guarded.0.custodian_monitor_live().is_err());
-                    assert!(
-                        unsafe {
-                            guarded
-                                .0
-                                .install_custodian_monitor_once(Duration::from_secs(8))
+                    assert!(error.to_string().contains(
+                        if scenario == "custodian-post-spawn-failure" {
+                            "injected post-spawn readiness failure"
+                        } else {
+                            "injected custodian monitor spawn failure"
                         }
-                        .is_err()
-                    );
+                    ));
+                    assert!(guarded.0.custodian.is_some());
+                    if scenario == "custodian-monitor-spawn-failure" {
+                        assert!(guarded.0.custodian_identity().is_some());
+                    } else {
+                        let identity = unsafe { guarded.0.custodian.as_ref().unwrap().identity() }?;
+                        assert!(identity.as_fd().as_raw_fd() >= 0);
+                    }
+                    assert!(guarded.0.custodian_monitor_live().is_err());
+                    guarded.0.manager.child.wait(Duration::from_secs(8))?;
+                    use std::os::unix::process::ExitStatusExt;
+                    let status =
+                        wait_test_child_bounded(&mut group_member.0, Duration::from_secs(8))?;
+                    assert_eq!(status.signal(), Some(libc::SIGKILL));
+                    assert!(!guarded.0.cgroup.populated()?);
                     assert_eq!(
                         guarded.0.journal.head_position()?,
                         Some(expected.previous.clone())
                     );
                     drop((retained_channel, retained_peer));
                     guarded.cleanup_checked()?;
-                    eprintln!("GUARDED_CUSTODIAN_MONITOR_SPAWN_FAILED=passed");
+                    if scenario == "custodian-post-spawn-failure" {
+                        eprintln!("GUARDED_CUSTODIAN_POST_SPAWN_FENCED=passed");
+                    } else {
+                        eprintln!("GUARDED_CUSTODIAN_MONITOR_SPAWN_FAILED=passed");
+                    }
                     continue;
                 }
                 if scenario == "custodian-failed-start" {
