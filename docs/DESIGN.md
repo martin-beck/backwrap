@@ -28,6 +28,15 @@ guardian custody and exclusive writer fencing before handoff; observations of
 the journal do not prove these obligations. This mode does not connect the
 guardian or independently establish recovery authority.
 
+The retained guarded manager exposes a single gated workspace preparation
+operation for future runtime composition. It checks retained guardian and
+watchdog observations before and after the existing manager preparation;
+the checks are sequential and do not prove continuous custody. Errors retain
+the manager, journal and cgroup, and even a premature call consumes the
+single attempt. This operation does not authorize an owner intent, payload,
+recovery or cleanup. Protected paths, exclusive writers and independent
+failure recovery remain caller obligations.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,
