@@ -176,8 +176,16 @@ fn launcher() -> io::Result<()> {
     }
     .map_err(|_| io::Error::other("manager spawn failed"))?;
     let mut cleanup = super::tests::KillHandoffFixtureOnDrop(
-        unsafe { GuardedManager::new(journal, group, manager) }
-            .map_err(|_| io::Error::other("guarded manager rejected"))?,
+        match unsafe { GuardedManager::new(journal, group, manager) } {
+            Ok(guarded) => guarded,
+            Err(mut failure) => {
+                failure.manager.child_mut().kill()?;
+                failure.manager.child_mut().wait(Duration::from_secs(3))?;
+                return Err(io::Error::other(
+                    "guarded manager rejected after manager cleanup",
+                ));
+            }
+        },
     );
     let guarded = &mut cleanup.0;
     unsafe {
@@ -231,6 +239,7 @@ fn launcher() -> io::Result<()> {
         channel.send(b"X")?;
         drop(payload);
         cleanup.cleanup_checked()?;
+        channel.send(b"C")?;
         return Err(io::Error::other("injected partial identity transfer"));
     }
     for fd in [
@@ -322,6 +331,10 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     if std::env::var_os("BACKWRAP_DEATH_EXPECT_PARTIAL").is_some() {
         let error = crate::supervisor_transfer::receive(&channel).unwrap_err();
         assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+        let mut cleaned = [0];
+        if channel.recv(&mut cleaned)? != 1 || cleaned != *b"C" {
+            return Err(io::Error::other("partial cleanup not confirmed"));
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = launcher.0.try_wait()? {
