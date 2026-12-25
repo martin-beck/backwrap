@@ -6,7 +6,7 @@
 use std::io::{self, Read};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use backwrap::manager_process::{ManagerPaths, ManagerProcess, StartError};
@@ -73,6 +73,12 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
         .prefix("custodian-real-")
         .tempdir_in(cgroups)?;
     let group = unsafe { Cgroup::open(group_dir.path()) }?;
+    let mut payload = ChildCleanup(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+    std::fs::write(
+        group_dir.path().join("cgroup.procs"),
+        payload.0.id().to_string(),
+    )?;
+    assert!(group.populated()?);
     let journal_path = root.path().join("journal");
     std::fs::create_dir(&journal_path)?;
     std::fs::create_dir(journal_path.join("entries"))?;
@@ -171,6 +177,19 @@ fn custodian_fences_real_manager_after_real_guardian_exit() -> io::Result<()> {
     assert_eq!(status, *b"F");
     manager.0.child_mut().wait(Duration::from_secs(3))?;
     assert!(!group.populated()?);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if payload.0.try_wait()?.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "payload not reaped",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(journal.head()?.unwrap(), initial);
     assert!(journal.pending_transition()?.is_none());
     assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
