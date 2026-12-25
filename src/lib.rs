@@ -33,7 +33,7 @@ mod manager_fixture;
 mod manager_live_writer_fixture;
 #[cfg(target_os = "linux")]
 pub mod manager_observer;
-#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod manager_observer_composition;
 #[cfg(target_os = "linux")]
 pub mod manager_process;
