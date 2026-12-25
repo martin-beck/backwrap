@@ -156,6 +156,16 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         fi
     fi
     if [ "$result" -eq 0 ]; then
+        [ -x /custodian-manager-test ] || result=1
+        if [ -x /custodian-manager-test ]; then
+            BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /custodian-manager-test --ignored --exact custodian_fences_real_manager_after_real_guardian_exit --nocapture > /tmp/custodian-manager.log 2>&1 || result=$?
+            cat /tmp/custodian-manager.log
+            grep -q "^test custodian_fences_real_manager_after_real_guardian_exit ... ok$" /tmp/custodian-manager.log || result=1
+            grep -q "^CUSTODIAN_REAL_MANAGER_GUARDIAN_FENCE=passed$" /tmp/custodian-manager.log || result=1
+            grep -q "test result: ok. 1 passed; 0 failed" /tmp/custodian-manager.log || result=1
+        fi
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_REQUIRE_LANDLOCK_V5=1 /identity-test --exact manager_observer::tests::write_denial_blocks_aliases_and_rename_but_not_inherited_fd --nocapture > /tmp/owner-write-denial.log 2>&1 || result=$?
         cat /tmp/owner-write-denial.log
         grep -q "^test manager_observer::tests::write_denial_blocks_aliases_and_rename_but_not_inherited_fd ... ok$" /tmp/owner-write-denial.log || result=1
