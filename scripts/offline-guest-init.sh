@@ -146,6 +146,15 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::real_guardian_manager_observer_stays_gated --nocapture > /tmp/guarded-observer.log 2>&1 || result=$?
+        cat /tmp/guarded-observer.log
+        grep -q "^test manager_process::tests::real_guardian_manager_observer_stays_gated ... ok$" /tmp/guarded-observer.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guarded-observer.log || result=1
+        for scenario in success mismatch manager-death guardian-death; do
+            grep -q "^GUARDED_OBSERVER_SCENARIO_PASSED=$scenario$" /tmp/guarded-observer.log || result=1
+        done
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::guarded_initialized_manager_fences_after_manager_death --nocapture > /tmp/guarded-manager.log 2>&1 || result=$?
         cat /tmp/guarded-manager.log
         grep -q "^test manager_process::tests::guarded_initialized_manager_fences_after_manager_death ... ok$" /tmp/guarded-manager.log || result=1
