@@ -173,6 +173,8 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
         grep -q "^GUARDED_OBSERVER_SCENARIO_PASSED=probe-unavailable owner=true$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_OBSERVER_SCENARIO_PASSED=landlock-unavailable owner=true$" /tmp/guarded-observer.log || result=1
+        grep -q "^RETAINED_OWNER_FENCE=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^UNIDENTIFIED_OWNER_RETAINED=passed$" /tmp/guarded-observer.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::guarded_initialized_manager_fences_after_manager_death --nocapture > /tmp/guarded-manager.log 2>&1 || result=$?

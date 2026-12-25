@@ -66,6 +66,9 @@ pub struct GuardedManager {
     fenced: bool,
     guardian_fence_attempted: bool,
     guardian_fenced: bool,
+    owner: Option<OwnedChild>,
+    owner_without_identity: Option<Child>,
+    owner_attempted: bool,
     #[cfg(test)]
     recovery_attempted: bool,
     #[cfg(test)]
@@ -126,6 +129,9 @@ impl GuardedManager {
             fenced: false,
             guardian_fence_attempted: false,
             guardian_fenced: false,
+            owner: None,
+            owner_without_identity: None,
+            owner_attempted: false,
             #[cfg(test)]
             recovery_attempted: false,
             #[cfg(test)]
@@ -304,7 +310,7 @@ impl GuardedManager {
     /// does not authorize payload execution or establish complete fencing.
     /// An optional diagnostic probe is opened for write only after Landlock is
     /// installed, and must fail with EACCES before any intent is sent.
-    pub unsafe fn spawn_no_journal_owner(
+    unsafe fn spawn_no_journal_owner(
         &mut self,
         executable: &Path,
         channel: &UnixStream,
@@ -313,6 +319,103 @@ impl GuardedManager {
         probe: Option<&Path>,
     ) -> io::Result<Child> {
         unsafe { self.spawn_no_journal_child(executable, channel, bootstrap, target, true, probe) }
+    }
+
+    /// Retain the exact no-journal owner and its pidfd before any bootstrap.
+    /// Identity acquisition failure retains the raw child, never an empty slot.
+    /// This does not start the independent custodian or authorize an intent.
+    ///
+    /// # Safety
+    /// In addition to the spawn contract, exclude SIGCHLD auto-reaping and all
+    /// competing waiters from before spawn until the retained child is reaped.
+    pub unsafe fn retain_no_journal_owner_once(
+        &mut self,
+        executable: &Path,
+        channel: &UnixStream,
+        bootstrap: &UnixStream,
+        target: &Path,
+        probe: Option<&Path>,
+    ) -> io::Result<()> {
+        unsafe {
+            self.retain_no_journal_owner_with(
+                executable,
+                channel,
+                bootstrap,
+                target,
+                probe,
+                |child| OwnedChild::acquire(child),
+            )
+        }
+    }
+
+    unsafe fn retain_no_journal_owner_with(
+        &mut self,
+        executable: &Path,
+        channel: &UnixStream,
+        bootstrap: &UnixStream,
+        target: &Path,
+        probe: Option<&Path>,
+        acquire: impl FnOnce(Child) -> Result<OwnedChild, crate::pidfd_lifecycle::AcquireError>,
+    ) -> io::Result<()> {
+        if self.owner_attempted {
+            return Err(io::Error::other(
+                "no-journal owner launch already attempted",
+            ));
+        }
+        self.owner_attempted = true;
+        let child =
+            unsafe { self.spawn_no_journal_owner(executable, channel, bootstrap, target, probe) }?;
+        match acquire(child) {
+            Ok(child) => {
+                self.owner = Some(child);
+                Ok(())
+            }
+            Err(error) => {
+                self.owner_without_identity = Some(error.child);
+                Err(error.error)
+            }
+        }
+    }
+
+    /// Borrow the exact retained owner pidfd for a separately authenticated custodian.
+    pub fn no_journal_owner_identity(&self) -> Option<BorrowedFd<'_>> {
+        self.owner.as_ref().map(|child| child.identity().as_fd())
+    }
+
+    /// Recover the raw child when pidfd acquisition failed. The caller must
+    /// retain wait ownership and independently resolve its lifecycle.
+    pub fn take_unidentified_no_journal_owner(&mut self) -> Option<Child> {
+        self.owner_without_identity.take()
+    }
+
+    /// Fence and reap the retained owner without discarding it on failure.
+    /// This does not fence any other journal writer or its descendants.
+    pub fn fence_no_journal_owner(&mut self, timeout: Duration) -> io::Result<()> {
+        self.fence_no_journal_owner_with(
+            timeout,
+            |owner| owner.kill(),
+            |owner, timeout| owner.wait(timeout).map(|_| ()),
+        )
+    }
+
+    fn fence_no_journal_owner_with(
+        &mut self,
+        timeout: Duration,
+        kill: impl FnOnce(&OwnedChild) -> io::Result<()>,
+        wait: impl FnOnce(&mut OwnedChild, Duration) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let owner = self
+            .owner
+            .as_mut()
+            .ok_or_else(|| io::Error::other("identified owner unavailable"))?;
+        if let Err(error) = kill(owner) {
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        wait(owner, timeout)?;
+        self.owner = None;
+        Ok(())
     }
 
     unsafe fn spawn_no_journal_child(
@@ -2300,6 +2403,101 @@ mod tests {
                 unsafe { guarded.0.prepare_fixture_once() }?;
                 let (observer_channel, manager_peer) = UnixStream::pair()?;
                 let (mut launcher, observer_bootstrap) = UnixStream::pair()?;
+                if scenario == "mismatch" && manager_owned {
+                    let (failed_channel, failed_peer) = UnixStream::pair()?;
+                    let (mut failed_launcher, failed_bootstrap) = UnixStream::pair()?;
+                    failed_launcher.set_read_timeout(Some(Duration::from_secs(8)))?;
+                    let error = unsafe {
+                        guarded.0.retain_no_journal_owner_with(
+                            Path::new("/backwrap-transaction-owner"),
+                            &failed_channel,
+                            &failed_bootstrap,
+                            &target,
+                            None,
+                            |child| {
+                                Err(crate::pidfd_lifecycle::AcquireError {
+                                    child,
+                                    error: io::Error::other("injected pidfd failure"),
+                                })
+                            },
+                        )
+                    }
+                    .unwrap_err();
+                    assert_eq!(error.to_string(), "injected pidfd failure");
+                    drop(failed_channel);
+                    drop(failed_bootstrap);
+                    let mut ready = [0];
+                    failed_launcher.read_exact(&mut ready)?;
+                    assert_eq!(&ready, b"R");
+                    let mut raw = BoundedObserver(
+                        guarded
+                            .0
+                            .take_unidentified_no_journal_owner()
+                            .expect("raw owner retained"),
+                    );
+                    assert!(raw.0.try_wait()?.is_none());
+                    stop_and_reap_test_child(&mut raw.0)?;
+                    drop(failed_peer);
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(expected.previous.clone())
+                    );
+                    eprintln!("UNIDENTIFIED_OWNER_RETAINED=passed");
+                }
+                if scenario == "success" && manager_owned {
+                    let (retained_channel, retained_peer) = UnixStream::pair()?;
+                    let (mut retained_launcher, retained_bootstrap) = UnixStream::pair()?;
+                    retained_launcher.set_read_timeout(Some(Duration::from_secs(8)))?;
+                    unsafe {
+                        guarded.0.retain_no_journal_owner_once(
+                            Path::new("/backwrap-transaction-owner"),
+                            &retained_channel,
+                            &retained_bootstrap,
+                            &target,
+                            None,
+                        )?
+                    };
+                    drop(retained_channel);
+                    drop(retained_bootstrap);
+                    let mut ready = [0];
+                    retained_launcher.read_exact(&mut ready)?;
+                    assert_eq!(&ready, b"R");
+                    assert!(guarded.0.no_journal_owner_identity().is_some());
+                    let error = guarded
+                        .0
+                        .fence_no_journal_owner_with(
+                            Duration::from_millis(1),
+                            |_| Ok(()),
+                            |_, _| {
+                                Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "injected wait timeout",
+                                ))
+                            },
+                        )
+                        .unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    assert!(guarded.0.no_journal_owner_identity().is_some());
+                    assert!(
+                        unsafe {
+                            guarded.0.retain_no_journal_owner_once(
+                                Path::new("/backwrap-transaction-owner"),
+                                &retained_peer,
+                                &retained_launcher,
+                                &target,
+                                None,
+                            )
+                        }
+                        .is_err()
+                    );
+                    guarded.0.fence_no_journal_owner(Duration::from_secs(3))?;
+                    assert!(guarded.0.no_journal_owner_identity().is_none());
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(expected.previous.clone())
+                    );
+                    eprintln!("RETAINED_OWNER_FENCE=passed");
+                }
                 let wrong_target = parent.path().join("wrong-target");
                 std::fs::create_dir(&wrong_target)?;
                 let probe = if scenario == "probe-unavailable" {
