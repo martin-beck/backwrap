@@ -768,6 +768,29 @@ impl GuardedManager {
         executable: &Path,
         timeout: Duration,
     ) -> io::Result<()> {
+        unsafe { self.retain_custodian_inner(executable, None, timeout) }
+    }
+
+    /// Retain the custodian with a protected status-only reconnection listener.
+    ///
+    /// # Safety
+    /// Satisfy `retain_custodian_once` and protect/authenticate the listener
+    /// and clients. The status never authorizes recovery or execution.
+    pub unsafe fn retain_custodian_with_status_once(
+        &mut self,
+        executable: &Path,
+        listener: &std::os::unix::net::UnixListener,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        unsafe { self.retain_custodian_inner(executable, Some(listener), timeout) }
+    }
+
+    unsafe fn retain_custodian_inner(
+        &mut self,
+        executable: &Path,
+        listener: Option<&std::os::unix::net::UnixListener>,
+        timeout: Duration,
+    ) -> io::Result<()> {
         if self.custodian_attempted {
             return Err(io::Error::other("custodian launch already attempted"));
         }
@@ -811,13 +834,24 @@ impl GuardedManager {
             watchdog: &watchdog,
         };
         let started = unsafe {
-            crate::recovery_custodian::CustodianProcess::spawn_with_journal(
-                executable,
-                &self.cgroup,
-                &identities,
-                &self.journal,
-                timeout,
-            )
+            if let Some(listener) = listener {
+                crate::recovery_custodian::CustodianProcess::spawn_with_journal_status(
+                    executable,
+                    &self.cgroup,
+                    &identities,
+                    &self.journal,
+                    listener,
+                    timeout,
+                )
+            } else {
+                crate::recovery_custodian::CustodianProcess::spawn_with_journal(
+                    executable,
+                    &self.cgroup,
+                    &identities,
+                    &self.journal,
+                    timeout,
+                )
+            }
         };
         #[cfg(test)]
         let started = if self.custodian_fail_after_spawn {

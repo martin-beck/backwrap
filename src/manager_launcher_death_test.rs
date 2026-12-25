@@ -8,7 +8,7 @@ use crate::process_lifecycle::Cgroup;
 use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -213,9 +213,12 @@ fn launcher() -> io::Result<()> {
     if ready != *b"R" {
         return Err(io::Error::other("owner not ready"));
     }
+    let status_listener = UnixListener::bind(root.join("custodian-status.sock"))?;
+    status_listener.set_nonblocking(true)?;
     unsafe {
-        guarded.retain_custodian_once(
+        guarded.retain_custodian_with_status_once(
             Path::new("/backwrap-recovery-custodian"),
+            &status_listener,
             Duration::from_secs(8),
         )
     }?;
@@ -389,6 +392,24 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let stream = UnixStream::connect(root.path().join("custodian-status.sock"))?;
+        match crate::custodian_recovery_status::observe(stream, Duration::from_millis(250)) {
+            Ok(status) => break status,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) && Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    assert!(status.manager_and_group_fenced);
+    eprintln!("CUSTODIAN_STATUS_AFTER_LAUNCHER_DEATH=passed");
     stop_pidfd(&identities.0[3])?;
     wait_pidfd(&identities.0[3], Duration::from_secs(10))?;
     stop_pidfd(&identities.0[4])?;
