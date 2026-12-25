@@ -7,6 +7,8 @@
 pub mod capabilities;
 pub mod config;
 #[cfg(target_os = "linux")]
+pub mod custodian_recovery_status;
+#[cfg(target_os = "linux")]
 pub mod descriptors;
 pub mod doctor;
 pub mod durable_rollback;
