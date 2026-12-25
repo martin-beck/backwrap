@@ -154,11 +154,12 @@ mod tests {
 
     struct FixtureOwner(Option<crate::transaction_owner::GatedOwnerLaunch>);
 
-    impl Drop for FixtureOwner {
-        fn drop(&mut self) {
+    impl FixtureOwner {
+        fn cleanup(&mut self) -> io::Result<()> {
             let Some(launch) = self.0.as_mut() else {
-                return;
+                return Ok(());
             };
+            let mut failed = false;
             if let Some(guardian) = launch.guardian_mut() {
                 let child = guardian.child_mut();
                 let _ = child.kill();
@@ -171,6 +172,7 @@ mod tests {
                         }
                         result => {
                             eprintln!("fixture guardian cleanup unresolved: {result:?}");
+                            failed = true;
                             break;
                         }
                     }
@@ -179,6 +181,24 @@ mod tests {
             let _ = launch.owner_mut().kill();
             if let Err(error) = launch.owner_mut().wait(Duration::from_secs(3)) {
                 eprintln!("fixture owner cleanup unresolved: {error}");
+                failed = true;
+            }
+            if failed {
+                Err(io::Error::other("fixture child cleanup unresolved"))
+            } else {
+                self.0 = None;
+                Ok(())
+            }
+        }
+    }
+
+    impl Drop for FixtureOwner {
+        fn drop(&mut self) {
+            if let Err(error) = self.cleanup() {
+                eprintln!("{error}");
+                if !std::thread::panicking() {
+                    panic!("fixture children were not reaped");
+                }
             }
         }
     }
@@ -771,7 +791,7 @@ mod tests {
         use std::path::Path;
         use std::process::Command;
 
-        for scenario in ["published", "rejected", "lost-response"] {
+        for scenario in ["published", "rejected", "lost-response", "retained-error"] {
             let group_dir = tempfile::Builder::new()
                 .prefix("external-owner-group-")
                 .tempdir_in(
@@ -856,7 +876,11 @@ mod tests {
             let launch = retained.0.take().expect("retained owner");
             let prepared = unsafe {
                 launch.prepare_and_authorize(
-                    Path::new("/backwrap-transaction-guardian"),
+                    Path::new(if scenario == "retained-error" {
+                        "/backwrap-missing-guardian"
+                    } else {
+                        "/backwrap-transaction-guardian"
+                    }),
                     parent.path(),
                     Duration::from_secs(12),
                 )
@@ -866,6 +890,13 @@ mod tests {
                 Err(error) => {
                     let message = format!("owner preparation: {}", error.error);
                     retained.0 = Some(*error.launch);
+                    retained.cleanup()?;
+                    if scenario == "retained-error" {
+                        assert!(!marker.exists());
+                        assert_eq!(std::fs::read(source.join("file"))?, b"before");
+                        eprintln!("EXTERNAL_OWNER_SCENARIO_PASSED={scenario}");
+                        continue;
+                    }
                     return Err(io::Error::other(message).into());
                 }
             }
@@ -898,6 +929,7 @@ mod tests {
             assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
             assert_eq!(std::fs::read(source.join("file"))?, b"before");
             assert!(launch.guardian_alive()?);
+            retained.cleanup()?;
             eprintln!("EXTERNAL_OWNER_SCENARIO_PASSED={scenario}");
         }
         Ok(())
