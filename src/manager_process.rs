@@ -344,7 +344,8 @@ impl GuardedManager {
 
     /// Prepare and observe the retained workspace once, without permitting
     /// owner intents, payload execution, recovery or cleanup. A failed gate,
-    /// preparation, or observation leaves the retained state unresolved.
+    /// preparation, or observation leaves the retained state unresolved and
+    /// consumes the sole attempt, including calls made before handoff.
     ///
     /// # Safety
     /// Preserve the constructor and handoff contracts, including independent
@@ -2934,7 +2935,10 @@ mod tests {
                         guarded.0.journal.head_position()?,
                         Some(expected.previous.clone())
                     );
-                    assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+                    match unsafe { ProtectedJournal::open(&journal_path) } {
+                        Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                        Ok(_) => panic!("retained journal lock was unexpectedly available"),
+                    }
                     assert!(
                         unsafe { guarded.0.prepare_gated_workspace_once() }
                             .unwrap_err()

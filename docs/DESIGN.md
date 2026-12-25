@@ -32,8 +32,8 @@ The retained guarded manager exposes a single gated workspace preparation
 operation for future runtime composition. It checks retained guardian and
 watchdog observations before and after the existing manager preparation;
 the checks are sequential and do not prove continuous custody. Errors retain
-the manager, journal and cgroup, and a manager preparation attempt is never
-repeated. This operation does not authorize an owner intent, payload,
+the manager, journal and cgroup, and even a premature call consumes the
+single attempt. This operation does not authorize an owner intent, payload,
 recovery or cleanup. Protected paths, exclusive writers and independent
 failure recovery remain caller obligations.
 
