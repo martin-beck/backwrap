@@ -55,6 +55,9 @@ fi
 cp "$fixture_supervisor" "$root/backwrap-fixture-supervisor"
 cp "$restricted_payload" "$root/backwrap-restricted-payload"
 cp "$guardian" "$root/backwrap-transaction-guardian"
+if [ -n "${BACKWRAP_GUARDIAN_START_TEST:-}" ]; then
+    cp "$BACKWRAP_GUARDIAN_START_TEST" "$root/guardian-start-test"
+fi
 cp "$owner" "$root/backwrap-transaction-owner"
 cp "$offline_supervisor" "$root/backwrap-offline-supervisor"
 cp "$storage_manager" "$root/backwrap-storage-manager"
