@@ -66,6 +66,48 @@ impl StorageManager {
         })
     }
 
+    /// Adopt an independently initialized preparing journal without publishing.
+    ///
+    /// # Safety
+    /// The caller must meet `from_protected_journal` obligations, establish
+    /// durable initialization and cgroup association, and independently resolve
+    /// every previous ambiguous publication before transferring this journal.
+    /// The guardian must retain independent custody and fence all writers on
+    /// failure. The observed head alone is not proof of those requirements.
+    pub unsafe fn from_initialized_journal(
+        journal: ProtectedJournal,
+        transaction: String,
+    ) -> Result<Self, ManagerConstructionError> {
+        let expected = JournalPosition {
+            sequence: 0,
+            record: Record {
+                version: 1,
+                transaction_id: transaction.clone(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            },
+        };
+        let validation = expected.record.validate().and_then(|()| {
+            if journal.head_position()?.as_ref() != Some(&expected)
+                || journal.pending_transition()?.is_some()
+            {
+                return Err(io::Error::other(
+                    "journal is not the expected initial position",
+                ));
+            }
+            Ok(())
+        });
+        if let Err(error) = validation {
+            return Err(ManagerConstructionError { error, journal });
+        }
+        let owner = unsafe { DescriptorStorageOwner::new(journal, transaction.clone()) };
+        Ok(Self {
+            owner,
+            transaction,
+            phase: Phase::Initialized,
+        })
+    }
+
     /// Open an existing private journal for one new transaction.
     ///
     /// # Safety
@@ -239,6 +281,93 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         drop(failure.journal);
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn initialized_manager_adopts_exact_initial_position_without_republication() -> io::Result<()> {
+        let root = root()?;
+        let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "managed".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+        let mut manager =
+            unsafe { StorageManager::from_initialized_journal(journal, "managed".into()) }
+                .map_err(|failure| failure.error)?;
+        assert_eq!(manager.head_position()?.unwrap().record, initial);
+        assert!(manager.initialize().is_err());
+        assert_eq!(manager.head_position()?.unwrap().sequence, 0);
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(manager);
+        Ok(())
+    }
+
+    #[test]
+    fn initialized_manager_rejects_mismatches_and_retains_lock() -> io::Result<()> {
+        for scenario in [
+            "empty",
+            "transaction",
+            "backend",
+            "state",
+            "intent",
+            "valid-intent",
+        ] {
+            let root = root()?;
+            let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+            let initial = Record {
+                version: 1,
+                transaction_id: "managed".into(),
+                backend: if scenario == "backend" {
+                    Backend::Btrfs
+                } else {
+                    Backend::BtrfsOverlay
+                },
+                state: State::Preparing,
+            };
+            if scenario != "empty" {
+                unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+            }
+            if scenario == "state" {
+                unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+            }
+            if scenario == "intent" {
+                std::fs::write(root.path().join("transition-intent.json"), b"malformed")?;
+            }
+            if scenario == "valid-intent" {
+                let intent = crate::transaction_record::TransitionIntent {
+                    version: 1,
+                    previous: JournalPosition {
+                        sequence: 0,
+                        record: initial.clone(),
+                    },
+                    target: JournalPosition {
+                        sequence: 1,
+                        record: initial.transition(State::Active)?,
+                    },
+                    recovery: false,
+                };
+                std::fs::write(
+                    root.path().join("transition-intent.json"),
+                    serde_json::to_vec(&intent)?,
+                )?;
+            }
+            let name = if scenario == "transaction" {
+                "other"
+            } else {
+                "managed"
+            };
+            let failure =
+                match unsafe { StorageManager::from_initialized_journal(journal, name.into()) } {
+                    Ok(_) => panic!("accepted {scenario}"),
+                    Err(failure) => failure,
+                };
+            assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+            drop(failure.journal);
+        }
         Ok(())
     }
 
