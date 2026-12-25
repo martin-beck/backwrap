@@ -44,8 +44,109 @@ pub struct ManagerProcess {
     pinned_source: std::fs::File,
     pinned_parent: std::fs::File,
     managed: bool,
+    initialized: bool,
     handoff_attempted: bool,
     adopted: bool,
+}
+
+/// Retains the launcher-owned manager, guardian, cgroup and journal together.
+/// This diagnostic composition does not authorize a payload or cleanup.
+#[must_use = "retain all manager recovery authority on every outcome"]
+pub struct GuardedManager {
+    journal: crate::transaction_record::ProtectedJournal,
+    cgroup: crate::process_lifecycle::Cgroup,
+    manager: ManagerProcess,
+    guardian: Option<crate::supervisor_recovery::ManagerGuardianProcess>,
+    attempted: bool,
+    handed_off: bool,
+}
+
+/// A rejected composition returns all original custody to the caller.
+#[must_use = "retain journal, cgroup and manager after rejected composition"]
+pub struct GuardedManagerError {
+    pub journal: crate::transaction_record::ProtectedJournal,
+    pub cgroup: crate::process_lifecycle::Cgroup,
+    pub manager: ManagerProcess,
+}
+
+impl GuardedManager {
+    /// Retain the handles before any journal handoff.
+    ///
+    /// # Safety
+    /// Authenticate all handles and paths; ensure the manager is gated, the
+    /// journal is durably initialized and cgroup-bound, and no other writer or
+    /// reaper exists. Retain independent recovery for guardian death.
+    pub unsafe fn new(
+        journal: crate::transaction_record::ProtectedJournal,
+        cgroup: crate::process_lifecycle::Cgroup,
+        manager: ManagerProcess,
+    ) -> Result<Self, Box<GuardedManagerError>> {
+        if !manager.initialized || manager.handoff_attempted || manager.attempted {
+            return Err(Box::new(GuardedManagerError {
+                journal,
+                cgroup,
+                manager,
+            }));
+        }
+        Ok(Self {
+            journal,
+            cgroup,
+            manager,
+            guardian: None,
+            attempted: false,
+            handed_off: false,
+        })
+    }
+
+    /// Establish guardian custody before handing the journal to the manager.
+    /// An error is ambiguous and retains all handles; this is never retried.
+    ///
+    /// # Safety
+    /// Satisfy the constructor and guardian spawn contracts; protect the exact
+    /// executable, channel and cgroup, exclude migration and all other writers,
+    /// and independently recover if either child or launcher dies.
+    pub unsafe fn handoff_once(&mut self, executable: &Path, timeout: Duration) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "guarded manager handoff already attempted",
+            ));
+        }
+        self.attempted = true;
+        self.journal.verify_cgroup_identity(&self.cgroup)?;
+        let guardian = unsafe {
+            crate::supervisor_recovery::ManagerGuardianProcess::spawn(
+                executable,
+                &self.cgroup,
+                &self.journal,
+                self.manager.child.identity().as_fd(),
+                timeout,
+            )
+        }?;
+        self.guardian = Some(guardian);
+        self.guardian
+            .as_mut()
+            .expect("guardian retained")
+            .readiness_once()?;
+        unsafe { self.manager.handoff_journal_once(&self.journal) }?;
+        self.handed_off = true;
+        Ok(())
+    }
+
+    /// Fixture-only preparation cannot authorize payload execution or cleanup.
+    #[cfg(test)]
+    unsafe fn prepare_fixture_once(&mut self) -> io::Result<()> {
+        if !self.handed_off {
+            return Err(io::Error::other("guarded manager handoff incomplete"));
+        }
+        let guardian = self
+            .guardian
+            .as_mut()
+            .ok_or_else(|| io::Error::other("guardian unavailable"))?;
+        if guardian.child_mut().try_wait()?.is_some() {
+            return Err(io::Error::other("guardian exited before preparation"));
+        }
+        self.manager.prepare_once()
+    }
 }
 
 fn send_status(channel: &UnixDatagram) -> io::Result<()> {
@@ -187,6 +288,7 @@ impl ManagerProcess {
             pinned_source,
             pinned_parent,
             managed,
+            initialized,
             handoff_attempted: false,
             adopted: false,
         })
@@ -838,6 +940,7 @@ mod tests {
             pinned_source: std::fs::File::open("/").unwrap(),
             pinned_parent: std::fs::File::open("/").unwrap(),
             managed: false,
+            initialized: false,
             handoff_attempted: false,
             adopted: false,
         });
@@ -879,6 +982,7 @@ mod tests {
             pinned_source,
             pinned_parent,
             managed: false,
+            initialized: false,
             handoff_attempted: false,
             adopted: false,
         }))
@@ -1062,6 +1166,145 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
         drop(guardian_lock);
         assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires execed helper, cgroup and disposable Btrfs guest"]
+    fn guarded_initialized_manager_fences_after_manager_death() -> io::Result<()> {
+        use crate::process_lifecycle::Cgroup;
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::Builder::new()
+            .prefix("guarded-manager-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let group_dir = tempfile::Builder::new()
+            .prefix("guarded-manager-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                    .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+            )?;
+        let group = unsafe { Cgroup::open(group_dir.path()) }?;
+        let source = parent.path().join("source");
+        assert!(
+            Command::new("/usr/bin/btrfs")
+                .args(["subvolume", "create"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        std::fs::write(source.join("file"), b"baseline")?;
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target)?;
+        let journal_path = new_journal(parent.path(), "journal")?;
+        let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "guarded".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+        unsafe { journal.publish_cgroup_identity("guarded", &group) }.map_err(io::Error::other)?;
+        let paths = ManagerPaths {
+            journal: &journal_path,
+            source: &source,
+            parent: parent.path(),
+            target: &target,
+            transaction: "guarded",
+        };
+        let manager = match unsafe {
+            ManagerProcess::spawn_initialized(
+                Path::new("/backwrap-storage-manager"),
+                &paths,
+                Duration::from_secs(10),
+            )
+        } {
+            Ok(manager) => manager,
+            Err(_) => panic!("manager spawn failed"),
+        };
+        let invalid_paths = ManagerPaths {
+            journal: Path::new("/"),
+            source: Path::new("/"),
+            parent: Path::new("/"),
+            target: Path::new("/"),
+            transaction: "invalid",
+        };
+        let mut journal = journal;
+        let mut group = group;
+        for scenario in ["unmanaged", "handoff", "attempted"] {
+            let mut invalid = match unsafe {
+                ManagerProcess::spawn(
+                    Path::new("/backwrap-storage-manager"),
+                    &invalid_paths,
+                    Duration::from_secs(3),
+                )
+            } {
+                Ok(manager) => manager,
+                Err(_) => panic!("invalid manager fixture failed to spawn"),
+            };
+            invalid.initialized = scenario != "unmanaged";
+            invalid.handoff_attempted = scenario == "handoff";
+            invalid.attempted = scenario == "attempted";
+            let mut failure = match unsafe { GuardedManager::new(journal, group, invalid) } {
+                Ok(_) => panic!("accepted {scenario} manager"),
+                Err(failure) => failure,
+            };
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            assert!(failure.cgroup.matches_path(group_dir.path())?);
+            failure.manager.child.kill()?;
+            failure.manager.child.wait(Duration::from_secs(3))?;
+            let GuardedManagerError {
+                journal: returned_journal,
+                cgroup: returned_group,
+                manager: _invalid,
+            } = *failure;
+            journal = returned_journal;
+            group = returned_group;
+        }
+        let mut guarded = match unsafe { GuardedManager::new(journal, group, manager) } {
+            Ok(guarded) => guarded,
+            Err(_) => panic!("manager was not gated"),
+        };
+        assert!(unsafe { guarded.prepare_fixture_once() }.is_err());
+        unsafe {
+            guarded.handoff_once(
+                Path::new("/backwrap-transaction-guardian"),
+                Duration::from_secs(3),
+            )
+        }?;
+        assert!(
+            unsafe {
+                guarded.handoff_once(
+                    Path::new("/backwrap-transaction-guardian"),
+                    Duration::from_secs(3),
+                )
+            }
+            .is_err()
+        );
+        unsafe { guarded.prepare_fixture_once() }?;
+        assert_eq!(guarded.journal.head_position()?.unwrap().record, initial);
+        let mut payload = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        std::fs::write(
+            group_dir.path().join("cgroup.procs"),
+            payload.id().to_string(),
+        )?;
+        guarded.manager.child.kill()?;
+        guarded.manager.child.wait(Duration::from_secs(3))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while guarded.cgroup.populated()? {
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::other("guardian did not fence group"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        payload.wait()?;
+        assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+        let guardian = guarded.guardian.as_mut().expect("guardian retained");
+        guardian.child_mut().kill()?;
+        guardian.child_mut().wait()?;
         Ok(())
     }
 
