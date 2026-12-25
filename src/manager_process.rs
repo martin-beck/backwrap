@@ -76,6 +76,10 @@ pub struct GuardedManager {
     owner_bootstrap: Option<UnixStream>,
     owner_responder: Option<UnixStream>,
     owner_attempted: bool,
+    worker_attempted: bool,
+    gated_worker: Option<crate::supervisor_recovery::GatedWorker>,
+    #[cfg(test)]
+    worker_before_placement_fault: bool,
     retained_exchange_attempted: bool,
     #[cfg(test)]
     retained_exchange_fault: Option<RetainedExchangeFault>,
@@ -243,6 +247,10 @@ impl GuardedManager {
             owner_bootstrap: None,
             owner_responder: None,
             owner_attempted: false,
+            worker_attempted: false,
+            gated_worker: None,
+            #[cfg(test)]
+            worker_before_placement_fault: false,
             retained_exchange_attempted: false,
             #[cfg(test)]
             retained_exchange_fault: None,
@@ -582,6 +590,154 @@ impl GuardedManager {
     /// Borrow the exact retained owner pidfd for a separately authenticated custodian.
     pub fn no_journal_owner_identity(&self) -> Option<BorrowedFd<'_>> {
         self.owner.as_ref().map(|child| child.identity().as_fd())
+    }
+
+    /// Retain a cgroup-placed worker with manager mount descriptors and both
+    /// setup and execution gates closed. This never authorizes payload launch.
+    ///
+    /// # Safety
+    /// Authenticate the executable and all inputs, protect the cgroup, mount,
+    /// namespace and journal aliases, exclude competing waiters and writers,
+    /// and retain independent recovery across every failure, including this
+    /// launcher dying. The trusted worker must not fork before setup approval.
+    pub unsafe fn retain_gated_worker_once(
+        &mut self,
+        executable: &Path,
+        helper: &Path,
+        payload: &Path,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if self.worker_attempted {
+            return Err(io::Error::other("gated worker already attempted"));
+        }
+        self.worker_attempted = true;
+        if !self.preparation_succeeded
+            || !self.handed_off
+            || self.fence_attempted
+            || self.guardian_fence_attempted
+        {
+            return Err(io::Error::other("guarded workspace unavailable"));
+        }
+        if !helper.is_absolute()
+            || !payload.is_absolute()
+            || timeout.is_zero()
+            || timeout.as_millis() > u64::MAX as u128
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute helper and payload paths and a positive timeout are required",
+            ));
+        }
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)?;
+        self.journal.verify_cgroup_identity(&self.cgroup)?;
+        let namespace = self
+            .manager
+            .namespace()
+            .ok_or_else(|| io::Error::other("manager namespace unavailable"))?;
+        let root = self
+            .manager
+            .root()
+            .ok_or_else(|| io::Error::other("manager root unavailable"))?;
+        let mut spec = crate::supervisor_recovery::WorkerLaunchSpec::new(executable)?;
+        spec.retain_manager_mount(namespace, root)?;
+        let (namespace_fd, root_fd) = spec.manager_mount_fds().expect("mount retained");
+        spec.args([
+            std::ffi::OsString::from("manager-worker"),
+            helper.as_os_str().to_owned(),
+            payload.as_os_str().to_owned(),
+            std::ffi::OsString::from(timeout.as_millis().to_string()),
+            std::ffi::OsString::from(namespace_fd.to_string()),
+            std::ffi::OsString::from(root_fd.to_string()),
+            self.manager.target.as_os_str().to_owned(),
+        ]);
+        #[cfg(test)]
+        let spawned = if self.worker_before_placement_fault {
+            unsafe {
+                crate::supervisor_recovery::spawn_gated_worker_before_placement_fault(
+                    &self.cgroup,
+                    &spec,
+                )
+            }
+        } else {
+            unsafe { crate::supervisor_recovery::spawn_gated_worker(&self.cgroup, &spec) }
+        };
+        #[cfg(not(test))]
+        let spawned =
+            unsafe { crate::supervisor_recovery::spawn_gated_worker(&self.cgroup, &spec) };
+        match spawned {
+            Ok(worker) => self.gated_worker = Some(worker),
+            Err(crate::supervisor_recovery::WorkerLaunchError::BeforeSpawn(error)) => {
+                return Err(error);
+            }
+            Err(crate::supervisor_recovery::WorkerLaunchError::AfterSpawn { error, worker }) => {
+                self.gated_worker = Some(worker);
+                return Err(error);
+            }
+        }
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)
+    }
+
+    /// Borrow the attached worker identity without granting gate access.
+    pub fn gated_worker_identity(&self) -> Option<BorrowedFd<'_>> {
+        self.gated_worker
+            .as_ref()
+            .and_then(|worker| worker.identity())
+    }
+
+    /// Attempt bounded termination and reaping of the retained worker.
+    /// Failure preserves the worker and both closed gates for recovery.
+    pub fn fence_gated_worker(&mut self, timeout: Duration) -> io::Result<()> {
+        let worker = self
+            .gated_worker
+            .as_mut()
+            .ok_or_else(|| io::Error::other("gated worker unavailable"))?;
+        if let Some(identity) = worker.identity() {
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    identity.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+        } else {
+            match worker.child.kill() {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let started = Instant::now();
+        loop {
+            if worker.child.try_wait()?.is_some() {
+                self.gated_worker = None;
+                return Ok(());
+            }
+            if started.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "gated worker reap timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Attempt one manager publication through the retained no-journal owner.
@@ -1184,6 +1340,11 @@ impl GuardedManager {
             return Err(io::Error::other("manager fencing already attempted"));
         }
         self.fence_attempted = true;
+        let worker = if self.gated_worker.is_some() {
+            self.fence_gated_worker(timeout)
+        } else {
+            Ok(())
+        };
         let association = self.journal.verify_cgroup_identity(&self.cgroup);
         let signal = self.manager.child.kill();
         let cleanup = match &association {
@@ -1199,6 +1360,7 @@ impl GuardedManager {
                 return Err(error);
             }
         }
+        worker?;
         association?;
         cleanup?;
         exited?;
@@ -2054,6 +2216,9 @@ mod tests {
 
     impl KillHandoffFixtureOnDrop {
         pub(super) fn cleanup_checked(&mut self) -> io::Result<()> {
+            if self.0.gated_worker.is_some() {
+                self.0.fence_gated_worker(Duration::from_secs(3))?;
+            }
             if self.0.owner.is_some() {
                 self.0.fence_no_journal_owner(Duration::from_secs(3))?;
             }
@@ -2081,6 +2246,9 @@ mod tests {
 
     impl Drop for KillHandoffFixtureOnDrop {
         fn drop(&mut self) {
+            if self.0.gated_worker.is_some() {
+                let _ = self.0.fence_gated_worker(Duration::from_secs(3));
+            }
             if self.0.owner.is_some() {
                 let _ = self.0.fence_no_journal_owner(Duration::from_secs(3));
             }
@@ -3148,6 +3316,9 @@ mod tests {
             "retained-intent-partial-write",
             "retained-intent-lost-ack",
             "retained-intent-monitor-loss",
+            "gated-worker",
+            "gated-worker-before-placement",
+            "gated-worker-timeout",
             "custodian-success",
             "custodian-loss",
             "custodian-monitor-fault",
@@ -3165,7 +3336,8 @@ mod tests {
                     continue;
                 }
                 if (scenario.starts_with("retained-intent-")
-                    || scenario == "preparation-post-fault")
+                    || scenario == "preparation-post-fault"
+                    || scenario.starts_with("gated-worker"))
                     && manager_owned
                 {
                     continue;
@@ -3302,6 +3474,93 @@ mod tests {
                     continue;
                 }
                 prepared?;
+                if scenario.starts_with("gated-worker") {
+                    guarded.0.worker_before_placement_fault =
+                        scenario == "gated-worker-before-placement";
+                    unsafe {
+                        guarded.0.retain_custodian_once(
+                            Path::new("/backwrap-recovery-custodian"),
+                            Duration::from_secs(8),
+                        )?;
+                        let attached = guarded.0.retain_gated_worker_once(
+                            Path::new("/backwrap-fixture-supervisor"),
+                            Path::new("/backwrap-exec-helper"),
+                            Path::new("/backwrap-restricted-payload"),
+                            if scenario == "gated-worker-timeout" {
+                                Duration::from_millis(500)
+                            } else {
+                                Duration::from_secs(8)
+                            },
+                        );
+                        if scenario == "gated-worker-before-placement" {
+                            assert_eq!(
+                                attached.unwrap_err().to_string(),
+                                "injected before placement"
+                            );
+                        } else {
+                            attached?;
+                        }
+                    }
+                    let worker = guarded.0.gated_worker.as_mut().expect("worker retained");
+                    let pid = worker.child.id();
+                    if scenario != "gated-worker-timeout" {
+                        assert!(worker.child.try_wait()?.is_none());
+                        let members =
+                            std::fs::read_to_string(group_dir.path().join("cgroup.procs"))?;
+                        assert_eq!(
+                            members.lines().any(|line| line == pid.to_string()),
+                            scenario != "gated-worker-before-placement"
+                        );
+                    }
+                    assert_eq!(
+                        guarded.0.gated_worker_identity().is_some(),
+                        scenario != "gated-worker-before-placement"
+                    );
+                    assert_eq!(
+                        guarded.0.journal.head_position()?,
+                        Some(expected.previous.clone())
+                    );
+                    assert!(
+                        unsafe {
+                            guarded.0.retain_gated_worker_once(
+                                Path::new("/backwrap-fixture-supervisor"),
+                                Path::new("/backwrap-exec-helper"),
+                                Path::new("/backwrap-restricted-payload"),
+                                Duration::from_secs(8),
+                            )
+                        }
+                        .is_err()
+                    );
+                    match unsafe { ProtectedJournal::open(&journal_path) } {
+                        Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                        Ok(_) => panic!("retained journal lock was unexpectedly available"),
+                    }
+                    if scenario == "gated-worker-timeout" {
+                        std::thread::sleep(Duration::from_millis(20));
+                        assert!(guarded.0.gated_worker.as_mut().unwrap().child.try_wait()?.is_none(), "worker exited before its setup deadline");
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        loop {
+                            let mut descriptor = libc::pollfd {
+                                fd: guarded.0.gated_worker_identity().unwrap().as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            let result = unsafe { libc::poll(&mut descriptor, 1, 10) };
+                            if result > 0 && descriptor.revents & libc::POLLIN != 0 {
+                                break;
+                            }
+                            assert!(
+                                Instant::now() < deadline,
+                                "worker did not exit after setup timeout"
+                            );
+                        }
+                    }
+                    unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+                    assert!(guarded.0.gated_worker.is_none());
+                    guarded.cleanup_checked()?;
+                    eprintln!("GUARDED_MANAGER_GATED_WORKER={scenario}");
+                    continue;
+                }
                 if scenario.starts_with("retained-intent-") {
                     guarded.0.retained_exchange_fault = match scenario {
                         "retained-intent-owner-stall" => Some(RetainedExchangeFault::OwnerStall),

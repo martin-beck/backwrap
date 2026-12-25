@@ -51,6 +51,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or("missing mode")?;
+    if mode == "manager-worker" {
+        return manager_worker(args);
+    }
     let group = args.next().ok_or("missing cgroup path")?;
     let helper = args.next().ok_or("missing helper path")?;
     let executable = args.next().ok_or("missing executable")?;
@@ -137,6 +140,57 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         unsafe { run_watchdog_with_exec_ack(&cgroup, &spec, timeout, &mut event, nonce) }?
     };
     send_watchdog_outcome(&mut result, &outcome)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn manager_worker(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::FromRawFd;
+    use std::path::PathBuf;
+    use std::time::Duration;
+    let helper = PathBuf::from(args.next().ok_or("missing helper")?);
+    let payload = PathBuf::from(args.next().ok_or("missing payload")?);
+    let timeout = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .ok_or("invalid timeout")?;
+    let namespace = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| *v >= 3)
+        .ok_or("invalid namespace descriptor")?;
+    let root = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| *v >= 3)
+        .ok_or("invalid root descriptor")?;
+    let target = PathBuf::from(args.next().ok_or("missing target")?);
+    if namespace == root || args.next().is_some() {
+        return Err("duplicate descriptor or extra input".into());
+    }
+    for fd in [namespace, root] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    let namespace = unsafe { std::os::fd::OwnedFd::from_raw_fd(namespace) };
+    let root = unsafe { std::os::fd::OwnedFd::from_raw_fd(root) };
+    unsafe {
+        backwrap::supervisor_recovery::run_manager_gated_worker(
+            &helper,
+            &payload,
+            Duration::from_millis(timeout),
+            namespace,
+            root,
+            &target,
+        )
+    }?;
     Ok(())
 }
 
