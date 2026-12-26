@@ -108,6 +108,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^BTRFS_JOURNAL_LAYOUT_SYNC_FAILURE=passed$" /tmp/journal-layout.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --exact storage_manager::tests::initialization_faults_retain_lock_and_require_reconciliation --nocapture > /tmp/manager-initialization-faults.log 2>&1 || result=$?
+        cat /tmp/manager-initialization-faults.log
+        grep -q "^BTRFS_MANAGER_INITIALIZATION_FAULTS=passed$" /tmp/manager-initialization-faults.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-initialization-faults.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs /offline-fixture-test --exact btrfs_baseline_offline_fixture_in_disposable_guest --ignored --nocapture
         result=$?
     fi

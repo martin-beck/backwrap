@@ -147,6 +147,13 @@ impl StorageManager {
 
     /// Publish the initial inventory once; any failure requires reconciliation.
     pub fn initialize(&mut self) -> io::Result<()> {
+        self.initialize_with(&mut |_| Ok(()))
+    }
+
+    fn initialize_with(
+        &mut self,
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.require(Phase::Uninitialized)?;
         self.phase = Phase::Uncertain;
         self.owner.journal().require_pristine_layout()?;
@@ -156,7 +163,8 @@ impl StorageManager {
             backend: Backend::BtrfsOverlay,
             state: State::Preparing,
         };
-        unsafe { self.owner.journal().initialize(&record) }.map_err(io::Error::other)?;
+        unsafe { self.owner.journal().initialize_with(&record, inject) }
+            .map_err(io::Error::other)?;
         self.phase = Phase::Initialized;
         Ok(())
     }
@@ -346,6 +354,61 @@ mod tests {
         std::fs::create_dir(root.path().join("staging"))?;
         std::fs::write(root.path().join("lock"), b"")?;
         Ok(root)
+    }
+
+    #[test]
+    fn initialization_faults_retain_lock_and_require_reconciliation() -> io::Result<()> {
+        use crate::transaction_record::Stage;
+        let run = crate::test_process::run_isolated(
+            "storage_manager::tests::initialization_faults_retain_lock_and_require_reconciliation",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT");
+        for fault in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+            Stage::StagingSync,
+        ] {
+            let root = if let Some(parent) = &parent {
+                let root = tempfile::tempdir_in(parent)?;
+                std::fs::create_dir(root.path().join("entries"))?;
+                std::fs::create_dir(root.path().join("staging"))?;
+                std::fs::write(root.path().join("lock"), b"")?;
+                root
+            } else {
+                root()?
+            };
+            let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+            let mut manager =
+                unsafe { StorageManager::from_protected_journal(journal, "managed".into()) }
+                    .map_err(|failure| failure.error)?;
+            let mut reached = false;
+            let result = manager.initialize_with(&mut |stage| {
+                if stage == fault {
+                    reached = true;
+                    return Err(io::Error::other("injected initialization failure"));
+                }
+                Ok(())
+            });
+            assert!(reached && result.is_err(), "fault {fault:?} not observed");
+            let published = matches!(fault, Stage::DirectorySync | Stage::StagingSync);
+            assert_eq!(manager.head_position()?.is_some(), published);
+            assert!(manager.initialize().is_err());
+            assert!(
+                matches!(unsafe { ProtectedJournal::open(root.path()) }, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            drop(manager);
+            let restarted = unsafe { ProtectedJournal::open(root.path()) }?;
+            assert_eq!(restarted.head_position()?.is_some(), published);
+        }
+        if parent.is_some() {
+            println!("\nBTRFS_MANAGER_INITIALIZATION_FAULTS=passed");
+        }
+        run.finish()
     }
 
     #[test]
