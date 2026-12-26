@@ -934,6 +934,7 @@ pub unsafe fn run_manager_gated_worker(
     namespace: std::os::fd::OwnedFd,
     root: std::os::fd::OwnedFd,
     target: &std::path::Path,
+    after_authorization: impl FnOnce(&mut std::os::unix::net::UnixStream) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::io::Write;
     if !helper.is_absolute()
@@ -952,8 +953,10 @@ pub unsafe fn run_manager_gated_worker(
             Ok(())
         })
     }?;
+    after_authorization(&mut control)?;
     let kind = unsafe { libc::ioctl(namespace.as_raw_fd(), 0xb703 as libc::c_ulong) };
     if kind != libc::CLONE_NEWNS {
+        control.write_all(b"N")?;
         return Err(io::Error::other("invalid manager mount namespace"));
     }
     if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS) } != 0 {
@@ -961,6 +964,7 @@ pub unsafe fn run_manager_gated_worker(
     }
     let observed = std::fs::File::open(target)?;
     if !crate::overlay_mount::same_live_directory(&root, &observed)? {
+        control.write_all(b"M")?;
         return Err(io::Error::other("manager root mismatch"));
     }
     control.write_all(b"V")?;

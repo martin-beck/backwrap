@@ -171,6 +171,11 @@ fn manager_worker(
         .filter(|v| *v >= 3)
         .ok_or("invalid root descriptor")?;
     let target = PathBuf::from(args.next().ok_or("missing target")?);
+    let pause_after_authorization = match args.next() {
+        None => false,
+        Some(value) if value == "pause-after-authorization" => true,
+        _ => return Err("invalid worker fixture option".into()),
+    };
     if namespace == root || args.next().is_some() {
         return Err("duplicate descriptor or extra input".into());
     }
@@ -189,6 +194,16 @@ fn manager_worker(
             namespace,
             root,
             &target,
+            |control| {
+                if pause_after_authorization {
+                    use std::io::Write;
+                    control.write_all(b"P")?;
+                    if libc::raise(libc::SIGSTOP) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            },
         )
     };
     if matches!(&result, Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
