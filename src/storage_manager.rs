@@ -240,6 +240,8 @@ impl StorageManager {
         Ok(ManagedWorkspace {
             mounted,
             active_attempted: false,
+            active_responded: false,
+            finalization_attempted: false,
         })
     }
 
@@ -258,6 +260,8 @@ impl StorageManager {
 pub struct ManagedWorkspace<'a> {
     mounted: MountedDescriptorWorkspace<'a>,
     active_attempted: bool,
+    active_responded: bool,
+    finalization_attempted: bool,
 }
 
 impl ManagedWorkspace<'_> {
@@ -332,7 +336,85 @@ impl ManagedWorkspace<'_> {
                 return Err(io::Error::other("active publication remains uncertain"));
             }
             Ok(())
-        })
+        })?;
+        self.active_responded = true;
+        Ok(())
+    }
+
+    /// Retain the completed workspace through the manager-owned journal.
+    /// Any failed or interrupted attempt requires independent reconciliation.
+    /// This does not establish outcome, quiescence, or recovery authority.
+    ///
+    /// # Safety
+    /// Independently establish the outcome, authenticate all participants and
+    /// paths, exclude all other journal writers and mount users, prevent new
+    /// cgroup members, and retain independent fencing and recovery.
+    pub unsafe fn finalize_retained_once(
+        &mut self,
+        cgroup: &Cgroup,
+        succeeded: bool,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        // SAFETY: this wrapper retains the caller's full obligations.
+        unsafe { self.finalize_retained_with(cgroup, succeeded, &mut |_, _| Ok(())) }
+    }
+
+    unsafe fn finalize_retained_with(
+        &mut self,
+        cgroup: &Cgroup,
+        succeeded: bool,
+        inject: &mut impl FnMut(State, crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        if self.finalization_attempted {
+            return Err(io::Error::other("manager finalization already attempted").into());
+        }
+        self.finalization_attempted = true;
+        if !self.active_responded {
+            return Err(io::Error::other("active publication response is unresolved").into());
+        }
+        let journal = self.mounted.journal();
+        journal.verify_cgroup_identity(cgroup)?;
+        if journal.pending_transition()?.is_some()
+            || journal
+                .head_position()?
+                .is_none_or(|head| head.sequence != 1 || head.record.state != State::Active)
+            || cgroup.populated()?
+        {
+            return Err(io::Error::other("manager finalization preconditions unresolved").into());
+        }
+        self.verify_active_root()?;
+        if !succeeded {
+            // SAFETY: the caller accepts the same exclusive-writer obligations.
+            unsafe {
+                self.mounted
+                    .append_mounted_intent_with(State::ActiveFailed, &mut |stage| {
+                        inject(State::ActiveFailed, stage)
+                    })
+            }?;
+        }
+        let finalizing = if succeeded {
+            State::Finalizing
+        } else {
+            State::FailedFinalizing
+        };
+        // SAFETY: the caller independently excludes writers and mount users.
+        unsafe {
+            self.mounted
+                .append_mounted_intent_with(finalizing, &mut |stage| inject(finalizing, stage))
+        }?;
+        // SAFETY: the caller independently established mount quiescence.
+        unsafe { self.mounted.unmount() }?;
+        let retained = if succeeded {
+            State::Retained
+        } else {
+            State::FailedRetained
+        };
+        // SAFETY: the caller protects the unmounted layer and journal.
+        unsafe {
+            self.mounted
+                .unmounted_journal_mut()?
+                .append_with(retained, &mut |stage| inject(retained, stage))
+        }?;
+        Ok(())
     }
 
     /// Unmount after independently establishing all users have stopped.
@@ -724,6 +806,180 @@ mod tests {
         assert!(manager.initialize().is_err());
         assert!(!manager.is_prepared());
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires disposable Btrfs and cgroup-v2 guest"]
+    fn manager_finalizes_retained_workspace_once() -> io::Result<()> {
+        use crate::intent_exchange::{IntentRequester, IntentResponder};
+        use std::os::unix::net::UnixStream;
+
+        for scenario in [
+            "success",
+            "failed",
+            "wrong-cgroup",
+            "lost-response",
+            "finalizing-sync",
+            "retained-sync",
+        ] {
+            let parent = tempfile::Builder::new()
+                .prefix("manager-finalize-")
+                .tempdir_in(
+                    std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                        .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+                )?;
+            let group_parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                .ok_or_else(|| io::Error::other("missing cgroup parent"))?;
+            let group_dir = tempfile::Builder::new()
+                .prefix("manager-finalize-")
+                .tempdir_in(&group_parent)?;
+            let other_dir = tempfile::Builder::new()
+                .prefix("manager-other-")
+                .tempdir_in(&group_parent)?;
+            let group = unsafe { Cgroup::open(group_dir.path()) }?;
+            let other = unsafe { Cgroup::open(other_dir.path()) }?;
+            let source = parent.path().join("source");
+            assert!(
+                std::process::Command::new("/usr/bin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&source)
+                    .status()?
+                    .success()
+            );
+            std::fs::write(source.join("file"), b"baseline")?;
+            let journal_path = parent.path().join("journal");
+            std::fs::create_dir(&journal_path)?;
+            std::fs::create_dir(journal_path.join("entries"))?;
+            std::fs::create_dir(journal_path.join("staging"))?;
+            std::fs::write(journal_path.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&journal_path) }?;
+            let initial = Record {
+                version: 1,
+                transaction_id: "finalize".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+            unsafe { journal.publish_cgroup_identity("finalize", &group) }
+                .map_err(io::Error::other)?;
+            let mut manager =
+                unsafe { StorageManager::from_initialized_journal(journal, "finalize".into()) }
+                    .map_err(|failure| failure.error)?;
+            let namespace = PrivateMountNamespace::enter()?;
+            let parent_fd = std::fs::File::open(parent.path())?;
+            let source_fd = std::fs::File::open(&source)?;
+            unsafe { manager.prepare_layer(&parent_fd, "overlay") }?;
+            unsafe { manager.prepare_baseline(&source_fd, "baseline") }?;
+            let target = parent.path().join("target");
+            std::fs::create_dir(&target)?;
+            let mut mounted = unsafe { manager.mount(&namespace, &target) }?;
+            let (request, response) = UnixStream::pair()?;
+            let previous = JournalPosition {
+                sequence: 0,
+                record: initial.clone(),
+            };
+            let expected = TransitionIntent {
+                version: 1,
+                previous,
+                target: JournalPosition {
+                    sequence: 1,
+                    record: initial.transition(State::Active)?,
+                },
+                recovery: false,
+            };
+            if scenario == "lost-response" {
+                use std::io::Write;
+                use std::net::Shutdown;
+                let mut request = request;
+                let bytes = serde_json::to_vec(&expected).map_err(io::Error::other)?;
+                request.write_all(&(bytes.len() as u32).to_be_bytes())?;
+                request.write_all(&bytes)?;
+                request.shutdown(Shutdown::Both)?;
+                assert!(
+                    unsafe {
+                        mounted.respond_active_once(
+                            &mut IntentResponder::new(response),
+                            &group,
+                            Duration::from_secs(3),
+                        )
+                    }
+                    .is_err()
+                );
+            } else {
+                let sender = std::thread::spawn(move || {
+                    IntentRequester::new(request).request(&expected, Duration::from_secs(3))
+                });
+                unsafe {
+                    mounted.respond_active_once(
+                        &mut IntentResponder::new(response),
+                        &group,
+                        Duration::from_secs(3),
+                    )
+                }?;
+                sender
+                    .join()
+                    .map_err(|_| io::Error::other("requester panicked"))??;
+            }
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            let result = unsafe {
+                mounted.finalize_retained_with(
+                    if scenario == "wrong-cgroup" {
+                        &other
+                    } else {
+                        &group
+                    },
+                    scenario != "failed",
+                    &mut |state, stage| {
+                        if stage == crate::transaction_record::Stage::DirectorySync
+                            && ((scenario == "finalizing-sync" && state == State::Finalizing)
+                                || (scenario == "retained-sync" && state == State::Retained))
+                        {
+                            Err(io::Error::other("injected journal sync failure"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            };
+            assert_eq!(
+                result.is_ok(),
+                matches!(scenario, "success" | "failed"),
+                "{scenario}"
+            );
+            assert!(unsafe { mounted.finalize_retained_once(&group, true) }.is_err());
+            let expected_state = match scenario {
+                "success" => State::Retained,
+                "failed" => State::FailedRetained,
+                "finalizing-sync" => State::Finalizing,
+                "retained-sync" => State::Retained,
+                _ => State::Active,
+            };
+            assert_eq!(
+                mounted.mounted.journal().head()?.unwrap().state,
+                expected_state
+            );
+            let pending = mounted.mounted.journal().pending_transition()?;
+            assert_eq!(
+                pending.is_some(),
+                matches!(scenario, "finalizing-sync" | "retained-sync")
+            );
+            if let Some(intent) = pending {
+                assert_eq!(intent.target.record.state, expected_state);
+                assert_eq!(
+                    mounted.mounted.journal().inspect_pending_transition()?,
+                    Some(crate::transaction_record::InterruptedTransition::Target)
+                );
+            }
+            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            if matches!(
+                scenario,
+                "wrong-cgroup" | "lost-response" | "finalizing-sync"
+            ) {
+                unsafe { mounted.unmount() }?;
+            }
+            eprintln!("MANAGER_FINALIZE_SCENARIO={scenario}");
+        }
         Ok(())
     }
 
