@@ -614,9 +614,9 @@ pub unsafe fn child_main() -> io::Result<()> {
     }
     for directory in &directories {
         let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::fstat(directory.as_raw_fd(), metadata.as_mut_ptr()) } < 0 {
-            setup_failed = true;
-        } else if unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        if unsafe { libc::fstat(directory.as_raw_fd(), metadata.as_mut_ptr()) } < 0
+            || unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFDIR
+        {
             setup_failed = true;
         }
     }
@@ -792,6 +792,34 @@ mod tests {
         let identity = unsafe { ChildIdentity::open(&process.0) }.unwrap();
         let descriptor = identity.as_fd().try_clone_to_owned().unwrap();
         (process, descriptor)
+    }
+
+    fn child_object_identities(child: &Child) -> io::Result<Vec<(u64, u64, u32)>> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::read_dir(format!("/proc/{}/fd", child.id()))?
+            .map(|entry| {
+                let metadata = std::fs::metadata(entry?.path())?;
+                Ok((
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.mode() & libc::S_IFMT,
+                ))
+            })
+            .collect()
+    }
+
+    fn assert_child_retains_objects(child: &Child, expected: &[&Path]) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let identities = child_object_identities(child)?;
+        for path in expected {
+            let metadata = std::fs::metadata(path)?;
+            assert!(identities.contains(&(
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode() & libc::S_IFMT
+            )));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1250,6 +1278,14 @@ mod tests {
         };
         let (failed_child, _failed_channel) = failed.into_parts();
         let mut failed = Process(failed_child);
+        assert_child_retains_objects(
+            &failed.0,
+            &[
+                journal_root.path(),
+                &journal_root.path().join("entries"),
+                &journal_root.path().join("lock"),
+            ],
+        )?;
         for process in [
             &mut invalid_manager,
             &mut invalid_guardian,
@@ -1321,21 +1357,27 @@ mod tests {
         let (custodian_child, control) = custodian.into_parts();
         let mut control = control.ok_or_else(|| io::Error::other("custodian control absent"))?;
         let mut cleanup = Process(custodian_child);
-        let descriptor_dir = format!("/proc/{}/fd", cleanup.0.id());
-        let targets = std::fs::read_dir(descriptor_dir)?
-            .map(|entry| std::fs::read_link(entry?.path()))
-            .collect::<io::Result<Vec<_>>>()?;
-        for expected in [
-            journal_root.path().to_path_buf(),
-            journal_root.path().join("entries"),
-            journal_root.path().join("staging"),
-            journal_root.path().join("lock"),
-        ] {
-            assert!(
-                targets.contains(&expected),
-                "custodian missing retained descriptor"
-            );
-        }
+        let old_entries = journal_root.path().join("entries-retained");
+        std::fs::rename(journal_root.path().join("entries"), &old_entries)?;
+        std::fs::create_dir(journal_root.path().join("entries"))?;
+        assert_child_retains_objects(
+            &cleanup.0,
+            &[
+                journal_root.path(),
+                &old_entries,
+                &journal_root.path().join("staging"),
+                &journal_root.path().join("lock"),
+            ],
+        )?;
+        let replacement = std::fs::metadata(journal_root.path().join("entries"))?;
+        use std::os::unix::fs::MetadataExt;
+        assert!(!child_object_identities(&cleanup.0)?.contains(&(
+            replacement.dev(),
+            replacement.ino(),
+            replacement.mode() & libc::S_IFMT
+        )));
+        std::fs::remove_dir(journal_root.path().join("entries"))?;
+        std::fs::rename(&old_entries, journal_root.path().join("entries"))?;
         drop(retained_journal);
         assert!(
             unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
