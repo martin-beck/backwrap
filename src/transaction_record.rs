@@ -52,6 +52,59 @@ pub struct RetainedJournalDescriptors {
 
 #[cfg(target_os = "linux")]
 impl RetainedJournalDescriptors {
+    /// Validate association of a caller-authenticated bundle received from an independent custodian.
+    /// On any failure every received descriptor is returned to the caller.
+    ///
+    /// # Safety
+    /// Authenticate the sender and lock ownership, protect the root and every
+    /// alias, and independently exclude all writers before any mutation. Directory identity checks
+    /// do not prove an OFD lock, sender identity, or recovery authority.
+    pub unsafe fn from_received(
+        root: std::os::fd::OwnedFd,
+        entries: std::os::fd::OwnedFd,
+        staging: std::os::fd::OwnedFd,
+        lock: std::os::fd::OwnedFd,
+    ) -> Result<Self, Box<RetainedJournalAdoptionError>> {
+        let bundle = Self {
+            root,
+            entries,
+            staging,
+            lock,
+        };
+        if let Err(error) = bundle.verify_association() {
+            return Err(Box::new(RetainedJournalAdoptionError { error, bundle }));
+        }
+        Ok(bundle)
+    }
+
+    fn verify_association(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let flags = rustix::fs::OFlags::PATH
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC;
+        let entries = rustix::fs::openat(&self.root, "entries", flags, rustix::fs::Mode::empty())?;
+        let staging = rustix::fs::openat(&self.root, "staging", flags, rustix::fs::Mode::empty())?;
+        let lock = std::fs::File::from(rustix::fs::openat(
+            &self.root,
+            "lock",
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
+        let actual = std::fs::File::from(self.lock.try_clone()?);
+        let (expected, observed) = (actual.metadata()?, lock.metadata()?);
+        if !crate::overlay_mount::same_live_directory(&self.entries, &entries)?
+            || !crate::overlay_mount::same_live_directory(&self.staging, &staging)?
+            || !expected.is_file()
+            || !observed.is_file()
+            || (expected.dev(), expected.ino()) != (observed.dev(), observed.ino())
+        {
+            return Err(io::Error::other(
+                "retained journal descriptors do not match",
+            ));
+        }
+        Ok(())
+    }
     /// Borrow the root, entries, staging and shared-lock descriptors for a
     /// trusted transfer. These handles must remain protected and paired.
     pub fn as_fds(&self) -> [std::os::fd::BorrowedFd<'_>; 4] {
@@ -61,6 +114,11 @@ impl RetainedJournalDescriptors {
             self.staging.as_fd(),
             self.lock.as_fd(),
         ]
+    }
+
+    /// Retain ownership of every descriptor when an adoption fails.
+    pub fn into_fds(self) -> [std::os::fd::OwnedFd; 4] {
+        [self.root, self.entries, self.staging, self.lock]
     }
 
     /// Observe the retained journal without resolving an intent. This may block
@@ -86,6 +144,15 @@ impl RetainedJournalDescriptors {
             ))
         }
     }
+}
+
+/// A rejected bundle retains every installed descriptor for independent recovery.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+#[must_use]
+pub struct RetainedJournalAdoptionError {
+    pub error: io::Error,
+    pub bundle: RetainedJournalDescriptors,
 }
 
 /// A durable description of a journal publication, not evidence that the

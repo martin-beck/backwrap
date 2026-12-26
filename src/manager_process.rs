@@ -1192,7 +1192,7 @@ impl GuardedManager {
         executable: &Path,
         timeout: Duration,
     ) -> io::Result<()> {
-        unsafe { self.retain_custodian_inner(executable, None, timeout) }
+        unsafe { self.retain_custodian_inner(executable, None, None, timeout) }
     }
 
     /// Retain the custodian with a protected status-only reconnection listener.
@@ -1206,13 +1206,34 @@ impl GuardedManager {
         listener: &std::os::unix::net::UnixListener,
         timeout: Duration,
     ) -> io::Result<()> {
-        unsafe { self.retain_custodian_inner(executable, Some(listener), timeout) }
+        unsafe { self.retain_custodian_inner(executable, Some(listener), None, timeout) }
+    }
+
+    /// Retain a protected, prearranged recovery transfer endpoint. Receipt
+    /// conveys descriptors only, never recovery or execution authority.
+    ///
+    /// # Safety
+    /// Satisfy `retain_custodian_with_status_once`, authenticate the separate
+    /// recovery process and both endpoints, protect all aliases and separately
+    /// fence every possible writer before any recovery operation.
+    pub unsafe fn retain_custodian_with_recovery_once(
+        &mut self,
+        executable: &Path,
+        listener: &std::os::unix::net::UnixListener,
+        handoff: &std::os::unix::net::UnixDatagram,
+        nonce: [u8; 16],
+        timeout: Duration,
+    ) -> io::Result<()> {
+        unsafe {
+            self.retain_custodian_inner(executable, Some(listener), Some((handoff, nonce)), timeout)
+        }
     }
 
     unsafe fn retain_custodian_inner(
         &mut self,
         executable: &Path,
         listener: Option<&std::os::unix::net::UnixListener>,
+        handoff: Option<(&std::os::unix::net::UnixDatagram, [u8; 16])>,
         timeout: Duration,
     ) -> io::Result<()> {
         if self.custodian_attempted {
@@ -1258,7 +1279,18 @@ impl GuardedManager {
             watchdog: &watchdog,
         };
         let started = unsafe {
-            if let Some(listener) = listener {
+            if let (Some(listener), Some((handoff, nonce))) = (listener, handoff) {
+                crate::recovery_custodian::CustodianProcess::spawn_with_recovery_handoff(
+                    executable,
+                    &self.cgroup,
+                    &identities,
+                    &self.journal,
+                    listener,
+                    handoff,
+                    nonce,
+                    timeout,
+                )
+            } else if let Some(listener) = listener {
                 crate::recovery_custodian::CustodianProcess::spawn_with_journal_descriptors_status(
                     executable,
                     &self.cgroup,
