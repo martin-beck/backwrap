@@ -201,6 +201,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock ... ok$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guarded-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_DEATH_CUSTODY=passed$" /tmp/guarded-launcher-death.log || result=1
+        grep -q "^GUARDED_LAUNCHER_JOURNAL_DIRECTORIES_RETAINED=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^CUSTODIAN_STATUS_AFTER_LAUNCHER_DEATH=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^CUSTODIAN_KNOWN_WRITERS_FENCED=passed$" /tmp/guarded-launcher-death.log || result=1
     fi

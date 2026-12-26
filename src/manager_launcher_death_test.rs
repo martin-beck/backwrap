@@ -8,6 +8,7 @@ use crate::process_lifecycle::Cgroup;
 use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
@@ -277,6 +278,15 @@ fn launcher() -> io::Result<()> {
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         crate::supervisor_transfer::send_descriptor(&channel, fd.as_fd())?;
     }
+    channel.send(
+        guarded
+            .custodian
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian missing"))?
+            .child_pid()
+            .to_string()
+            .as_bytes(),
+    )?;
     channel.send(b"R")?;
     loop {
         std::thread::park();
@@ -364,6 +374,12 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             .0
             .push(crate::supervisor_transfer::receive(&channel)?);
     }
+    let mut custodian_pid = [0; 32];
+    let count = channel.recv(&mut custodian_pid)?;
+    let custodian_pid: u32 = std::str::from_utf8(&custodian_pid[..count])
+        .map_err(io::Error::other)?
+        .parse()
+        .map_err(io::Error::other)?;
     let mut ready = [0];
     if channel.recv(&mut ready)? != 1 || ready != *b"R" {
         return Err(io::Error::other("launcher did not report readiness"));
@@ -415,6 +431,29 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     wait_pidfd(&identities.0[5], Duration::from_secs(10))?;
     eprintln!("CUSTODIAN_KNOWN_WRITERS_FENCED=passed");
     ensure_live(&identities.0[1])?;
+    let retained = std::fs::read_dir(format!("/proc/{custodian_pid}/fd"))?
+        .map(|entry| {
+            let metadata = std::fs::metadata(entry?.path())?;
+            Ok((
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode() & libc::S_IFMT,
+            ))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    for path in [
+        root.path().join("journal"),
+        root.path().join("journal/entries"),
+        root.path().join("journal/staging"),
+    ] {
+        let metadata = std::fs::metadata(path)?;
+        assert!(retained.contains(&(
+            metadata.dev(),
+            metadata.ino(),
+            metadata.mode() & libc::S_IFMT
+        )));
+    }
+    eprintln!("GUARDED_LAUNCHER_JOURNAL_DIRECTORIES_RETAINED=passed");
     assert_eq!(
         unsafe { ProtectedJournal::open(&root.path().join("journal")) }
             .err()
