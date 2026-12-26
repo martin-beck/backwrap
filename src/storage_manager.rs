@@ -284,6 +284,7 @@ impl StorageManager {
             active_attempted: false,
             active_responded: false,
             finalization_attempted: false,
+            result_publication: ResultPublicationState::NotStarted,
         })
     }
 
@@ -304,9 +305,92 @@ pub struct ManagedWorkspace<'a> {
     active_attempted: bool,
     active_responded: bool,
     finalization_attempted: bool,
+    result_publication: ResultPublicationState,
 }
 
-impl ManagedWorkspace<'_> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultPublicationState {
+    NotStarted,
+    Unresolved,
+}
+
+/// A manager-owned, one-shot publication attempt. Dropping this session does
+/// not resolve it or authorize finalization. The latch is in memory only and
+/// does not survive manager death; it is not durable restart protection.
+#[must_use = "retain the session and independent recovery authority"]
+pub struct ManagerResultPublication<'workspace, 'manager> {
+    _workspace: &'workspace mut ManagedWorkspace<'manager>,
+    position: JournalPosition,
+}
+
+impl ManagerResultPublication<'_, '_> {
+    /// Return the exact observed starting position; it is not authorization.
+    pub fn position(&self) -> &JournalPosition {
+        &self.position
+    }
+
+    /// Recheck the retained mount, cgroup and journal before a publication
+    /// step. This observation does not authenticate peers or exclude writers.
+    pub fn recheck(&self, cgroup: &Cgroup) -> io::Result<()> {
+        self._workspace.verify_active_root()?;
+        let journal = self._workspace.mounted.journal();
+        journal.verify_cgroup_identity(cgroup)?;
+        if cgroup.populated()?
+            || journal.pending_transition()?.is_some()
+            || journal.head_position()?.as_ref() != Some(&self.position)
+        {
+            return Err(io::Error::other(
+                "publication prerequisites changed; retain authority",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<'manager> ManagedWorkspace<'manager> {
+    /// Start a manager-owned publication attempt. An error consumes the
+    /// attempt because prior I/O and external side effects may be ambiguous.
+    /// This initial boundary does not publish an image or establish a receipt.
+    ///
+    /// # Safety
+    /// Authenticate and protect all participants, mount, journal, and paths;
+    /// independently establish quiescence, exclude all other journal writers,
+    /// and retain independent fencing and recovery across every failure.
+    pub unsafe fn begin_result_publication(
+        &mut self,
+        cgroup: &Cgroup,
+    ) -> io::Result<ManagerResultPublication<'_, 'manager>> {
+        if self.result_publication != ResultPublicationState::NotStarted {
+            return Err(io::Error::other(
+                "result publication already attempted; retain authority",
+            ));
+        }
+        self.result_publication = ResultPublicationState::Unresolved;
+        if !self.active_responded || self.finalization_attempted {
+            return Err(io::Error::other(
+                "active manager is not ready for result publication",
+            ));
+        }
+        self.verify_active_root()?;
+        let journal = self.mounted.journal();
+        journal.verify_cgroup_identity(cgroup)?;
+        if cgroup.populated()? || journal.pending_transition()?.is_some() {
+            return Err(io::Error::other(
+                "result publication requires an empty cgroup and resolved journal",
+            ));
+        }
+        let position = journal
+            .head_position()?
+            .ok_or_else(|| io::Error::other("missing active journal"))?;
+        if position.sequence != 1 || position.record.state != State::Active {
+            return Err(io::Error::other("unexpected active journal position"));
+        }
+        Ok(ManagerResultPublication {
+            _workspace: self,
+            position,
+        })
+    }
+
     /// Borrow the active root for a caller-protected transfer. A duplicate may
     /// outlive the borrow and does not prove custody or authorize execution.
     pub fn mounted_root(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
@@ -413,6 +497,12 @@ impl ManagedWorkspace<'_> {
             ));
         }
         self.finalization_attempted = true;
+        if self.result_publication != ResultPublicationState::NotStarted {
+            return Err(finalization_error(
+                ManagerFinalizationStage::Precheck,
+                io::Error::other("result publication remains unresolved; retain authority"),
+            ));
+        }
         if !self.active_responded {
             return Err(finalization_error(
                 ManagerFinalizationStage::Precheck,
@@ -487,6 +577,11 @@ impl ManagedWorkspace<'_> {
     /// # Safety
     /// The caller must protect the mount and namespace and stop all users.
     pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        if self.result_publication != ResultPublicationState::NotStarted {
+            return Err(io::Error::other(
+                "result publication remains unresolved; retain authority",
+            ));
+        }
         unsafe { self.mounted.unmount() }
     }
 }
@@ -898,6 +993,9 @@ mod tests {
             "retained-sync",
             "populated",
             "busy-unmount",
+            "publication-drop",
+            "publication-panic",
+            "publication-wrong-cgroup",
         ] {
             let parent = tempfile::Builder::new()
                 .prefix("manager-finalize-")
@@ -1018,6 +1116,58 @@ mod tests {
                 let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(child) }?;
                 unsafe { group.attach_gated_child(&identity, child) }?;
                 assert!(group.populated()?);
+            }
+            if scenario.starts_with("publication-") {
+                match scenario {
+                    "publication-drop" => {
+                        let session = unsafe { mounted.begin_result_publication(&group) }?;
+                        assert_eq!(session.position().record.state, State::Active);
+                        session.recheck(&group)?;
+                        assert!(session.recheck(&other).is_err());
+                        let competing = std::process::Command::new("/bin/busybox")
+                            .args(["sleep", "30"])
+                            .spawn()?;
+                        let mut competing = ChildGuard(competing);
+                        let identity =
+                            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&competing.0) }?;
+                        unsafe { group.attach_gated_child(&identity, &competing.0) }?;
+                        assert!(session.recheck(&group).is_err());
+                        competing.0.kill()?;
+                        competing.0.wait()?;
+                        drop(session);
+                    }
+                    "publication-panic" => {
+                        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _session = unsafe { mounted.begin_result_publication(&group) }
+                                .expect("begin publication");
+                            panic!("injected publication panic");
+                        }));
+                        assert!(unwind.is_err());
+                    }
+                    "publication-wrong-cgroup" => {
+                        assert!(unsafe { mounted.begin_result_publication(&other) }.is_err());
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(unsafe { mounted.begin_result_publication(&group) }.is_err());
+                assert!(unsafe { mounted.unmount() }.is_err());
+                assert!(unsafe { mounted.finalize_retained_once(&group, true) }.is_err());
+                assert_eq!(
+                    mounted.mounted.journal().head()?.unwrap().state,
+                    State::Active
+                );
+                assert!(mounted.mounted.journal().pending_transition()?.is_none());
+                assert_eq!(
+                    unsafe { ProtectedJournal::open(&journal_path) }
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                // This test-only cleanup bypasses the manager latch after verifying it.
+                unsafe { mounted.mounted.unmount() }?;
+                completed_scenarios.push(format!("MANAGER_FINALIZE_SCENARIO={scenario}\n"));
+                continue;
             }
             let result = unsafe {
                 mounted.finalize_retained_with(
