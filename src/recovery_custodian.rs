@@ -547,6 +547,9 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// supplied, the eighth descriptor is the authenticated shared journal lock, and
 /// the ninth is a protected nonblocking Unix status listener, or descriptors
 /// nine through eleven are protected journal root, entries and staging.
+/// For a journal bundle the launcher must authenticate that the lock and all
+/// three directories are correctly paired to the same journal and protect
+/// every alias; this entry point checks descriptor types, not their pairing.
 pub unsafe fn child_main() -> io::Result<()> {
     let values = std::env::args_os()
         .skip(1)
