@@ -915,7 +915,7 @@ pub(crate) unsafe fn observe_nested_helper_ready(
     worker: &mut GatedWorker,
     expected_pid: u32,
     timeout: Duration,
-) -> io::Result<()> {
+) -> io::Result<i32> {
     let started = Instant::now();
     let mut frame = [0u8; 10];
     let mut offset = 0;
@@ -948,7 +948,8 @@ pub(crate) unsafe fn observe_nested_helper_ready(
         ));
     }
     let expected = worker.gate.metadata()?;
-    unsafe { verify_helper_gate(expected_pid, gate_fd, &expected) }
+    unsafe { verify_helper_gate(expected_pid, gate_fd, &expected) }?;
+    Ok(gate_fd)
 }
 
 fn validate_live_helper_pidfd(identity: &std::os::fd::OwnedFd, target: u32) -> io::Result<()> {
