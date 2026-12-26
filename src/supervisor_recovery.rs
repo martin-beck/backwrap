@@ -935,6 +935,40 @@ pub unsafe fn run_manager_gated_worker(
     root: std::os::fd::OwnedFd,
     target: &std::path::Path,
 ) -> io::Result<()> {
+    unsafe {
+        run_manager_gated_worker_inner(helper, executable, timeout, namespace, root, target, false)
+    }
+}
+
+/// Fixture-only variant that stops after setup authorization and before any
+/// namespace check. It cannot acknowledge mount verification.
+///
+/// # Safety
+/// All obligations of `run_manager_gated_worker` apply. The caller must
+/// retain independent authority to kill and reap the stopped worker.
+#[doc(hidden)]
+pub unsafe fn run_manager_gated_worker_stopped_fixture(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    timeout: Duration,
+    namespace: std::os::fd::OwnedFd,
+    root: std::os::fd::OwnedFd,
+    target: &std::path::Path,
+) -> io::Result<()> {
+    unsafe {
+        run_manager_gated_worker_inner(helper, executable, timeout, namespace, root, target, true)
+    }
+}
+
+unsafe fn run_manager_gated_worker_inner(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    timeout: Duration,
+    namespace: std::os::fd::OwnedFd,
+    root: std::os::fd::OwnedFd,
+    target: &std::path::Path,
+    stop_fixture: bool,
+) -> io::Result<()> {
     use std::io::Write;
     if !helper.is_absolute()
         || !executable.is_absolute()
@@ -946,14 +980,22 @@ pub unsafe fn run_manager_gated_worker(
             "invalid manager worker input",
         ));
     }
-    let (_gate, _control, _transfer) = unsafe {
+    let (_gate, mut control, _transfer) = unsafe {
         receive_worker_setup_inner(timeout, |control| {
             control.write_all(b"R")?;
             Ok(())
         })
     }?;
+    if stop_fixture {
+        control.write_all(b"P")?;
+        if unsafe { libc::raise(libc::SIGSTOP) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Err(io::Error::other("stopped fixture cannot verify mount"));
+    }
     let kind = unsafe { libc::ioctl(namespace.as_raw_fd(), 0xb703 as libc::c_ulong) };
     if kind != libc::CLONE_NEWNS {
+        control.write_all(b"N")?;
         return Err(io::Error::other("invalid manager mount namespace"));
     }
     if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS) } != 0 {
@@ -961,7 +1003,14 @@ pub unsafe fn run_manager_gated_worker(
     }
     let observed = std::fs::File::open(target)?;
     if !crate::overlay_mount::same_live_directory(&root, &observed)? {
+        control.write_all(b"M")?;
         return Err(io::Error::other("manager root mismatch"));
+    }
+    control.write_all(b"V")?;
+    // Namespace verification alone is never permission to execute a payload.
+    let mut unexpected = [0];
+    if control.read(&mut unexpected)? != 0 {
+        return Err(io::Error::other("unexpected worker command"));
     }
     Err(io::Error::other("payload execution remains disabled"))
 }

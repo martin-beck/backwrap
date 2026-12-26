@@ -171,6 +171,11 @@ fn manager_worker(
         .filter(|v| *v >= 3)
         .ok_or("invalid root descriptor")?;
     let target = PathBuf::from(args.next().ok_or("missing target")?);
+    let pause_after_authorization = match args.next() {
+        None => false,
+        Some(value) if value == "pause-after-authorization" => true,
+        _ => return Err("invalid worker fixture option".into()),
+    };
     if namespace == root || args.next().is_some() {
         return Err("duplicate descriptor or extra input".into());
     }
@@ -182,14 +187,25 @@ fn manager_worker(
     let namespace = unsafe { std::os::fd::OwnedFd::from_raw_fd(namespace) };
     let root = unsafe { std::os::fd::OwnedFd::from_raw_fd(root) };
     let result = unsafe {
-        backwrap::supervisor_recovery::run_manager_gated_worker(
-            &helper,
-            &payload,
-            Duration::from_millis(timeout),
-            namespace,
-            root,
-            &target,
-        )
+        if pause_after_authorization {
+            backwrap::supervisor_recovery::run_manager_gated_worker_stopped_fixture(
+                &helper,
+                &payload,
+                Duration::from_millis(timeout),
+                namespace,
+                root,
+                &target,
+            )
+        } else {
+            backwrap::supervisor_recovery::run_manager_gated_worker(
+                &helper,
+                &payload,
+                Duration::from_millis(timeout),
+                namespace,
+                root,
+                &target,
+            )
+        }
     };
     if matches!(&result, Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
     {
