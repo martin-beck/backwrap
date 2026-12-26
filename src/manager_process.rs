@@ -4501,9 +4501,41 @@ mod tests {
                                                     .custodian_identity
                                                     .as_ref()
                                                     .unwrap()
-                                                    .as_fd()
-                                                    .try_clone_to_owned()?;
-                                                observe_custodian_exit(&identity)?;
+                                                    .as_fd();
+                                                let deadline =
+                                                    Instant::now() + Duration::from_secs(3);
+                                                loop {
+                                                    let left = deadline
+                                                        .saturating_duration_since(Instant::now());
+                                                    if left.is_zero() {
+                                                        return Err(io::Error::new(
+                                                            io::ErrorKind::TimedOut,
+                                                            "custodian death not observed",
+                                                        ));
+                                                    }
+                                                    let mut watched = libc::pollfd {
+                                                        fd: identity.as_raw_fd(),
+                                                        events: libc::POLLIN,
+                                                        revents: 0,
+                                                    };
+                                                    let result = libc::poll(
+                                                        &mut watched,
+                                                        1,
+                                                        left.as_millis().min(i32::MAX as u128)
+                                                            as i32,
+                                                    );
+                                                    if result > 0
+                                                        && watched.revents & libc::POLLIN != 0
+                                                    {
+                                                        break;
+                                                    }
+                                                    if result < 0
+                                                        && io::Error::last_os_error().kind()
+                                                            != io::ErrorKind::Interrupted
+                                                    {
+                                                        return Err(io::Error::last_os_error());
+                                                    }
+                                                }
                                             }
                                             Ok(())
                                         },
