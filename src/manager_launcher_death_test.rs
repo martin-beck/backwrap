@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 const TEST: &str = "manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock";
 const CHILD_ENV: &str = "BACKWRAP_LAUNCHER_DEATH_CHILD";
+const RECOVERY_ENV: &str = "BACKWRAP_LAUNCHER_RECOVERY_FD";
+const NONCE: [u8; 16] = [42; 16];
 
 struct TrackedChild(Child);
 
@@ -126,6 +128,11 @@ fn launcher() -> io::Result<()> {
         .parse::<i32>()
         .map_err(io::Error::other)?;
     let channel = unsafe { UnixDatagram::from_raw_fd(raw) };
+    let recovery_fd = std::env::var(RECOVERY_ENV)
+        .map_err(io::Error::other)?
+        .parse::<i32>()
+        .map_err(io::Error::other)?;
+    let recovery = unsafe { UnixDatagram::from_raw_fd(recovery_fd) };
     let root = std::path::PathBuf::from(
         std::env::var_os("BACKWRAP_DEATH_ROOT").ok_or_else(|| io::Error::other("missing root"))?,
     );
@@ -217,9 +224,11 @@ fn launcher() -> io::Result<()> {
     let status_listener = UnixListener::bind(root.join("custodian-status.sock"))?;
     status_listener.set_nonblocking(true)?;
     unsafe {
-        guarded.retain_custodian_with_status_once(
+        guarded.retain_custodian_with_recovery_once(
             Path::new("/backwrap-recovery-custodian"),
             &status_listener,
+            &recovery,
+            NONCE,
             Duration::from_secs(8),
         )
     }?;
@@ -313,12 +322,15 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
         )?;
     let (channel, child_channel) = UnixDatagram::pair()?;
+    let (recovery, child_recovery) = UnixDatagram::pair()?;
     channel.set_read_timeout(Some(Duration::from_secs(45)))?;
     let raw = child_channel.as_raw_fd();
+    let recovery_raw = child_recovery.as_raw_fd();
     let mut command = Command::new(std::env::current_exe()?);
     command
         .args(["--exact", TEST, "--ignored", "--nocapture"])
         .env(CHILD_ENV, raw.to_string())
+        .env(RECOVERY_ENV, recovery_raw.to_string())
         .env("BACKWRAP_DEATH_ROOT", root.path())
         .env("BACKWRAP_DEATH_GROUP", group_dir.path())
         .stdout(Stdio::null());
@@ -332,11 +344,17 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             if flags < 0 || libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            let flags = libc::fcntl(recovery_raw, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(recovery_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             Ok(())
         });
     }
     let mut launcher = TrackedChild(command.spawn()?);
     drop(child_channel);
+    drop(child_recovery);
     let mut identities = StopOnDrop(Vec::new());
     identities
         .0
@@ -430,6 +448,27 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     wait_pidfd(&identities.0[4], Duration::from_secs(10))?;
     wait_pidfd(&identities.0[5], Duration::from_secs(10))?;
     eprintln!("CUSTODIAN_KNOWN_WRITERS_FENCED=passed");
+    let received =
+        unsafe { crate::recovery_handoff::receive(&recovery, NONCE, Duration::from_secs(10)) }
+            .map_err(|error| error.error)?;
+    assert_eq!(received.inspect_pending_transition()?, None);
+    let [received_root, received_entries, received_staging, _] = received.as_fds();
+    for (fd, path) in [received_root, received_entries, received_staging]
+        .into_iter()
+        .zip([
+            root.path().join("journal"),
+            root.path().join("journal/entries"),
+            root.path().join("journal/staging"),
+        ])
+    {
+        let actual = std::fs::File::from(fd.try_clone_to_owned()?).metadata()?;
+        let expected = std::fs::metadata(path)?;
+        assert_eq!(
+            (actual.dev(), actual.ino()),
+            (expected.dev(), expected.ino())
+        );
+    }
+    eprintln!("GUARDED_LAUNCHER_RECOVERY_HANDOFF=passed");
     ensure_live(&identities.0[1])?;
     let retained = std::fs::read_dir(format!("/proc/{custodian_pid}/fd"))?
         .map(|entry| {
@@ -463,6 +502,14 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     );
     stop_pidfd(&identities.0[1])?;
     wait_pidfd(&identities.0[1], Duration::from_secs(10))?;
+    assert_eq!(
+        unsafe { ProtectedJournal::open(&root.path().join("journal")) }
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(received);
     assert!(unsafe { ProtectedJournal::open(&root.path().join("journal")) }.is_ok());
     eprintln!("GUARDED_LAUNCHER_DEATH_CUSTODY=passed");
     Ok(())

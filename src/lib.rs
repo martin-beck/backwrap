@@ -58,6 +58,8 @@ pub mod process_lifecycle;
 #[cfg(target_os = "linux")]
 pub mod recovery_custodian;
 #[cfg(target_os = "linux")]
+pub mod recovery_handoff;
+#[cfg(target_os = "linux")]
 pub mod recovery_supervision;
 #[cfg(target_os = "linux")]
 pub mod result_image;
