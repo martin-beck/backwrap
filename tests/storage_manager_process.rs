@@ -16,6 +16,115 @@ fn manager_binary() -> std::ffi::OsString {
 
 struct Reap(Child);
 
+struct ManagerReap(backwrap::manager_process::ManagerProcess);
+
+impl Drop for ManagerReap {
+    fn drop(&mut self) {
+        let _ = self.0.child_mut().kill();
+        let _ = self.0.child_mut().wait(Duration::from_secs(3));
+    }
+}
+
+#[test]
+#[ignore = "requires a private mount namespace"]
+fn self_owned_manager_acquires_and_retains_journal() -> std::io::Result<()> {
+    use backwrap::manager_process::{ManagerPaths, ManagerProcess};
+    use backwrap::transaction_record::{Backend, ProtectedJournal, Record, State};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    let parent = tempfile::tempdir()?;
+    let created = unsafe { backwrap::recovery_journal::create(parent.path(), "journal") }?;
+    let binary = manager_binary();
+    let paths = ManagerPaths {
+        journal: created.path(),
+        source: parent.path(),
+        parent: parent.path(),
+        target: parent.path(),
+        transaction: "self-owned",
+    };
+    let spawn = || {
+        unsafe {
+            ManagerProcess::spawn_self_owned(Path::new(&binary), &paths, Duration::from_secs(5))
+        }
+        .map(ManagerReap)
+        .map_err(|_| std::io::Error::other("manager spawn failed"))
+    };
+    let unrelated = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(parent.path().join("unrelated-open-fd"))?;
+    let unrelated_metadata = unrelated.metadata()?;
+    let original_flags = unsafe { libc::fcntl(unrelated.as_raw_fd(), libc::F_GETFD) };
+    if original_flags < 0 || unsafe { libc::fcntl(unrelated.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let spawned = spawn();
+    if unsafe { libc::fcntl(unrelated.as_raw_fd(), libc::F_SETFD, original_flags) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut manager = spawned?;
+    assert!(manager.0.prepare_once().is_err());
+    manager.0.self_owned_ready_once()?;
+    assert!(manager.0.self_owned_ready_once().is_err());
+    let lock = std::fs::metadata(created.path().join("lock"))?;
+    let pid = manager.0.child_mut().identity().pid();
+    let mut found = false;
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        match std::fs::metadata(entry?.path()) {
+            Ok(metadata) => {
+                assert_ne!(
+                    (metadata.dev(), metadata.ino()),
+                    (unrelated_metadata.dev(), unrelated_metadata.ino()),
+                    "manager inherited an unrelated non-CLOEXEC descriptor"
+                );
+                found |= (metadata.dev(), metadata.ino()) == (lock.dev(), lock.ino());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    assert!(found, "manager does not hold the expected lock inode");
+    assert_eq!(
+        unsafe { ProtectedJournal::open(created.path()) }
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let mut competitor = spawn()?;
+    assert!(competitor.0.self_owned_ready_once().is_err());
+    assert!(competitor.0.prepare_once().is_err());
+    manager.0.child_mut().kill()?;
+    manager.0.child_mut().wait(Duration::from_secs(3))?;
+    let journal = unsafe { ProtectedJournal::open(created.path()) }?;
+    unsafe {
+        journal.initialize(&Record {
+            version: 1,
+            transaction_id: "self-owned".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        })
+    }
+    .map_err(std::io::Error::other)?;
+    drop(journal);
+    let mut dirty = spawn()?;
+    assert!(dirty.0.self_owned_ready_once().is_err());
+    assert!(dirty.0.prepare_once().is_err());
+    assert_eq!(
+        unsafe { ProtectedJournal::open(created.path()) }
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    dirty.0.child_mut().kill()?;
+    dirty.0.child_mut().wait(Duration::from_secs(3))?;
+    assert!(unsafe { ProtectedJournal::open(created.path()) }.is_ok());
+    eprintln!("MANAGER_SELF_OWNED_CUSTODY=passed");
+    Ok(())
+}
+
 impl Drop for Reap {
     fn drop(&mut self) {
         let _ = self.0.kill();

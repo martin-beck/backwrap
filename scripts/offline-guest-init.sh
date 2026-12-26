@@ -98,6 +98,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
             cat /tmp/recovery-manager.log
             grep -q "^test result: ok. 5 passed; 0 failed;" /tmp/recovery-manager.log || result=1
             if [ "$result" -eq 0 ]; then echo "RECOVERY_MANAGER_EXECUTABLE_TEST=passed"; fi
+            if [ "$result" -eq 0 ]; then
+                TMPDIR=/btrfs BACKWRAP_TEST_STORAGE_MANAGER=/backwrap-storage-manager /recovery-manager-test --ignored --exact self_owned_manager_acquires_and_retains_journal --nocapture > /tmp/self-owned-manager.log 2>&1 || result=$?
+                cat /tmp/self-owned-manager.log
+                grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/self-owned-manager.log || result=1
+                grep -q "^MANAGER_SELF_OWNED_CUSTODY=passed$" /tmp/self-owned-manager.log || result=1
+            fi
         fi
     fi
     if [ "$result" -eq 0 ]; then
