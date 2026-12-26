@@ -443,6 +443,36 @@ impl ProtectedJournal {
         Ok(descriptors)
     }
 
+    /// Require an untouched layout before attempting initial publication.
+    /// This is a point-in-time check, not writer fencing or crash recovery.
+    pub(crate) fn require_pristine_layout(&self) -> io::Result<()> {
+        self.verify_observed_directories()?;
+        if self.head_position()?.is_some() || self.pending_transition()?.is_some() {
+            return Err(io::Error::other(
+                "journal requires recovery before initialization",
+            ));
+        }
+        for entry in rustix::fs::Dir::read_from(&self.staging_fd)? {
+            let entry = entry?;
+            if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                return Err(io::Error::other("journal staging requires recovery"));
+            }
+        }
+        for entry in rustix::fs::Dir::read_from(&self.root_fd)? {
+            let entry = entry?;
+            if !matches!(
+                entry.file_name().to_bytes(),
+                b"." | b".." | b"entries" | b"staging" | b"lock"
+            ) {
+                return Err(io::Error::other(
+                    "journal root contains unresolved artifacts",
+                ));
+            }
+        }
+        self.verify_observed_directories()?;
+        Ok(())
+    }
+
     /// Publish one no-clobber Btrfs identity sidecar while holding the lock.
     /// A sync failure after publication is ambiguous and must be preserved.
     ///
