@@ -1102,6 +1102,8 @@ impl GuardedManager {
     /// Observe the prepared helper at its closed gate while checking retained
     /// participants. An error retains the trace and all recovery authority.
     /// Point-in-time liveness does not authorize release or prove recovery.
+    /// An attached tracee can prevent cgroup fencing from completing; on error
+    /// the same tracing thread must resolve it before awaiting fence evidence.
     ///
     /// # Safety
     /// Satisfy the obligations of `take_nested_trace_once` and
@@ -1124,6 +1126,8 @@ impl GuardedManager {
         if !self.nested_trace_attempted || !self.nested_helper_prepared {
             return Err(io::Error::other("nested trace unavailable"));
         }
+        probe(self)?;
+        self.custodian_process_live()?;
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| io::Error::other("nested observation deadline overflow"))?;
@@ -1148,6 +1152,7 @@ impl GuardedManager {
                 &mut || {
                     exchange_remaining(deadline)?;
                     probe(self)?;
+                    self.custodian_process_live()?;
                     self.custodian_monitor_live()?;
                     self.watchdog
                         .as_mut()
@@ -1164,6 +1169,7 @@ impl GuardedManager {
             )
         }?;
         exchange_remaining(deadline)?;
+        self.custodian_process_live()?;
         self.custodian_monitor_live()?;
         self.watchdog
             .as_mut()
@@ -1176,6 +1182,26 @@ impl GuardedManager {
                 .ok_or_else(|| io::Error::other("owner missing"))?,
         )?;
         self.gated_worker_live()
+    }
+
+    fn custodian_process_live(&self) -> io::Result<()> {
+        let identity = self
+            .custodian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian identity missing"))?;
+        let mut watched = libc::pollfd {
+            fd: identity.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut watched, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result != 0 {
+            return Err(io::Error::other("custodian exited or identity unavailable"));
+        }
+        Ok(())
     }
 
     /// Attempt bounded termination and reaping of the retained worker only.
@@ -3884,6 +3910,7 @@ mod tests {
             "gated-worker",
             "gated-worker-nested",
             "gated-worker-nested-custodian-loss",
+            "gated-worker-nested-custodian-loss-before-attach",
             "gated-worker-nested-missing-helper",
             "gated-worker-invalid-argument",
             "gated-worker-oversized-argument",
@@ -3975,6 +4002,7 @@ mod tests {
                         | "gated-worker-helper-worker-only-fence"
                         | "gated-worker-nested"
                         | "gated-worker-nested-custodian-loss"
+                        | "gated-worker-nested-custodian-loss-before-attach"
                 ) {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::write(
@@ -3986,6 +4014,7 @@ mod tests {
                     )?;
                     if scenario == "gated-worker-nested"
                         || scenario == "gated-worker-nested-custodian-loss"
+                        || scenario == "gated-worker-nested-custodian-loss-before-attach"
                     {
                         std::fs::write(
                             source.join("payload-fixture"),
@@ -4134,6 +4163,7 @@ mod tests {
                             },
                             if scenario == "gated-worker-nested"
                                 || scenario == "gated-worker-nested-custodian-loss"
+                                || scenario == "gated-worker-nested-custodian-loss-before-attach"
                             {
                                 Path::new("/work/payload-fixture")
                             } else if matches!(
@@ -4147,6 +4177,7 @@ mod tests {
                             if scenario == "gated-worker"
                                 || scenario == "gated-worker-nested"
                                 || scenario == "gated-worker-nested-custodian-loss"
+                                || scenario == "gated-worker-nested-custodian-loss-before-attach"
                             {
                                 &payload_arguments
                             } else if scenario == "gated-worker-invalid-argument" {
@@ -4315,6 +4346,7 @@ mod tests {
                         eprintln!("GUARDED_HELPER_START_FAILURE_RETAINED=passed");
                     } else if scenario == "gated-worker-nested"
                         || scenario == "gated-worker-nested-custodian-loss"
+                        || scenario == "gated-worker-nested-custodian-loss-before-attach"
                         || scenario == "gated-worker-nested-missing-helper"
                     {
                         if scenario != "gated-worker-nested-missing-helper" {
@@ -4443,41 +4475,58 @@ mod tests {
                                 helper
                             );
                             assert!(unsafe { guarded.0.take_nested_trace_once() }.is_err());
-                            if scenario == "gated-worker-nested-custodian-loss" {
-                                let mut reached = false;
+                            if scenario == "gated-worker-nested-custodian-loss"
+                                || scenario == "gated-worker-nested-custodian-loss-before-attach"
+                            {
+                                let mut checks = 0;
                                 let error = unsafe {
                                     guarded.0.observe_retained_nested_gate_with(
                                         &mut trace,
                                         Duration::from_secs(8),
                                         &mut |guarded| {
-                                            if !reached {
-                                                reached = true;
+                                            checks += 1;
+                                            if checks
+                                                == if scenario.ends_with("before-attach") {
+                                                    1
+                                                } else {
+                                                    2
+                                                }
+                                            {
                                                 guarded
                                                     .custodian_identity
                                                     .as_ref()
                                                     .unwrap()
                                                     .kill()?;
-                                                let evidence = guarded.custodian_loss_evidence(
-                                                    Duration::from_secs(8),
-                                                )?;
-                                                if evidence.observation.is_err()
-                                                    || evidence.fencing.is_err()
-                                                {
-                                                    return Err(io::Error::other(
-                                                        "custodian fencing evidence failed",
-                                                    ));
-                                                }
+                                                let identity = guarded
+                                                    .custodian_identity
+                                                    .as_ref()
+                                                    .unwrap()
+                                                    .as_fd()
+                                                    .try_clone_to_owned()?;
+                                                observe_custodian_exit(&identity)?;
                                             }
                                             Ok(())
                                         },
                                     )
                                 }
                                 .unwrap_err();
-                                assert!(reached, "observation check was not reached");
+                                assert_eq!(
+                                    checks,
+                                    if scenario.ends_with("before-attach") {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                );
                                 eprintln!("GUARDED_NESTED_CUSTODIAN_LOSS_ERROR={error}");
+                                assert!(error.to_string().contains("custodian"), "{error}");
+                                if !scenario.ends_with("before-attach") {
+                                    let trace_cleanup =
+                                        trace.terminate_and_wait(Duration::from_secs(5));
+                                    assert!(trace_cleanup.is_ok(), "{trace_cleanup:?}");
+                                }
                                 let evidence =
                                     guarded.0.custodian_loss_evidence(Duration::from_secs(12))?;
-                                assert!(error.to_string().contains("custodian"), "{error}");
                                 assert!(evidence.observation.is_ok(), "{:?}", evidence.observation);
                                 assert!(evidence.fencing.is_ok(), "{:?}", evidence.fencing);
                                 assert!(!guarded.0.cgroup.populated()?);
@@ -4493,10 +4542,7 @@ mod tests {
                                         panic!("retained journal lock was unexpectedly available")
                                     }
                                 }
-                                let trace_cleanup =
-                                    trace.terminate_and_wait(Duration::from_secs(8));
-                                assert!(trace_cleanup.is_ok(), "{trace_cleanup:?}");
-                                eprintln!("GUARDED_NESTED_CUSTODIAN_LOSS_FENCED=passed");
+                                eprintln!("GUARDED_NESTED_CUSTODIAN_LOSS_FENCED={scenario}");
                                 guarded.cleanup_checked()?;
                                 continue;
                             }
