@@ -169,6 +169,13 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         fi
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact recovery_custodian::tests::execed_custodian_failed_cgroup_fence_never_transfers_journal --nocapture > /tmp/custodian-fence-failure.log 2>&1 || result=$?
+        cat /tmp/custodian-fence-failure.log
+        grep -q "^test recovery_custodian::tests::execed_custodian_failed_cgroup_fence_never_transfers_journal ... ok$" /tmp/custodian-fence-failure.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/custodian-fence-failure.log || result=1
+        grep -q "^EXECED_CUSTODIAN_FAILED_FENCE_RETAINS_JOURNAL=passed$" /tmp/custodian-fence-failure.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact recovery_supervision::tests::custodian_death_fences_all_retained_processes_and_group --nocapture > /tmp/custodian-supervision.log 2>&1 || result=$?
         cat /tmp/custodian-supervision.log
         grep -q "^test recovery_supervision::tests::custodian_death_fences_all_retained_processes_and_group ... ok$" /tmp/custodian-supervision.log || result=1
@@ -231,6 +238,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
             grep -q "^GUARDED_MANAGER_GATED_WORKER=$scenario$" /tmp/guarded-observer.log || result=1
         done
         grep -q "^GUARDED_WORKER_MOUNT_VERIFIED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_WORKER_HELPER_PREPARED_GATE_CLOSED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_PAYLOAD_MARKER_CONTROL=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_PAYLOAD_NAMESPACE_CONTROL=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_HELPER_START_FAILURE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_HELPER_AFTER_SPAWN_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_HELPER_WORKER_ONLY_FENCE_RETAINS_IDENTITY=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_WORKER_MOUNT_DISCONNECT=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_WORKER_POST_AUTHORIZATION_STOP=passed$" /tmp/guarded-observer.log || result=1
         for scenario in gated-worker-wrong-root gated-worker-bad-namespace gated-worker-post-authorization-death; do
