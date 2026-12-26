@@ -289,6 +289,313 @@ impl BtrfsIdentityRecord {
 
 #[cfg(target_os = "linux")]
 impl ProtectedJournal {
+    /// Persist an image-publication intent bound to the exact current head.
+    /// A sync failure can leave a visible but uncertain intent; preserve it and
+    /// inspect it instead of retrying or authorizing publication.
+    ///
+    /// # Safety
+    /// Authenticate and protect the journal, lock, destination and all aliases;
+    /// independently fence every writer and establish source/image quiescence
+    /// and verification. Journal records and this intent do not prove them.
+    #[cfg(test)]
+    pub(crate) unsafe fn persist_result_publication_intent(
+        &self,
+        intent: &crate::result_image::ResultPublicationIntent,
+    ) -> Result<(), PublishError> {
+        unsafe { self.persist_result_publication_intent_with(intent, &mut |_| Ok(())) }
+    }
+
+    #[cfg(test)]
+    unsafe fn persist_result_publication_intent_with(
+        &self,
+        intent: &crate::result_image::ResultPublicationIntent,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        intent.validate()?;
+        self.verify_observed_directories()?;
+        if self.pending_transition()?.is_some()
+            || self.head_position()?.as_ref() != Some(&intent.position)
+        {
+            return Err(io::Error::other(
+                "journal position or pending transition does not permit intent",
+            )
+            .into());
+        }
+        publish_staged(
+            &self.root.join("result-publication-intent.json"),
+            &self.staging,
+            intent,
+            inject,
+        )?;
+        self.verify_observed_directories()
+            .map_err(PublishError::PublishedButNotDurable)?;
+        if self
+            .head_position()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .as_ref()
+            != Some(&intent.position)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "journal changed after intent publication",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Observe a bounded, strictly parsed result-publication intent and its
+    /// journal binding. This is not authentication or recovery authorization.
+    pub fn result_publication_intent(
+        &self,
+    ) -> io::Result<Option<crate::result_image::ResultPublicationIntent>> {
+        self.verify_observed_directories()?;
+        let file = match rustix::fs::openat(
+            &self.root_fd,
+            "result-publication-intent.json",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(file) => std::fs::File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result intent is not a single-link regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result intent exceeds size limit",
+            ));
+        }
+        let intent: crate::result_image::ResultPublicationIntent =
+            serde_json::from_slice(&bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid result intent"))?;
+        intent.validate()?;
+        if self.pending_transition()?.is_some()
+            || self.head_position()?.as_ref() != Some(&intent.position)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result intent journal position changed",
+            ));
+        }
+        self.verify_observed_directories()?;
+        Ok(Some(intent))
+    }
+
+    #[cfg(test)]
+    fn result_publication_receipt(
+        &self,
+        expected: &crate::result_image::ResultPublicationIntent,
+    ) -> io::Result<Option<crate::result_image::ResultPublicationReceipt>> {
+        use std::os::unix::fs::MetadataExt;
+        expected.validate()?;
+        let name = format!(
+            "result-publication-{}-{}.json",
+            expected.position.sequence, expected.publication_id
+        );
+        self.verify_observed_directories()?;
+        let file = match rustix::fs::openat(
+            &self.root_fd,
+            name.as_str(),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(file) => std::fs::File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result receipt is not a single-link regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result receipt exceeds size limit",
+            ));
+        }
+        let receipt: crate::result_image::ResultPublicationReceipt = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid result receipt"))?;
+        receipt.validate()?;
+        self.verify_observed_directories()?;
+        Ok(Some(receipt))
+    }
+
+    /// Observe receipt metadata without authorizing recovery or cleanup.
+    /// Callers must protect all aliases and independently fence writers;
+    /// neither receipt contents nor a matching journal authenticates an image.
+    #[cfg(test)]
+    fn result_publication_receipts(
+        &self,
+    ) -> io::Result<Vec<crate::result_image::ResultPublicationReceipt>> {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt;
+
+        const PREFIX: &str = "result-publication-";
+        const MAX_RECEIPTS: usize = 1_024;
+        const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+        self.verify_observed_directories()?;
+        let history = discover_journal_history_at(&self.entries_fd)?;
+        let mut receipts = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut total_bytes = 0usize;
+        for entry in rustix::fs::Dir::read_from(&self.root_fd)? {
+            let entry = entry?;
+            let raw_name = entry.file_name().to_bytes();
+            if !raw_name.starts_with(PREFIX.as_bytes())
+                || raw_name == b"result-publication-intent.json"
+            {
+                continue;
+            }
+            let name = std::str::from_utf8(raw_name).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid result receipt name")
+            })?;
+            if receipts.len() == MAX_RECEIPTS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "result receipt limit exceeded",
+                ));
+            }
+            let file = std::fs::File::from(rustix::fs::openat(
+                &self.root_fd,
+                name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?);
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "result receipt is not a single-link regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+            total_bytes = total_bytes.checked_add(bytes.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "result receipt size overflow")
+            })?;
+            if bytes.len() as u64 > MAX_RECORD_SIZE || total_bytes > MAX_TOTAL_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "result receipt size limit exceeded",
+                ));
+            }
+            let receipt: crate::result_image::ResultPublicationReceipt =
+                serde_json::from_slice(&bytes).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid result receipt")
+                })?;
+            receipt.validate()?;
+            let intent = &receipt.intent;
+            if name
+                != format!(
+                    "{PREFIX}{}-{}.json",
+                    intent.position.sequence, intent.publication_id
+                )
+                || !ids.insert(intent.publication_id.clone())
+                || history.get(intent.position.sequence) != Some(&intent.position.record)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "result receipt conflicts with name or journal",
+                ));
+            }
+            receipts.push(receipt);
+        }
+        self.verify_observed_directories()?;
+        receipts.sort_unstable_by(|a, b| {
+            (a.intent.position.sequence, &a.intent.publication_id)
+                .cmp(&(b.intent.position.sequence, &b.intent.publication_id))
+        });
+        Ok(receipts)
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn complete_result_publication_with(
+        &self,
+        expected: &crate::result_image::ResultPublicationIntent,
+        destination: &Path,
+        image: &std::fs::File,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        expected.validate()?;
+        if self.head_position()?.as_ref() != Some(&expected.position)
+            || self.pending_transition()?.is_some()
+        {
+            return Err(io::Error::other("journal changed during result completion").into());
+        }
+        let intent = self.result_publication_intent()?;
+        if intent.as_ref().is_some_and(|intent| intent != expected) {
+            return Err(io::Error::other("result intent differs from expected").into());
+        }
+        expected.sync_published_result(destination, image)?;
+        self.sync_expected_position(&expected.position)?;
+        let receipt = crate::result_image::ResultPublicationReceipt {
+            version: 1,
+            intent: expected.clone(),
+        };
+        match self.result_publication_receipt(expected)? {
+            Some(existing) if existing != receipt => {
+                return Err(io::Error::other("conflicting result receipt").into());
+            }
+            Some(_) => {}
+            None if intent.is_some() => publish_staged(
+                &self.root.join(format!(
+                    "result-publication-{}-{}.json",
+                    expected.position.sequence, expected.publication_id
+                )),
+                &self.staging,
+                &receipt,
+                inject,
+            )?,
+            None => return Err(io::Error::other("no result intent or receipt").into()),
+        }
+        self.verify_observed_directories()?;
+        rustix::fs::fsync(&self.root_fd).map_err(io::Error::from)?;
+        if intent.is_some() {
+            inject(Stage::Publish)?;
+            rustix::fs::unlinkat(
+                &self.root_fd,
+                "result-publication-intent.json",
+                rustix::fs::AtFlags::empty(),
+            )
+            .map_err(io::Error::from)?;
+            inject(Stage::DirectorySync)
+                .and_then(|()| rustix::fs::fsync(&self.root_fd).map_err(io::Error::from))
+                .map_err(PublishError::PublishedButNotDurable)?;
+        }
+        if self.result_publication_intent()?.is_some()
+            || self.result_publication_receipt(expected)?.as_ref() != Some(&receipt)
+            || self.head_position()?.as_ref() != Some(&expected.position)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "result completion changed",
+            )));
+        }
+        Ok(())
+    }
+
     /// Publish an observed cgroup association before payload release. It does
     /// not authenticate the cgroup, protect it, or authorize cleanup.
     ///
@@ -1076,6 +1383,11 @@ impl ProtectedJournal {
     /// caller must exclude every concurrent initializer and writer: initialization
     /// is not serialized by the transition intent protocol.
     pub unsafe fn initialize(&self, record: &Record) -> Result<(), PublishError> {
+        if self.result_publication_intent()?.is_some() {
+            return Err(
+                io::Error::other("unresolved result publication intent; retain authority").into(),
+            );
+        }
         if self.head()?.is_some() {
             return Err(
                 io::Error::new(io::ErrorKind::AlreadyExists, "journal is not empty").into(),
@@ -1202,6 +1514,11 @@ impl ProtectedJournal {
         intent_inject: &mut impl FnMut(Stage) -> io::Result<()>,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
     ) -> Result<Record, PublishError> {
+        if self.result_publication_intent()?.is_some() {
+            return Err(
+                io::Error::other("unresolved result publication intent; retain authority").into(),
+            );
+        }
         let (index, previous) = discover_journal(&self.directory)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         let index = index + 1;
@@ -1254,6 +1571,11 @@ impl ProtectedJournal {
     /// ownership, quiescence and failed-phase prerequisites. All writers must
     /// use this intent protocol and retain authority on every failure.
     pub unsafe fn append_recovery(&self, next: State) -> Result<Record, PublishError> {
+        if self.result_publication_intent()?.is_some() {
+            return Err(
+                io::Error::other("unresolved result publication intent; retain authority").into(),
+            );
+        }
         let (index, previous) = discover_journal(&self.directory)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         let index = index + 1;
@@ -1675,6 +1997,25 @@ fn discover_journal(directory: &Path) -> io::Result<Option<(usize, Record)>> {
 
 #[cfg(target_os = "linux")]
 fn discover_journal_at(directory: &impl AsFd) -> io::Result<Option<(usize, Record)>> {
+    let mut head = None;
+    visit_journal_at(directory, |index, record| {
+        head = Some((index, record.clone()));
+    })?;
+    Ok(head)
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn discover_journal_history_at(directory: &impl AsFd) -> io::Result<Vec<Record>> {
+    let mut history = Vec::new();
+    visit_journal_at(directory, |_, record| history.push(record.clone()))?;
+    Ok(history)
+}
+
+#[cfg(target_os = "linux")]
+fn visit_journal_at(
+    directory: &impl AsFd,
+    mut visit: impl FnMut(usize, &Record),
+) -> io::Result<()> {
     let mut names = Vec::new();
     for entry in rustix::fs::Dir::read_from(directory)? {
         let entry = entry?;
@@ -1778,9 +2119,10 @@ fn discover_journal_at(directory: &impl AsFd) -> io::Result<Option<(usize, Recor
                 "journal must start with preparing",
             ));
         }
+        visit(index, &current);
         head = Some(current);
     }
-    Ok(head.map(|record| (names.len() - 1, record)))
+    Ok(())
 }
 
 /// A publication failure distinguishes an ambiguous post-publication sync.
@@ -3527,6 +3869,287 @@ mod tests {
             backend: Backend::Btrfs,
             state: State::Preparing,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_receipt_inventory_rejects_bad_entries_and_preserves_history() -> io::Result<()> {
+        use crate::result_image::{ResultPublicationIntent, ResultPublicationReceipt};
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::publication_receipt_inventory_rejects_bad_entries_and_preserves_history",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(io::Error::other)?;
+        let previous = journal.head_position()?.unwrap();
+        unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+        let current = journal.head_position()?.unwrap();
+        let receipt = |position, id: &str| ResultPublicationReceipt {
+            version: 1,
+            intent: ResultPublicationIntent {
+                version: 1,
+                publication_id: id.into(),
+                position,
+                staged_name: "stage".into(),
+                result_name: "result".into(),
+                destination_device: 1,
+                destination_inode: 1,
+                image_device: 1,
+                image_inode: 1,
+            },
+        };
+        let first = receipt(previous.clone(), "00000000000000000000000000000001");
+        let second = receipt(current.clone(), "00000000000000000000000000000002");
+        let name = |r: &ResultPublicationReceipt| {
+            root.join(format!(
+                "result-publication-{}-{}.json",
+                r.intent.position.sequence, r.intent.publication_id
+            ))
+        };
+        std::fs::write(name(&second), serde_json::to_vec(&second)?)?;
+        std::fs::write(name(&first), serde_json::to_vec(&first)?)?;
+        assert_eq!(
+            journal.result_publication_receipts()?,
+            vec![first.clone(), second.clone()]
+        );
+
+        let bad = root.join("result-publication-bad.json");
+        std::fs::write(&bad, serde_json::to_vec(&first)?)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(&bad)?;
+        let mut duplicate = receipt(current.clone(), &first.intent.publication_id);
+        std::fs::write(name(&duplicate), serde_json::to_vec(&duplicate)?)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(name(&duplicate))?;
+        duplicate.intent.publication_id = "00000000000000000000000000000003".into();
+        duplicate.intent.position.record.transaction_id = "different".into();
+        std::fs::write(name(&duplicate), serde_json::to_vec(&duplicate)?)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(name(&duplicate))?;
+        let path = name(&second);
+        std::fs::write(&path, br#"{"version":1,"version":1}"#)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::write(&path, vec![120; (MAX_RECORD_SIZE + 1) as usize])?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(name(&first), &path)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(&path)?;
+        std::fs::hard_link(name(&first), &path)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(&path)?;
+        assert_eq!(journal.result_publication_receipts()?, vec![first]);
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_receipt_inventory_rejects_count_and_total_size_overflow() -> io::Result<()> {
+        use crate::result_image::{ResultPublicationIntent, ResultPublicationReceipt};
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::publication_receipt_inventory_rejects_count_and_total_size_overflow",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(io::Error::other)?;
+        let position = journal.head_position()?.unwrap();
+        for id in 0..=1_024u32 {
+            let id = format!("{id:032x}");
+            let receipt = ResultPublicationReceipt {
+                version: 1,
+                intent: ResultPublicationIntent {
+                    version: 1,
+                    publication_id: id.clone(),
+                    position: position.clone(),
+                    staged_name: "stage".into(),
+                    result_name: "result".into(),
+                    destination_device: 1,
+                    destination_inode: 1,
+                    image_device: 1,
+                    image_inode: 1,
+                },
+            };
+            std::fs::write(
+                root.join(format!("result-publication-0-{id}.json")),
+                serde_json::to_vec(&receipt)?,
+            )?;
+        }
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(root.join(format!("result-publication-0-{:032x}.json", 1_024)))?;
+        assert_eq!(journal.result_publication_receipts()?.len(), 1_024);
+        let mut count = 0;
+        for entry in std::fs::read_dir(&root)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("result-publication-")
+            {
+                let mut bytes = std::fs::read(entry.path())?;
+                bytes.resize(8_000, 32);
+                std::fs::write(entry.path(), bytes)?;
+                count += 1;
+                if count == 600 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(count, 600);
+        assert!(journal.result_publication_receipts().is_err());
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_publication_intent_persists_and_rejects_mismatch_and_corruption() -> io::Result<()> {
+        use crate::result_image::ResultPublicationIntent;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_publication_intent_persists_and_rejects_mismatch_and_corruption",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        publish(&root.join("entries/00000000000000000000.json"), &record())
+            .map_err(io::Error::other)?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: "00000000000000000000000000000001".into(),
+            position: journal.head_position()?.unwrap(),
+            staged_name: "stage".into(),
+            result_name: "result".into(),
+            destination_device: 1,
+            destination_inode: 1,
+            image_device: 1,
+            image_inode: 1,
+        };
+        assert_eq!(journal.result_publication_intent()?, None);
+        unsafe { journal.persist_result_publication_intent(&intent) }.map_err(io::Error::other)?;
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        assert!(unsafe { journal.persist_result_publication_intent(&intent) }.is_err());
+        drop(journal);
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        assert!(unsafe { journal.append(State::Active) }.is_err());
+        assert!(unsafe { journal.append_recovery(State::Preparing) }.is_err());
+        assert!(unsafe { journal.initialize(&record()) }.is_err());
+        let mut gate = OneShotTransitionAuthorizer::new(|_: &TransitionIntent| -> io::Result<()> {
+            panic!("authorization must not run")
+        });
+        assert!(unsafe { journal.append_authorized_once(State::Active, &mut gate) }.is_err());
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        let changed = record().transition(State::Active)?;
+        std::fs::write(
+            root.join("entries/00000000000000000001.json"),
+            serde_json::to_vec(&changed)?,
+        )?;
+        assert!(journal.result_publication_intent().is_err());
+        let path = root.join("result-publication-intent.json");
+        std::fs::write(&path, b"{bad")?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::write(&path, br#"{"version":1,"version":1}"#)?;
+        assert!(journal.result_publication_intent().is_err());
+        let mut unknown = serde_json::to_value(&intent)?;
+        unknown["unknown"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&unknown)?)?;
+        assert!(journal.result_publication_intent().is_err());
+        let mut nested_unknown = serde_json::to_value(&intent)?;
+        nested_unknown["position"]["record"]["unknown"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&nested_unknown)?)?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::write(&path, vec![120; (MAX_RECORD_SIZE + 1) as usize])?;
+        assert!(journal.result_publication_intent().is_err());
+        assert!(path.exists());
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::remove_dir(&path)?;
+        std::os::unix::fs::symlink("entries", &path)?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::remove_file(&path)?;
+        let hardlink = root.join("hardlink");
+        std::fs::write(&path, serde_json::to_vec(&intent)?)?;
+        std::fs::hard_link(&path, &hardlink)?;
+        assert!(journal.result_publication_intent().is_err());
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_publication_intent_faults_preserve_ambiguity() -> io::Result<()> {
+        use crate::result_image::ResultPublicationIntent;
+        for fault in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+            Stage::StagingSync,
+        ] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            publish(&root.join("entries/00000000000000000000.json"), &record())
+                .map_err(io::Error::other)?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            let intent = ResultPublicationIntent {
+                version: 1,
+                publication_id: "00000000000000000000000000000001".into(),
+                position: journal.head_position()?.unwrap(),
+                staged_name: "stage".into(),
+                result_name: "result".into(),
+                destination_device: 1,
+                destination_inode: 1,
+                image_device: 1,
+                image_inode: 1,
+            };
+            let result = unsafe {
+                journal.persist_result_publication_intent_with(&intent, &mut |at| {
+                    if at == fault {
+                        Err(io::Error::other("injected"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            assert!(result.is_err());
+            if matches!(fault, Stage::DirectorySync | Stage::StagingSync) {
+                assert!(matches!(
+                    result,
+                    Err(PublishError::PublishedButNotDurable(_))
+                ));
+                assert_eq!(journal.result_publication_intent()?, Some(intent));
+                assert!(unsafe { journal.append(State::Active) }.is_err());
+            } else {
+                assert!(matches!(result, Err(PublishError::BeforePublication(_))));
+                assert_eq!(journal.result_publication_intent()?, None);
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

@@ -1708,6 +1708,91 @@ impl InspectedImage {
         self.image.file_mut()
     }
 
+    /// Exercise journaled publication in tests only. A complete authenticated
+    /// completion/recovery lifecycle is not implemented.
+    ///
+    /// # Safety
+    /// Meet all obligations of `publish`, protect the journal and its lock,
+    /// fence all writers, and retain independent recovery authority. The
+    /// journal binding does not establish image fidelity or quiescence.
+    #[cfg(test)]
+    unsafe fn publish_with_journal(
+        &self,
+        journal: &crate::transaction_record::ProtectedJournal,
+        directory: &Path,
+        staged_name: &str,
+        result_name: &str,
+    ) -> Result<(), PublishError> {
+        unsafe {
+            self.publish_with_journal_faults(
+                journal,
+                directory,
+                staged_name,
+                result_name,
+                &mut |_| Ok(()),
+            )
+        }
+    }
+
+    #[cfg(test)]
+    unsafe fn publish_with_journal_faults(
+        &self,
+        journal: &crate::transaction_record::ProtectedJournal,
+        directory: &Path,
+        staged_name: &str,
+        result_name: &str,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        let destination = open_publication_directory(directory)?;
+        if observe_publication_location_at(
+            &destination,
+            staged_name,
+            result_name,
+            &self.image.file,
+        )? != PublicationLocation::Staged
+        {
+            return Err(io::Error::other("expected image is not staged").into());
+        }
+        let destination_identity = destination.metadata()?;
+        let image_identity = self.image.file.metadata()?;
+        let mut random = [0_u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: random.iter().map(|byte| format!("{byte:02x}")).collect(),
+            position: journal
+                .head_position()?
+                .ok_or_else(|| io::Error::other("journal is empty"))?,
+            staged_name: staged_name.to_owned(),
+            result_name: result_name.to_owned(),
+            destination_device: destination_identity.dev(),
+            destination_inode: destination_identity.ino(),
+            image_device: image_identity.dev(),
+            image_inode: image_identity.ino(),
+        };
+        unsafe { journal.persist_result_publication_intent(&intent) }.map_err(
+            |error| match error {
+                crate::transaction_record::PublishError::BeforePublication(error) => {
+                    PublishError::BeforePublication(error)
+                }
+                crate::transaction_record::PublishError::PublishedButNotDurable(error) => {
+                    PublishError::IntentUncertain(error)
+                }
+            },
+        )?;
+        publish_with_identity(
+            directory,
+            staged_name,
+            result_name,
+            Some(&self.image.file),
+            inject,
+        )
+        .map_err(|error| match error {
+            PublishError::BeforePublication(error) => PublishError::IntentRetained(error),
+            other => other,
+        })
+    }
+
     /// Publish only if the staged name still identifies this inspected file.
     ///
     /// # Safety
@@ -1964,6 +2049,10 @@ pub unsafe fn create_stage(directory: &Path) -> io::Result<StagedImage> {
 pub enum PublishError {
     /// The final name was not published by this call.
     BeforePublication(io::Error),
+    /// Intent may exist but its durability is unresolved; image was not renamed.
+    IntentUncertain(io::Error),
+    /// Intent is durable, but publication did not complete successfully.
+    IntentRetained(io::Error),
     /// The final name exists but the containing directory did not sync.
     PublishedButNotDurable(io::Error),
 }
@@ -1972,6 +2061,14 @@ impl std::fmt::Display for PublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BeforePublication(error) => write!(f, "image not published: {error}"),
+            Self::IntentUncertain(error) => write!(
+                f,
+                "publication intent may exist but its durability is unresolved; preserve and inspect: {error}"
+            ),
+            Self::IntentRetained(error) => write!(
+                f,
+                "publication intent remains; reconcile before retrying: {error}"
+            ),
             Self::PublishedButNotDurable(error) => write!(
                 f,
                 "image published but directory sync failed; preserve and inspect before retrying: {error}"
@@ -1983,7 +2080,10 @@ impl std::fmt::Display for PublishError {
 impl std::error::Error for PublishError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
-            Self::BeforePublication(error) | Self::PublishedButNotDurable(error) => error,
+            Self::BeforePublication(error)
+            | Self::IntentUncertain(error)
+            | Self::IntentRetained(error)
+            | Self::PublishedButNotDurable(error) => error,
         })
     }
 }
@@ -2033,6 +2133,239 @@ fn component(name: &str) -> io::Result<CString> {
     }
     CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "image name contains NUL"))
+}
+
+/// A point-in-time location of an image named in a publication intent.
+/// This observation does not authorize publication or transaction cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationLocation {
+    /// The expected object is present under the staging name only.
+    Staged,
+    /// The expected object is present under the result name only.
+    Result,
+}
+
+/// Protected durable publication metadata; this is not verification evidence.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultPublicationIntent {
+    pub version: u32,
+    pub publication_id: String,
+    pub position: crate::transaction_record::JournalPosition,
+    pub staged_name: String,
+    pub result_name: String,
+    pub destination_device: u64,
+    pub destination_inode: u64,
+    pub image_device: u64,
+    pub image_inode: u64,
+}
+
+/// A durable record of an independently authorized, verified result. Its
+/// contents alone do not authenticate the result or authorize cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg(test)]
+pub(crate) struct ResultPublicationReceipt {
+    pub version: u32,
+    pub intent: ResultPublicationIntent,
+}
+
+#[cfg(test)]
+impl ResultPublicationReceipt {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid result receipt",
+            ));
+        }
+        self.intent.validate()
+    }
+}
+
+impl ResultPublicationIntent {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        self.position.record.validate()?;
+        if self.version != 1
+            || self.publication_id.len() != 32
+            || !self
+                .publication_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b"a"[0]..=b"f"[0]).contains(&byte))
+            || self.destination_inode == 0
+            || self.image_inode == 0
+            || self.staged_name.len() > 255
+            || self.result_name.len() > 255
+            || self.staged_name == self.result_name
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid result publication intent",
+            ));
+        }
+        component(&self.staged_name)?;
+        component(&self.result_name)?;
+        Ok(())
+    }
+
+    /// Observe the named image beneath the recorded destination identity.
+    /// This is evidence for an independently authorized recovery, not proof
+    /// that the directory or image is authentic or survived a crash intact.
+    ///
+    /// # Safety
+    /// Authenticate and protect the destination, expected image, journal and
+    /// all aliases; fence writers and independently verify image contents.
+    /// Device and inode numbers are not authentication and can be reused.
+    pub unsafe fn observe_location(
+        &self,
+        directory: &Path,
+        expected_image: &File,
+    ) -> io::Result<PublicationLocation> {
+        self.validate()?;
+        let destination = open_publication_directory(directory)?;
+        let identity = destination.metadata()?;
+        let image_identity = expected_image.metadata()?;
+        if (identity.dev(), identity.ino()) != (self.destination_device, self.destination_inode) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "publication destination identity changed",
+            ));
+        }
+        if (image_identity.dev(), image_identity.ino()) != (self.image_device, self.image_inode) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "publication image identity changed",
+            ));
+        }
+        observe_publication_location_at(
+            &destination,
+            &self.staged_name,
+            &self.result_name,
+            expected_image,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_published_result(
+        &self,
+        directory: &Path,
+        expected_image: &File,
+    ) -> io::Result<()> {
+        self.validate()?;
+        let destination = open_publication_directory(directory)?;
+        let identity = destination.metadata()?;
+        let image_identity = expected_image.metadata()?;
+        if (identity.dev(), identity.ino()) != (self.destination_device, self.destination_inode)
+            || (image_identity.dev(), image_identity.ino()) != (self.image_device, self.image_inode)
+            || observe_publication_location_at(
+                &destination,
+                &self.staged_name,
+                &self.result_name,
+                expected_image,
+            )? != PublicationLocation::Result
+        {
+            return Err(io::Error::other("published result identity changed"));
+        }
+        expected_image.sync_all()?;
+        destination.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Observe the stage and result names against a separately retained image fd.
+/// Both-present, both-absent, substituted, linked and nonregular cases fail.
+/// This does not sync, rename, delete, verify image contents, or prove that a
+/// publication survived a crash. It only compares live object identities.
+///
+/// # Safety
+/// The caller must exclusively protect the directory and all ancestors, names,
+/// mounts, image aliases and the expected descriptor throughout observation.
+/// A separately authenticated recovery owner must fence all writers, establish
+/// quiescence and independently validate the image and durable intent. Reopened
+/// inode numbers alone are not authentication or proof of prior verification.
+pub unsafe fn observe_publication_location(
+    directory: &Path,
+    staged_name: &str,
+    result_name: &str,
+    expected_image: &File,
+) -> io::Result<PublicationLocation> {
+    let dir = open_publication_directory(directory)?;
+    observe_publication_location_at(&dir, staged_name, result_name, expected_image)
+}
+
+fn open_publication_directory(directory: &Path) -> io::Result<File> {
+    if !directory.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "publication directory must be absolute",
+        ));
+    }
+    Ok(File::from(rustix::fs::openat2(
+        rustix::fs::CWD,
+        directory,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    )?))
+}
+
+fn observe_publication_location_at(
+    dir: &File,
+    staged_name: &str,
+    result_name: &str,
+    expected_image: &File,
+) -> io::Result<PublicationLocation> {
+    if staged_name == result_name {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid publication paths",
+        ));
+    }
+    let staged_name = component(staged_name)?;
+    let result_name = component(result_name)?;
+    let expected = expected_image.metadata()?;
+    if !expected.is_file() || expected.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected image is not a single-link regular file",
+        ));
+    }
+    let observe = |name: &CString| -> io::Result<Option<File>> {
+        let name = std::ffi::OsStr::from_bytes(name.as_bytes());
+        match rustix::fs::openat(
+            dir,
+            name,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(file) => Ok(Some(File::from(file))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let staged = observe(&staged_name)?;
+    let result = observe(&result_name)?;
+    let (observed, location) = match (staged, result) {
+        (Some(file), None) => (file, PublicationLocation::Staged),
+        (None, Some(file)) => (file, PublicationLocation::Result),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "publication names are ambiguous",
+            ));
+        }
+    };
+    let actual = observed.metadata()?;
+    if !actual.is_file()
+        || actual.nlink() != 1
+        || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "publication image identity changed",
+        ));
+    }
+    Ok(location)
 }
 
 fn recover_published_directory(
@@ -2205,6 +2538,52 @@ fn publish_with_identity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publication_location_observes_only_the_expected_single_name() {
+        use super::{PublicationLocation, observe_publication_location};
+        use std::{fs, io, os::unix::fs::symlink, path::Path};
+
+        let parent = tempfile::tempdir().unwrap();
+        let stage = parent.path().join("stage");
+        let result = parent.path().join("result");
+        fs::write(&stage, b"image").unwrap();
+        let expected = fs::File::open(&stage).unwrap();
+        let observe = |directory: &Path, staged: &str, published: &str| unsafe {
+            observe_publication_location(directory, staged, published, &expected)
+        };
+        assert_eq!(
+            observe(parent.path(), "stage", "result").unwrap(),
+            PublicationLocation::Staged
+        );
+        fs::rename(&stage, &result).unwrap();
+        assert_eq!(
+            observe(parent.path(), "stage", "result").unwrap(),
+            PublicationLocation::Result
+        );
+        fs::write(&stage, b"other").unwrap();
+        assert_eq!(
+            observe(parent.path(), "stage", "result")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(&stage).unwrap();
+        fs::rename(&result, parent.path().join("other")).unwrap();
+        assert!(observe(parent.path(), "stage", "result").is_err());
+        fs::write(&stage, b"substitute").unwrap();
+        assert!(observe(parent.path(), "stage", "result").is_err());
+        fs::remove_file(&stage).unwrap();
+        symlink("other", &stage).unwrap();
+        assert!(observe(parent.path(), "stage", "result").is_err());
+        fs::remove_file(&stage).unwrap();
+        fs::hard_link(parent.path().join("other"), &stage).unwrap();
+        assert!(observe(parent.path(), "stage", "result").is_err());
+        assert!(observe(parent.path(), "stage", "stage").is_err());
+        assert!(observe(parent.path(), "../other", "result").is_err());
+        assert!(observe(Path::new("."), "stage", "result").is_err());
+        assert_eq!(fs::read(parent.path().join("other")).unwrap(), b"image");
+    }
+
     #[test]
     fn named_payload_stays_beneath_retained_root() {
         use super::open_named_payload;
@@ -3068,6 +3447,645 @@ mod tests {
         }
         .unwrap();
         assert!(inspected.file_mut().write_all(b"no").is_err());
+    }
+
+    #[test]
+    fn inspected_publication_persists_intent_and_preserves_restart_evidence() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let run = crate::test_process::run_isolated(
+            "result_image::tests::inspected_publication_persists_intent_and_preserves_restart_evidence",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("entries"))?;
+        fs::create_dir(root.join("staging"))?;
+        fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "tx-1".into(),
+                backend: Backend::Btrfs,
+                state: State::Preparing,
+            })
+        }
+        .map_err(io::Error::other)?;
+        let directory = tempfile::tempdir()?;
+        let image = unsafe { create_stage(directory.path()) }?;
+        let path = image.path().to_owned();
+        drop(image);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let image = unsafe { reopen_stage(directory.path(), name) }?;
+        let inspected = unsafe {
+            inspect_image_view(
+                image,
+                directory.path(),
+                directory.path(),
+                crate::export_fidelity::Limits::default(),
+            )
+        }
+        .map_err(|_| io::Error::other("synthetic inspection failed"))?;
+        unsafe { inspected.publish_with_journal(&journal, directory.path(), name, "result") }
+            .map_err(io::Error::other)?;
+        assert!(!path.exists());
+        assert!(directory.path().join("result").exists());
+        assert!(unsafe { journal.append(State::Active) }.is_err());
+        drop(journal);
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let intent = journal.result_publication_intent()?.unwrap();
+        assert_eq!(intent.staged_name, name);
+        assert_eq!(intent.result_name, "result");
+        assert_eq!(
+            unsafe { intent.observe_location(directory.path(), &inspected.image.file) }?,
+            PublicationLocation::Result
+        );
+        let wrong_directory = tempfile::tempdir()?;
+        assert!(
+            unsafe { intent.observe_location(wrong_directory.path(), &inspected.image.file) }
+                .is_err()
+        );
+        let wrong_image = File::create(wrong_directory.path().join("other"))?;
+        assert!(unsafe { intent.observe_location(directory.path(), &wrong_image) }.is_err());
+        let link = wrong_directory.path().join("link");
+        std::os::unix::fs::symlink(directory.path(), &link)?;
+        assert!(unsafe { intent.observe_location(&link, &inspected.image.file) }.is_err());
+        assert!(
+            unsafe { inspected.publish_with_journal(&journal, directory.path(), name, "result") }
+                .is_err()
+        );
+        assert!(directory.path().join("result").exists());
+        unsafe {
+            journal.complete_result_publication_with(
+                &intent,
+                directory.path(),
+                &inspected.image.file,
+                &mut |_| Ok(()),
+            )
+        }
+        .map_err(io::Error::other)?;
+        assert!(journal.result_publication_intent()?.is_none());
+        unsafe {
+            journal.complete_result_publication_with(
+                &intent,
+                directory.path(),
+                &inspected.image.file,
+                &mut |_| Ok(()),
+            )
+        }
+        .map_err(io::Error::other)?;
+        unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+        run.finish()
+    }
+
+    #[test]
+    fn publication_intent_survives_publisher_process_exit() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::process::Command;
+        const CHILD_DIRECTORY: &str = "BACKWRAP_PUBLICATION_RESTART_TEST_DIRECTORY";
+        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+            let directory = std::path::PathBuf::from(directory);
+            let journal = unsafe { ProtectedJournal::open(&directory.join("journal")) }?;
+            let image = unsafe { create_stage(&directory.join("output")) }?;
+            let path = image.path().to_owned();
+            drop(image);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let image = unsafe { reopen_stage(&directory.join("output"), name) }?;
+            let inspected = unsafe {
+                inspect_image_view(
+                    image,
+                    &directory.join("output"),
+                    &directory.join("output"),
+                    crate::export_fidelity::Limits::default(),
+                )
+            }
+            .map_err(|_| io::Error::other("synthetic inspection failed"))?;
+            unsafe {
+                inspected.publish_with_journal(&journal, &directory.join("output"), name, "result")
+            }
+            .map_err(io::Error::other)?;
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("entries"))?;
+        fs::create_dir(root.join("staging"))?;
+        fs::write(root.join("lock"), b"")?;
+        fs::create_dir(parent.path().join("output"))?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "tx-restart".into(),
+                backend: Backend::Btrfs,
+                state: State::Preparing,
+            })
+        }
+        .map_err(io::Error::other)?;
+        drop(journal);
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "result_image::tests::publication_intent_survives_publisher_process_exit",
+                "--nocapture",
+            ])
+            .env(CHILD_DIRECTORY, parent.path())
+            .env_remove("RUST_TEST_SKIP")
+            .env_remove("RUST_TEST_INCLUDE_IGNORED")
+            .status()?;
+        assert!(status.success(), "publisher process failed");
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let intent = journal.result_publication_intent()?.unwrap();
+        let result = File::open(parent.path().join("output/result"))?;
+        assert_eq!(
+            unsafe { intent.observe_location(&parent.path().join("output"), &result) }?,
+            PublicationLocation::Result
+        );
+        assert!(unsafe { journal.append(State::Active) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn completion_does_not_confuse_receipts_or_accept_late_head() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("entries"))?;
+        fs::create_dir(root.join("staging"))?;
+        fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "tx-conflict".into(),
+                backend: Backend::Btrfs,
+                state: State::Preparing,
+            })
+        }
+        .map_err(io::Error::other)?;
+        let directory = tempfile::tempdir()?;
+        let image = unsafe { create_stage(directory.path()) }?;
+        let path = image.path().to_owned();
+        drop(image);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let image = unsafe { reopen_stage(directory.path(), name) }?;
+        let inspected = unsafe {
+            inspect_image_view(
+                image,
+                directory.path(),
+                directory.path(),
+                crate::export_fidelity::Limits::default(),
+            )
+        }
+        .map_err(|_| io::Error::other("synthetic inspection failed"))?;
+        unsafe { inspected.publish_with_journal(&journal, directory.path(), name, "result") }
+            .map_err(io::Error::other)?;
+        let intent = journal.result_publication_intent()?.unwrap();
+        let receipt_path = root.join(format!(
+            "result-publication-{}-{}.json",
+            intent.position.sequence, intent.publication_id
+        ));
+        let mut different = intent.clone();
+        different.result_name = "other".into();
+        fs::write(
+            &receipt_path,
+            serde_json::to_vec(&ResultPublicationReceipt {
+                version: 1,
+                intent: different,
+            })?,
+        )?;
+        assert!(
+            unsafe {
+                journal.complete_result_publication_with(
+                    &intent,
+                    directory.path(),
+                    &inspected.image.file,
+                    &mut |_| Ok(()),
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        fs::remove_file(receipt_path)?;
+        unsafe {
+            journal.complete_result_publication_with(
+                &intent,
+                directory.path(),
+                &inspected.image.file,
+                &mut |_| Ok(()),
+            )
+        }
+        .map_err(io::Error::other)?;
+        unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+        assert!(
+            unsafe {
+                journal.complete_result_publication_with(
+                    &intent,
+                    directory.path(),
+                    &inspected.image.file,
+                    &mut |_| Ok(()),
+                )
+            }
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_reconciles_after_publisher_exits_during_intent_unlink() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::{cell::Cell, process::Command};
+        const CHILD_DIRECTORY: &str = "BACKWRAP_COMPLETION_RESTART_TEST_DIRECTORY";
+        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+            let directory = std::path::PathBuf::from(directory);
+            let journal = unsafe { ProtectedJournal::open(&directory.join("journal")) }?;
+            let intent = journal.result_publication_intent()?.unwrap();
+            let image = File::open(directory.join("output/result"))?;
+            let calls = Cell::new(0);
+            let result = unsafe {
+                journal.complete_result_publication_with(
+                    &intent,
+                    &directory.join("output"),
+                    &image,
+                    &mut |_| {
+                        let at = calls.get();
+                        calls.set(at + 1);
+                        if at == 6 { libc::_exit(73) } else { Ok(()) }
+                    },
+                )
+            };
+            assert!(result.is_err());
+            assert_eq!(calls.get(), 7);
+            assert!(journal.result_publication_intent()?.is_none());
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("entries"))?;
+        fs::create_dir(root.join("staging"))?;
+        fs::write(root.join("lock"), b"")?;
+        let output = parent.path().join("output");
+        fs::create_dir(&output)?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "tx-crash-window".into(),
+                backend: Backend::Btrfs,
+                state: State::Preparing,
+            })
+        }
+        .map_err(io::Error::other)?;
+        let image = unsafe { create_stage(&output) }?;
+        let path = image.path().to_owned();
+        drop(image);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let image = unsafe { reopen_stage(&output, name) }?;
+        let inspected = unsafe {
+            inspect_image_view(
+                image,
+                &output,
+                &output,
+                crate::export_fidelity::Limits::default(),
+            )
+        }
+        .map_err(|_| io::Error::other("synthetic inspection failed"))?;
+        unsafe { inspected.publish_with_journal(&journal, &output, name, "result") }
+            .map_err(io::Error::other)?;
+        let intent = journal.result_publication_intent()?.unwrap();
+        drop(inspected);
+        drop(journal);
+        let status = Command::new(std::env::current_exe()?)
+            .args(["--exact", "result_image::tests::completion_reconciles_after_publisher_exits_during_intent_unlink", "--nocapture"])
+            .env(CHILD_DIRECTORY, parent.path())
+            .env_remove("RUST_TEST_SKIP")
+            .env_remove("RUST_TEST_INCLUDE_IGNORED")
+            .status()?;
+        assert_eq!(
+            status.code(),
+            Some(73),
+            "completion child did not exit at the fault boundary"
+        );
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert!(journal.result_publication_intent()?.is_none());
+        let image = File::open(output.join("result"))?;
+        unsafe {
+            journal.complete_result_publication_with(&intent, &output, &image, &mut |_| Ok(()))
+        }
+        .map_err(io::Error::other)?;
+        unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    #[test]
+    fn journaled_publication_faults_retain_intent_and_correct_name() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        for fault in [Stage::FileSync, Stage::Publish, Stage::DirectorySync] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            fs::create_dir(&root)?;
+            fs::create_dir(root.join("entries"))?;
+            fs::create_dir(root.join("staging"))?;
+            fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "tx-fault".into(),
+                    backend: Backend::Btrfs,
+                    state: State::Preparing,
+                })
+            }
+            .map_err(io::Error::other)?;
+            let directory = tempfile::tempdir()?;
+            let image = unsafe { create_stage(directory.path()) }?;
+            let path = image.path().to_owned();
+            drop(image);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let image = unsafe { reopen_stage(directory.path(), name) }?;
+            let inspected = unsafe {
+                inspect_image_view(
+                    image,
+                    directory.path(),
+                    directory.path(),
+                    crate::export_fidelity::Limits::default(),
+                )
+            }
+            .map_err(|_| io::Error::other("synthetic inspection failed"))?;
+            let error = unsafe {
+                inspected.publish_with_journal_faults(
+                    &journal,
+                    directory.path(),
+                    name,
+                    "result",
+                    &mut |at| {
+                        if at == fault {
+                            Err(io::Error::other("injected"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            }
+            .unwrap_err();
+            let intent = journal.result_publication_intent()?.unwrap();
+            let expected = if fault == Stage::DirectorySync {
+                assert!(matches!(error, PublishError::PublishedButNotDurable(_)));
+                PublicationLocation::Result
+            } else {
+                assert!(matches!(error, PublishError::IntentRetained(_)));
+                PublicationLocation::Staged
+            };
+            assert_eq!(
+                unsafe { intent.observe_location(directory.path(), &inspected.image.file) }?,
+                expected
+            );
+            assert!(unsafe { journal.append(State::Active) }.is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completion_faults_require_receipt_and_reconcile_after_reopen() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        use std::cell::Cell;
+        let run = crate::test_process::run_isolated(
+            "result_image::tests::completion_faults_require_receipt_and_reconcile_after_reopen",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        for failure in 0..7 {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            fs::create_dir(&root)?;
+            fs::create_dir(root.join("entries"))?;
+            fs::create_dir(root.join("staging"))?;
+            fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "tx-completion".into(),
+                    backend: Backend::Btrfs,
+                    state: State::Preparing,
+                })
+            }
+            .map_err(io::Error::other)?;
+            let directory = tempfile::tempdir()?;
+            let image = unsafe { create_stage(directory.path()) }?;
+            let path = image.path().to_owned();
+            drop(image);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let image = unsafe { reopen_stage(directory.path(), name) }?;
+            let inspected = unsafe {
+                inspect_image_view(
+                    image,
+                    directory.path(),
+                    directory.path(),
+                    crate::export_fidelity::Limits::default(),
+                )
+            }
+            .map_err(|_| io::Error::other("synthetic inspection failed"))?;
+            unsafe { inspected.publish_with_journal(&journal, directory.path(), name, "result") }
+                .map_err(io::Error::other)?;
+            let intent = journal.result_publication_intent()?.unwrap();
+            let calls = Cell::new(0);
+            let result = unsafe {
+                journal.complete_result_publication_with(
+                    &intent,
+                    directory.path(),
+                    &inspected.image.file,
+                    &mut |_| {
+                        let at = calls.get();
+                        calls.set(at + 1);
+                        if at == failure {
+                            Err(io::Error::other("injected completion fault"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            };
+            assert!(result.is_err(), "fault {failure} was not exercised");
+            assert_eq!(calls.get(), failure + 1);
+            if journal.result_publication_intent()?.is_some() {
+                assert!(unsafe { journal.append(State::Active) }.is_err());
+            }
+            drop(journal);
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            let reopened = File::open(directory.path().join("result"))?;
+            unsafe {
+                journal.complete_result_publication_with(
+                    &intent,
+                    directory.path(),
+                    &reopened,
+                    &mut |_| Ok(()),
+                )
+            }
+            .map_err(io::Error::other)?;
+            assert!(journal.result_publication_intent()?.is_none());
+            unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+        }
+        run.finish()
+    }
+
+    #[test]
+    fn completion_rejects_replaced_result_and_changed_intent() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("entries"))?;
+        fs::create_dir(root.join("staging"))?;
+        fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "tx-substitution".into(),
+                backend: Backend::Btrfs,
+                state: State::Preparing,
+            })
+        }
+        .map_err(io::Error::other)?;
+        let directory = tempfile::tempdir()?;
+        let image = unsafe { create_stage(directory.path()) }?;
+        let path = image.path().to_owned();
+        drop(image);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let image = unsafe { reopen_stage(directory.path(), name) }?;
+        let inspected = unsafe {
+            inspect_image_view(
+                image,
+                directory.path(),
+                directory.path(),
+                crate::export_fidelity::Limits::default(),
+            )
+        }
+        .map_err(|_| io::Error::other("synthetic inspection failed"))?;
+        unsafe { inspected.publish_with_journal(&journal, directory.path(), name, "result") }
+            .map_err(io::Error::other)?;
+        let intent = journal.result_publication_intent()?.unwrap();
+        let mut wrong = intent.clone();
+        wrong.result_name = "other".into();
+        assert!(
+            unsafe {
+                journal.complete_result_publication_with(
+                    &wrong,
+                    directory.path(),
+                    &inspected.image.file,
+                    &mut |_| Ok(()),
+                )
+            }
+            .is_err()
+        );
+        let wrong_directory = tempfile::tempdir()?;
+        assert!(
+            unsafe {
+                journal.complete_result_publication_with(
+                    &intent,
+                    wrong_directory.path(),
+                    &inspected.image.file,
+                    &mut |_| Ok(()),
+                )
+            }
+            .is_err()
+        );
+        fs::rename(
+            directory.path().join("result"),
+            directory.path().join("preserved"),
+        )?;
+        fs::write(directory.path().join("result"), b"replacement")?;
+        let replacement = File::open(directory.path().join("result"))?;
+        assert!(
+            unsafe {
+                journal.complete_result_publication_with(
+                    &intent,
+                    directory.path(),
+                    &replacement,
+                    &mut |_| Ok(()),
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(journal.result_publication_intent()?, Some(intent));
+        assert!(unsafe { journal.append(State::Active) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_receipts_preserve_distinct_publications_across_heads() -> io::Result<()> {
+        use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("entries"))?;
+        fs::create_dir(root.join("staging"))?;
+        fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "tx-indexed".into(),
+                backend: Backend::Btrfs,
+                state: State::Preparing,
+            })
+        }
+        .map_err(io::Error::other)?;
+        let directory = tempfile::tempdir()?;
+        let mut previous_receipts = Vec::new();
+        for output in ["first", "second", "third"] {
+            let image = unsafe { create_stage(directory.path()) }?;
+            let path = image.path().to_owned();
+            drop(image);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let image = unsafe { reopen_stage(directory.path(), name) }?;
+            let inspected = unsafe {
+                inspect_image_view(
+                    image,
+                    directory.path(),
+                    directory.path(),
+                    crate::export_fidelity::Limits::default(),
+                )
+            }
+            .map_err(|_| io::Error::other("synthetic inspection failed"))?;
+            unsafe { inspected.publish_with_journal(&journal, directory.path(), name, output) }
+                .map_err(io::Error::other)?;
+            let intent = journal.result_publication_intent()?.unwrap();
+            let receipt = root.join(format!(
+                "result-publication-{}-{}.json",
+                intent.position.sequence, intent.publication_id
+            ));
+            assert!(!receipt.exists());
+            unsafe {
+                journal.complete_result_publication_with(
+                    &intent,
+                    directory.path(),
+                    &inspected.image.file,
+                    &mut |_| Ok(()),
+                )
+            }
+            .map_err(io::Error::other)?;
+            assert!(receipt.is_file());
+            assert!(
+                previous_receipts
+                    .iter()
+                    .all(|previous: &std::path::PathBuf| previous.is_file())
+            );
+            previous_receipts.push(receipt);
+            if output == "second" {
+                unsafe { journal.append(State::Active) }.map_err(io::Error::other)?;
+            }
+        }
+        assert_eq!(previous_receipts.len(), 3);
+        Ok(())
     }
 
     #[test]
