@@ -4131,6 +4131,15 @@ mod tests {
                     } else if scenario == "gated-worker-nested"
                         || scenario == "gated-worker-nested-missing-helper"
                     {
+                        if scenario == "gated-worker-nested" {
+                            unsafe {
+                                guarded.0.exchange_retained_intent_once(
+                                    &expected,
+                                    Duration::from_secs(8),
+                                )
+                            }?;
+                            eprintln!("GUARDED_NESTED_OWNER_BOOTSTRAP_COMPLETED=passed");
+                        }
                         unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
                         eprintln!("GUARDED_NESTED_STAGE=mount-verified");
                         let result = unsafe {
@@ -4228,6 +4237,10 @@ mod tests {
                                     watched.revents
                                 )));
                             }
+                            ensure_manager_live(guarded.0.owner.as_ref().unwrap())?;
+                            guarded.0.custodian_monitor_live()?;
+                            guarded.0.watchdog.as_mut().unwrap().death_monitor_live()?;
+                            eprintln!("GUARDED_NESTED_DELAYED_CUSTODY_LIVE=passed");
                             let mut watched = libc::pollfd {
                                 fd: guarded.0.helper_descriptors[0].as_raw_fd(),
                                 events: libc::POLLIN,
