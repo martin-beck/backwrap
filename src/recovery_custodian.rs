@@ -69,7 +69,11 @@ impl CustodianProcess {
         identities: &MonitoredIdentities<'_>,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
-        unsafe { Self::spawn_inner(executable, group, identities, None, None, None, timeout) }
+        unsafe {
+            Self::spawn_inner(
+                executable, group, identities, None, None, None, None, timeout,
+            )
+        }
     }
 
     /// Spawn a custodian retaining a duplicate of the existing journal lock.
@@ -96,6 +100,7 @@ impl CustodianProcess {
                 group,
                 identities,
                 Some(lock),
+                None,
                 None,
                 None,
                 timeout,
@@ -134,6 +139,7 @@ impl CustodianProcess {
                 identities,
                 Some(lock),
                 Some(listener),
+                None,
                 None,
                 timeout,
             )
@@ -188,6 +194,63 @@ impl CustodianProcess {
         }
     }
 
+    /// Add a private prearranged recovery handoff endpoint.
+    ///
+    /// # Safety
+    /// Satisfy `spawn_with_journal_descriptors_status`; exclusively protect and
+    /// authenticate both datagram endpoints and the intended recovery process.
+    /// The nonce correlates one handoff only; it is not an authentication key.
+    /// A transfer or acknowledgement grants no recovery or execution authority.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn spawn_with_recovery_handoff(
+        executable: &Path,
+        group: &Cgroup,
+        identities: &MonitoredIdentities<'_>,
+        journal: &crate::transaction_record::ProtectedJournal,
+        listener: &UnixListener,
+        handoff: &std::os::unix::net::UnixDatagram,
+        nonce: [u8; 16],
+        timeout: Duration,
+    ) -> Result<Self, Box<StartError>> {
+        let listener = listener
+            .try_clone()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        require_nonblocking_status(&listener)
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let handoff = handoff
+            .try_clone()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let bundle = journal
+            .duplicate_for_custodian()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let lock = lock
+            .try_clone_to_owned()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let directories = [root, entries, staging]
+            .map(|fd| fd.try_clone_to_owned())
+            .into_iter()
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let directories = directories.try_into().map_err(|_| {
+            Box::new(StartError::BeforeSpawn(io::Error::other(
+                "journal descriptor count",
+            )))
+        })?;
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                group,
+                identities,
+                Some(lock),
+                Some(listener),
+                Some(directories),
+                Some((handoff, nonce)),
+                timeout,
+            )
+        }
+    }
+
     unsafe fn spawn_with_journal_bundle(
         executable: &Path,
         group: &Cgroup,
@@ -221,11 +284,13 @@ impl CustodianProcess {
                 Some(lock),
                 listener,
                 Some(directories),
+                None,
                 timeout,
             )
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn spawn_inner(
         executable: &Path,
         group: &Cgroup,
@@ -233,6 +298,7 @@ impl CustodianProcess {
         lock: Option<OwnedFd>,
         listener: Option<UnixListener>,
         directories: Option<[OwnedFd; 3]>,
+        handoff: Option<(std::os::unix::net::UnixDatagram, [u8; 16])>,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
         use std::io::Read;
@@ -265,6 +331,9 @@ impl CustodianProcess {
         if let Some(directories) = &directories {
             raw.extend(directories.iter().map(AsRawFd::as_raw_fd));
         }
+        if let Some((handoff, _)) = &handoff {
+            raw.push(handoff.as_raw_fd());
+        }
         let mut preserve = raw.clone();
         preserve.sort_unstable();
         if preserve[0] < 3 || preserve.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -279,6 +348,10 @@ impl CustodianProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some((_, nonce)) = &handoff {
+            let encoded: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+            command.env("BACKWRAP_RECOVERY_HANDOFF_NONCE", encoded);
+        }
         // SAFETY: the caller prevents concurrent fd changes and protects inheritance.
         unsafe {
             command.pre_exec(move || {
@@ -305,7 +378,7 @@ impl CustodianProcess {
         let child = command
             .spawn()
             .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
-        drop((child_channel, lock, listener, directories));
+        drop((child_channel, lock, listener, directories, handoff));
         // Retain both the child and socket before the first fallible read.
         let process = Self {
             child,
@@ -383,10 +456,20 @@ pub unsafe fn monitor_and_hold(
     timeout: Duration,
 ) -> ! {
     unsafe {
-        monitor_and_hold_with_lock(channel, group, identities, None, None, Vec::new(), timeout)
+        monitor_and_hold_with_lock(
+            channel,
+            group,
+            identities,
+            None,
+            None,
+            Vec::new(),
+            None,
+            timeout,
+        )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn monitor_and_hold_with_lock(
     channel: UnixStream,
     group: Cgroup,
@@ -394,11 +477,13 @@ unsafe fn monitor_and_hold_with_lock(
     lock: Option<OwnedFd>,
     listener: Option<UnixListener>,
     directories: Vec<OwnedFd>,
+    handoff: Option<(std::os::unix::net::UnixDatagram, [u8; 16])>,
     timeout: Duration,
 ) -> ! {
     let _observed = observe(&channel, identities.each_ref(), timeout);
     // SAFETY: the caller authenticates and protects the retained handles.
     let fenced = unsafe { fence_known_writers(&group, &identities, timeout) };
+    transfer_after_known_fence(&fenced, &handoff, &lock, &directories);
     // F certifies only that the manager/cgroup fencing call succeeded.
     let status = if fenced.is_ok() { b"F" } else { b"E" };
     let _ = unsafe {
@@ -410,7 +495,7 @@ unsafe fn monitor_and_hold_with_lock(
         )
     };
     if let Some(listener) = &listener {
-        std::hint::black_box((&channel, &group, &identities, &lock, &directories));
+        std::hint::black_box((&channel, &group, &identities, &lock, &directories, &handoff));
         crate::custodian_recovery_status::serve_retained(listener, fenced.is_ok());
     }
     loop {
@@ -422,7 +507,30 @@ unsafe fn monitor_and_hold_with_lock(
             &lock,
             &listener,
             &directories,
+            &handoff,
         ));
+    }
+}
+
+fn transfer_after_known_fence(
+    fenced: &io::Result<()>,
+    handoff: &Option<(std::os::unix::net::UnixDatagram, [u8; 16])>,
+    lock: &Option<OwnedFd>,
+    directories: &[OwnedFd],
+) {
+    if let (Ok(()), Some((socket, nonce)), Some(lock)) = (fenced, handoff, lock) {
+        if directories.len() == 3 {
+            let _ = crate::recovery_handoff::send(
+                socket,
+                *nonce,
+                [
+                    directories[0].as_fd(),
+                    directories[1].as_fd(),
+                    directories[2].as_fd(),
+                    lock.as_fd(),
+                ],
+            );
+        }
     }
 }
 
@@ -587,14 +695,15 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// Entry point for the internal executable.
 ///
 /// # Safety
-/// An authenticated, single-threaded launcher must supply seven to twelve distinct
+/// An authenticated, single-threaded launcher must supply seven to thirteen distinct
 /// open descriptors and exclude all other threads, descriptor changes and waiters.
 /// The launcher must authenticate distinct launcher and writer identities,
 /// protect the exact identities and dedicated cgroup, and
 /// retain independent recovery across startup failure and custodian death. If
 /// supplied, the eighth descriptor is the authenticated shared journal lock, and
 /// the ninth may be a protected nonblocking Unix status listener, followed
-/// optionally by protected journal root, entries and staging descriptors.
+/// optionally by protected journal root, entries and staging descriptors and
+/// a protected connected datagram endpoint with a prearranged nonce.
 /// For a journal bundle the launcher must authenticate that the lock and all
 /// three directories are correctly paired to the same journal and protect
 /// every alias; this entry point checks descriptor types, not their pairing.
@@ -632,9 +741,11 @@ pub unsafe fn child_main() -> io::Result<()> {
         .iter()
         .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
         .collect();
-    let has_directories = matches!(values.len(), 11 | 12);
+    let has_handoff = values.len() == 13;
+    let handoff_end = values.len() - usize::from(has_handoff);
+    let has_directories = matches!(values.len(), 11..=13);
     let listener_end = if has_directories {
-        values.len() - 3
+        handoff_end - 3
     } else {
         values.len()
     };
@@ -643,14 +754,53 @@ pub unsafe fn child_main() -> io::Result<()> {
         .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
         .collect();
     let directories: Vec<OwnedFd> = if has_directories {
-        values[listener_end..]
+        values[listener_end..handoff_end]
             .iter()
             .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
             .collect()
     } else {
         Vec::new()
     };
+    let handoff_socket = if has_handoff {
+        Some(unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(values[handoff_end]) })
+    } else {
+        None
+    };
     let mut setup_failed = listeners.len() > 1;
+    let nonce = std::env::var("BACKWRAP_RECOVERY_HANDOFF_NONCE")
+        .ok()
+        .and_then(|value| {
+            if value.len() != 32 || !value.is_ascii() {
+                return None;
+            }
+            let mut nonce = [0; 16];
+            for (index, byte) in nonce.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+            }
+            Some(nonce)
+        });
+    if has_handoff && nonce.is_none() {
+        setup_failed = true;
+    }
+    if let Some(socket) = &handoff_socket {
+        let mut socket_type: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut socket_type as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        } != 0
+            || length as usize != std::mem::size_of::<libc::c_int>()
+            || socket_type != libc::SOCK_DGRAM
+            || socket.peer_addr().is_err()
+        {
+            setup_failed = true;
+        }
+    }
     for fd in &values {
         if unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             setup_failed = true;
@@ -752,6 +902,7 @@ pub unsafe fn child_main() -> io::Result<()> {
                     &locks,
                     &listeners,
                     &directories,
+                    &handoff_socket,
                 ));
             }
         }
@@ -769,6 +920,7 @@ pub unsafe fn child_main() -> io::Result<()> {
                 &locks,
                 &listeners,
                 &directories,
+                &handoff_socket,
             ));
         }
     }
@@ -784,6 +936,7 @@ pub unsafe fn child_main() -> io::Result<()> {
             lock,
             listener,
             directories,
+            handoff_socket.zip(nonce),
             Duration::from_secs(30),
         )
     }
@@ -794,6 +947,125 @@ mod tests {
     use super::*;
     use crate::pidfd_lifecycle::ChildIdentity;
     use std::process::{Child, Command};
+
+    #[test]
+    fn failed_fence_sends_no_bundle_and_retains_originals() -> io::Result<()> {
+        use std::os::unix::net::UnixDatagram;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&root) }?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root_fd, entries, staging, lock] = bundle.as_fds();
+        let directories = [
+            root_fd.try_clone_to_owned()?,
+            entries.try_clone_to_owned()?,
+            staging.try_clone_to_owned()?,
+        ];
+        let lock = Some(lock.try_clone_to_owned()?);
+        let (sender, receiver) = UnixDatagram::pair()?;
+        let handoff = Some((sender, [2; 16]));
+        transfer_after_known_fence(
+            &Err(io::Error::other("injected fence failure")),
+            &handoff,
+            &lock,
+            &directories,
+        );
+        let failure = unsafe {
+            crate::recovery_handoff::receive(&receiver, [2; 16], Duration::from_millis(20))
+        }
+        .unwrap_err();
+        assert_eq!(failure.error.kind(), io::ErrorKind::TimedOut);
+        drop(bundle);
+        drop(journal);
+        assert_eq!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&root) }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(lock);
+        wait_for_journal_unlock(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn real_process_fence_failure_never_transfers_journal() -> io::Result<()> {
+        use std::os::unix::net::UnixDatagram;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&root) }?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root_fd, entries, staging, lock] = bundle.as_fds();
+        let directories = [
+            root_fd.try_clone_to_owned()?,
+            entries.try_clone_to_owned()?,
+            staging.try_clone_to_owned()?,
+        ];
+        let lock = Some(lock.try_clone_to_owned()?);
+        let (sender, receiver) = UnixDatagram::pair()?;
+        let handoff = Some((sender, [4; 16]));
+        let (mut manager, manager_fd) = child();
+        let (mut guardian, guardian_fd) = child();
+        let (mut launcher, launcher_fd) = child();
+        let (mut owner, owner_fd) = child();
+        let (mut watchdog, watchdog_fd) = child();
+        let identities = [manager_fd, guardian_fd, launcher_fd, owner_fd, watchdog_fd];
+        let result = fence_known_writers_with(
+            &identities,
+            Duration::from_secs(3),
+            Instant::now,
+            crate::recovery_supervision::send_kill,
+            |_| Err(io::Error::other("injected cgroup fence failure")),
+            crate::recovery_supervision::wait_exited,
+        );
+        assert!(result.is_err());
+        transfer_after_known_fence(&result, &handoff, &lock, &directories);
+        let failure = unsafe {
+            crate::recovery_handoff::receive(&receiver, [4; 16], Duration::from_millis(20))
+        }
+        .unwrap_err();
+        assert_eq!(failure.error.kind(), io::ErrorKind::TimedOut);
+        assert!(launcher.0.try_wait()?.is_none());
+        for process in [&mut manager, &mut guardian, &mut owner, &mut watchdog] {
+            assert!(!wait_child(&mut process.0)?.success());
+        }
+        drop(bundle);
+        drop(journal);
+        assert_eq!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&root) }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(lock);
+        wait_for_journal_unlock(&root)?;
+        Ok(())
+    }
+
+    fn wait_for_journal_unlock(root: &Path) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match unsafe { crate::transaction_record::ProtectedJournal::open(root) } {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 
     #[test]
     fn status_listener_check_never_changes_shared_flags() {
@@ -1216,6 +1488,7 @@ mod tests {
                     Some(lock),
                     None,
                     None,
+                    None,
                     Duration::ZERO,
                 )
             }
@@ -1255,6 +1528,7 @@ mod tests {
                 &failed_group,
                 &bad_identities,
                 Some(failed_lock),
+                None,
                 None,
                 None,
                 Duration::from_millis(100),
@@ -1321,6 +1595,7 @@ mod tests {
                 Some(invalid_lock),
                 None,
                 Some(directories),
+                None,
                 Duration::from_millis(100),
             )
         };

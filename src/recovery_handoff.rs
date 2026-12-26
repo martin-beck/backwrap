@@ -1,0 +1,340 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! Atomic, bounded descriptor receipt from a separately protected custodian.
+
+use std::io;
+use std::mem;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixDatagram;
+use std::time::{Duration, Instant};
+
+use crate::transaction_record::RetainedJournalDescriptors;
+
+const MAGIC: &[u8; 8] = b"BWRH\x01\0\0\0";
+const MESSAGE_LEN: usize = 24;
+
+/// A failed transfer retains every descriptor installed before failure.
+#[derive(Debug)]
+#[must_use]
+pub struct ReceiveError {
+    pub error: io::Error,
+    pub descriptors: Vec<OwnedFd>,
+}
+
+/// Send one atomic bundle. Originals remain with the sender on every outcome.
+pub(crate) fn send(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    fds: [BorrowedFd<'_>; 4],
+) -> io::Result<()> {
+    let mut payload = [0u8; MESSAGE_LEN];
+    payload[..8].copy_from_slice(MAGIC);
+    payload[8..].copy_from_slice(&nonce);
+    let mut iov = libc::iovec {
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: payload.len(),
+    };
+    let mut control = [0usize; 16];
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen =
+        unsafe { libc::CMSG_SPACE((4 * mem::size_of::<libc::c_int>()) as u32) } as usize;
+    unsafe {
+        let header = libc::CMSG_FIRSTHDR(&msg);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN((4 * mem::size_of::<libc::c_int>()) as u32) as usize;
+        for (index, fd) in fds.iter().enumerate() {
+            libc::CMSG_DATA(header)
+                .cast::<libc::c_int>()
+                .add(index)
+                .write_unaligned(fd.as_raw_fd());
+        }
+        let result = libc::sendmsg(
+            socket.as_raw_fd(),
+            &msg,
+            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+        );
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result as usize != payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short recovery handoff",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Receive exactly one versioned and correlated bundle; no authority is implied.
+///
+/// # Safety
+/// Exclusively protect/authenticate endpoints and the exact sender, independently
+/// fence every possible writer, protect journal aliases and authenticate the lock
+/// before any mutation. A nonce, message, or transfer proves none of these.
+pub unsafe fn receive(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    timeout: Duration,
+) -> Result<RetainedJournalDescriptors, ReceiveError> {
+    let fail = |error| ReceiveError {
+        error,
+        descriptors: Vec::new(),
+    };
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .filter(|_| !timeout.is_zero())
+        .ok_or_else(|| fail(io::Error::other("invalid handoff timeout")))?;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(fail(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "recovery handoff timed out",
+            )));
+        }
+        let mut pollfd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(fail(error));
+        }
+        if result == 0 {
+            continue;
+        }
+        if pollfd.revents & libc::POLLIN == 0 {
+            return Err(fail(io::Error::other("recovery channel unavailable")));
+        }
+        break;
+    }
+    let mut payload = [0u8; MESSAGE_LEN];
+    let mut iov = libc::iovec {
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: payload.len(),
+    };
+    let mut control = [0usize; 32];
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = mem::size_of_val(&control);
+    let count = unsafe {
+        libc::recvmsg(
+            socket.as_raw_fd(),
+            &mut msg,
+            libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT,
+        )
+    };
+    if count < 0 {
+        return Err(fail(io::Error::last_os_error()));
+    }
+    let mut descriptors = Vec::new();
+    let mut headers = 0usize;
+    let mut invalid = false;
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&msg);
+        while !header.is_null() {
+            let length = (*header).cmsg_len;
+            let base = libc::CMSG_LEN(0) as usize;
+            if (*header).cmsg_level == libc::SOL_SOCKET
+                && (*header).cmsg_type == libc::SCM_RIGHTS
+                && length >= base
+            {
+                headers += 1;
+                let bytes = length - base;
+                invalid |= bytes == 0 || bytes % mem::size_of::<libc::c_int>() != 0;
+                for index in 0..bytes / mem::size_of::<libc::c_int>() {
+                    descriptors.push(OwnedFd::from_raw_fd(
+                        libc::CMSG_DATA(header)
+                            .cast::<libc::c_int>()
+                            .add(index)
+                            .read_unaligned(),
+                    ));
+                }
+            } else {
+                invalid = true;
+            }
+            header = libc::CMSG_NXTHDR(&msg, header);
+        }
+    }
+    if count as usize != MESSAGE_LEN
+        || &payload[..8] != MAGIC
+        || payload[8..] != nonce
+        || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
+        || invalid
+        || headers != 1
+        || descriptors.len() != 4
+    {
+        return Err(ReceiveError {
+            error: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid recovery descriptor bundle",
+            ),
+            descriptors,
+        });
+    }
+    let [root, entries, staging, lock]: [OwnedFd; 4] =
+        descriptors.try_into().expect("four descriptors");
+    unsafe { RetainedJournalDescriptors::from_received(root, entries, staging, lock) }.map_err(
+        |failure| ReceiveError {
+            error: failure.error,
+            descriptors: failure.bundle.into_fds().into(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd;
+
+    fn raw_send(socket: &UnixDatagram, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr().cast_mut().cast(),
+            iov_len: payload.len(),
+        };
+        let mut control = [0usize; 256];
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if !fds.is_empty() {
+            let size = (fds.len() * mem::size_of::<libc::c_int>()) as u32;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = unsafe { libc::CMSG_SPACE(size) } as usize;
+            unsafe {
+                let header = libc::CMSG_FIRSTHDR(&msg);
+                (*header).cmsg_level = libc::SOL_SOCKET;
+                (*header).cmsg_type = libc::SCM_RIGHTS;
+                (*header).cmsg_len = libc::CMSG_LEN(size) as usize;
+                for (index, fd) in fds.iter().enumerate() {
+                    libc::CMSG_DATA(header)
+                        .cast::<libc::c_int>()
+                        .add(index)
+                        .write_unaligned(fd.as_raw_fd());
+                }
+            }
+        }
+        if unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn journal() -> io::Result<(
+        tempfile::TempDir,
+        crate::transaction_record::ProtectedJournal,
+    )> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&root) }?;
+        Ok((parent, journal))
+    }
+
+    #[test]
+    fn atomic_bundle_requires_matching_nonce_and_retains_rejected_descriptors() -> io::Result<()> {
+        let (parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let (sender, receiver) = UnixDatagram::pair()?;
+        send(&sender, [7; 16], bundle.as_fds())?;
+        let error = unsafe { receive(&receiver, [8; 16], Duration::from_secs(1)) }.unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.descriptors.len(), 4);
+        drop(bundle);
+        drop(journal);
+        assert_eq!(
+            unsafe {
+                crate::transaction_record::ProtectedJournal::open(&parent.path().join("journal"))
+            }
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(error);
+        assert!(
+            unsafe {
+                crate::transaction_record::ProtectedJournal::open(&parent.path().join("journal"))
+            }
+            .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_missing_extra_wrong_or_mixed_descriptor_messages() -> io::Result<()> {
+        let (_parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let (sender, receiver) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::send_descriptor(&sender, bundle.as_fds()[0])?;
+        send(&sender, [9; 16], bundle.as_fds())?;
+        let error = unsafe { receive(&receiver, [9; 16], Duration::from_secs(1)) }.unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.descriptors.len(), 1);
+        let accepted = unsafe { receive(&receiver, [9; 16], Duration::from_secs(1)) }
+            .map_err(|error| error.error)?;
+        assert_eq!(accepted.inspect_pending_transition()?, None);
+        let file = std::fs::File::open("/dev/null")?;
+        send(
+            &sender,
+            [9; 16],
+            [file.as_fd(), file.as_fd(), file.as_fd(), file.as_fd()],
+        )?;
+        let error = unsafe { receive(&receiver, [9; 16], Duration::from_secs(1)) }.unwrap_err();
+        assert_eq!(error.descriptors.len(), 4);
+        let error = unsafe { receive(&receiver, [9; 16], Duration::from_millis(20)) }.unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.descriptors.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_payloads_and_ancillary_truncation_retain_installed_fds() -> io::Result<()> {
+        let (_parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let (sender, receiver) = UnixDatagram::pair()?;
+        let mut valid = [0; MESSAGE_LEN];
+        valid[..8].copy_from_slice(MAGIC);
+        valid[8..].fill(3);
+        for payload in [&valid[..], &valid[..3]] {
+            raw_send(&sender, payload, &[])?;
+            let failure =
+                unsafe { receive(&receiver, [3; 16], Duration::from_secs(1)) }.unwrap_err();
+            assert_eq!(failure.error.kind(), io::ErrorKind::InvalidData);
+            assert!(failure.descriptors.is_empty());
+        }
+        let extra_data = [0u8; MESSAGE_LEN + 1];
+        raw_send(&sender, &extra_data, &bundle.as_fds())?;
+        let failure = unsafe { receive(&receiver, [3; 16], Duration::from_secs(1)) }.unwrap_err();
+        assert_eq!(failure.descriptors.len(), 4);
+        drop(failure);
+        let many = vec![bundle.as_fds()[3]; 80];
+        raw_send(&sender, &valid, &many)?;
+        let failure = unsafe { receive(&receiver, [3; 16], Duration::from_secs(1)) }.unwrap_err();
+        assert_eq!(failure.error.kind(), io::ErrorKind::InvalidData);
+        assert!(!failure.descriptors.is_empty());
+        assert!(failure.descriptors.len() < many.len());
+        drop(failure);
+        let [root, entries, _, lock] = bundle.as_fds();
+        send(&sender, [3; 16], [root, entries, entries, lock])?;
+        let failure = unsafe { receive(&receiver, [3; 16], Duration::from_secs(1)) }.unwrap_err();
+        assert_eq!(failure.descriptors.len(), 4);
+        Ok(())
+    }
+}
