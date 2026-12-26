@@ -92,6 +92,13 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         mount -t btrfs /dev/vda /btrfs || result=$?
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --exact recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence --ignored --nocapture > /tmp/journal-layout.log 2>&1 || result=$?
+        cat /tmp/journal-layout.log
+        grep -q "^test recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence ... ok$" /tmp/journal-layout.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/journal-layout.log || result=1
+        grep -q "^BTRFS_JOURNAL_LAYOUT_SYNC_FAILURE=passed$" /tmp/journal-layout.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs /offline-fixture-test --exact btrfs_baseline_offline_fixture_in_disposable_guest --ignored --nocapture
         result=$?
     fi
