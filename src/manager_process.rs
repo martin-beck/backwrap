@@ -4201,16 +4201,33 @@ mod tests {
                                 !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
                             );
                             std::thread::sleep(Duration::from_secs(9));
-                            assert!(
-                                guarded
-                                    .0
-                                    .gated_worker
-                                    .as_mut()
-                                    .unwrap()
-                                    .child
-                                    .try_wait()?
-                                    .is_none()
+                            let worker = guarded.0.gated_worker.as_ref().unwrap();
+                            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                            assert_eq!(
+                                unsafe {
+                                    libc::waitid(
+                                        libc::P_PIDFD,
+                                        worker.identity().unwrap().as_raw_fd() as libc::id_t,
+                                        &mut info,
+                                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                                    )
+                                },
+                                0
                             );
+                            if unsafe { info.si_pid() } != 0 {
+                                let mut watched = libc::pollfd {
+                                    fd: guarded.0.helper_descriptors[0].as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                };
+                                let helper_state = unsafe { libc::poll(&mut watched, 1, 0) };
+                                return Err(io::Error::other(format!(
+                                    "nested worker exited: code={} status={} helper_poll={helper_state} helper_revents={}",
+                                    info.si_code,
+                                    unsafe { info.si_status() },
+                                    watched.revents
+                                )));
+                            }
                             let mut watched = libc::pollfd {
                                 fd: guarded.0.helper_descriptors[0].as_raw_fd(),
                                 events: libc::POLLIN,
