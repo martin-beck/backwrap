@@ -1066,7 +1066,36 @@ pub unsafe fn run_manager_gated_worker(
     target: &std::path::Path,
 ) -> io::Result<()> {
     unsafe {
-        run_manager_gated_worker_inner(helper, executable, timeout, namespace, root, target, false)
+        run_manager_gated_worker_with_args(
+            helper,
+            executable,
+            &[],
+            timeout,
+            namespace,
+            root,
+            target,
+        )
+    }
+}
+
+/// Prepare the restricted helper with the exact supplied payload arguments.
+/// The caller still retains the execution gate; this cannot authorize a run.
+///
+/// # Safety
+/// All obligations of `run_manager_gated_worker` apply.
+pub unsafe fn run_manager_gated_worker_with_args(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+    namespace: std::os::fd::OwnedFd,
+    root: std::os::fd::OwnedFd,
+    target: &std::path::Path,
+) -> io::Result<()> {
+    unsafe {
+        run_manager_gated_worker_inner(
+            helper, executable, args, timeout, namespace, root, target, false,
+        )
     }
 }
 
@@ -1086,13 +1115,24 @@ pub unsafe fn run_manager_gated_worker_stopped_fixture(
     target: &std::path::Path,
 ) -> io::Result<()> {
     unsafe {
-        run_manager_gated_worker_inner(helper, executable, timeout, namespace, root, target, true)
+        run_manager_gated_worker_inner(
+            helper,
+            executable,
+            &[],
+            timeout,
+            namespace,
+            root,
+            target,
+            true,
+        )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn run_manager_gated_worker_inner(
     helper: &std::path::Path,
     executable: &std::path::Path,
+    args: &[std::ffi::OsString],
     timeout: Duration,
     namespace: std::os::fd::OwnedFd,
     root: std::os::fd::OwnedFd,
@@ -1149,7 +1189,9 @@ unsafe fn run_manager_gated_worker_inner(
     transfer.set_read_timeout(Some(timeout))?;
     transfer.set_write_timeout(Some(timeout))?;
     let child = match unsafe {
-        crate::supervisor::spawn_restricted_helper_with_gate(helper, executable, &[], gate, timeout)
+        crate::supervisor::spawn_restricted_helper_with_gate(
+            helper, executable, args, gate, timeout,
+        )
     } {
         Ok(child) => child,
         Err(crate::supervisor::HelperSpawnError::BeforeSpawn(_)) => {
