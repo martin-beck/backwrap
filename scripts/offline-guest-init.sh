@@ -262,6 +262,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_NESTED_TRACE_GATE_OBSERVED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_TRACE_FAILED_WAIT_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_TRACE_FAILED_PREPARATION_DENIED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_NESTED_CUSTODIAN_LOSS_FENCED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_DELAYED_GATE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_MISSING_HELPER_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_WORKER_INVALID_ARGUMENT_RETAINED=passed$" /tmp/guarded-observer.log || result=1
