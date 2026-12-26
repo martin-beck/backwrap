@@ -231,6 +231,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
             grep -q "^GUARDED_MANAGER_GATED_WORKER=$scenario$" /tmp/guarded-observer.log || result=1
         done
         grep -q "^GUARDED_WORKER_MOUNT_VERIFIED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_WORKER_HELPER_PREPARED_GATE_CLOSED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_PAYLOAD_MARKER_CONTROL=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_PAYLOAD_NAMESPACE_CONTROL=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_HELPER_START_FAILURE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_HELPER_AFTER_SPAWN_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_HELPER_WORKER_ONLY_FENCE_RETAINS_IDENTITY=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_WORKER_MOUNT_DISCONNECT=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_WORKER_POST_AUTHORIZATION_STOP=passed$" /tmp/guarded-observer.log || result=1
         for scenario in gated-worker-wrong-root gated-worker-bad-namespace gated-worker-post-authorization-death; do
