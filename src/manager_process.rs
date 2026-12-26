@@ -623,6 +623,25 @@ impl GuardedManager {
         payload: &Path,
         timeout: Duration,
     ) -> io::Result<()> {
+        unsafe {
+            self.retain_gated_worker_with_args_once(executable, helper, payload, &[], timeout)
+        }
+    }
+
+    /// Retain the same gated worker while forwarding an exact argument vector.
+    /// Arguments are not interpreted by a shell, and do not open the gate.
+    ///
+    /// # Safety
+    /// The caller must satisfy every obligation of `retain_gated_worker_once`.
+    pub unsafe fn retain_gated_worker_with_args_once(
+        &mut self,
+        executable: &Path,
+        helper: &Path,
+        payload: &Path,
+        arguments: &[std::ffi::OsString],
+        timeout: Duration,
+    ) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
         if self.worker_attempted {
             return Err(io::Error::other("gated worker already attempted"));
         }
@@ -636,6 +655,7 @@ impl GuardedManager {
         }
         if !helper.is_absolute()
             || !payload.is_absolute()
+            || arguments.iter().any(|arg| arg.as_bytes().contains(&0))
             || timeout.is_zero()
             || timeout.as_millis() > u64::MAX as u128
         {
@@ -687,6 +707,8 @@ impl GuardedManager {
         if self.worker_setup_kill_after_authorization {
             spec.args(["pause-after-authorization"]);
         }
+        spec.args(["--"]);
+        spec.args(arguments.iter().cloned());
         #[cfg(test)]
         let spawned = if self.worker_before_placement_fault {
             unsafe {
@@ -3592,6 +3614,8 @@ mod tests {
             "retained-intent-lost-ack",
             "retained-intent-monitor-loss",
             "gated-worker",
+            "gated-worker-invalid-argument",
+            "gated-worker-oversized-argument",
             "gated-worker-before-placement",
             "gated-worker-timeout",
             "gated-worker-disconnected",
@@ -3663,6 +3687,17 @@ mod tests {
                 std::fs::write(source.join("file"), b"baseline")?;
                 let payload_marker = parent.path().join("payload-ran");
                 let payload_fixture = parent.path().join("payload-fixture");
+                use std::os::unix::ffi::OsStringExt;
+                let payload_arguments = vec![
+                    std::ffi::OsString::from("--"),
+                    std::ffi::OsString::from("pause-after-authorization"),
+                    std::ffi::OsString::from("--option"),
+                    std::ffi::OsString::from(""),
+                    std::ffi::OsString::from("two words"),
+                    std::ffi::OsString::from_vec(vec![0xff, b'x']),
+                ];
+                let invalid_arguments = vec![std::ffi::OsString::from_vec(vec![b'a', 0, b'b'])];
+                let oversized_arguments = vec![std::ffi::OsString::from("x".repeat(1 << 20))];
                 if matches!(
                     scenario,
                     "gated-worker" | "gated-worker-helper-worker-only-fence"
@@ -3799,7 +3834,7 @@ mod tests {
                             Path::new("/backwrap-recovery-custodian"),
                             Duration::from_secs(8),
                         )?;
-                        let attached = guarded.0.retain_gated_worker_once(
+                        let attached = guarded.0.retain_gated_worker_with_args_once(
                             Path::new("/backwrap-fixture-supervisor"),
                             if scenario == "gated-worker-helper-start-failure" {
                                 Path::new("/missing-helper")
@@ -3816,6 +3851,15 @@ mod tests {
                             } else {
                                 Path::new("/backwrap-restricted-payload")
                             },
+                            if scenario == "gated-worker" {
+                                &payload_arguments
+                            } else if scenario == "gated-worker-invalid-argument" {
+                                &invalid_arguments
+                            } else if scenario == "gated-worker-oversized-argument" {
+                                &oversized_arguments
+                            } else {
+                                &[]
+                            },
                             if scenario == "gated-worker-timeout"
                                 || scenario == "gated-worker-helper-after-spawn"
                             {
@@ -3824,7 +3868,27 @@ mod tests {
                                 Duration::from_secs(8)
                             },
                         );
-                        if scenario == "gated-worker-before-placement" {
+                        if scenario == "gated-worker-invalid-argument" {
+                            assert_eq!(attached.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+                            assert!(guarded.0.gated_worker.is_none());
+                            assert!(!guarded.0.cgroup.populated()?);
+                            assert_eq!(
+                                guarded.0.journal.head_position()?,
+                                Some(expected.previous.clone())
+                            );
+                            eprintln!("GUARDED_WORKER_INVALID_ARGUMENT_RETAINED=passed");
+                            continue;
+                        } else if scenario == "gated-worker-oversized-argument" {
+                            assert_eq!(attached.unwrap_err().raw_os_error(), Some(libc::E2BIG));
+                            assert!(guarded.0.gated_worker.is_none());
+                            assert!(!guarded.0.cgroup.populated()?);
+                            assert_eq!(
+                                guarded.0.journal.head_position()?,
+                                Some(expected.previous.clone())
+                            );
+                            eprintln!("GUARDED_WORKER_OVERSIZED_ARGUMENT_RETAINED=passed");
+                            continue;
+                        } else if scenario == "gated-worker-before-placement" {
                             assert_eq!(
                                 attached.unwrap_err().to_string(),
                                 "injected before placement"
@@ -3976,6 +4040,24 @@ mod tests {
                         }?;
                         assert_ne!(helper, 0);
                         assert_eq!(guarded.0.helper_descriptors.len(), 1);
+                        if scenario == "gated-worker" {
+                            let bytes = std::fs::read(format!("/proc/{helper}/cmdline"))?;
+                            let expected: Vec<_> = payload_arguments
+                                .iter()
+                                .map(|arg| {
+                                    use std::os::unix::ffi::OsStrExt;
+                                    arg.as_bytes()
+                                })
+                                .collect();
+                            let fields: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+                            assert_eq!(fields.last(), Some(&&b""[..]));
+                            assert!(fields.len() > expected.len());
+                            assert_eq!(
+                                &fields[fields.len() - expected.len() - 1..fields.len() - 1],
+                                expected.as_slice()
+                            );
+                            eprintln!("GUARDED_HELPER_ARGUMENTS_PRESERVED=passed");
+                        }
                         assert!(!payload_marker.exists());
                         assert!(
                             unsafe { guarded.0.prepare_worker_helper_once(Duration::from_secs(1)) }

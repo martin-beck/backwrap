@@ -239,6 +239,9 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
         grep -q "^GUARDED_WORKER_MOUNT_VERIFIED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_WORKER_HELPER_PREPARED_GATE_CLOSED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_HELPER_ARGUMENTS_PRESERVED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_WORKER_INVALID_ARGUMENT_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_WORKER_OVERSIZED_ARGUMENT_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_PAYLOAD_MARKER_CONTROL=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_PAYLOAD_NAMESPACE_CONTROL=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_HELPER_START_FAILURE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
