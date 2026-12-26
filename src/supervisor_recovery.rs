@@ -852,6 +852,105 @@ pub(crate) unsafe fn receive_helper_identity_retaining(
     Ok(target)
 }
 
+/// Retain and verify the pidfd sent by a nested helper before acknowledging it.
+/// The caller controls the private sender, keeps the helper unreaped and its
+/// cgroup membership stable, and retains independent recovery on every error.
+/// Receipt alone does not establish a trusted sender or authorize execution.
+pub(crate) unsafe fn receive_nested_helper_identity_retaining(
+    cgroup: &Cgroup,
+    worker: &mut GatedWorker,
+    timeout: Duration,
+    retained: &mut Vec<std::os::fd::OwnedFd>,
+) -> io::Result<u32> {
+    let started = Instant::now();
+    worker.transfer.set_read_timeout(Some(timeout))?;
+    worker.transfer.set_write_timeout(Some(timeout))?;
+    let identity = match crate::supervisor_transfer::receive_descriptor_retaining(&worker.transfer)
+    {
+        Ok(identity) => identity,
+        Err(failure) => {
+            retained.extend(failure.descriptors);
+            return Err(failure.error);
+        }
+    };
+    retained.push(identity);
+    let target = validate_nested_transfer(worker.child.id(), retained, |target| unsafe {
+        cgroup.verify_gated_process(target)
+    })?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "helper identity timed out",
+        ));
+    }
+    worker.transfer.set_write_timeout(Some(remaining))?;
+    if worker.transfer.send(b"A")? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "helper acknowledgement failed",
+        ));
+    }
+    Ok(target)
+}
+
+fn validate_nested_transfer(
+    worker_pid: u32,
+    retained: &[std::os::fd::OwnedFd],
+    verify_placement: impl FnOnce(u32) -> io::Result<()>,
+) -> io::Result<u32> {
+    let identity = retained.last().expect("descriptor retained");
+    let target = crate::supervisor_transfer::pidfd_target(identity)?;
+    validate_live_helper_pidfd(identity, target)?;
+    if target == worker_pid {
+        return Err(io::Error::other("nested helper identifies its worker"));
+    }
+    verify_placement(target)?;
+    Ok(target)
+}
+
+/// Check a nested helper readiness frame and pipe identity without releasing it.
+/// The caller must protect the live, unreaped helper, its descriptors and cgroup.
+pub(crate) unsafe fn observe_nested_helper_ready(
+    worker: &mut GatedWorker,
+    expected_pid: u32,
+    timeout: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let mut frame = [0u8; 10];
+    let mut offset = 0;
+    while offset < frame.len() {
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "nested readiness timed out",
+            ));
+        }
+        worker.channel.set_read_timeout(Some(left))?;
+        match worker.channel.read(&mut frame[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete nested readiness",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let gate_fd = i32::from_be_bytes(frame[..4].try_into().unwrap());
+    if &frame[4..] != b"READY\n" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid nested readiness",
+        ));
+    }
+    let expected = worker.gate.metadata()?;
+    unsafe { verify_helper_gate(expected_pid, gate_fd, &expected) }
+}
+
 fn validate_live_helper_pidfd(identity: &std::os::fd::OwnedFd, target: u32) -> io::Result<()> {
     let result = unsafe {
         libc::syscall(
@@ -1094,7 +1193,7 @@ pub unsafe fn run_manager_gated_worker_with_args(
 ) -> io::Result<()> {
     unsafe {
         run_manager_gated_worker_inner(
-            helper, executable, args, timeout, namespace, root, target, false,
+            helper, executable, args, timeout, namespace, root, target, false, None,
         )
     }
 }
@@ -1124,6 +1223,38 @@ pub unsafe fn run_manager_gated_worker_stopped_fixture(
             root,
             target,
             true,
+            None,
+        )
+    }
+}
+
+/// Prepare the experimental nested layout with an explicitly selected bwrap.
+/// The caller authenticates and protects the executable and all dependencies.
+///
+/// # Safety
+/// All obligations of `run_manager_gated_worker` apply.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn run_manager_nested_gated_worker_with_args(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+    namespace: std::os::fd::OwnedFd,
+    root: std::os::fd::OwnedFd,
+    target: &std::path::Path,
+    bwrap: &std::path::Path,
+) -> io::Result<()> {
+    unsafe {
+        run_manager_gated_worker_inner(
+            helper,
+            executable,
+            args,
+            timeout,
+            namespace,
+            root,
+            target,
+            false,
+            Some(bwrap),
         )
     }
 }
@@ -1138,6 +1269,7 @@ unsafe fn run_manager_gated_worker_inner(
     root: std::os::fd::OwnedFd,
     target: &std::path::Path,
     stop_fixture: bool,
+    bwrap: Option<&std::path::Path>,
 ) -> io::Result<()> {
     use std::io::Write;
     if !helper.is_absolute()
@@ -1180,7 +1312,23 @@ unsafe fn run_manager_gated_worker_inner(
     // Namespace verification alone is never permission to execute a payload.
     let mut command = [0];
     control.read_exact(&mut command)?;
-    if command != *b"H" {
+    if command == *b"B" {
+        drop((namespace, root, observed));
+        return unsafe {
+            run_manager_nested_helper(
+                helper,
+                executable,
+                args,
+                timeout,
+                target,
+                bwrap.ok_or_else(|| io::Error::other("nested executable not configured"))?,
+                gate,
+                control,
+                transfer,
+            )
+        };
+    }
+    if command != *b"H" || bwrap.is_some() {
         return Err(io::Error::other("unexpected worker command"));
     }
     drop((namespace, root, observed));
@@ -1217,6 +1365,210 @@ unsafe fn run_manager_gated_worker_inner(
     unsafe { continue_gated_worker(child, &mut control, &transfer, gate_fd, timeout) }
         .map(|_| ())
         .map_err(|_| io::Error::other("gated helper observation unresolved; ancestor must recover"))
+}
+
+/// Prepare the existing offline bubblewrap layout in the manager mount. The
+/// helper gate stays closed; this does not authenticate custody or authorize
+/// execution. The ancestor retains the cgroup and must fence on every error.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_manager_nested_helper(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+    target: &std::path::Path,
+    bwrap: &std::path::Path,
+    gate: std::fs::File,
+    mut control: std::os::unix::net::UnixStream,
+    transfer: std::os::unix::net::UnixDatagram,
+) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    let started = Instant::now();
+    validate_nested_layout(bwrap, std::path::Path::new("/"))?;
+    transfer.set_read_timeout(Some(timeout))?;
+    transfer.set_write_timeout(Some(timeout))?;
+    control.set_write_timeout(Some(timeout))?;
+    let mut pipe = [0; 2];
+    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (mut reader, writer) = unsafe {
+        (
+            std::fs::File::from_raw_fd(pipe[0]),
+            std::fs::File::from_raw_fd(pipe[1]),
+        )
+    };
+    let gate_fd = gate.as_raw_fd();
+    let transfer_fd = transfer.as_raw_fd();
+    let status_fd = writer.as_raw_fd();
+    let mut command = std::process::Command::new(bwrap);
+    command
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-net",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--die-with-parent",
+            "--clearenv",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind",
+            "/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--bind",
+        ])
+        .arg(target)
+        .arg("/work")
+        .args(["--chdir", "/work", "--ro-bind"])
+        .arg(helper)
+        .arg("/backwrap-helper")
+        .args([
+            "--",
+            "/backwrap-helper",
+            "--drop-capabilities",
+            "--identity-fd",
+            &transfer_fd.to_string(),
+            "--gate-fd",
+            &gate_fd.to_string(),
+            "offline-restricted",
+            &status_fd.to_string(),
+        ])
+        .arg(executable)
+        .args(args);
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [gate_fd, transfer_fd, status_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut wrapper = command.spawn()?;
+    drop((gate, transfer, writer));
+    control.set_write_timeout(Some(nested_setup_remaining(started, timeout)?))?;
+    control.write_all(&gate_fd.to_be_bytes())?;
+    let mut ready = [0u8; 6];
+    read_nested_status(
+        &mut reader,
+        &mut ready,
+        nested_setup_remaining(started, timeout)?,
+    )?;
+    if &ready != b"READY\n" {
+        return Err(io::Error::other("nested helper did not become ready"));
+    }
+    control.set_write_timeout(Some(nested_setup_remaining(started, timeout)?))?;
+    control.write_all(&ready)?;
+    let status = wrapper.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("nested wrapper exited unsuccessfully"))
+    }
+}
+
+fn nested_setup_remaining(started: Instant, timeout: Duration) -> io::Result<Duration> {
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "nested helper setup timed out",
+        ));
+    }
+    Ok(remaining)
+}
+
+fn read_nested_status(
+    reader: &mut std::fs::File,
+    output: &mut [u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let mut offset = 0;
+    while offset < output.len() {
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "nested helper readiness timed out",
+            ));
+        }
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut poll, 1, left.as_millis().clamp(1, 50) as i32) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if poll.revents & libc::POLLIN != 0 {
+            match reader.read(&mut output[offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "nested helper readiness closed",
+                    ));
+                }
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        } else if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "nested helper readiness closed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_nested_layout(bwrap: &std::path::Path, root: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !bwrap.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bubblewrap path must be absolute",
+        ));
+    }
+    let executable = std::fs::metadata(bwrap).map_err(|error| {
+        io::Error::new(error.kind(), "configured bubblewrap executable unavailable")
+    })?;
+    if !executable.is_file() || executable.permissions().mode() & 0o111 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configured bubblewrap must be an executable file",
+        ));
+    }
+    for name in ["usr", "lib", "lib64"] {
+        if !root.join(name).is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("nested launch requires /{name}; this host layout is not supported"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 unsafe fn run_gated_worker_inner(
@@ -5711,6 +6063,163 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_transfer_rejects_bad_dead_worker_and_unplaced_identities_retained() {
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        let invalid: OwnedFd = tempfile::tempfile().unwrap().into();
+        let mut retained = vec![invalid];
+        assert!(
+            super::validate_nested_transfer(0, &retained, |_| panic!("bad fd reached placement"))
+                .is_err()
+        );
+        assert!(retained[0].as_fd().try_clone_to_owned().is_ok());
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+        assert!(raw >= 0);
+        retained.push(unsafe { OwnedFd::from_raw_fd(raw) });
+        assert!(
+            super::validate_nested_transfer(pid, &retained, |_| panic!(
+                "worker identity reached placement"
+            ))
+            .is_err()
+        );
+        assert!(
+            super::validate_nested_transfer(0, &retained, |_| Err(std::io::Error::other(
+                "not in cgroup"
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            super::validate_nested_transfer(0, &retained, |target| {
+                assert_eq!(target, pid);
+                Ok(())
+            })
+            .unwrap(),
+            pid
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            super::validate_nested_transfer(0, &retained, |_| panic!(
+                "dead process reached placement"
+            ))
+            .is_err()
+        );
+        assert!(retained[1].as_fd().try_clone_to_owned().is_ok());
+    }
+    #[test]
+    fn nested_layout_requires_absolute_executable_and_all_current_library_roots() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("bwrap");
+        std::fs::write(&binary, b"fixture").unwrap();
+        assert!(
+            super::validate_nested_layout(std::path::Path::new("relative"), root.path()).is_err()
+        );
+        assert!(super::validate_nested_layout(&binary, root.path()).is_err());
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["usr", "lib", "lib64"] {
+            assert!(super::validate_nested_layout(&binary, root.path()).is_err());
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        assert!(super::validate_nested_layout(&binary, root.path()).is_ok());
+    }
+
+    #[test]
+    fn nested_status_read_is_bounded_and_rejects_closed_pipe() {
+        use std::os::fd::FromRawFd;
+        use std::time::{Duration, Instant};
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let mut bytes = [0; 6];
+        let started = Instant::now();
+        assert_eq!(
+            super::read_nested_status(&mut reader, &mut bytes, Duration::from_millis(40))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(writer);
+        assert_eq!(
+            super::read_nested_status(&mut reader, &mut bytes, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn nested_setup_remaining_does_not_restart_the_budget() {
+        use std::time::{Duration, Instant};
+        let started = Instant::now() - Duration::from_secs(2);
+        assert_eq!(
+            super::nested_setup_remaining(started, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(
+            super::nested_setup_remaining(Instant::now(), Duration::from_secs(1)).unwrap()
+                <= Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn nested_readiness_rejects_bad_frame_wrong_gate_and_timeout() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        use std::time::Duration;
+        for scenario in ["bad-frame", "wrong-gate", "timeout", "disconnect"] {
+            let (mut peer, channel) = UnixStream::pair().unwrap();
+            let (transfer, _other) = UnixDatagram::pair().unwrap();
+            let (mut reader, gate) = crate::supervisor::create_gate().unwrap();
+            let mut worker = super::GatedWorker {
+                child: std::process::Command::new("/bin/true").spawn().unwrap(),
+                gate,
+                channel,
+                transfer,
+                identity: None,
+            };
+            match scenario {
+                "bad-frame" => peer.write_all(b"\0\0\0\x03BADBAD").unwrap(),
+                "wrong-gate" => {
+                    peer.write_all(&peer.as_raw_fd().to_be_bytes()).unwrap();
+                    peer.write_all(b"READY\n").unwrap();
+                }
+                "disconnect" => peer.shutdown(std::net::Shutdown::Both).unwrap(),
+                _ => {}
+            }
+            assert!(
+                unsafe {
+                    super::observe_nested_helper_ready(
+                        &mut worker,
+                        std::process::id(),
+                        Duration::from_millis(50),
+                    )
+                }
+                .is_err()
+            );
+            let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(
+                unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            assert_eq!(
+                reader.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            worker.child.wait().unwrap();
+        }
+    }
+
     #[test]
     fn helper_pidfd_requires_a_live_exact_target() {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

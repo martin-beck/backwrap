@@ -56,7 +56,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("fixture helper never reported readiness".into());
     }
     if mode == "manager-worker" {
-        return manager_worker(args);
+        return manager_worker(args, false);
+    }
+    if mode == "manager-nested-worker" {
+        return manager_worker(args, true);
     }
     let group = args.next().ok_or("missing cgroup path")?;
     let helper = args.next().ok_or("missing helper path")?;
@@ -171,6 +174,7 @@ fn manager_worker_arguments(
 #[cfg(target_os = "linux")]
 fn manager_worker(
     mut args: impl Iterator<Item = std::ffi::OsString>,
+    nested: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::fd::FromRawFd;
     use std::path::PathBuf;
@@ -196,6 +200,11 @@ fn manager_worker(
         .filter(|v| *v >= 3)
         .ok_or("invalid root descriptor")?;
     let target = PathBuf::from(args.next().ok_or("missing target")?);
+    let bwrap = if nested {
+        Some(PathBuf::from(args.next().ok_or("missing bubblewrap path")?))
+    } else {
+        None
+    };
     let (pause_after_authorization, payload_args) = manager_worker_arguments(args)?;
     if namespace == root {
         return Err("duplicate descriptor".into());
@@ -208,7 +217,9 @@ fn manager_worker(
     let namespace = unsafe { std::os::fd::OwnedFd::from_raw_fd(namespace) };
     let root = unsafe { std::os::fd::OwnedFd::from_raw_fd(root) };
     let result = unsafe {
-        if pause_after_authorization {
+        if pause_after_authorization && nested {
+            return Err("nested stopped fixture is unavailable".into());
+        } else if pause_after_authorization {
             backwrap::supervisor_recovery::run_manager_gated_worker_stopped_fixture(
                 &helper,
                 &payload,
@@ -216,6 +227,17 @@ fn manager_worker(
                 namespace,
                 root,
                 &target,
+            )
+        } else if let Some(bwrap) = bwrap {
+            backwrap::supervisor_recovery::run_manager_nested_gated_worker_with_args(
+                &helper,
+                &payload,
+                &payload_args,
+                Duration::from_millis(timeout),
+                namespace,
+                root,
+                &target,
+                &bwrap,
             )
         } else {
             backwrap::supervisor_recovery::run_manager_gated_worker_with_args(
