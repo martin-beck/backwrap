@@ -1106,6 +1106,14 @@ impl ProtectedJournal {
     /// caller must exclude every concurrent initializer and writer: initialization
     /// is not serialized by the transition intent protocol.
     pub unsafe fn initialize(&self, record: &Record) -> Result<(), PublishError> {
+        unsafe { self.initialize_with(record, &mut |_| Ok(())) }
+    }
+
+    pub(crate) unsafe fn initialize_with(
+        &self,
+        record: &Record,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
         if self.head()?.is_some() {
             return Err(
                 io::Error::new(io::ErrorKind::AlreadyExists, "journal is not empty").into(),
@@ -1123,7 +1131,7 @@ impl ProtectedJournal {
             &self.directory.join("00000000000000000000.json"),
             &self.staging,
             record,
-            &mut |_| Ok(()),
+            inject,
         )
     }
 
@@ -1896,7 +1904,7 @@ unsafe fn publish_recovery_with(
     Ok(updated)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {
     Write,
     FileSync,
