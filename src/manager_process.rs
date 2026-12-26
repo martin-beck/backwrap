@@ -51,6 +51,7 @@ pub struct ManagerProcess {
     handoff_attempted: bool,
     adopted: bool,
     publication_attempted: bool,
+    self_owned: bool,
 }
 
 /// Retains the launcher-owned manager, guardian, cgroup and journal together.
@@ -2062,7 +2063,7 @@ impl ManagerProcess {
         paths: &ManagerPaths<'_>,
         timeout: Duration,
     ) -> Result<Self, StartError> {
-        unsafe { Self::spawn_inner(executable, paths, timeout, false, false) }
+        unsafe { Self::spawn_inner(executable, paths, timeout, false, false, false) }
     }
 
     /// Spawn a manager waiting for an independently guarded journal lock.
@@ -2075,7 +2076,7 @@ impl ManagerProcess {
         paths: &ManagerPaths<'_>,
         timeout: Duration,
     ) -> Result<Self, StartError> {
-        unsafe { Self::spawn_inner(executable, paths, timeout, true, false) }
+        unsafe { Self::spawn_inner(executable, paths, timeout, true, false, false) }
     }
 
     /// Spawn a manager for a guardian-held, already initialized journal.
@@ -2088,7 +2089,22 @@ impl ManagerProcess {
         paths: &ManagerPaths<'_>,
         timeout: Duration,
     ) -> Result<Self, StartError> {
-        unsafe { Self::spawn_inner(executable, paths, timeout, true, true) }
+        unsafe { Self::spawn_inner(executable, paths, timeout, true, true, false) }
+    }
+
+    /// Spawn a manager that opens its own pristine journal without inheriting
+    /// a journal descriptor. Readiness is an observation, not authorization.
+    ///
+    /// # Safety
+    /// Satisfy the spawn contract, protect all journal paths and exclude every
+    /// existing writer and descriptor alias. Independently supervise and
+    /// recover from child or launcher death; an advisory lock is not fencing.
+    pub unsafe fn spawn_self_owned(
+        executable: &Path,
+        paths: &ManagerPaths<'_>,
+        timeout: Duration,
+    ) -> Result<Self, StartError> {
+        unsafe { Self::spawn_inner(executable, paths, timeout, true, false, true) }
     }
 
     unsafe fn spawn_inner(
@@ -2097,6 +2113,7 @@ impl ManagerProcess {
         timeout: Duration,
         managed: bool,
         initialized: bool,
+        self_owned: bool,
     ) -> Result<Self, StartError> {
         if timeout.is_zero()
             || !executable.is_absolute()
@@ -2143,6 +2160,15 @@ impl ManagerProcess {
         // SAFETY: the private socket and the two pinned inputs are inherited.
         unsafe {
             command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 for inherited in [fd, source_fd, parent_fd] {
                     if libc::fcntl(inherited, libc::F_SETFD, 0) < 0 {
                         return Err(io::Error::last_os_error());
@@ -2151,7 +2177,9 @@ impl ManagerProcess {
                 Ok(())
             });
         }
-        if initialized {
+        if self_owned {
+            command.arg("--self-owned-journal");
+        } else if initialized {
             command.arg("--initialized-journal");
         } else if managed {
             command.arg("--managed-journal");
@@ -2178,7 +2206,33 @@ impl ManagerProcess {
             handoff_attempted: false,
             adopted: false,
             publication_attempted: false,
+            self_owned,
         })
+    }
+
+    /// Observe the self-owned journal acquisition once; an error is unresolved
+    /// and keeps the child retained. This does not authorize preparation.
+    pub fn self_owned_ready_once(&mut self) -> io::Result<()> {
+        if !self.self_owned || self.handoff_attempted || self.attempted {
+            return Err(io::Error::other("manager journal readiness unavailable"));
+        }
+        self.handoff_attempted = true;
+        ensure_manager_live(&self.child)?;
+        let mut acknowledgement = [0u8; 1];
+        let count = unsafe {
+            libc::recv(
+                self.channel.as_raw_fd(),
+                acknowledgement.as_mut_ptr().cast(),
+                1,
+                libc::MSG_TRUNC,
+            )
+        };
+        if count != 1 || acknowledgement != *b"A" {
+            return Err(io::Error::other("manager journal acquisition unresolved"));
+        }
+        ensure_manager_live(&self.child)?;
+        self.adopted = true;
+        Ok(())
     }
 
     /// Send a duplicate lock and wait for adoption once. Failure is ambiguous;
@@ -2192,7 +2246,7 @@ impl ManagerProcess {
         &mut self,
         journal: &crate::transaction_record::ProtectedJournal,
     ) -> io::Result<()> {
-        if !self.managed || self.handoff_attempted || self.attempted {
+        if !self.managed || self.self_owned || self.handoff_attempted || self.attempted {
             return Err(io::Error::other("manager journal handoff unavailable"));
         }
         self.handoff_attempted = true;
@@ -2572,10 +2626,11 @@ pub fn child_main() -> io::Result<()> {
         .and_then(|v| v.into_string().ok())
         .filter(|v| !v.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid transaction"))?;
-    let (managed, initialized) = match args.next() {
-        None => (false, false),
-        Some(value) if value == "--managed-journal" => (true, false),
-        Some(value) if value == "--initialized-journal" => (true, true),
+    let (managed, initialized, self_owned) = match args.next() {
+        None => (false, false, false),
+        Some(value) if value == "--managed-journal" => (true, false, false),
+        Some(value) if value == "--initialized-journal" => (true, true, false),
+        Some(value) if value == "--self-owned-journal" => (true, false, true),
         Some(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2599,28 +2654,46 @@ pub fn child_main() -> io::Result<()> {
     }
     let mut namespace = None;
     let mut managed_journal = if managed {
-        let lock = match crate::supervisor_transfer::receive_descriptor_retaining(&channel) {
-            Ok(lock) => lock,
-            Err(failure) if failure.descriptors.is_empty() => return Err(failure.error),
-            Err(failure) => {
-                let _ = channel.send(b"U");
-                hold(&failure);
-            }
+        let lock = if self_owned {
+            None
+        } else {
+            Some(
+                match crate::supervisor_transfer::receive_descriptor_retaining(&channel) {
+                    Ok(lock) => lock,
+                    Err(failure) if failure.descriptors.is_empty() => return Err(failure.error),
+                    Err(failure) => {
+                        let _ = channel.send(b"U");
+                        hold(&failure);
+                    }
+                },
+            )
         };
         let private_namespace = match crate::overlay_mount::PrivateMountNamespace::enter() {
             Ok(namespace) => namespace,
             Err(_) => {
                 let _ = channel.send(b"U");
-                hold(&lock);
+                if let Some(lock) = lock {
+                    hold(&lock);
+                }
+                return Ok(());
             }
         };
-        let adopted = match unsafe {
-            crate::transaction_record::ProtectedJournal::adopt_lock(&journal, lock)
-        } {
-            Ok(journal) => journal,
-            Err(failure) => {
-                let _ = channel.send(b"U");
-                hold(&failure);
+        let adopted = if let Some(lock) = lock {
+            match unsafe { crate::transaction_record::ProtectedJournal::adopt_lock(&journal, lock) }
+            {
+                Ok(journal) => journal,
+                Err(failure) => {
+                    let _ = channel.send(b"U");
+                    hold(&failure);
+                }
+            }
+        } else {
+            match unsafe { crate::transaction_record::ProtectedJournal::open(&journal) } {
+                Ok(journal) => journal,
+                Err(_) => {
+                    let _ = channel.send(b"U");
+                    return Ok(());
+                }
             }
         };
         let manager = match if initialized {
@@ -3117,6 +3190,7 @@ mod tests {
                 handoff_attempted: false,
                 adopted: false,
                 publication_attempted: false,
+                self_owned: false,
             },
             barrier,
         ))
@@ -3296,6 +3370,7 @@ mod tests {
             handoff_attempted: false,
             adopted: false,
             publication_attempted: false,
+            self_owned: false,
         });
         assert!(manager.0.prepare_once().is_err());
         assert!(manager.0.root().is_none());
@@ -3370,6 +3445,7 @@ mod tests {
             handoff_attempted: false,
             adopted: false,
             publication_attempted: false,
+            self_owned: false,
         }))
     }
 
