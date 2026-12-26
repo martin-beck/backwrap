@@ -168,6 +168,9 @@ pub(crate) unsafe fn observe_nested_gate_with_check(
 /// Any pre-release failure revokes the gate; a failed write is ambiguous.
 /// The caller retains the observer, cgroup and independent transaction recovery.
 /// This is not a watchdog process, peer-liveness protocol or crash recovery.
+/// A late preparation cannot release the gate, but timeout cannot interrupt a
+/// blocked preparation or guarantee that the release write itself is bounded.
+/// If preparation unwinds, revocation is attempted before resuming the panic.
 ///
 /// # Safety
 /// The caller must meet `observe_nested_gate` obligations, serialize all
@@ -181,29 +184,17 @@ pub unsafe fn release_nested_gate(
     gate: &mut crate::supervisor_gate::Gate<std::fs::File>,
     timeout: Duration,
 ) -> io::Result<()> {
-    let prepared = match gate.writer() {
-        Some(writer) => {
-            // SAFETY: the caller retains exclusive gate and recovery ownership.
-            unsafe { observe_nested_gate(cgroup, observer, helper_pid, gate_fd, writer, timeout) }
-        }
-        None => Err(io::Error::other("nested gate has no pending writer")),
-    };
-    if let Err(error) = prepared {
-        if gate.decision() == crate::supervisor_gate::GateDecision::Pending {
-            gate.revoke()?;
-        }
-        return Err(error);
-    }
-    gate.release(crate::supervisor_gate::ReleasePrerequisites {
-        identity_retained: true,
-        placement_verified: true,
-        observer_attached: true,
+    prepare_and_release_nested_gate(gate, timeout, |writer, remaining| {
+        // SAFETY: the caller retains exclusive gate and recovery ownership.
+        unsafe { observe_nested_gate(cgroup, observer, helper_pid, gate_fd, writer, remaining) }
     })
 }
 
 /// Verify the nested helper while retaining the owner channel, then recheck
 /// owner liveness immediately before the sole gate write. Death can still
 /// race that write; independent recovery must cover the ambiguous outcome.
+/// The timeout covers preparation through the pre-write check, but cannot
+/// interrupt a blocked operation or bound the subsequent release write.
 ///
 /// # Safety
 /// The caller must meet `release_nested_gate` obligations, exclusively own
@@ -217,29 +208,63 @@ pub unsafe fn release_nested_gate_with_owner(
     owner: &std::os::unix::net::UnixStream,
     timeout: Duration,
 ) -> io::Result<()> {
-    let prepared = match gate.writer() {
-        Some(writer) => {
-            // SAFETY: the caller retains exclusive tracing and gate ownership.
-            unsafe {
-                observe_nested_gate_with_check(
-                    cgroup,
-                    observer,
-                    helper_pid,
-                    gate_fd,
-                    writer,
-                    timeout,
-                    &mut || ensure_nested_owner_live(owner),
-                )
+    prepare_and_release_nested_gate(gate, timeout, |writer, remaining| {
+        // SAFETY: the caller retains exclusive tracing and gate ownership.
+        unsafe {
+            observe_nested_gate_with_check(
+                cgroup,
+                observer,
+                helper_pid,
+                gate_fd,
+                writer,
+                remaining,
+                &mut || ensure_nested_owner_live(owner),
+            )
+        }
+        .and_then(|_| ensure_nested_owner_live(owner))
+    })
+}
+
+fn prepare_and_release_nested_gate(
+    gate: &mut crate::supervisor_gate::Gate<std::fs::File>,
+    timeout: Duration,
+    prepare: impl FnOnce(&std::fs::File, Duration) -> io::Result<()>,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let writer = gate
+            .writer()
+            .ok_or_else(|| io::Error::other("nested gate has no pending writer"))?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "nested gate timed out",
+            ));
+        }
+        prepare(writer, remaining)?;
+        if started.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "nested gate verification timed out",
+            ));
+        }
+        Ok(())
+    }));
+    match prepared {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            if gate.decision() == crate::supervisor_gate::GateDecision::Pending {
+                gate.revoke()?;
             }
-            .and_then(|_| ensure_nested_owner_live(owner))
+            return Err(error);
         }
-        None => Err(io::Error::other("nested gate has no pending writer")),
-    };
-    if let Err(error) = prepared {
-        if gate.decision() == crate::supervisor_gate::GateDecision::Pending {
-            gate.revoke()?;
+        Err(panic) => {
+            if gate.decision() == crate::supervisor_gate::GateDecision::Pending {
+                let _ = gate.revoke();
+            }
+            std::panic::resume_unwind(panic);
         }
-        return Err(error);
     }
     gate.release(crate::supervisor_gate::ReleasePrerequisites {
         identity_retained: true,
@@ -6064,6 +6089,65 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_gate_deadline_and_failure_revoke_without_release() {
+        use std::io::{ErrorKind, Read};
+        use std::os::fd::OwnedFd;
+        use std::time::Duration;
+
+        for scenario in ["zero", "late", "failure", "panic", "success"] {
+            let (read, write) = std::io::pipe().unwrap();
+            let mut reader = std::fs::File::from(OwnedFd::from(read));
+            let writer = std::fs::File::from(OwnedFd::from(write));
+            let mut gate = crate::supervisor_gate::Gate::new(writer);
+            let timeout = if scenario == "zero" {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(100)
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::prepare_and_release_nested_gate(&mut gate, timeout, |_, remaining| {
+                    assert!(!remaining.is_zero());
+                    match scenario {
+                        "zero" => panic!("zero deadline invoked preparation"),
+                        "late" => std::thread::sleep(Duration::from_millis(150)),
+                        "failure" => return Err(std::io::Error::other("preparation failed")),
+                        "panic" => panic!("preparation panicked"),
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            }));
+            match scenario {
+                "zero" | "late" => {
+                    assert_eq!(outcome.unwrap().unwrap_err().kind(), ErrorKind::TimedOut)
+                }
+                "failure" => assert_eq!(outcome.unwrap().unwrap_err().kind(), ErrorKind::Other),
+                "panic" => assert!(outcome.is_err()),
+                "success" => outcome.unwrap().unwrap(),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                gate.decision(),
+                if scenario == "success" {
+                    crate::supervisor_gate::GateDecision::Released
+                } else {
+                    crate::supervisor_gate::GateDecision::Revoked
+                }
+            );
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(
+                bytes,
+                if scenario == "success" {
+                    b"G".as_slice()
+                } else {
+                    b"".as_slice()
+                }
+            );
+        }
+    }
+
     #[test]
     fn nested_transfer_rejects_bad_dead_worker_and_unplaced_identities_retained() {
         use std::os::fd::{AsFd, FromRawFd, OwnedFd};
