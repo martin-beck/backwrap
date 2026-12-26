@@ -49,6 +49,27 @@ Use disposable guests for hostile execution and preserve user data. Do not claim
 rollback of external network effects, charges, disclosure or unsupported
 operations; report actual enforced guarantees and fail closed when required.
 
+## Local CI runners
+
+The public repository keeps pull-request checks on GitHub-hosted runners.
+The separate trusted-main workflow targets two dedicated, individually labelled
+local Linux runners, `backwrap-local-01` and `backwrap-local-02`, only after a
+push to `main` or a manual dispatch of `main`. It does not execute pull-request
+code on the local host. Each runner has its own unprivileged account and
+project-local work directory, with the systemd restrictions in
+`.github/local-runner-hardening.conf`. The runner account must not have sudo
+access. These local checks supplement, rather than replace, the hosted Rust
+checks. A compromised trusted branch can still execute code as the runner user;
+service hardening is not a security sandbox.
+
+On the designated host, inspect the services with `systemctl status
+actions.runner.martin-beck-backwrap.backwrap-local-01.service` and the
+corresponding `-02` service. Keep the runner software updated and leave enough
+project-volume space for both working directories and the other development
+workers. Stop a runner before maintenance and never delete its workspace while
+a job is active. Registration tokens and runner credentials must not be copied
+into this repository or logs.
+
 ## Image qualification guest
 
 `scripts/image-guest-test.sh` takes a kernel image and requires
