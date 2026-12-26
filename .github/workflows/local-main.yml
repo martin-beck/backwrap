@@ -1,0 +1,25 @@
+name: Trusted local main checks
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: github.repository == 'martin-beck/backwrap' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [backwrap-local-01, backwrap-local-02]
+    runs-on: [self-hosted, Linux, X64, "${{ matrix.runner }}"]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check_license_headers.py
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'

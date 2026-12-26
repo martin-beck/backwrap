@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - backwrap-local-01
+    - backwrap-local-02
