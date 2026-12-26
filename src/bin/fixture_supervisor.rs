@@ -51,6 +51,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or("missing mode")?;
+    if mode == "--drop-capabilities" {
+        std::thread::sleep(Duration::from_secs(30));
+        return Err("fixture helper never reported readiness".into());
+    }
     if mode == "manager-worker" {
         return manager_worker(args);
     }
