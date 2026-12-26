@@ -4322,7 +4322,16 @@ mod tests {
                             assert!(
                                 !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
                             );
-                            assert!(trace.wait_for_exec(Duration::from_millis(100)).is_err());
+                            assert_eq!(
+                                trace
+                                    .wait_for_exec(Duration::from_millis(100))
+                                    .unwrap_err()
+                                    .kind(),
+                                io::ErrorKind::TimedOut
+                            );
+                            assert!(
+                                !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
+                            );
                             assert_eq!(
                                 crate::supervisor_transfer::pidfd_target(&trace.identity())?,
                                 helper
@@ -4334,6 +4343,9 @@ mod tests {
                             }
                             assert!(unsafe { guarded.0.take_nested_trace_once() }.is_err());
                             trace.terminate_and_wait(Duration::from_secs(8))?;
+                            assert!(
+                                !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
+                            );
                             eprintln!("GUARDED_NESTED_TRACE_FAILED_WAIT_RETAINED=passed");
                             eprintln!("GUARDED_NESTED_TRACE_GATE_OBSERVED=passed");
                             eprintln!("GUARDED_NESTED_DELAYED_GATE_RETAINED=passed");
