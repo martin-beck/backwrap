@@ -142,7 +142,6 @@ impl<'a> MountedDescriptorWorkspace<'a> {
         unsafe { append_mounted_intent(self.journal, state) }
     }
 
-    #[cfg(test)]
     pub(crate) unsafe fn append_mounted_intent_with(
         &mut self,
         state: crate::transaction_record::State,
