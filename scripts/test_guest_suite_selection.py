@@ -9,6 +9,31 @@ import unittest
 
 
 class GuestSuiteSelectionTests(unittest.TestCase):
+    def test_offline_guest_rejects_bad_timeout_before_creating_artifacts(self):
+        script = Path(__file__).parent / "offline-guest-test.sh"
+        for value in ("0", "000", "-1", "901", "1000", "1s", " 180"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    ["sh", str(script)] + ["x"] * 14,
+                    env={**os.environ, "BACKWRAP_GUEST_TIMEOUT_SECONDS": value,
+                         "BACKWRAP_GUEST_TMPDIR": directory},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("integer from 1 to 900", result.stderr)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_offline_guest_timeout_applies_to_all_modes_and_test_is_bounded(self):
+        scripts = Path(__file__).parent
+        wrapper = (scripts / "offline-guest-test.sh").read_text()
+        init = (scripts / "offline-guest-init.sh").read_text()
+        self.assertIn("${BACKWRAP_GUEST_TIMEOUT_SECONDS:-180}", wrapper)
+        self.assertEqual(wrapper.count("timeout \"$guest_timeout\" qemu-system-x86_64"), 3)
+        self.assertIn("insmod true timeout; do", wrapper)
+        self.assertIn("BACKWRAP_TEST_START=owner_prepares_and_authorizes_guarded_payload", init)
+        self.assertIn("timeout 90 /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload", init)
+        self.assertIn("BACKWRAP_TEST_END=owner_prepares_and_authorizes_guarded_payload STATUS=$result", init)
+
     def test_image_guest_rejects_bad_memory_before_creating_artifacts(self):
         script = Path(__file__).parent / "image-guest-test.sh"
         for value in ("0", "000", "-1", "1G", " 1024"):
