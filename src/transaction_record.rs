@@ -3826,7 +3826,36 @@ mod tests {
             } else {
                 InterruptedTransition::Target
             };
+            let intent_path = root.join("transition-intent.json");
+            let original_intent = std::fs::read(&intent_path)?;
+            let entries_before = std::fs::read_dir(root.join("entries"))?
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.file_name(), std::fs::read(entry.path())?))
+                })
+                .collect::<io::Result<std::collections::BTreeMap<_, _>>>()?;
             assert_eq!(descriptors.inspect_pending_transition()?, Some(expected));
+            assert_eq!(std::fs::read(&intent_path)?, original_intent);
+            let entries_after = std::fs::read_dir(root.join("entries"))?
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.file_name(), std::fs::read(entry.path())?))
+                })
+                .collect::<io::Result<std::collections::BTreeMap<_, _>>>()?;
+            assert_eq!(entries_before, entries_after);
+            let mut conflict: TransitionIntent =
+                serde_json::from_slice(&original_intent).map_err(io::Error::other)?;
+            conflict.previous.record.transaction_id = "other".into();
+            conflict.target.record.transaction_id = "other".into();
+            std::fs::write(
+                &intent_path,
+                serde_json::to_vec(&conflict).map_err(io::Error::other)?,
+            )?;
+            assert_eq!(
+                descriptors.inspect_pending_transition().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            std::fs::write(&intent_path, &original_intent)?;
             drop(journal);
             let moved = parent.path().join("moved");
             std::fs::rename(&root, &moved)?;
@@ -3844,6 +3873,12 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
             std::fs::remove_file(&intent)?;
+            std::fs::create_dir(&intent)?;
+            assert_eq!(
+                descriptors.inspect_pending_transition().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            std::fs::remove_dir(&intent)?;
             std::os::unix::fs::symlink("entries", &intent)?;
             assert!(descriptors.inspect_pending_transition().is_err());
         }
