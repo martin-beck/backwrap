@@ -406,7 +406,7 @@ mod tests {
             assert_eq!(restarted.head_position()?.is_some(), published);
         }
         if parent.is_some() {
-            println!("BTRFS_MANAGER_INITIALIZATION_FAULTS=passed");
+            println!("\nBTRFS_MANAGER_INITIALIZATION_FAULTS=passed");
         }
         run.finish()
     }
