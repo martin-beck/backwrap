@@ -641,6 +641,47 @@ impl GuardedManager {
         arguments: &[std::ffi::OsString],
         timeout: Duration,
     ) -> io::Result<()> {
+        unsafe {
+            self.retain_gated_worker_inner(executable, helper, payload, arguments, None, timeout)
+        }
+    }
+
+    /// Retain a worker configured for the experimental nested layout.
+    ///
+    /// # Safety
+    /// All `retain_gated_worker_once` obligations apply; additionally the
+    /// caller authenticates and protects the absolute bubblewrap executable.
+    pub unsafe fn retain_nested_gated_worker_with_args_once(
+        &mut self,
+        executable: &Path,
+        helper: &Path,
+        payload: &Path,
+        arguments: &[std::ffi::OsString],
+        bwrap: &Path,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        unsafe {
+            self.retain_gated_worker_inner(
+                executable,
+                helper,
+                payload,
+                arguments,
+                Some(bwrap),
+                timeout,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn retain_gated_worker_inner(
+        &mut self,
+        executable: &Path,
+        helper: &Path,
+        payload: &Path,
+        arguments: &[std::ffi::OsString],
+        bwrap: Option<&Path>,
+        timeout: Duration,
+    ) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         if self.worker_attempted {
             return Err(io::Error::other("gated worker already attempted"));
@@ -655,6 +696,7 @@ impl GuardedManager {
         }
         if !helper.is_absolute()
             || !payload.is_absolute()
+            || bwrap.is_some_and(|path| !path.is_absolute())
             || arguments.iter().any(|arg| arg.as_bytes().contains(&0))
             || timeout.is_zero()
             || timeout.as_millis() > u64::MAX as u128
@@ -695,7 +737,11 @@ impl GuardedManager {
         spec.retain_manager_mount(namespace, root)?;
         let (namespace_fd, root_fd) = spec.manager_mount_fds().expect("mount retained");
         spec.args([
-            std::ffi::OsString::from("manager-worker"),
+            std::ffi::OsString::from(if bwrap.is_some() {
+                "manager-nested-worker"
+            } else {
+                "manager-worker"
+            }),
             helper.as_os_str().to_owned(),
             payload.as_os_str().to_owned(),
             std::ffi::OsString::from(timeout.as_millis().to_string()),
@@ -703,6 +749,9 @@ impl GuardedManager {
             std::ffi::OsString::from(root_fd.to_string()),
             self.manager.target.as_os_str().to_owned(),
         ]);
+        if let Some(bwrap) = bwrap {
+            spec.args([bwrap.as_os_str().to_owned()]);
+        }
         #[cfg(test)]
         if self.worker_setup_kill_after_authorization {
             spec.args(["pause-after-authorization"]);
@@ -891,6 +940,28 @@ impl GuardedManager {
     /// All `retain_gated_worker_once` obligations remain in force, including
     /// protected paths, exclusive channels and independent failure recovery.
     pub unsafe fn prepare_worker_helper_once(&mut self, timeout: Duration) -> io::Result<u32> {
+        unsafe { self.prepare_worker_helper_inner(timeout, false) }
+    }
+
+    /// Prepare a bubblewrap-isolated helper in the retained manager mount.
+    /// This does not open the gate, attach an observer, or authorize execution.
+    ///
+    /// # Safety
+    /// All `retain_gated_worker_once` obligations remain in force. The caller
+    /// must authenticate bubblewrap and the helper, protect mount and journal
+    /// aliases, and retain independent recovery for the complete process tree.
+    pub unsafe fn prepare_nested_worker_helper_once(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<u32> {
+        unsafe { self.prepare_worker_helper_inner(timeout, true) }
+    }
+
+    unsafe fn prepare_worker_helper_inner(
+        &mut self,
+        timeout: Duration,
+        nested: bool,
+    ) -> io::Result<u32> {
         if self.helper_attempted {
             return Err(io::Error::other("helper preparation already attempted"));
         }
@@ -925,22 +996,43 @@ impl GuardedManager {
         worker
             .channel
             .set_write_timeout(Some(exchange_remaining(deadline)?))?;
-        worker.channel.write_all(b"H")?;
-        let pid = unsafe {
-            crate::supervisor_recovery::receive_helper_identity_retaining(
-                &self.cgroup,
-                worker,
-                exchange_remaining(deadline)?,
-                &mut self.helper_descriptors,
-            )
-        }?;
-        unsafe {
-            crate::supervisor_recovery::observe_helper_ready(
-                worker,
-                pid,
-                exchange_remaining(deadline)?,
-            )
-        }?;
+        worker.channel.write_all(if nested { b"B" } else { b"H" })?;
+        let pid = if nested {
+            unsafe {
+                crate::supervisor_recovery::receive_nested_helper_identity_retaining(
+                    &self.cgroup,
+                    worker,
+                    exchange_remaining(deadline)?,
+                    &mut self.helper_descriptors,
+                )
+            }?
+        } else {
+            unsafe {
+                crate::supervisor_recovery::receive_helper_identity_retaining(
+                    &self.cgroup,
+                    worker,
+                    exchange_remaining(deadline)?,
+                    &mut self.helper_descriptors,
+                )
+            }?
+        };
+        if nested {
+            unsafe {
+                crate::supervisor_recovery::observe_nested_helper_ready(
+                    worker,
+                    pid,
+                    exchange_remaining(deadline)?,
+                )
+            }?
+        } else {
+            unsafe {
+                crate::supervisor_recovery::observe_helper_ready(
+                    worker,
+                    pid,
+                    exchange_remaining(deadline)?,
+                )
+            }?
+        };
         self.custodian_monitor_live()?;
         self.watchdog
             .as_mut()
@@ -3660,6 +3752,8 @@ mod tests {
             "retained-intent-lost-ack",
             "retained-intent-monitor-loss",
             "gated-worker",
+            "gated-worker-nested",
+            "gated-worker-nested-missing-helper",
             "gated-worker-invalid-argument",
             "gated-worker-oversized-argument",
             "gated-worker-before-placement",
@@ -3746,7 +3840,9 @@ mod tests {
                 let oversized_arguments = vec![std::ffi::OsString::from("x".repeat(1 << 20))];
                 if matches!(
                     scenario,
-                    "gated-worker" | "gated-worker-helper-worker-only-fence"
+                    "gated-worker"
+                        | "gated-worker-helper-worker-only-fence"
+                        | "gated-worker-nested"
                 ) {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::write(
@@ -3756,6 +3852,16 @@ mod tests {
                             payload_marker.display()
                         ),
                     )?;
+                    if scenario == "gated-worker-nested" {
+                        std::fs::write(
+                            source.join("payload-fixture"),
+                            "#!/bin/sh\nprintf executed > /work/payload-ran\n",
+                        )?;
+                        std::fs::set_permissions(
+                            source.join("payload-fixture"),
+                            std::fs::Permissions::from_mode(0o700),
+                        )?;
+                    }
                     std::fs::set_permissions(
                         &payload_fixture,
                         std::fs::Permissions::from_mode(0o700),
@@ -3880,16 +3986,21 @@ mod tests {
                             Path::new("/backwrap-recovery-custodian"),
                             Duration::from_secs(8),
                         )?;
-                        let attached = guarded.0.retain_gated_worker_with_args_once(
+                        let nested = scenario.starts_with("gated-worker-nested");
+                        let attached = guarded.0.retain_gated_worker_inner(
                             Path::new("/backwrap-fixture-supervisor"),
-                            if scenario == "gated-worker-helper-start-failure" {
+                            if scenario == "gated-worker-helper-start-failure"
+                                || scenario == "gated-worker-nested-missing-helper"
+                            {
                                 Path::new("/missing-helper")
                             } else if scenario == "gated-worker-helper-after-spawn" {
                                 Path::new("/backwrap-fixture-supervisor")
                             } else {
                                 Path::new("/backwrap-exec-helper")
                             },
-                            if matches!(
+                            if scenario == "gated-worker-nested" {
+                                Path::new("/work/payload-fixture")
+                            } else if matches!(
                                 scenario,
                                 "gated-worker" | "gated-worker-helper-worker-only-fence"
                             ) {
@@ -3897,7 +4008,7 @@ mod tests {
                             } else {
                                 Path::new("/backwrap-restricted-payload")
                             },
-                            if scenario == "gated-worker" {
+                            if scenario == "gated-worker" || scenario == "gated-worker-nested" {
                                 &payload_arguments
                             } else if scenario == "gated-worker-invalid-argument" {
                                 &invalid_arguments
@@ -3905,6 +4016,11 @@ mod tests {
                                 &oversized_arguments
                             } else {
                                 &[]
+                            },
+                            if nested {
+                                Some(Path::new("/usr/bin/bwrap"))
+                            } else {
+                                None
                             },
                             if scenario == "gated-worker-timeout"
                                 || scenario == "gated-worker-helper-after-spawn"
@@ -4058,6 +4174,139 @@ mod tests {
                             Ok(_) => panic!("retained journal lock was unexpectedly available"),
                         }
                         eprintln!("GUARDED_HELPER_START_FAILURE_RETAINED=passed");
+                    } else if scenario == "gated-worker-nested"
+                        || scenario == "gated-worker-nested-missing-helper"
+                    {
+                        if scenario == "gated-worker-nested" {
+                            unsafe {
+                                guarded.0.exchange_retained_intent_once(
+                                    &expected,
+                                    Duration::from_secs(8),
+                                )
+                            }?;
+                            eprintln!("GUARDED_NESTED_OWNER_BOOTSTRAP_COMPLETED=passed");
+                        }
+                        unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
+                        eprintln!("GUARDED_NESTED_STAGE=mount-verified");
+                        let result = unsafe {
+                            guarded
+                                .0
+                                .prepare_nested_worker_helper_once(Duration::from_secs(8))
+                        };
+                        if scenario == "gated-worker-nested" {
+                            let helper = result.map_err(|error| {
+                                io::Error::other(format!("nested helper preparation: {error}"))
+                            })?;
+                            eprintln!("GUARDED_NESTED_STAGE=helper-prepared");
+                            assert_eq!(guarded.0.helper_descriptors.len(), 1);
+                            let root = format!("/proc/{helper}/root");
+                            assert!(
+                                std::fs::metadata(format!("{root}/work/payload-fixture"))
+                                    .map_err(|error| io::Error::other(format!(
+                                        "nested fixture from helper root: {error}"
+                                    )))?
+                                    .is_file()
+                            );
+                            assert!(
+                                !std::path::Path::new(&format!("{root}{}", journal_path.display()))
+                                    .exists()
+                            );
+                            let namespace_path = format!(
+                                "/proc/{}/ns/mnt",
+                                guarded.0.gated_worker.as_ref().unwrap().child.id()
+                            );
+                            let namespace = std::fs::File::open(namespace_path)?;
+                            use std::os::unix::process::CommandExt;
+                            let status = unsafe {
+                                Command::new("/usr/bin/test")
+                                    .arg(target.join("file"))
+                                    .arg("-ef")
+                                    .arg(format!("{root}/work/file"))
+                                    .pre_exec(move || {
+                                        if libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS)
+                                            != 0
+                                        {
+                                            return Err(io::Error::last_os_error());
+                                        }
+                                        Ok(())
+                                    })
+                                    .status()
+                            }
+                            .map_err(|error| {
+                                io::Error::other(format!("nested workspace comparison: {error}"))
+                            })?;
+                            assert!(
+                                status.success(),
+                                "nested workspace does not match manager mount"
+                            );
+                            let bytes = std::fs::read(format!("/proc/{helper}/cmdline"))?;
+                            let fields: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+                            let expected: Vec<_> = payload_arguments
+                                .iter()
+                                .map(|arg| {
+                                    use std::os::unix::ffi::OsStrExt;
+                                    arg.as_bytes()
+                                })
+                                .collect();
+                            assert_eq!(
+                                &fields[fields.len() - expected.len() - 1..fields.len() - 1],
+                                expected.as_slice()
+                            );
+                            assert!(
+                                !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
+                            );
+                            std::thread::sleep(Duration::from_secs(9));
+                            let worker = guarded.0.gated_worker.as_ref().unwrap();
+                            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                            assert_eq!(
+                                unsafe {
+                                    libc::waitid(
+                                        libc::P_PIDFD,
+                                        worker.identity().unwrap().as_raw_fd() as libc::id_t,
+                                        &mut info,
+                                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                                    )
+                                },
+                                0
+                            );
+                            if unsafe { info.si_pid() } != 0 {
+                                let mut watched = libc::pollfd {
+                                    fd: guarded.0.helper_descriptors[0].as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                };
+                                let helper_state = unsafe { libc::poll(&mut watched, 1, 0) };
+                                return Err(io::Error::other(format!(
+                                    "nested worker exited: code={} status={} helper_poll={helper_state} helper_revents={}",
+                                    info.si_code,
+                                    unsafe { info.si_status() },
+                                    watched.revents
+                                )));
+                            }
+                            ensure_manager_live(guarded.0.owner.as_ref().unwrap())?;
+                            guarded.0.custodian_monitor_live()?;
+                            guarded.0.watchdog.as_mut().unwrap().death_monitor_live()?;
+                            eprintln!("GUARDED_NESTED_DELAYED_CUSTODY_LIVE=passed");
+                            let mut watched = libc::pollfd {
+                                fd: guarded.0.helper_descriptors[0].as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            assert_eq!(unsafe { libc::poll(&mut watched, 1, 0) }, 0);
+                            assert!(
+                                !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
+                            );
+                            eprintln!("GUARDED_NESTED_DELAYED_GATE_RETAINED=passed");
+                            eprintln!("GUARDED_NESTED_HELPER_GATE_CLOSED=passed");
+                        } else {
+                            assert!(result.is_err());
+                            assert!(guarded.0.gated_worker_identity().is_some());
+                            assert_eq!(
+                                guarded.0.journal.head_position()?,
+                                Some(expected.previous.clone())
+                            );
+                            eprintln!("GUARDED_NESTED_MISSING_HELPER_RETAINED=passed");
+                        }
                     } else if scenario == "gated-worker"
                         || scenario == "gated-worker-helper-worker-only-fence"
                     {
