@@ -20,8 +20,11 @@ impl CreatedJournal {
 }
 
 /// Create an empty, private journal layout without replacing an existing entry.
-/// A successful return includes syncs of the lock, directories and parent.
+/// A successful return includes syncs of the lock, directories and parent,
+/// subject to filesystem and hardware guarantees; it is not a power-loss test.
 /// Any error can leave an ambiguously durable prefix; retain it for inspection.
+/// The process umask may restrict owner permissions; such a failure is reported
+/// without relaxing the umask or removing the partially created layout.
 ///
 /// # Safety
 /// The service must exclusively control the parent and its ancestors, prevent
@@ -172,6 +175,62 @@ mod tests {
                     .kind(),
                 io::ErrorKind::AlreadyExists
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restrictive_umask_never_adds_permissions() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        let parent = tempfile::tempdir()?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "recovery_journal::tests::restrictive_umask_child",
+                "--ignored",
+            ])
+            .env("BACKWRAP_UMASK_TEST_PARENT", parent.path());
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o777);
+                Ok(())
+            });
+        }
+        assert!(command.status()?.success());
+        let root = parent.path().join("transaction");
+        assert_eq!(std::fs::metadata(&root)?.permissions().mode() & 0o777, 0);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        for entry in ["entries", "staging"] {
+            let path = root.join(entry);
+            if path.exists() {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "isolated child for restrictive umask test"]
+    fn restrictive_umask_child() -> io::Result<()> {
+        let parent = std::env::var_os("BACKWRAP_UMASK_TEST_PARENT")
+            .ok_or_else(|| io::Error::other("missing test parent"))?;
+        let result = unsafe { create(Path::new(&parent), "transaction") };
+        match result {
+            Ok(layout) => {
+                for entry in ["entries", "staging", "lock"] {
+                    assert_eq!(
+                        std::fs::metadata(layout.path().join(entry))?
+                            .permissions()
+                            .mode()
+                            & 0o777,
+                        0
+                    );
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error),
         }
         Ok(())
     }
