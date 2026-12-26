@@ -126,22 +126,12 @@ fn recovery_only_full_status_queue_and_closed_peer_retain_lock() -> std::io::Res
     let mut owner = Reap(command.spawn()?);
     drop(sender);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let identity = std::fs::metadata(created.path().join("lock"))?;
-    use std::os::unix::fs::MetadataExt;
     loop {
-        let mut owns_lock_file = false;
-        for entry in std::fs::read_dir(format!("/proc/{}/fd", owner.0.id()))? {
-            let entry = entry?;
-            match std::fs::metadata(entry.path()) {
-                Ok(found) if (found.dev(), found.ino()) == (identity.dev(), identity.ino()) => {
-                    owns_lock_file = true;
-                }
-                Ok(_) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
-            }
-        }
-        if owns_lock_file {
+        // The helper is single-threaded, and the final syscall before its
+        // park is sendto. An unreadable or unsupported syscall view fails.
+        let syscall = std::fs::read_to_string(format!("/proc/{}/syscall", owner.0.id()))?;
+        let fields: Vec<_> = syscall.split_whitespace().collect();
+        if fields.first().and_then(|value| value.parse::<i64>().ok()) == Some(libc::SYS_futex) {
             break;
         }
         assert!(owner.0.try_wait()?.is_none());
@@ -162,7 +152,6 @@ fn recovery_only_full_status_queue_and_closed_peer_retain_lock() -> std::io::Res
             Err(error) => return Err(error),
         }
     }
-    std::thread::sleep(Duration::from_millis(100));
     assert!(
         matches!(receiver.recv(&mut frame), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );
