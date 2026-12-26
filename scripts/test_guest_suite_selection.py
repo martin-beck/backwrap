@@ -28,11 +28,19 @@ class GuestSuiteSelectionTests(unittest.TestCase):
         wrapper = (scripts / "offline-guest-test.sh").read_text()
         init = (scripts / "offline-guest-init.sh").read_text()
         self.assertIn("${BACKWRAP_GUEST_TIMEOUT_SECONDS:-180}", wrapper)
-        self.assertEqual(wrapper.count("timeout \"$guest_timeout\" qemu-system-x86_64"), 3)
+        self.assertEqual(wrapper.count("timeout -k 5 \"$guest_timeout\" qemu-system-x86_64"), 3)
         self.assertIn("insmod true timeout; do", wrapper)
         self.assertIn("BACKWRAP_TEST_START=owner_prepares_and_authorizes_guarded_payload", init)
-        self.assertIn("timeout 90 /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload", init)
+        self.assertIn("timeout -k 5 90 /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload", init)
         self.assertIn("BACKWRAP_TEST_END=owner_prepares_and_authorizes_guarded_payload STATUS=$result", init)
+
+    def test_guest_busybox_timeout_kills_term_ignoring_process(self):
+        result = subprocess.run(
+            ["/usr/bin/busybox", "timeout", "-k", "1", "1", "/usr/bin/busybox", "sh", "-c",
+             "trap ' ' TERM; while :; do :; done"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
 
     def test_image_guest_rejects_bad_memory_before_creating_artifacts(self):
         script = Path(__file__).parent / "image-guest-test.sh"

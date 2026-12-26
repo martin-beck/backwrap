@@ -605,7 +605,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
 fi
 if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
     echo "BACKWRAP_TEST_START=owner_prepares_and_authorizes_guarded_payload"
-    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent timeout 90 /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload --nocapture > /tmp/owner-guarded-payload.log 2>&1 || result=$?
+    BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent timeout -k 5 90 /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload --nocapture > /tmp/owner-guarded-payload.log 2>&1 || result=$?
     cat /tmp/owner-guarded-payload.log
     echo "BACKWRAP_TEST_END=owner_prepares_and_authorizes_guarded_payload STATUS=$result"
     for scenario in composed-intent-denied composed-intent-disconnected composed-intent-full; do

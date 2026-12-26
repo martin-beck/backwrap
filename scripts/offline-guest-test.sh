@@ -105,7 +105,7 @@ fi
 if [ -n "${BACKWRAP_BTRFS_CONTROL:-}" ]; then
     case "$BACKWRAP_BTRFS_CONTROL" in mount-only|subvolume) ;; *) echo "invalid Btrfs control" >&2; exit 1 ;; esac
     [ -n "$disk" ] || { echo "Btrfs control requires a disposable image" >&2; exit 1; }
-    timeout "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
+    timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init backwrap_control=$BACKWRAP_BTRFS_CONTROL" > "$work_dir/control.log" 2>&1
     python3 "$(dirname "$0")/check_guest_log.py" --result-marker "BACKWRAP_CONTROL=$BACKWRAP_BTRFS_CONTROL RESULT=0" "$work_dir/control.log"
@@ -113,14 +113,14 @@ if [ -n "${BACKWRAP_BTRFS_CONTROL:-}" ]; then
 elif [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
     [ -n "$disk" ] || { echo "two-boot test requires a disposable Btrfs image" >&2; exit 1; }
     for phase in prepare verify; do
-        timeout "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
+        timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
             -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
             -append "console=ttyS0 panic=-1 rdinit=/init backwrap_phase=$phase" > "$work_dir/$phase.log" 2>&1
         python3 "$(dirname "$0")/check_guest_log.py" --result-marker "BACKWRAP_REBOOT_PHASE=$phase RESULT=0" "$work_dir/$phase.log"
     done
     echo "Two-boot guest passed: $work_dir"
 else
-    timeout "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
+    timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
     python3 "$(dirname "$0")/check_guest_log.py" --result-marker BACKWRAP_GUEST_RESULT=0 "$work_dir/console.log"
