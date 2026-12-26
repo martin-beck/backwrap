@@ -61,7 +61,10 @@ impl StorageManager {
             backend: Backend::BtrfsOverlay,
             state: State::Preparing,
         };
-        if let Err(error) = record.validate() {
+        if let Err(error) = record
+            .validate()
+            .and_then(|()| journal.require_pristine_layout())
+        {
             return Err(ManagerConstructionError { error, journal });
         }
         let owner = unsafe { DescriptorStorageOwner::new(journal, transaction.clone()) };
@@ -80,6 +83,7 @@ impl StorageManager {
     /// every previous ambiguous publication before transferring this journal.
     /// The guardian must retain independent custody and fence all writers on
     /// failure. The observed head alone is not proof of those requirements.
+    /// Root and staging artifacts are not reconciled by this constructor.
     pub unsafe fn from_initialized_journal(
         journal: ProtectedJournal,
         transaction: String,
@@ -116,6 +120,10 @@ impl StorageManager {
 
     /// Open an existing private journal for one new transaction.
     ///
+    /// Opening does not inspect recovery evidence or authorize publication.
+    /// `initialize` checks for existing evidence and becomes terminal on error;
+    /// retain this manager and independently reconcile before continuing.
+    ///
     /// # Safety
     /// The caller must protect the journal paths, exclude all other writers and
     /// lock-description holders, and retain independent recovery across death.
@@ -141,6 +149,7 @@ impl StorageManager {
     pub fn initialize(&mut self) -> io::Result<()> {
         self.require(Phase::Uninitialized)?;
         self.phase = Phase::Uncertain;
+        self.owner.journal().require_pristine_layout()?;
         let record = Record {
             version: 1,
             transaction_id: self.transaction.clone(),
@@ -404,6 +413,155 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         drop(manager);
         Ok(())
+    }
+
+    #[test]
+    fn uninitialized_adoption_rejects_recovery_evidence_and_retains_lock() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "storage_manager::tests::uninitialized_adoption_rejects_recovery_evidence_and_retains_lock",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        for scenario in [
+            "head",
+            "bad-entry",
+            "intent",
+            "valid-intent",
+            "stage",
+            "root",
+            "root-dir",
+        ] {
+            let parent = tempfile::tempdir()?;
+            let created = unsafe { crate::recovery_journal::create(parent.path(), "journal") }?;
+            let root = created.path();
+            let journal = unsafe { ProtectedJournal::open(root) }?;
+            let initial = Record {
+                version: 1,
+                transaction_id: "managed".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            };
+            let evidence = match scenario {
+                "head" => {
+                    unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+                    root.join("entries/00000000000000000000.json")
+                }
+                "bad-entry" => root.join("entries/unexpected"),
+                "intent" | "valid-intent" => root.join("transition-intent.json"),
+                "stage" => root.join("staging/partial"),
+                "root" => root.join("result-publication-intent.json"),
+                "root-dir" => root.join("unknown-dir"),
+                _ => unreachable!(),
+            };
+            if scenario == "valid-intent" {
+                let intent = TransitionIntent {
+                    version: 1,
+                    previous: JournalPosition {
+                        sequence: 0,
+                        record: initial.clone(),
+                    },
+                    target: JournalPosition {
+                        sequence: 1,
+                        record: initial.transition(State::Active)?,
+                    },
+                    recovery: false,
+                };
+                std::fs::write(&evidence, serde_json::to_vec(&intent)?)?;
+            } else if scenario == "root-dir" {
+                std::fs::create_dir(&evidence)?;
+            } else if scenario != "head" {
+                std::fs::write(&evidence, b"evidence")?;
+            }
+            let before = if evidence.is_file() {
+                Some(std::fs::read(&evidence)?)
+            } else {
+                None
+            };
+            let failure = match unsafe {
+                StorageManager::from_protected_journal(journal, "managed".into())
+            } {
+                Ok(_) => panic!("accepted {scenario}"),
+                Err(failure) => failure,
+            };
+            if let Some(before) = before {
+                assert_eq!(std::fs::read(&evidence)?, before);
+            } else {
+                assert!(evidence.is_dir());
+            }
+            assert_eq!(
+                unsafe { ProtectedJournal::open(root) }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            drop(failure.journal);
+        }
+        run.finish()
+    }
+
+    #[test]
+    fn initialization_rechecks_layout_and_retains_uncertain_manager() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "storage_manager::tests::initialization_rechecks_layout_and_retains_uncertain_manager",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        for relative in [
+            "staging/partial",
+            "result-publication-intent.json",
+            "entries/unexpected",
+        ] {
+            let root = root()?;
+            let journal = unsafe { ProtectedJournal::open(root.path()) }?;
+            let mut manager = match unsafe {
+                StorageManager::from_protected_journal(journal, "managed".into())
+            } {
+                Ok(manager) => manager,
+                Err(failure) => panic!("pristine journal rejected: {}", failure.error),
+            };
+            let evidence = root.path().join(relative);
+            std::fs::write(&evidence, b"evidence")?;
+            assert!(manager.initialize().is_err());
+            assert!(manager.initialize().is_err());
+            assert_eq!(std::fs::read(&evidence)?, b"evidence");
+            assert_eq!(
+                unsafe { ProtectedJournal::open(root.path()) }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        run.finish()
+    }
+
+    #[test]
+    fn path_open_does_not_authorize_dirty_journal_initialization() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "storage_manager::tests::path_open_does_not_authorize_dirty_journal_initialization",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let root = root()?;
+        let evidence = root.path().join("staging/partial");
+        std::fs::write(&evidence, b"unresolved")?;
+        let mut manager = unsafe { StorageManager::open(root.path(), "managed".into()) }?;
+        assert!(manager.initialize().is_err());
+        assert!(manager.initialize().is_err());
+        assert_eq!(std::fs::read(evidence)?, b"unresolved");
+        assert_eq!(
+            unsafe { ProtectedJournal::open(root.path()) }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(manager);
+        run.finish()
     }
 
     #[test]

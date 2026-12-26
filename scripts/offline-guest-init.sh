@@ -92,6 +92,22 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         mount -t btrfs /dev/vda /btrfs || result=$?
     fi
     if [ "$result" -eq 0 ]; then
+        [ -x /recovery-manager-test ] || result=1
+        if [ "$result" -eq 0 ]; then
+            TMPDIR=/btrfs BACKWRAP_TEST_STORAGE_MANAGER=/backwrap-storage-manager /recovery-manager-test --nocapture > /tmp/recovery-manager.log 2>&1 || result=$?
+            cat /tmp/recovery-manager.log
+            grep -q "^test result: ok. 5 passed; 0 failed;" /tmp/recovery-manager.log || result=1
+            if [ "$result" -eq 0 ]; then echo "RECOVERY_MANAGER_EXECUTABLE_TEST=passed"; fi
+        fi
+    fi
+    if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --exact recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence --ignored --nocapture > /tmp/journal-layout.log 2>&1 || result=$?
+        cat /tmp/journal-layout.log
+        grep -q "^test recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence ... ok$" /tmp/journal-layout.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/journal-layout.log || result=1
+        grep -q "^BTRFS_JOURNAL_LAYOUT_SYNC_FAILURE=passed$" /tmp/journal-layout.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs /offline-fixture-test --exact btrfs_baseline_offline_fixture_in_disposable_guest --ignored --nocapture
         result=$?
     fi
@@ -239,6 +255,14 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
         grep -q "^GUARDED_WORKER_MOUNT_VERIFIED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_WORKER_HELPER_PREPARED_GATE_CLOSED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_HELPER_ARGUMENTS_PRESERVED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_NESTED_HELPER_GATE_CLOSED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_NESTED_OWNER_BOOTSTRAP_COMPLETED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_NESTED_DELAYED_CUSTODY_LIVE=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_NESTED_DELAYED_GATE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_NESTED_MISSING_HELPER_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_WORKER_INVALID_ARGUMENT_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_WORKER_OVERSIZED_ARGUMENT_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_PAYLOAD_MARKER_CONTROL=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_PAYLOAD_NAMESPACE_CONTROL=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_HELPER_START_FAILURE_RETAINED=passed$" /tmp/guarded-observer.log || result=1

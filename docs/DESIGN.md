@@ -57,6 +57,11 @@ blocked, and its setup timeout may cause it to exit. Spawn precedes cgroup
 placement and requires an authenticated worker that obeys the setup protocol.
 An after-spawn error retains even an unidentified worker for bounded fencing;
 launcher death and independent custodian coverage are not yet solved.
+The gated manager worker can forward a byte-preserving argument vector to its
+restricted helper without shell expansion. A disposable guest observes the
+helper command line while its execution gate is closed; this does not prove
+payload execution, full isolation, durable custody or crash recovery. Invalid
+NUL-containing and oversized arguments fail before a worker is started.
 
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the

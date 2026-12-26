@@ -440,7 +440,7 @@ pub fn verify_pidfd_target(pidfd: &impl AsFd, expected_pid: u32) -> io::Result<(
     Ok(())
 }
 
-fn pidfd_target(pidfd: &impl AsFd) -> io::Result<u32> {
+pub(crate) fn pidfd_target(pidfd: &impl AsFd) -> io::Result<u32> {
     use std::io::Read;
     let path = format!("/proc/self/fdinfo/{}", pidfd.as_fd().as_raw_fd());
     let mut contents = String::new();
