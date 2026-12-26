@@ -934,7 +934,40 @@ pub unsafe fn run_manager_gated_worker(
     namespace: std::os::fd::OwnedFd,
     root: std::os::fd::OwnedFd,
     target: &std::path::Path,
-    after_authorization: impl FnOnce(&mut std::os::unix::net::UnixStream) -> io::Result<()>,
+) -> io::Result<()> {
+    unsafe {
+        run_manager_gated_worker_inner(helper, executable, timeout, namespace, root, target, false)
+    }
+}
+
+/// Fixture-only variant that stops after setup authorization and before any
+/// namespace check. It cannot acknowledge mount verification.
+///
+/// # Safety
+/// All obligations of `run_manager_gated_worker` apply. The caller must
+/// retain independent authority to kill and reap the stopped worker.
+#[doc(hidden)]
+pub unsafe fn run_manager_gated_worker_stopped_fixture(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    timeout: Duration,
+    namespace: std::os::fd::OwnedFd,
+    root: std::os::fd::OwnedFd,
+    target: &std::path::Path,
+) -> io::Result<()> {
+    unsafe {
+        run_manager_gated_worker_inner(helper, executable, timeout, namespace, root, target, true)
+    }
+}
+
+unsafe fn run_manager_gated_worker_inner(
+    helper: &std::path::Path,
+    executable: &std::path::Path,
+    timeout: Duration,
+    namespace: std::os::fd::OwnedFd,
+    root: std::os::fd::OwnedFd,
+    target: &std::path::Path,
+    stop_fixture: bool,
 ) -> io::Result<()> {
     use std::io::Write;
     if !helper.is_absolute()
@@ -953,7 +986,13 @@ pub unsafe fn run_manager_gated_worker(
             Ok(())
         })
     }?;
-    after_authorization(&mut control)?;
+    if stop_fixture {
+        control.write_all(b"P")?;
+        if unsafe { libc::raise(libc::SIGSTOP) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Err(io::Error::other("stopped fixture cannot verify mount"));
+    }
     let kind = unsafe { libc::ioctl(namespace.as_raw_fd(), 0xb703 as libc::c_ulong) };
     if kind != libc::CLONE_NEWNS {
         control.write_all(b"N")?;

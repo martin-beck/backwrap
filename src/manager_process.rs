@@ -3710,6 +3710,14 @@ mod tests {
                         }
                         assert!(guarded.0.worker_setup_attempted);
                         assert!(guarded.0.gated_worker_identity().is_some());
+                        assert_eq!(
+                            guarded.0.journal.head_position()?,
+                            Some(expected.previous.clone())
+                        );
+                        match unsafe { ProtectedJournal::open(&journal_path) } {
+                            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                            Ok(_) => panic!("retained journal lock was unexpectedly available"),
+                        }
                         assert!(
                             unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(1)) }
                                 .is_err()

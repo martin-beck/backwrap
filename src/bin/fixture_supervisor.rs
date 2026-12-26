@@ -187,24 +187,25 @@ fn manager_worker(
     let namespace = unsafe { std::os::fd::OwnedFd::from_raw_fd(namespace) };
     let root = unsafe { std::os::fd::OwnedFd::from_raw_fd(root) };
     let result = unsafe {
-        backwrap::supervisor_recovery::run_manager_gated_worker(
-            &helper,
-            &payload,
-            Duration::from_millis(timeout),
-            namespace,
-            root,
-            &target,
-            |control| {
-                if pause_after_authorization {
-                    use std::io::Write;
-                    control.write_all(b"P")?;
-                    if libc::raise(libc::SIGSTOP) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            },
-        )
+        if pause_after_authorization {
+            backwrap::supervisor_recovery::run_manager_gated_worker_stopped_fixture(
+                &helper,
+                &payload,
+                Duration::from_millis(timeout),
+                namespace,
+                root,
+                &target,
+            )
+        } else {
+            backwrap::supervisor_recovery::run_manager_gated_worker(
+                &helper,
+                &payload,
+                Duration::from_millis(timeout),
+                namespace,
+                root,
+                &target,
+            )
+        }
     };
     if matches!(&result, Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
     {
