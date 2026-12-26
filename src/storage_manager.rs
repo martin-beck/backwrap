@@ -307,6 +307,25 @@ pub struct ManagedWorkspace<'a> {
 }
 
 impl ManagedWorkspace<'_> {
+    /// Observe the exact active journal position without exposing its writer.
+    /// This point-in-time check grants no execution or recovery authority.
+    pub fn active_position(&self, cgroup: &Cgroup) -> io::Result<JournalPosition> {
+        if !self.active_responded {
+            return Err(io::Error::other("active response unresolved"));
+        }
+        self.verify_active_root()?;
+        let journal = self.mounted.journal();
+        journal.verify_cgroup_identity(cgroup)?;
+        if journal.pending_transition()?.is_some() {
+            return Err(io::Error::other("pending transition requires recovery"));
+        }
+        let position = journal
+            .head_position()?
+            .filter(|head| head.sequence == 1 && head.record.state == State::Active)
+            .ok_or_else(|| io::Error::other("active journal position unavailable"))?;
+        Ok(position)
+    }
+
     /// Borrow the active root for a caller-protected transfer. A duplicate may
     /// outlive the borrow and does not prove custody or authorize execution.
     pub fn mounted_root(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
@@ -949,6 +968,7 @@ mod tests {
             let target = parent.path().join("target");
             std::fs::create_dir(&target)?;
             let mut mounted = unsafe { manager.mount(&namespace, &target) }?;
+            assert!(mounted.active_position(&group).is_err());
             let (request, response) = UnixStream::pair()?;
             let previous = JournalPosition {
                 sequence: 0,
@@ -995,6 +1015,8 @@ mod tests {
                 sender
                     .join()
                     .map_err(|_| io::Error::other("requester panicked"))??;
+                assert_eq!(mounted.active_position(&group)?.record.state, State::Active);
+                assert!(mounted.active_position(&other).is_err());
             }
             assert_eq!(
                 unsafe { ProtectedJournal::open(&journal_path) }

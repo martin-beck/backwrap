@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixDatagram, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -16,6 +16,37 @@ use std::time::Instant;
 
 use crate::pidfd_lifecycle::OwnedChild;
 use crate::storage_manager::StorageManager;
+
+const MAX_COMPLETION_FRAME: usize = 4096;
+
+/// A point-in-time completion report, not evidence of authority or quiescence.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagerCompletionObservation {
+    pub version: u32,
+    pub position: crate::transaction_record::JournalPosition,
+    pub payload_status: i32,
+    pub worker_status: i32,
+}
+
+impl ManagerCompletionObservation {
+    fn validate(&self) -> io::Result<()> {
+        self.position.record.validate()?;
+        if self.version != 1
+            || self.position.sequence != 1
+            || self.position.record.state != crate::transaction_record::State::Active
+            || [self.payload_status, self.worker_status]
+                .into_iter()
+                .any(|status| !libc::WIFEXITED(status) && !libc::WIFSIGNALED(status))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid completion observation",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Protected paths for a single diagnostic manager. The caller must prevent
 /// replacement and mutation throughout preparation and mount observation.
@@ -51,6 +82,9 @@ pub struct ManagerProcess {
     handoff_attempted: bool,
     adopted: bool,
     publication_attempted: bool,
+    publication_confirmation_attempted: bool,
+    publication_confirmed: bool,
+    completion_attempted: bool,
     self_owned: bool,
 }
 
@@ -1487,6 +1521,7 @@ impl GuardedManager {
         self.manager
             .channel
             .set_read_timeout(Some(exchange_remaining(deadline)?))?;
+        self.manager.publication_confirmation_attempted = true;
         let count = unsafe {
             libc::recv(
                 self.manager.channel.as_raw_fd(),
@@ -1507,6 +1542,7 @@ impl GuardedManager {
             .expect("watchdog retained")
             .death_monitor_live()?;
         ensure_manager_live(self.owner.as_ref().expect("owner retained"))?;
+        self.manager.publication_confirmed = true;
         Ok(())
     }
 
@@ -2206,6 +2242,9 @@ impl ManagerProcess {
             handoff_attempted: false,
             adopted: false,
             publication_attempted: false,
+            publication_confirmation_attempted: false,
+            publication_confirmed: false,
+            completion_attempted: false,
             self_owned,
         })
     }
@@ -2324,6 +2363,35 @@ impl ManagerProcess {
         unsafe { self.begin_active_response_with_deadline(peer, cgroup, deadline) }
     }
 
+    /// Consume the manager publication disposition exactly once. This confirms
+    /// only the manager response, never authorization or durable recovery.
+    pub fn confirm_active_response_once(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.publication_confirmation_attempted {
+            return Err(io::Error::other("publication response unavailable"));
+        }
+        self.publication_confirmation_attempted = true;
+        if !self.publication_attempted || timeout.is_zero() || timeout > Duration::from_secs(8) {
+            return Err(io::Error::other("publication response unavailable"));
+        }
+        ensure_manager_live(&self.child)?;
+        self.channel.set_read_timeout(Some(timeout))?;
+        let mut response = [0u8; 1];
+        let count = unsafe {
+            libc::recv(
+                self.channel.as_raw_fd(),
+                response.as_mut_ptr().cast(),
+                1,
+                libc::MSG_TRUNC,
+            )
+        };
+        if count != 1 || response != *b"S" {
+            return Err(io::Error::other("manager publication unresolved"));
+        }
+        ensure_manager_live(&self.child)?;
+        self.publication_confirmed = true;
+        Ok(())
+    }
+
     unsafe fn begin_active_response_with_deadline(
         &mut self,
         peer: &UnixStream,
@@ -2347,6 +2415,64 @@ impl ManagerProcess {
         self.channel
             .set_write_timeout(Some(exchange_remaining(deadline)?))?;
         crate::supervisor_transfer::send_descriptor(&self.channel, peer.as_fd())?;
+        ensure_manager_live(&self.child)
+    }
+
+    /// Send one bounded observation to the retained manager. A reply is only
+    /// a point-in-time comparison, not completion or recovery authority.
+    ///
+    /// # Safety
+    /// Authenticate and protect the private channel and all identities, retain
+    /// independent fencing and recovery, and never authorize cleanup or payload
+    /// release solely from this observation. Every error is unresolved.
+    pub unsafe fn observe_completion_once(
+        &mut self,
+        position: crate::transaction_record::JournalPosition,
+        evidence: &crate::supervisor_recovery::WatchdogExchangeEvidence,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if self.completion_attempted {
+            return Err(io::Error::other("completion observation already attempted"));
+        }
+        self.completion_attempted = true;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .filter(|_| !timeout.is_zero() && timeout <= Duration::from_secs(8))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid completion timeout")
+            })?;
+        if !self.publication_confirmed || self.root.is_none() || self.namespace.is_none() {
+            return Err(io::Error::other("manager publication unavailable"));
+        }
+        let outcome = evidence.completed_outcome()?;
+        let report = ManagerCompletionObservation {
+            version: 1,
+            position,
+            payload_status: outcome.payload_status.into_raw(),
+            worker_status: outcome.worker_status.into_raw(),
+        };
+        report.validate()?;
+        let frame = serde_json::to_vec(&report).map_err(io::Error::other)?;
+        if frame.len() > MAX_COMPLETION_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "completion frame too large",
+            ));
+        }
+        ensure_manager_live(&self.child)?;
+        let (mut client, manager_peer) = UnixStream::pair()?;
+        self.channel
+            .set_write_timeout(Some(exchange_remaining(deadline)?))?;
+        crate::supervisor_transfer::send_descriptor(&self.channel, manager_peer.as_fd())?;
+        drop(manager_peer);
+        client.set_nonblocking(true)?;
+        crate::intent_exchange::write_frame_guarded(&mut client, &frame, deadline, &[])?;
+        client.shutdown(Shutdown::Write)?;
+        let response = crate::intent_exchange::read_frame_guarded(&mut client, deadline, &[])?;
+        if response != frame {
+            return Err(io::Error::other("completion response unresolved"));
+        }
+        crate::intent_exchange::require_eof_guarded(&mut client, deadline, &[])?;
         ensure_manager_live(&self.child)
     }
 
@@ -2454,6 +2580,112 @@ fn hold<T>(value: &T) -> ! {
         std::thread::park();
         std::hint::black_box(value);
     }
+}
+
+// spawn_inner creates the socket pair in the launcher immediately before
+// spawning. SO_PEERCRED identifies that creator, not an authenticated current
+// holder; callers must prevent descriptor handoff and PID-namespace changes.
+fn completion_launcher(channel: &UnixDatagram) -> io::Result<OwnedFd> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            channel.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of_val(&credentials)
+        || credentials.pid <= 1
+        || unsafe { libc::getppid() } != credentials.pid
+    {
+        return Err(io::Error::other("completion launcher identity unavailable"));
+    }
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, credentials.pid, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let identity = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    if unsafe { libc::getppid() } != credentials.pid {
+        return Err(io::Error::other("completion launcher changed"));
+    }
+    Ok(identity)
+}
+
+fn observe_manager_completion(
+    channel: &UnixDatagram,
+    mounted: &crate::storage_manager::ManagedWorkspace<'_>,
+    group: &crate::process_lifecycle::Cgroup,
+) -> Result<ManagerCompletionObservation, (io::Error, Vec<OwnedFd>)> {
+    fn plain(error: io::Error) -> (io::Error, Vec<OwnedFd>) {
+        (error, Vec::new())
+    }
+    // Payload duration is not bounded by the completion-exchange deadline.
+    // Detect a vanished launcher rather than waiting silently on a datagram.
+    let parent = completion_launcher(channel).map_err(plain)?;
+    let mut fds = [
+        libc::pollfd {
+            fd: channel.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: parent.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(plain(error));
+        }
+        if fds[1].revents != 0 {
+            return Err(plain(io::Error::other("completion launcher exited")));
+        }
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(plain(io::Error::other("completion channel failed")));
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            break;
+        }
+    }
+    let descriptor = crate::supervisor_transfer::receive_descriptor_retaining(channel)
+        .map_err(|failure| (failure.error, failure.descriptors))?;
+    if let Err(error) = validate_stream_descriptor(descriptor.as_fd()) {
+        return Err((error, vec![descriptor]));
+    }
+    let mut peer = UnixStream::from(descriptor);
+    let result = (|| {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(8))
+            .ok_or_else(|| io::Error::other("completion deadline overflow"))?;
+        peer.set_nonblocking(true)?;
+        let frame = crate::intent_exchange::read_frame_guarded(&mut peer, deadline, &[])?;
+        if frame.len() > MAX_COMPLETION_FRAME {
+            return Err(io::Error::other("completion frame oversized"));
+        }
+        crate::intent_exchange::require_eof_guarded(&mut peer, deadline, &[])?;
+        let report: ManagerCompletionObservation =
+            serde_json::from_slice(&frame).map_err(io::Error::other)?;
+        report.validate()?;
+        if mounted.active_position(group)? != report.position {
+            return Err(io::Error::other("completion journal position differs"));
+        }
+        crate::intent_exchange::write_frame_guarded(&mut peer, &frame, deadline, &[])?;
+        peer.shutdown(Shutdown::Write)?;
+        Ok(report)
+    })();
+    result.map_err(|error| (error, vec![peer.into()]))
 }
 
 fn open_directory(path: &Path) -> io::Result<std::fs::File> {
@@ -2846,8 +3078,11 @@ pub fn child_main() -> io::Result<()> {
             Ok(Err(_)) => b"E",
             Err(_) => b"P",
         };
-        let _ = channel.send(disposition);
-        hold(&(mounted, group, retained_group, responder));
+        if !matches!(channel.send(disposition), Ok(1)) || disposition != b"S" {
+            hold(&(mounted, group, retained_group, responder));
+        }
+        let observation = observe_manager_completion(&channel, &mounted, &group);
+        hold(&(mounted, group, retained_group, responder, observation));
     }
     hold(&mounted)
 }
@@ -2901,6 +3136,83 @@ mod manager_launcher_death_test;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completion_frame_rejects_nonterminal_or_invalid_binding() {
+        use crate::transaction_record::{Backend, JournalPosition, Record, State};
+        let mut report = super::ManagerCompletionObservation {
+            version: 1,
+            position: JournalPosition {
+                sequence: 1,
+                record: Record {
+                    version: 1,
+                    transaction_id: "case".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Active,
+                },
+            },
+            payload_status: 0,
+            worker_status: 0,
+        };
+        assert!(report.validate().is_ok());
+        report.payload_status = 0x7f;
+        assert!(report.validate().is_err());
+        report.payload_status = 0;
+        report.worker_status = 0xffff;
+        assert!(report.validate().is_err());
+        report.worker_status = 0;
+        report.position.sequence = 2;
+        assert!(report.validate().is_err());
+        report.position.sequence = 1;
+        report.position.record.state = State::Preparing;
+        assert!(report.validate().is_err());
+    }
+
+    #[test]
+    fn completion_wait_detects_dropped_sender() -> io::Result<()> {
+        let (mut receiver, sender) = UnixStream::pair()?;
+        drop(sender);
+        let started = Instant::now();
+        receiver.set_nonblocking(true)?;
+        assert!(
+            crate::intent_exchange::read_frame_guarded(
+                &mut receiver,
+                Instant::now() + Duration::from_secs(2),
+                &[]
+            )
+            .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn completion_frame_rejects_trailing_data_and_bounded_trickle() -> io::Result<()> {
+        let (mut receiver, mut sender) = UnixStream::pair()?;
+        receiver.set_nonblocking(true)?;
+        sender.write_all(&[0, 0, 0, 1, b'x', b'y'])?;
+        sender.shutdown(Shutdown::Write)?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            crate::intent_exchange::read_frame_guarded(&mut receiver, deadline, &[])?,
+            b"x"
+        );
+        assert!(crate::intent_exchange::require_eof_guarded(&mut receiver, deadline, &[]).is_err());
+
+        let (mut receiver, mut sender) = UnixStream::pair()?;
+        receiver.set_nonblocking(true)?;
+        sender.write_all(&[0, 0])?;
+        let started = Instant::now();
+        assert!(
+            crate::intent_exchange::read_frame_guarded(
+                &mut receiver,
+                started + Duration::from_millis(100),
+                &[]
+            )
+            .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
     use super::*;
 
     #[test]
@@ -3190,6 +3502,9 @@ mod tests {
                 handoff_attempted: false,
                 adopted: false,
                 publication_attempted: false,
+                publication_confirmation_attempted: false,
+                publication_confirmed: false,
+                completion_attempted: false,
                 self_owned: false,
             },
             barrier,
@@ -3370,6 +3685,9 @@ mod tests {
             handoff_attempted: false,
             adopted: false,
             publication_attempted: false,
+            publication_confirmation_attempted: false,
+            publication_confirmed: false,
+            completion_attempted: false,
             self_owned: false,
         });
         assert!(manager.0.prepare_once().is_err());
@@ -3384,6 +3702,117 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn publication_confirmation_failure_consumes_the_attempt() -> io::Result<()> {
+        for malformed in [false, true] {
+            let child = Command::new("/bin/sleep").arg("30").spawn()?;
+            let child = unsafe { OwnedChild::acquire(child) }
+                .unwrap_or_else(|_| panic!("child identity unavailable"));
+            let (channel, peer) = UnixDatagram::pair()?;
+            let mut manager = KillOnDrop(ManagerProcess {
+                child,
+                channel,
+                attempted: false,
+                root: None,
+                namespace: None,
+                target: PathBuf::from("/"),
+                pinned_source: std::fs::File::open("/")?,
+                pinned_parent: std::fs::File::open("/")?,
+                managed: true,
+                initialized: true,
+                handoff_attempted: true,
+                adopted: true,
+                publication_attempted: true,
+                publication_confirmation_attempted: false,
+                publication_confirmed: false,
+                completion_attempted: false,
+                self_owned: false,
+            });
+            if malformed {
+                peer.send(b"SS")?;
+            }
+            assert!(
+                manager
+                    .0
+                    .confirm_active_response_once(Duration::from_millis(50))
+                    .is_err()
+            );
+            peer.send(b"S")?;
+            assert!(
+                manager
+                    .0
+                    .confirm_active_response_once(Duration::from_millis(50))
+                    .is_err()
+            );
+            assert!(!manager.0.publication_confirmed);
+            let mut queued = [0];
+            assert_eq!(manager.0.channel.recv(&mut queued)?, 1);
+            assert_eq!(queued, *b"S");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completion_launcher_rejects_pair_created_by_current_process() -> io::Result<()> {
+        let (channel, _peer) = UnixDatagram::pair()?;
+        assert!(completion_launcher(&channel).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "execed child for completion launcher identity test"]
+    fn completion_launcher_fixture_child() -> io::Result<()> {
+        let fd: i32 = std::env::var("BACKWRAP_LAUNCHER_TEST_FD")
+            .map_err(io::Error::other)?
+            .parse()
+            .map_err(io::Error::other)?;
+        let channel = unsafe { UnixDatagram::from_raw_fd(fd) };
+        let parent = completion_launcher(&channel)?;
+        channel.send(b"R")?;
+        let mut pollfd = libc::pollfd {
+            fd: parent.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pollfd, 1, 50) } != 0 || pollfd.revents != 0 {
+            return Err(io::Error::other("live launcher not retained"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completion_launcher_matches_creator_and_live_parent() -> io::Result<()> {
+        let (channel, peer) = UnixDatagram::pair()?;
+        channel.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let fd = peer.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "manager_process::tests::completion_launcher_fixture_child",
+            ])
+            .env("BACKWRAP_LAUNCHER_TEST_FD", fd.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = KillChildOnDrop(command.spawn()?);
+        drop(peer);
+        let mut ready = [0];
+        assert_eq!(channel.recv(&mut ready)?, 1);
+        assert_eq!(ready, *b"R");
+        assert!(child.0.wait()?.success());
+        Ok(())
     }
 
     #[test]
@@ -3445,6 +3874,9 @@ mod tests {
             handoff_attempted: false,
             adopted: false,
             publication_attempted: false,
+            publication_confirmation_attempted: false,
+            publication_confirmed: false,
+            completion_attempted: false,
             self_owned: false,
         }))
     }
@@ -3643,6 +4075,7 @@ mod tests {
 
         for scenario in [
             "success",
+            "completion-mismatch",
             "mismatch",
             "wrong-cgroup",
             "disconnect",
@@ -3770,18 +4203,80 @@ mod tests {
                     proposal.target.record.transaction_id = "different".into();
                 }
                 let result = IntentRequester::new(owner).request(&proposal, Duration::from_secs(3));
-                assert_eq!(result.is_ok(), scenario == "success", "{scenario}");
+                assert_eq!(
+                    result.is_ok(),
+                    matches!(scenario, "success" | "completion-mismatch"),
+                    "{scenario}"
+                );
             }
-            let mut processed = [0u8; 1];
-            assert_eq!(manager.0.channel.recv(&mut processed)?, 1);
-            assert_eq!(&processed, if scenario == "success" { b"S" } else { b"E" });
+            assert_eq!(
+                manager
+                    .0
+                    .confirm_active_response_once(Duration::from_secs(3))
+                    .is_ok(),
+                matches!(scenario, "success" | "completion-mismatch")
+            );
+            assert!(
+                manager
+                    .0
+                    .confirm_active_response_once(Duration::from_secs(3))
+                    .is_err()
+            );
+            if matches!(scenario, "success" | "completion-mismatch") {
+                use std::os::unix::process::ExitStatusExt;
+                let zero = std::process::ExitStatus::from_raw(0);
+                let evidence = crate::supervisor_recovery::WatchdogExchangeEvidence {
+                    exchange: Ok(()),
+                    recovery: crate::supervisor_recovery::WatchdogRecoveryEvidence {
+                        wait: Ok(zero),
+                        termination_error: None,
+                        reaped_status: Some(zero),
+                        cgroup_cleanup: Ok(()),
+                    },
+                    watchdog_result: Some(Ok(crate::supervisor_recovery::WatchdogOutcome {
+                        payload_status: zero,
+                        worker_status: zero,
+                    })),
+                };
+                let mut position = expected.target.clone();
+                if scenario == "completion-mismatch" {
+                    position.record.transaction_id = "other".into();
+                }
+                assert_eq!(
+                    unsafe {
+                        manager.0.observe_completion_once(
+                            position.clone(),
+                            &evidence,
+                            Duration::from_secs(3),
+                        )
+                    }
+                    .is_ok(),
+                    scenario == "success"
+                );
+                assert!(
+                    unsafe {
+                        manager.0.observe_completion_once(
+                            position,
+                            &evidence,
+                            Duration::from_secs(3),
+                        )
+                    }
+                    .is_err()
+                );
+                eprintln!("MANAGER_COMPLETION_SCENARIO_PASSED={scenario}");
+            }
             assert_eq!(
                 journal.head_position()?,
-                Some(if matches!(scenario, "success" | "lost-response") {
-                    expected.target
-                } else {
-                    expected.previous
-                })
+                Some(
+                    if matches!(
+                        scenario,
+                        "success" | "completion-mismatch" | "lost-response"
+                    ) {
+                        expected.target
+                    } else {
+                        expected.previous
+                    }
+                )
             );
             assert!(journal.pending_transition()?.is_none());
             assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());

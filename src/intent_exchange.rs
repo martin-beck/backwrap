@@ -165,7 +165,7 @@ fn wait_guarded(
     }
 }
 
-fn write_frame_guarded(
+pub(crate) fn write_frame_guarded(
     peer: &mut UnixStream,
     bytes: &[u8],
     deadline: Instant,
@@ -234,7 +234,7 @@ fn read_exact_guarded(
     Ok(())
 }
 
-fn read_frame_guarded(
+pub(crate) fn read_frame_guarded(
     peer: &mut UnixStream,
     deadline: Instant,
     guards: &[&crate::execution_authorization::Guardian],
@@ -253,7 +253,7 @@ fn read_frame_guarded(
     Ok(bytes)
 }
 
-fn require_eof_guarded(
+pub(crate) fn require_eof_guarded(
     peer: &mut UnixStream,
     deadline: Instant,
     guards: &[&crate::execution_authorization::Guardian],
