@@ -163,6 +163,8 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
             grep -q "^test recovery_custodian::tests::execed_custodian_fences_process_after_observed_guardian_exit ... ok$" /tmp/custodian.log || result=1
             grep -q "^CUSTODIAN_EXECED_FENCE=passed$" /tmp/custodian.log || result=1
             grep -q "^CUSTODIAN_FAILED_START_JOURNAL_RETAINED=passed$" /tmp/custodian.log || result=1
+            grep -q "^CUSTODIAN_JOURNAL_DESCRIPTORS_RETAINED=passed$" /tmp/custodian.log || result=1
+            grep -q "^CUSTODIAN_INVALID_DIRECTORY_RETAINED=passed$" /tmp/custodian.log || result=1
             grep -q "test result: ok. 1 passed; 0 failed" /tmp/custodian.log || result=1
         fi
     fi

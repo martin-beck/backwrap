@@ -64,7 +64,7 @@ impl CustodianProcess {
         identities: &MonitoredIdentities<'_>,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
-        unsafe { Self::spawn_inner(executable, group, identities, None, None, timeout) }
+        unsafe { Self::spawn_inner(executable, group, identities, None, None, None, timeout) }
     }
 
     /// Spawn a custodian retaining a duplicate of the existing journal lock.
@@ -85,7 +85,17 @@ impl CustodianProcess {
         let lock = journal
             .duplicate_lock_for_guardian()
             .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
-        unsafe { Self::spawn_inner(executable, group, identities, Some(lock), None, timeout) }
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                group,
+                identities,
+                Some(lock),
+                None,
+                None,
+                timeout,
+            )
+        }
     }
 
     /// Spawn with a caller-protected listener for read-only failure status.
@@ -119,6 +129,50 @@ impl CustodianProcess {
                 identities,
                 Some(lock),
                 Some(listener),
+                None,
+                timeout,
+            )
+        }
+    }
+
+    /// Retain the pinned journal directories together with its shared lock.
+    /// This does not grant exclusive writer ownership or recovery authority.
+    ///
+    /// # Safety
+    /// Satisfy `spawn_with_journal`, protect all directory and lock aliases,
+    /// and independently recover if the custodian or any participant dies.
+    pub unsafe fn spawn_with_journal_descriptors(
+        executable: &Path,
+        group: &Cgroup,
+        identities: &MonitoredIdentities<'_>,
+        journal: &crate::transaction_record::ProtectedJournal,
+        timeout: Duration,
+    ) -> Result<Self, Box<StartError>> {
+        let bundle = journal
+            .duplicate_for_custodian()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let lock = lock
+            .try_clone_to_owned()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let directories = [root, entries, staging]
+            .map(|fd| fd.try_clone_to_owned())
+            .into_iter()
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let directories: [OwnedFd; 3] = directories.try_into().map_err(|_| {
+            Box::new(StartError::BeforeSpawn(io::Error::other(
+                "journal descriptor count",
+            )))
+        })?;
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                group,
+                identities,
+                Some(lock),
+                None,
+                Some(directories),
                 timeout,
             )
         }
@@ -130,6 +184,7 @@ impl CustodianProcess {
         identities: &MonitoredIdentities<'_>,
         lock: Option<OwnedFd>,
         listener: Option<UnixListener>,
+        directories: Option<[OwnedFd; 3]>,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
         use std::io::Read;
@@ -158,6 +213,9 @@ impl CustodianProcess {
         }
         if let Some(listener) = &listener {
             raw.push(listener.as_raw_fd());
+        }
+        if let Some(directories) = &directories {
+            raw.extend(directories.iter().map(AsRawFd::as_raw_fd));
         }
         let mut preserve = raw.clone();
         preserve.sort_unstable();
@@ -199,7 +257,7 @@ impl CustodianProcess {
         let child = command
             .spawn()
             .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
-        drop((child_channel, lock, listener));
+        drop((child_channel, lock, listener, directories));
         // Retain both the child and socket before the first fallible read.
         let process = Self {
             child,
@@ -276,7 +334,9 @@ pub unsafe fn monitor_and_hold(
     identities: [OwnedFd; 5],
     timeout: Duration,
 ) -> ! {
-    unsafe { monitor_and_hold_with_lock(channel, group, identities, None, None, timeout) }
+    unsafe {
+        monitor_and_hold_with_lock(channel, group, identities, None, None, Vec::new(), timeout)
+    }
 }
 
 unsafe fn monitor_and_hold_with_lock(
@@ -285,6 +345,7 @@ unsafe fn monitor_and_hold_with_lock(
     identities: [OwnedFd; 5],
     lock: Option<OwnedFd>,
     listener: Option<UnixListener>,
+    directories: Vec<OwnedFd>,
     timeout: Duration,
 ) -> ! {
     let _observed = observe(&channel, identities.each_ref(), timeout);
@@ -301,11 +362,19 @@ unsafe fn monitor_and_hold_with_lock(
         )
     };
     if let Some(listener) = &listener {
+        std::hint::black_box((&channel, &group, &identities, &lock, &directories));
         crate::custodian_recovery_status::serve_retained(listener, fenced.is_ok());
     }
     loop {
         std::thread::park();
-        std::hint::black_box((&channel, &group, &identities, &lock, &listener));
+        std::hint::black_box((
+            &channel,
+            &group,
+            &identities,
+            &lock,
+            &listener,
+            &directories,
+        ));
     }
 }
 
@@ -470,13 +539,17 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// Entry point for the internal executable.
 ///
 /// # Safety
-/// An authenticated, single-threaded launcher must supply seven to nine distinct
+/// An authenticated, single-threaded launcher must supply seven to eleven distinct
 /// open descriptors and exclude all other threads, descriptor changes and waiters.
 /// The launcher must authenticate distinct launcher and writer identities,
 /// protect the exact identities and dedicated cgroup, and
 /// retain independent recovery across startup failure and custodian death. If
 /// supplied, the eighth descriptor is the authenticated shared journal lock, and
-/// the ninth is a protected nonblocking Unix status listener.
+/// the ninth is a protected nonblocking Unix status listener, or descriptors
+/// nine through eleven are protected journal root, entries and staging.
+/// For a journal bundle the launcher must authenticate that the lock and all
+/// three directories are correctly paired to the same journal and protect
+/// every alias; this entry point checks descriptor types, not their pairing.
 pub unsafe fn child_main() -> io::Result<()> {
     let values = std::env::args_os()
         .skip(1)
@@ -511,10 +584,20 @@ pub unsafe fn child_main() -> io::Result<()> {
         .iter()
         .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
         .collect();
-    let listeners: Vec<OwnedFd> = values[values.len().min(8)..]
+    let has_directories = values.len() == 11;
+    let listener_end = if has_directories { 8 } else { values.len() };
+    let listeners: Vec<OwnedFd> = values[values.len().min(8)..listener_end]
         .iter()
         .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
         .collect();
+    let directories: Vec<OwnedFd> = if has_directories {
+        values[8..]
+            .iter()
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut setup_failed = listeners.len() > 1;
     for fd in &values {
         if unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -530,6 +613,14 @@ pub unsafe fn child_main() -> io::Result<()> {
             if metadata.st_mode & libc::S_IFMT != libc::S_IFREG {
                 setup_failed = true;
             }
+        }
+    }
+    for directory in &directories {
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(directory.as_raw_fd(), metadata.as_mut_ptr()) } < 0
+            || unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFDIR
+        {
+            setup_failed = true;
         }
     }
     for listener in &listeners {
@@ -602,7 +693,14 @@ pub unsafe fn child_main() -> io::Result<()> {
             );
             loop {
                 std::thread::park();
-                std::hint::black_box((&channel, &group, &identities, &locks, &listeners));
+                std::hint::black_box((
+                    &channel,
+                    &group,
+                    &identities,
+                    &locks,
+                    &listeners,
+                    &directories,
+                ));
             }
         }
     };
@@ -618,6 +716,7 @@ pub unsafe fn child_main() -> io::Result<()> {
                 &identities,
                 &locks,
                 &listeners,
+                &directories,
             ));
         }
     }
@@ -632,6 +731,7 @@ pub unsafe fn child_main() -> io::Result<()> {
             identities,
             lock,
             listener,
+            directories,
             Duration::from_secs(30),
         )
     }
@@ -695,6 +795,34 @@ mod tests {
         let identity = unsafe { ChildIdentity::open(&process.0) }.unwrap();
         let descriptor = identity.as_fd().try_clone_to_owned().unwrap();
         (process, descriptor)
+    }
+
+    fn child_object_identities(child: &Child) -> io::Result<Vec<(u64, u64, u32)>> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::read_dir(format!("/proc/{}/fd", child.id()))?
+            .map(|entry| {
+                let metadata = std::fs::metadata(entry?.path())?;
+                Ok((
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.mode() & libc::S_IFMT,
+                ))
+            })
+            .collect()
+    }
+
+    fn assert_child_retains_objects(child: &Child, expected: &[&Path]) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let identities = child_object_identities(child)?;
+        for path in expected {
+            let metadata = std::fs::metadata(path)?;
+            assert!(identities.contains(&(
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode() & libc::S_IFMT
+            )));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1035,6 +1163,7 @@ mod tests {
                     &identities,
                     Some(lock),
                     None,
+                    None,
                     Duration::ZERO,
                 )
             }
@@ -1075,6 +1204,7 @@ mod tests {
                 &bad_identities,
                 Some(failed_lock),
                 None,
+                None,
                 Duration::from_millis(100),
             )
         };
@@ -1109,6 +1239,78 @@ mod tests {
                 .is_ok()
         );
         eprintln!("CUSTODIAN_FAILED_START_JOURNAL_RETAINED=passed");
+        let invalid_journal =
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }?;
+        let retained = invalid_journal.duplicate_for_custodian()?;
+        let [root, entries, _, lock] = retained.as_fds();
+        let wrong_directory: OwnedFd = std::fs::File::open("/dev/null")?.into();
+        let directories = [
+            root.try_clone_to_owned()?,
+            entries.try_clone_to_owned()?,
+            wrong_directory,
+        ];
+        let invalid_lock = lock.try_clone_to_owned()?;
+        let (mut invalid_manager, invalid_manager_fd) = child();
+        let (mut invalid_guardian, invalid_guardian_fd) = child();
+        let (mut invalid_owner, invalid_owner_fd) = child();
+        let (mut invalid_watchdog, invalid_watchdog_fd) = child();
+        let invalid_ids = MonitoredIdentities {
+            manager: &invalid_manager_fd,
+            guardian: &invalid_guardian_fd,
+            launcher: &launcher_fd,
+            owner: &invalid_owner_fd,
+            watchdog: &invalid_watchdog_fd,
+        };
+        let failed = unsafe {
+            CustodianProcess::spawn_inner(
+                Path::new("/backwrap-recovery-custodian"),
+                &failed_group,
+                &invalid_ids,
+                Some(invalid_lock),
+                None,
+                Some(directories),
+                Duration::from_millis(100),
+            )
+        };
+        let failed = match failed {
+            Err(error) => match *error {
+                StartError::AfterSpawn { process, .. } => process,
+                StartError::BeforeSpawn(error) => return Err(error),
+            },
+            Ok(_) => return Err(io::Error::other("invalid journal directory accepted")),
+        };
+        let (failed_child, _failed_channel) = failed.into_parts();
+        let mut failed = Process(failed_child);
+        assert_child_retains_objects(
+            &failed.0,
+            &[
+                journal_root.path(),
+                &journal_root.path().join("entries"),
+                &journal_root.path().join("lock"),
+            ],
+        )?;
+        for process in [
+            &mut invalid_manager,
+            &mut invalid_guardian,
+            &mut invalid_owner,
+            &mut invalid_watchdog,
+        ] {
+            assert_eq!(wait_child(&mut process.0)?.signal(), Some(libc::SIGKILL));
+        }
+        drop(retained);
+        drop(invalid_journal);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .is_err()
+        );
+        assert!(failed.0.try_wait()?.is_none());
+        failed.0.kill()?;
+        wait_child(&mut failed.0)?;
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .is_ok()
+        );
+        eprintln!("CUSTODIAN_INVALID_DIRECTORY_RETAINED=passed");
         std::fs::write(
             group_dir.path().join("cgroup.procs"),
             manager.0.id().to_string(),
@@ -1135,11 +1337,14 @@ mod tests {
                 return Err(io::Error::other("invalid custodian unexpectedly ready"));
             }
         }
+        let retained_journal =
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }?;
         let custodian = match unsafe {
-            CustodianProcess::spawn(
+            CustodianProcess::spawn_with_journal_descriptors(
                 Path::new("/backwrap-recovery-custodian"),
                 &group,
                 &identities,
+                &retained_journal,
                 Duration::from_secs(3),
             )
         } {
@@ -1155,6 +1360,33 @@ mod tests {
         let (custodian_child, control) = custodian.into_parts();
         let mut control = control.ok_or_else(|| io::Error::other("custodian control absent"))?;
         let mut cleanup = Process(custodian_child);
+        let old_entries = journal_root.path().join("entries-retained");
+        std::fs::rename(journal_root.path().join("entries"), &old_entries)?;
+        std::fs::create_dir(journal_root.path().join("entries"))?;
+        assert_child_retains_objects(
+            &cleanup.0,
+            &[
+                journal_root.path(),
+                &old_entries,
+                &journal_root.path().join("staging"),
+                &journal_root.path().join("lock"),
+            ],
+        )?;
+        let replacement = std::fs::metadata(journal_root.path().join("entries"))?;
+        use std::os::unix::fs::MetadataExt;
+        assert!(!child_object_identities(&cleanup.0)?.contains(&(
+            replacement.dev(),
+            replacement.ino(),
+            replacement.mode() & libc::S_IFMT
+        )));
+        std::fs::remove_dir(journal_root.path().join("entries"))?;
+        std::fs::rename(&old_entries, journal_root.path().join("entries"))?;
+        drop(retained_journal);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .is_err()
+        );
+        eprintln!("CUSTODIAN_JOURNAL_DESCRIPTORS_RETAINED=passed");
         assert!(manager.0.try_wait()?.is_none());
         assert!(guardian.0.try_wait()?.is_none());
         assert!(owner.0.try_wait()?.is_none());
@@ -1170,8 +1402,16 @@ mod tests {
         assert_eq!(wait_child(&mut watchdog.0)?.signal(), Some(libc::SIGKILL));
         assert!(launcher.0.try_wait()?.is_none());
         assert!(!group.populated()?);
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .is_err()
+        );
         cleanup.0.kill()?;
         wait_child(&mut cleanup.0)?;
+        assert!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(journal_root.path()) }
+                .is_ok()
+        );
         eprintln!("CUSTODIAN_EXECED_FENCE=passed");
         Ok(())
     }
