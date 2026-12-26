@@ -3661,6 +3661,29 @@ mod tests {
                         .success()
                 );
                 std::fs::write(source.join("file"), b"baseline")?;
+                let payload_marker = parent.path().join("payload-ran");
+                let payload_fixture = parent.path().join("payload-fixture");
+                if matches!(
+                    scenario,
+                    "gated-worker" | "gated-worker-helper-worker-only-fence"
+                ) {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::write(
+                        &payload_fixture,
+                        format!(
+                            "#!/bin/sh\nprintf executed > '{}'\n",
+                            payload_marker.display()
+                        ),
+                    )?;
+                    std::fs::set_permissions(
+                        &payload_fixture,
+                        std::fs::Permissions::from_mode(0o700),
+                    )?;
+                    assert!(Command::new(&payload_fixture).status()?.success());
+                    assert_eq!(std::fs::read(&payload_marker)?, b"executed");
+                    std::fs::remove_file(&payload_marker)?;
+                    eprintln!("GUARDED_PAYLOAD_MARKER_CONTROL=passed");
+                }
                 let target = parent.path().join("target");
                 std::fs::create_dir(&target)?;
                 let journal_path = new_journal(parent.path(), "journal")?;
@@ -3785,7 +3808,14 @@ mod tests {
                             } else {
                                 Path::new("/backwrap-exec-helper")
                             },
-                            Path::new("/backwrap-restricted-payload"),
+                            if matches!(
+                                scenario,
+                                "gated-worker" | "gated-worker-helper-worker-only-fence"
+                            ) {
+                                &payload_fixture
+                            } else {
+                                Path::new("/backwrap-restricted-payload")
+                            },
                             if scenario == "gated-worker-timeout"
                                 || scenario == "gated-worker-helper-after-spawn"
                             {
@@ -3922,11 +3952,31 @@ mod tests {
                         || scenario == "gated-worker-helper-worker-only-fence"
                     {
                         unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
+                        let namespace_path = format!(
+                            "/proc/{}/ns/mnt",
+                            guarded.0.gated_worker.as_ref().unwrap().child.id()
+                        );
+                        let namespace = std::fs::File::open(namespace_path)?;
+                        use std::os::unix::process::CommandExt;
+                        let mut control = Command::new(&payload_fixture);
+                        unsafe {
+                            control.pre_exec(move || {
+                                if libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
+                                    return Err(io::Error::last_os_error());
+                                }
+                                Ok(())
+                            });
+                        }
+                        assert!(control.status()?.success());
+                        assert_eq!(std::fs::read(&payload_marker)?, b"executed");
+                        std::fs::remove_file(&payload_marker)?;
+                        eprintln!("GUARDED_PAYLOAD_NAMESPACE_CONTROL=passed");
                         let helper = unsafe {
                             guarded.0.prepare_worker_helper_once(Duration::from_secs(3))
                         }?;
                         assert_ne!(helper, 0);
                         assert_eq!(guarded.0.helper_descriptors.len(), 1);
+                        assert!(!payload_marker.exists());
                         assert!(
                             unsafe { guarded.0.prepare_worker_helper_once(Duration::from_secs(1)) }
                                 .is_err()
@@ -3935,7 +3985,6 @@ mod tests {
                             guarded.0.journal.head_position()?,
                             Some(expected.previous.clone())
                         );
-                        assert!(!target.join("payload-ran").exists());
                         let pidfd = guarded.0.helper_descriptors[0].as_raw_fd();
                         let mut watched = libc::pollfd {
                             fd: pidfd,
@@ -3947,7 +3996,7 @@ mod tests {
                         if scenario == "gated-worker-helper-worker-only-fence" {
                             guarded.0.fence_gated_worker(Duration::from_secs(3))?;
                             assert_eq!(guarded.0.helper_descriptors.len(), 1);
-                            assert!(!target.join("payload-ran").exists());
+                            assert!(!payload_marker.exists());
                             assert_eq!(
                                 guarded.0.journal.head_position()?,
                                 Some(expected.previous.clone())
