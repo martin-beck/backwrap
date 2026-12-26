@@ -249,6 +249,12 @@ mod tests {
 
     #[test]
     fn atomic_bundle_requires_matching_nonce_and_retains_rejected_descriptors() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "recovery_handoff::tests::atomic_bundle_requires_matching_nonce_and_retains_rejected_descriptors",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
         let (parent, journal) = journal()?;
         let bundle = journal.duplicate_for_custodian()?;
         let (sender, receiver) = UnixDatagram::pair()?;
@@ -274,7 +280,7 @@ mod tests {
             }
             .is_ok()
         );
-        Ok(())
+        run.finish()
     }
 
     #[test]

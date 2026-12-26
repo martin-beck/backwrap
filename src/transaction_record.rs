@@ -4446,6 +4446,12 @@ mod tests {
     #[test]
     fn unknown_execution_round_trips_without_authorizing_recovery()
     -> Result<(), Box<dyn std::error::Error>> {
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::unknown_execution_round_trips_without_authorizing_recovery",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
         for from in [State::Preparing, State::Active] {
             let parent = tempfile::tempdir()?;
             let root = parent.path().join("journal");
@@ -4478,6 +4484,7 @@ mod tests {
             }
             assert_eq!(journal.head()?, Some(head));
         }
+        run.finish()?;
         Ok(())
     }
 
