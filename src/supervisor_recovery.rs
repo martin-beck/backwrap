@@ -799,6 +799,136 @@ pub unsafe fn receive_helper_identity(
     Ok((identity, target))
 }
 
+/// Receive a helper descriptor without dropping it on a later validation or
+/// acknowledgement failure. This operation never opens the execution gate.
+///
+/// # Safety
+/// The caller must meet `receive_helper_identity` ownership requirements and
+/// retain all returned descriptors until independent recovery is complete.
+pub(crate) unsafe fn receive_helper_identity_retaining(
+    cgroup: &Cgroup,
+    worker: &mut GatedWorker,
+    timeout: Duration,
+    retained: &mut Vec<std::os::fd::OwnedFd>,
+) -> io::Result<u32> {
+    let started = Instant::now();
+    worker.transfer.set_read_timeout(Some(timeout))?;
+    worker.transfer.set_write_timeout(Some(timeout))?;
+    let target = read_helper_pid(&mut worker.channel, timeout)?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "helper identity timed out",
+        ));
+    }
+    worker.transfer.set_read_timeout(Some(remaining))?;
+    let identity = match crate::supervisor_transfer::receive_descriptor_retaining(&worker.transfer)
+    {
+        Ok(identity) => identity,
+        Err(failure) => {
+            retained.extend(failure.descriptors);
+            return Err(failure.error);
+        }
+    };
+    retained.push(identity);
+    let identity = retained.last().expect("descriptor retained");
+    validate_live_helper_pidfd(identity, target)?;
+    unsafe { cgroup.verify_gated_process(target) }?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "helper identity timed out",
+        ));
+    }
+    worker.transfer.set_write_timeout(Some(remaining))?;
+    if worker.transfer.send(b"A")? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "helper identity acknowledgement failed",
+        ));
+    }
+    Ok(target)
+}
+
+fn validate_live_helper_pidfd(identity: &std::os::fd::OwnedFd, target: u32) -> io::Result<()> {
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            identity.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut poll = libc::pollfd {
+        fd: identity.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let result = unsafe { libc::poll(&mut poll, 1, 0) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if result != 0 {
+        return Err(io::Error::other("helper exited or pidfd unavailable"));
+    }
+    crate::supervisor_transfer::verify_pidfd_target(identity, target)
+}
+
+/// Verify the worker-reported helper gate and tracer without releasing it.
+///
+/// # Safety
+/// The caller must exclusively own the live worker and helper, protect their
+/// descriptor tables and cgroup membership, and retain independent recovery.
+pub(crate) unsafe fn observe_helper_ready(
+    worker: &mut GatedWorker,
+    expected_pid: u32,
+    timeout: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let mut frame = [0u8; 12];
+    let mut offset = 0;
+    while offset < frame.len() {
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "helper readiness timed out",
+            ));
+        }
+        worker.channel.set_read_timeout(Some(left))?;
+        match worker.channel.read(&mut frame[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete helper readiness",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let gate_fd = i32::from_be_bytes(frame[8..].try_into().unwrap());
+    if &frame[..4] != b"BWR2"
+        || u32::from_be_bytes(frame[4..8].try_into().unwrap()) != expected_pid
+        || gate_fd < 3
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid helper readiness",
+        ));
+    }
+    let expected = worker.gate.metadata()?;
+    unsafe { verify_worker_tracer(expected_pid, worker.child.id())? };
+    unsafe { verify_helper_gate(expected_pid, gate_fd, &expected) }
+}
+
 /// A worker failure retains any unreaped direct child, including tracing state.
 #[must_use = "recover the retained child or exit for ancestor recovery"]
 #[derive(Debug)]
@@ -980,7 +1110,7 @@ unsafe fn run_manager_gated_worker_inner(
             "invalid manager worker input",
         ));
     }
-    let (_gate, mut control, _transfer) = unsafe {
+    let (gate, mut control, transfer) = unsafe {
         receive_worker_setup_inner(timeout, |control| {
             control.write_all(b"R")?;
             Ok(())
@@ -1008,11 +1138,43 @@ unsafe fn run_manager_gated_worker_inner(
     }
     control.write_all(b"V")?;
     // Namespace verification alone is never permission to execute a payload.
-    let mut unexpected = [0];
-    if control.read(&mut unexpected)? != 0 {
+    let mut command = [0];
+    control.read_exact(&mut command)?;
+    if command != *b"H" {
         return Err(io::Error::other("unexpected worker command"));
     }
-    Err(io::Error::other("payload execution remains disabled"))
+    drop((namespace, root, observed));
+    let gate_fd = gate.as_raw_fd();
+    control.set_write_timeout(Some(timeout))?;
+    transfer.set_read_timeout(Some(timeout))?;
+    transfer.set_write_timeout(Some(timeout))?;
+    let child = match unsafe {
+        crate::supervisor::spawn_restricted_helper_with_gate(helper, executable, &[], gate, timeout)
+    } {
+        Ok(child) => child,
+        Err(crate::supervisor::HelperSpawnError::BeforeSpawn(_)) => {
+            return Err(io::Error::other(
+                "gated helper spawn failed; ancestor must recover",
+            ));
+        }
+        Err(crate::supervisor::HelperSpawnError::AfterSpawn(failure)) => {
+            let _ = control.write_all(&failure.child.id().to_be_bytes());
+            if let Ok(identity) =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&failure.child) }
+            {
+                let _ = crate::supervisor_transfer::send_descriptor(&transfer, identity.as_fd());
+            }
+            std::hint::black_box(&failure.child);
+            return Err(io::Error::other(
+                "gated helper startup failed after spawn; ancestor must recover",
+            ));
+        }
+    };
+    // This trusted worker exits on every error; the ancestor retains the
+    // protected cgroup and must fence/reap descendants independently.
+    unsafe { continue_gated_worker(child, &mut control, &transfer, gate_fd, timeout) }
+        .map(|_| ())
+        .map_err(|_| io::Error::other("gated helper observation unresolved; ancestor must recover"))
 }
 
 unsafe fn run_gated_worker_inner(
@@ -5507,6 +5669,89 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn helper_pidfd_requires_a_live_exact_target() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::process::Command;
+        struct TestChild(std::process::Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let invalid: OwnedFd = tempfile::tempfile().unwrap().into();
+        assert!(super::validate_live_helper_pidfd(&invalid, std::process::id()).is_err());
+        let mut child = TestChild(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.0.id(), 0) } as i32;
+        assert!(raw >= 0);
+        let identity = unsafe { OwnedFd::from_raw_fd(raw) };
+        assert!(super::validate_live_helper_pidfd(&identity, child.0.id()).is_ok());
+        assert!(super::validate_live_helper_pidfd(&identity, std::process::id()).is_err());
+        child.0.kill().unwrap();
+        let mut watched = libc::pollfd {
+            fd: identity.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut watched, 1, 3000) }, 1);
+        assert!(super::validate_live_helper_pidfd(&identity, child.0.id()).is_err());
+        child.0.wait().unwrap();
+    }
+
+    #[test]
+    fn helper_readiness_rejects_malformed_and_times_out_without_gate_release() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        use std::process::Command;
+        use std::time::Duration;
+        struct Worker(super::GatedWorker);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                let _ = self.0.child.kill();
+                let _ = self.0.child.wait();
+            }
+        }
+        for scenario in ["malformed", "wrong-pid", "timeout", "disconnect"] {
+            let (mut peer, channel) = UnixStream::pair().unwrap();
+            let (transfer, _other) = UnixDatagram::pair().unwrap();
+            let (mut reader, gate) = crate::supervisor::create_gate().unwrap();
+            let child = Command::new("/bin/true").spawn().unwrap();
+            let mut worker = Worker(super::GatedWorker {
+                child,
+                gate,
+                channel,
+                transfer,
+                identity: None,
+            });
+            match scenario {
+                "malformed" => peer.write_all(b"BAD!\0\0\0\x01\0\0\0\x03").unwrap(),
+                "wrong-pid" => peer.write_all(b"BWR2\0\0\0\x02\0\0\0\x03").unwrap(),
+                "disconnect" => peer.shutdown(std::net::Shutdown::Both).unwrap(),
+                _ => {}
+            }
+            assert!(
+                unsafe { super::observe_helper_ready(&mut worker.0, 1, Duration::from_millis(50)) }
+                    .is_err()
+            );
+            let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            let mut byte = [0];
+            assert_eq!(
+                std::io::Read::read(&mut reader, &mut byte)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            worker.0.child.wait().unwrap();
+        }
+    }
+
     #[test]
     fn guardian_command_discards_ambient_environment() {
         use std::{os::unix::ffi::OsStrExt, path::Path, process::Command};
