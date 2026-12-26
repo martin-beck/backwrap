@@ -39,6 +39,31 @@ pub struct ProtectedJournal {
     staging_fd: std::os::fd::OwnedFd,
 }
 
+/// Retained journal descriptors for a trusted custodian. These shared handles
+/// do not exclude other writers, authenticate paths, or authorize recovery.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct RetainedJournalDescriptors {
+    root: std::os::fd::OwnedFd,
+    entries: std::os::fd::OwnedFd,
+    staging: std::os::fd::OwnedFd,
+    lock: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl RetainedJournalDescriptors {
+    /// Borrow the root, entries, staging and shared-lock descriptors for a
+    /// trusted transfer. These handles must remain protected and paired.
+    pub fn as_fds(&self) -> [std::os::fd::BorrowedFd<'_>; 4] {
+        [
+            self.root.as_fd(),
+            self.entries.as_fd(),
+            self.staging.as_fd(),
+            self.lock.as_fd(),
+        ]
+    }
+}
+
 /// A durable description of a journal publication, not evidence that the
 /// operation represented by either record occurred.
 #[cfg(target_os = "linux")]
@@ -310,6 +335,21 @@ impl ProtectedJournal {
     /// The guardian must not unlock it and must protect the paired paths.
     pub fn duplicate_lock_for_guardian(&self) -> io::Result<std::os::fd::OwnedFd> {
         self.lock.duplicate_for_guardian()
+    }
+
+    /// Duplicate the protected journal descriptors for a trusted custodian.
+    /// Retaining these aliases does not transfer exclusive authority. The
+    /// caller must protect every alias and independently exclude all writers.
+    pub fn duplicate_for_custodian(&self) -> io::Result<RetainedJournalDescriptors> {
+        self.verify_observed_directories()?;
+        let descriptors = RetainedJournalDescriptors {
+            root: self.root_fd.as_fd().try_clone_to_owned()?,
+            entries: self.entries_fd.as_fd().try_clone_to_owned()?,
+            staging: self.staging_fd.as_fd().try_clone_to_owned()?,
+            lock: self.lock.duplicate_for_guardian()?,
+        };
+        self.verify_observed_directories()?;
+        Ok(descriptors)
     }
 
     /// Publish one no-clobber Btrfs identity sidecar while holding the lock.
@@ -3677,6 +3717,53 @@ mod tests {
         std::fs::rename(root.join("old-staging"), root.join("staging"))?;
         assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
         drop(failure);
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn custodian_descriptor_bundle_retains_lock_and_rejects_replaced_paths() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::custodian_descriptor_bundle_retains_lock_and_rejects_replaced_paths",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let descriptors = journal.duplicate_for_custodian()?;
+        let [root_fd, entries_fd, staging_fd, lock_fd] = descriptors.as_fds();
+        assert!(crate::overlay_mount::same_live_directory(
+            &root_fd,
+            &journal.root_fd
+        )?);
+        assert!(crate::overlay_mount::same_live_directory(
+            &entries_fd,
+            &journal.entries_fd
+        )?);
+        assert!(crate::overlay_mount::same_live_directory(
+            &staging_fd,
+            &journal.staging_fd
+        )?);
+        assert!(
+            std::fs::File::from(lock_fd.try_clone_to_owned()?)
+                .metadata()?
+                .is_file()
+        );
+        std::fs::rename(root.join("entries"), root.join("old-entries"))?;
+        std::fs::create_dir(root.join("entries"))?;
+        assert!(journal.duplicate_for_custodian().is_err());
+        std::fs::remove_dir(root.join("entries"))?;
+        std::fs::rename(root.join("old-entries"), root.join("entries"))?;
+        drop(journal);
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        drop(descriptors);
         assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
         run.finish()
     }
