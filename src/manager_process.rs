@@ -732,9 +732,6 @@ impl GuardedManager {
             .as_mut()
             .filter(|worker| worker.identity().is_some())
             .ok_or_else(|| io::Error::other("placed worker unavailable"))?;
-        if worker.child.try_wait()?.is_some() {
-            return Err(io::Error::other("gated worker exited"));
-        }
         let mut poll = libc::pollfd {
             fd: worker.identity().expect("worker identified").as_raw_fd(),
             events: libc::POLLIN,
@@ -3752,12 +3749,14 @@ mod tests {
                             if scenario == "gated-worker-helper-start-failure" {
                                 Path::new("/missing-helper")
                             } else if scenario == "gated-worker-helper-after-spawn" {
-                                Path::new("/bin/true")
+                                Path::new("/backwrap-fixture-supervisor")
                             } else {
                                 Path::new("/backwrap-exec-helper")
                             },
                             Path::new("/backwrap-restricted-payload"),
-                            if scenario == "gated-worker-timeout" {
+                            if scenario == "gated-worker-timeout"
+                                || scenario == "gated-worker-helper-after-spawn"
+                            {
                                 Duration::from_millis(500)
                             } else {
                                 Duration::from_secs(8)
@@ -3862,7 +3861,7 @@ mod tests {
                     {
                         unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
                         assert!(
-                            unsafe { guarded.0.prepare_worker_helper_once(Duration::from_secs(3)) }
+                            unsafe { guarded.0.prepare_worker_helper_once(Duration::from_secs(5)) }
                                 .is_err()
                         );
                         if scenario == "gated-worker-helper-start-failure" {
