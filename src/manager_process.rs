@@ -75,6 +75,7 @@ pub struct GuardedManager {
     owner_without_identity: Option<Child>,
     owner_bootstrap: Option<UnixStream>,
     owner_responder: Option<UnixStream>,
+    owner_custodian_sender: Option<UnixDatagram>,
     owner_attempted: bool,
     worker_attempted: bool,
     worker_setup_attempted: bool,
@@ -257,6 +258,7 @@ impl GuardedManager {
             owner_without_identity: None,
             owner_bootstrap: None,
             owner_responder: None,
+            owner_custodian_sender: None,
             owner_attempted: false,
             worker_attempted: false,
             worker_setup_attempted: false,
@@ -507,6 +509,7 @@ impl GuardedManager {
                 target,
                 false,
                 None,
+                None,
             )
         }
     }
@@ -520,6 +523,7 @@ impl GuardedManager {
     /// does not authorize payload execution or establish complete fencing.
     /// An optional diagnostic probe is opened for write only after Landlock is
     /// installed, and must fail with EACCES before any intent is sent.
+    #[cfg(test)]
     unsafe fn spawn_no_journal_owner(
         &mut self,
         executable: &Path,
@@ -528,7 +532,9 @@ impl GuardedManager {
         target: &Path,
         probe: Option<&Path>,
     ) -> io::Result<Child> {
-        unsafe { self.spawn_no_journal_child(executable, channel, bootstrap, target, true, probe) }
+        unsafe {
+            self.spawn_no_journal_child(executable, channel, bootstrap, target, true, probe, None)
+        }
     }
 
     /// Retain the exact no-journal owner, pidfd and private bootstrap stream.
@@ -572,8 +578,19 @@ impl GuardedManager {
             ));
         }
         let (owner, responder) = UnixStream::pair()?;
+        let (sender, receiver) = UnixDatagram::pair()?;
         self.owner_responder = Some(responder);
-        unsafe { self.retain_no_journal_owner_once(executable, &owner, target, probe) }
+        self.owner_custodian_sender = Some(sender);
+        unsafe {
+            self.retain_no_journal_owner_with_channel(
+                executable,
+                &owner,
+                target,
+                probe,
+                Some(&receiver),
+                |child| OwnedChild::acquire(child),
+            )
+        }
     }
 
     unsafe fn retain_no_journal_owner_with(
@@ -582,6 +599,22 @@ impl GuardedManager {
         channel: &UnixStream,
         target: &Path,
         probe: Option<&Path>,
+        acquire: impl FnOnce(Child) -> Result<OwnedChild, crate::pidfd_lifecycle::AcquireError>,
+    ) -> io::Result<()> {
+        unsafe {
+            self.retain_no_journal_owner_with_channel(
+                executable, channel, target, probe, None, acquire,
+            )
+        }
+    }
+
+    unsafe fn retain_no_journal_owner_with_channel(
+        &mut self,
+        executable: &Path,
+        channel: &UnixStream,
+        target: &Path,
+        probe: Option<&Path>,
+        custodian: Option<&UnixDatagram>,
         acquire: impl FnOnce(Child) -> Result<OwnedChild, crate::pidfd_lifecycle::AcquireError>,
     ) -> io::Result<()> {
         if self.owner_attempted {
@@ -594,7 +627,15 @@ impl GuardedManager {
         bootstrap.set_read_timeout(Some(Duration::from_secs(8)))?;
         bootstrap.set_write_timeout(Some(Duration::from_secs(8)))?;
         let child = unsafe {
-            self.spawn_no_journal_owner(executable, channel, &child_bootstrap, target, probe)
+            self.spawn_no_journal_child(
+                executable,
+                channel,
+                &child_bootstrap,
+                target,
+                true,
+                probe,
+                custodian,
+            )
         }?;
         self.owner_bootstrap = Some(bootstrap);
         match acquire(child) {
@@ -1308,6 +1349,21 @@ impl GuardedManager {
         if status != *b"R" {
             return Err(io::Error::other("invalid owner readiness"));
         }
+        let sender = self
+            .owner_custodian_sender
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian bootstrap channel missing"))?;
+        sender.set_write_timeout(Some(exchange_remaining(deadline)?))?;
+        let custodian = self
+            .custodian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian identity missing"))?;
+        crate::supervisor_transfer::send_descriptor(sender, custodian.as_fd())?;
+        bootstrap.set_read_timeout(Some(exchange_remaining(deadline)?))?;
+        bootstrap.read_exact(&mut status)?;
+        if status != *b"C" {
+            return Err(io::Error::other("invalid custodian readiness"));
+        }
         #[cfg(test)]
         if self.retained_exchange_fault == Some(RetainedExchangeFault::OwnerStall) {
             let owner = self.owner.as_ref().expect("owner retained");
@@ -1831,6 +1887,7 @@ impl GuardedManager {
         self.owner = None;
         self.owner_bootstrap = None;
         self.owner_responder = None;
+        self.owner_custodian_sender = None;
         Ok(())
     }
 
@@ -1842,6 +1899,7 @@ impl GuardedManager {
         target: &Path,
         manager_owned: bool,
         probe: Option<&Path>,
+        custodian: Option<&UnixDatagram>,
     ) -> io::Result<Child> {
         if !self.handed_off || self.fence_attempted || self.guardian_fence_attempted {
             return Err(io::Error::other("guarded manager unavailable"));
@@ -1862,7 +1920,9 @@ impl GuardedManager {
                 channel,
                 bootstrap,
                 target,
-                if manager_owned {
+                if let Some(channel) = custodian {
+                    crate::manager_observer_composition::OwnerMode::Custodian { probe, channel }
+                } else if manager_owned {
                     crate::manager_observer_composition::OwnerMode::Restricted { probe }
                 } else {
                     crate::manager_observer_composition::OwnerMode::Observer
@@ -2374,11 +2434,16 @@ fn duplicate_input(fd: i32, expected_type: libc::mode_t) -> io::Result<OwnedFd> 
 
 fn duplicate_channel(fd: i32) -> io::Result<UnixDatagram> {
     let descriptor = duplicate_input(fd, libc::S_IFSOCK)?;
+    validate_datagram_descriptor(descriptor.as_fd())?;
+    Ok(UnixDatagram::from(descriptor))
+}
+
+pub(crate) fn validate_datagram_descriptor(fd: BorrowedFd<'_>) -> io::Result<()> {
     let mut socket_type: libc::c_int = 0;
     let mut length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
     if unsafe {
         libc::getsockopt(
-            descriptor.as_raw_fd(),
+            fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_TYPE,
             (&mut socket_type as *mut libc::c_int).cast(),
@@ -2399,7 +2464,7 @@ fn duplicate_channel(fd: i32) -> io::Result<UnixDatagram> {
     let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     if unsafe {
         libc::getpeername(
-            descriptor.as_raw_fd(),
+            fd.as_raw_fd(),
             (&mut peer as *mut libc::sockaddr_storage).cast(),
             &mut peer_len,
         )
@@ -2415,7 +2480,7 @@ fn duplicate_channel(fd: i32) -> io::Result<UnixDatagram> {
             "manager channel is not local",
         ));
     }
-    Ok(UnixDatagram::from(descriptor))
+    Ok(())
 }
 
 pub(crate) fn validate_stream_descriptor(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -3255,6 +3320,22 @@ mod tests {
         let tcp = std::net::TcpStream::connect(listener.local_addr()?)?;
         let (_accepted, _) = listener.accept()?;
         assert!(validate_stream_descriptor(tcp.as_fd()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn custodian_channel_requires_a_connected_local_datagram() -> io::Result<()> {
+        let (datagram, _peer) = UnixDatagram::pair()?;
+        validate_datagram_descriptor(datagram.as_fd())?;
+        let unconnected = UnixDatagram::unbound()?;
+        assert!(validate_datagram_descriptor(unconnected.as_fd()).is_err());
+        let (stream, _peer) = UnixStream::pair()?;
+        assert!(validate_datagram_descriptor(stream.as_fd()).is_err());
+        let file = std::fs::File::open("/")?;
+        assert!(validate_datagram_descriptor(file.as_fd()).is_err());
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        udp.connect(udp.local_addr()?)?;
+        assert!(validate_datagram_descriptor(udp.as_fd()).is_err());
         Ok(())
     }
 

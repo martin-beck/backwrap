@@ -8,7 +8,7 @@
 
 use std::io;
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -19,6 +19,10 @@ pub(crate) enum OwnerMode<'a> {
     Observer,
     Restricted {
         probe: Option<&'a Path>,
+    },
+    Custodian {
+        probe: Option<&'a Path>,
+        channel: &'a UnixDatagram,
     },
     #[cfg(test)]
     Unavailable {
@@ -70,7 +74,11 @@ pub(crate) unsafe fn spawn(
     let channel = channel.as_fd().try_clone_to_owned()?;
     let bootstrap = bootstrap.as_fd().try_clone_to_owned()?;
     use std::os::fd::AsRawFd;
-    let fds = [
+    let custodian = match &mode {
+        OwnerMode::Custodian { channel, .. } => Some(channel.as_fd().try_clone_to_owned()?),
+        _ => None,
+    };
+    let mut fds = vec![
         namespace.as_raw_fd(),
         root.as_raw_fd(),
         guardian.as_raw_fd(),
@@ -78,15 +86,20 @@ pub(crate) unsafe fn spawn(
         channel.as_raw_fd(),
         bootstrap.as_raw_fd(),
     ];
+    if let Some(custodian) = &custodian {
+        fds.push(custodian.as_raw_fd());
+    }
     let mut command = Command::new(executable);
     #[cfg(test)]
     let deny_landlock = matches!(mode, OwnerMode::Unavailable { .. });
     #[cfg(not(test))]
     let deny_landlock = false;
-    if !matches!(mode, OwnerMode::Observer) {
+    if matches!(mode, OwnerMode::Custodian { .. }) {
+        command.arg("--manager-owned-custodian-observer");
+    } else if !matches!(mode, OwnerMode::Observer) {
         command.arg("--manager-owned-no-journal");
     }
-    for fd in fds {
+    for fd in &fds {
         command.arg(fd.to_string());
     }
     command.arg(target);
@@ -95,7 +108,11 @@ pub(crate) unsafe fn spawn(
         OwnerMode::Unavailable { probe } => OwnerMode::Restricted { probe },
         other => other,
     };
-    if let OwnerMode::Restricted { probe: Some(probe) } = mode {
+    if let OwnerMode::Restricted { probe: Some(probe) }
+    | OwnerMode::Custodian {
+        probe: Some(probe), ..
+    } = mode
+    {
         command.arg(probe);
     }
     command
@@ -151,8 +168,8 @@ pub(crate) unsafe fn spawn(
             {
                 return Err(io::Error::last_os_error());
             }
-            for fd in fds {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+            for fd in &fds {
+                if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
             }
