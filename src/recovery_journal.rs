@@ -20,14 +20,15 @@ impl CreatedJournal {
 }
 
 /// Create an empty, private journal layout without replacing an existing entry.
-/// An error can leave any prefix of the layout behind; retain it for inspection.
+/// A successful return includes syncs of the lock, directories and parent.
+/// Any error can leave an ambiguously durable prefix; retain it for inspection.
 ///
 /// # Safety
 /// The service must exclusively control the parent and its ancestors, prevent
 /// mounts, renames and all noncooperating access for the entire operation, and
 /// authenticate the intended parent. Permissions do not fence same-UID or
 /// privileged processes. This function neither authenticates writers nor
-/// establishes restart recovery, durable publication or payload authority.
+/// establishes restart recovery, storage honesty or payload authority.
 pub unsafe fn create(parent: &Path, name: &str) -> io::Result<CreatedJournal> {
     create_with(parent, name, &mut |_| Ok(()))
 }
@@ -38,6 +39,11 @@ enum Stage {
     Entries,
     Staging,
     Lock,
+    LockSync,
+    EntriesSync,
+    StagingSync,
+    RootSync,
+    ParentSync,
 }
 
 fn create_with(
@@ -66,13 +72,23 @@ fn create_with(
         .mode(0o700)
         .create(root.join("staging"))?;
     inject(Stage::Staging)?;
-    std::fs::OpenOptions::new()
+    let lock = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(root.join("lock"))?;
     inject(Stage::Lock)?;
+    inject(Stage::LockSync)?;
+    lock.sync_all()?;
+    inject(Stage::EntriesSync)?;
+    std::fs::File::open(root.join("entries"))?.sync_all()?;
+    inject(Stage::StagingSync)?;
+    std::fs::File::open(root.join("staging"))?.sync_all()?;
+    inject(Stage::RootSync)?;
+    std::fs::File::open(&root)?.sync_all()?;
+    inject(Stage::ParentSync)?;
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(CreatedJournal { root })
 }
 
@@ -131,7 +147,7 @@ mod tests {
 
     #[test]
     fn interrupted_creation_preserves_every_created_artifact_and_rejects_retry() -> io::Result<()> {
-        for failed in 0..4 {
+        for failed in 0..9 {
             let parent = tempfile::tempdir()?;
             let mut observed = 0;
             let result = create_with(parent.path(), "transaction", &mut |_| {
