@@ -81,6 +81,9 @@ pub struct GuardedManager {
     worker_setup_succeeded: bool,
     helper_attempted: bool,
     helper_descriptors: Vec<OwnedFd>,
+    nested_helper: Option<(u32, i32)>,
+    nested_helper_prepared: bool,
+    nested_trace_attempted: bool,
     gated_worker: Option<crate::supervisor_recovery::GatedWorker>,
     #[cfg(test)]
     worker_before_placement_fault: bool,
@@ -260,6 +263,9 @@ impl GuardedManager {
             worker_setup_succeeded: false,
             helper_attempted: false,
             helper_descriptors: Vec::new(),
+            nested_helper: None,
+            nested_helper_prepared: false,
+            nested_trace_attempted: false,
             gated_worker: None,
             #[cfg(test)]
             worker_before_placement_fault: false,
@@ -1017,13 +1023,14 @@ impl GuardedManager {
             }?
         };
         if nested {
-            unsafe {
+            let gate_fd = unsafe {
                 crate::supervisor_recovery::observe_nested_helper_ready(
                     worker,
                     pid,
                     exchange_remaining(deadline)?,
                 )
-            }?
+            }?;
+            self.nested_helper = Some((pid, gate_fd));
         } else {
             unsafe {
                 crate::supervisor_recovery::observe_helper_ready(
@@ -1031,7 +1038,7 @@ impl GuardedManager {
                     pid,
                     exchange_remaining(deadline)?,
                 )
-            }?
+            }?;
         };
         self.custodian_monitor_live()?;
         self.watchdog
@@ -1045,7 +1052,51 @@ impl GuardedManager {
                 .ok_or_else(|| io::Error::other("owner missing"))?,
         )?;
         self.gated_worker_live()?;
+        self.nested_helper_prepared = nested;
         Ok(pid)
+    }
+
+    /// Retain a same-thread tracing owner for an already prepared nested helper.
+    /// This does not attach, release the gate, or authorize payload execution.
+    ///
+    /// # Safety
+    /// Authenticate the sender and helper, exclude reapers and descriptor or
+    /// cgroup mutation, and retain independent recovery across all outcomes.
+    pub unsafe fn take_nested_trace_once(
+        &mut self,
+    ) -> io::Result<(crate::exec_observation::NestedTracee, i32)> {
+        if self.nested_trace_attempted {
+            return Err(io::Error::other("nested trace already attempted"));
+        }
+        self.nested_trace_attempted = true;
+        if !self.nested_helper_prepared || self.fence_attempted || self.guardian_fence_attempted {
+            return Err(io::Error::other("guarded workspace unavailable"));
+        }
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)?;
+        ensure_manager_live(
+            self.owner
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner missing"))?,
+        )?;
+        self.gated_worker_live()?;
+        let (pid, gate_fd) = self
+            .nested_helper
+            .ok_or_else(|| io::Error::other("nested helper not prepared"))?;
+        let identity = self
+            .helper_descriptors
+            .last()
+            .ok_or_else(|| io::Error::other("nested helper identity missing"))?;
+        let retained =
+            crate::supervisor_transfer::RetainedHelper::duplicate_for_trace(identity.as_fd(), pid)?;
+        Ok((
+            unsafe { crate::exec_observation::NestedTracee::new(retained) },
+            gate_fd,
+        ))
     }
 
     /// Attempt bounded termination and reaping of the retained worker only.
@@ -4250,15 +4301,53 @@ mod tests {
                             assert!(
                                 !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
                             );
+                            let (mut trace, gate_fd) =
+                                unsafe { guarded.0.take_nested_trace_once() }?;
+                            assert_eq!(
+                                crate::supervisor_transfer::pidfd_target(&trace.identity())?,
+                                helper
+                            );
+                            assert!(unsafe { guarded.0.take_nested_trace_once() }.is_err());
+                            let writer = &guarded.0.gated_worker.as_ref().unwrap().gate;
+                            unsafe {
+                                crate::supervisor_recovery::observe_nested_gate(
+                                    &guarded.0.cgroup,
+                                    &mut trace,
+                                    helper,
+                                    gate_fd,
+                                    writer,
+                                    Duration::from_secs(8),
+                                )
+                            }?;
+                            assert!(
+                                !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
+                            );
+                            assert!(trace.wait_for_exec(Duration::from_millis(100)).is_err());
+                            assert_eq!(
+                                crate::supervisor_transfer::pidfd_target(&trace.identity())?,
+                                helper
+                            );
+                            assert!(guarded.0.cgroup.populated()?);
+                            match unsafe { ProtectedJournal::open(&journal_path) } {
+                                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                                Ok(_) => panic!("retained journal lock was unexpectedly available"),
+                            }
+                            assert!(unsafe { guarded.0.take_nested_trace_once() }.is_err());
+                            trace.terminate_and_wait(Duration::from_secs(8))?;
+                            eprintln!("GUARDED_NESTED_TRACE_FAILED_WAIT_RETAINED=passed");
+                            eprintln!("GUARDED_NESTED_TRACE_GATE_OBSERVED=passed");
                             eprintln!("GUARDED_NESTED_DELAYED_GATE_RETAINED=passed");
                             eprintln!("GUARDED_NESTED_HELPER_GATE_CLOSED=passed");
                         } else {
                             assert!(result.is_err());
+                            assert!(!guarded.0.nested_helper_prepared);
+                            assert!(unsafe { guarded.0.take_nested_trace_once() }.is_err());
                             assert!(guarded.0.gated_worker_identity().is_some());
                             assert_eq!(
                                 guarded.0.journal.head_position()?,
                                 Some(expected.previous.clone())
                             );
+                            eprintln!("GUARDED_NESTED_TRACE_FAILED_PREPARATION_DENIED=passed");
                             eprintln!("GUARDED_NESTED_MISSING_HELPER_RETAINED=passed");
                         }
                     } else if scenario == "gated-worker"
