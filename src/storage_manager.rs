@@ -1055,7 +1055,7 @@ mod tests {
                     Some(libc::EBUSY)
                 );
                 assert!(error.to_string().contains("retain authority and reconcile"));
-                let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+                let mountinfo = std::fs::read_to_string("/proc/thread-self/mountinfo")?;
                 assert!(
                     mountinfo
                         .lines()
