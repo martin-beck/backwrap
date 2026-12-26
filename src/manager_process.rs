@@ -1153,7 +1153,7 @@ impl GuardedManager {
         };
         let started = unsafe {
             if let Some(listener) = listener {
-                crate::recovery_custodian::CustodianProcess::spawn_with_journal_status(
+                crate::recovery_custodian::CustodianProcess::spawn_with_journal_descriptors_status(
                     executable,
                     &self.cgroup,
                     &identities,
@@ -1162,7 +1162,7 @@ impl GuardedManager {
                     timeout,
                 )
             } else {
-                crate::recovery_custodian::CustodianProcess::spawn_with_journal(
+                crate::recovery_custodian::CustodianProcess::spawn_with_journal_descriptors(
                     executable,
                     &self.cgroup,
                     &identities,
