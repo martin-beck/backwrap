@@ -946,7 +946,7 @@ pub unsafe fn run_manager_gated_worker(
             "invalid manager worker input",
         ));
     }
-    let (_gate, _control, _transfer) = unsafe {
+    let (_gate, mut control, _transfer) = unsafe {
         receive_worker_setup_inner(timeout, |control| {
             control.write_all(b"R")?;
             Ok(())
@@ -962,6 +962,12 @@ pub unsafe fn run_manager_gated_worker(
     let observed = std::fs::File::open(target)?;
     if !crate::overlay_mount::same_live_directory(&root, &observed)? {
         return Err(io::Error::other("manager root mismatch"));
+    }
+    control.write_all(b"V")?;
+    // Namespace verification alone is never permission to execute a payload.
+    let mut unexpected = [0];
+    if control.read(&mut unexpected)? != 0 {
+        return Err(io::Error::other("unexpected worker command"));
     }
     Err(io::Error::other("payload execution remains disabled"))
 }

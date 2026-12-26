@@ -77,6 +77,7 @@ pub struct GuardedManager {
     owner_responder: Option<UnixStream>,
     owner_attempted: bool,
     worker_attempted: bool,
+    worker_setup_attempted: bool,
     gated_worker: Option<crate::supervisor_recovery::GatedWorker>,
     #[cfg(test)]
     worker_before_placement_fault: bool,
@@ -248,6 +249,7 @@ impl GuardedManager {
             owner_responder: None,
             owner_attempted: false,
             worker_attempted: false,
+            worker_setup_attempted: false,
             gated_worker: None,
             #[cfg(test)]
             worker_before_placement_fault: false,
@@ -692,6 +694,88 @@ impl GuardedManager {
         self.gated_worker
             .as_ref()
             .and_then(|worker| worker.identity())
+    }
+
+    /// Ask the retained worker to enter and verify the manager mount. This
+    /// exchanges setup messages only and never opens its payload gate.
+    ///
+    /// # Safety
+    /// All obligations of `retain_gated_worker_once` must remain satisfied;
+    /// the authenticated worker must implement the setup-only protocol.
+    /// Independent recovery remains required even if this method succeeds.
+    /// Monitor and child liveness checks are observations only, not a
+    /// continuous execution or recovery authorization barrier.
+    pub unsafe fn verify_worker_mount_once(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.worker_setup_attempted {
+            return Err(io::Error::other("worker setup already attempted"));
+        }
+        self.worker_setup_attempted = true;
+        if timeout.is_zero() || self.fence_attempted || self.guardian_fence_attempted {
+            return Err(io::Error::other("worker setup unavailable"));
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| io::Error::other("worker setup deadline overflow"))?;
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)?;
+        ensure_manager_live(
+            self.owner
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner missing"))?,
+        )?;
+        let worker = self
+            .gated_worker
+            .as_mut()
+            .filter(|worker| worker.identity().is_some())
+            .ok_or_else(|| io::Error::other("placed worker unavailable"))?;
+        let mut status = [0];
+        worker
+            .channel
+            .set_read_timeout(Some(exchange_remaining(deadline)?))?;
+        worker.channel.read_exact(&mut status)?;
+        if status != *b"R" {
+            return Err(io::Error::other("invalid worker readiness"));
+        }
+        worker
+            .channel
+            .set_write_timeout(Some(exchange_remaining(deadline)?))?;
+        worker.channel.write_all(b"S")?;
+        worker
+            .channel
+            .set_read_timeout(Some(exchange_remaining(deadline)?))?;
+        worker.channel.read_exact(&mut status)?;
+        if status != *b"V" {
+            return Err(io::Error::other("worker mount verification unresolved"));
+        }
+        ensure_manager_live(
+            self.owner
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner missing"))?,
+        )?;
+        let worker = self.gated_worker.as_ref().expect("worker retained");
+        let mut descriptor = libc::pollfd {
+            fd: worker.identity().expect("worker identified").as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result != 0 {
+            return Err(io::Error::other("worker exited or identity unavailable"));
+        }
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)?;
+        Ok(())
     }
 
     /// Attempt bounded termination and reaping of the retained worker.
@@ -3319,6 +3403,7 @@ mod tests {
             "gated-worker",
             "gated-worker-before-placement",
             "gated-worker-timeout",
+            "gated-worker-disconnected",
             "custodian-success",
             "custodian-loss",
             "custodian-monitor-fault",
@@ -3539,6 +3624,44 @@ mod tests {
                     match unsafe { ProtectedJournal::open(&journal_path) } {
                         Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
                         Ok(_) => panic!("retained journal lock was unexpectedly available"),
+                    }
+                    if scenario == "gated-worker-disconnected" {
+                        guarded
+                            .0
+                            .gated_worker
+                            .as_mut()
+                            .unwrap()
+                            .channel
+                            .shutdown(Shutdown::Both)?;
+                        assert!(
+                            unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }
+                                .is_err()
+                        );
+                        assert!(guarded.0.worker_setup_attempted);
+                        assert!(guarded.0.gated_worker_identity().is_some());
+                        eprintln!("GUARDED_WORKER_MOUNT_DISCONNECT=passed");
+                    } else if scenario == "gated-worker" {
+                        unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
+                        assert!(
+                            guarded
+                                .0
+                                .gated_worker
+                                .as_mut()
+                                .unwrap()
+                                .child
+                                .try_wait()?
+                                .is_none()
+                        );
+                        assert!(
+                            unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(1)) }
+                                .is_err()
+                        );
+                        eprintln!("GUARDED_WORKER_MOUNT_VERIFIED=passed");
+                    } else if scenario == "gated-worker-before-placement" {
+                        assert!(
+                            unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(1)) }
+                                .is_err()
+                        );
                     }
                     if scenario == "gated-worker-timeout" {
                         let worker = guarded.0.gated_worker.as_mut().unwrap();
