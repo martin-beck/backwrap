@@ -567,42 +567,62 @@ fn names(directory: &File, limit: usize) -> io::Result<BTreeSet<std::ffi::OsStri
 
 fn extents(file: &File, len: u64) -> io::Result<Option<Vec<(u64, u64)>>> {
     use std::os::fd::AsRawFd;
+    walk_extents(len, |pos, whence| {
+        // SAFETY: lseek does not retain the descriptor or the supplied offset.
+        let result = unsafe { libc::lseek(file.as_raw_fd(), pos as libc::off_t, whence) };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result as u64)
+        }
+    })
+}
+
+fn walk_extents(
+    len: u64,
+    mut seek: impl FnMut(u64, libc::c_int) -> io::Result<u64>,
+) -> io::Result<Option<Vec<(u64, u64)>>> {
     if len > i64::MAX as u64 {
         return Err(io::Error::other("file exceeds seek range"));
     }
     let mut result = Vec::new();
     let mut pos = 0;
     while pos < len {
-        let data = unsafe { libc::lseek(file.as_raw_fd(), pos as libc::off_t, libc::SEEK_DATA) };
-        if data < 0 {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ENXIO) {
-                break;
+        let data = match seek(pos, libc::SEEK_DATA) {
+            Ok(data) => data,
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ENXIO) {
+                    break;
+                }
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                ) {
+                    return Ok(None);
+                }
+                return Err(e);
             }
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
-            ) {
-                return Ok(None);
-            }
-            return Err(e);
-        }
-        let hole = unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) };
-        if hole < 0 {
-            let e = io::Error::last_os_error();
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
-            ) {
-                return Ok(None);
-            }
-            return Err(e);
-        }
-        if hole <= data || data as u64 >= len {
+        };
+        if data < pos || data >= len {
             return Err(io::Error::other("invalid sparse extent"));
         }
-        let end = (hole as u64).min(len);
-        result.push((data as u64, end));
+        let hole = match seek(data, libc::SEEK_HOLE) {
+            Ok(hole) => hole,
+            Err(e) => {
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                ) {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+        };
+        if hole <= data {
+            return Err(io::Error::other("invalid sparse extent"));
+        }
+        let end = hole.min(len);
+        result.push((data, end));
         if result.len() > 100_000 {
             return Err(io::Error::other("sparse extent limit exceeded"));
         }
@@ -662,6 +682,53 @@ fn xattrs(file: &File) -> io::Result<Option<BTreeMap<Vec<u8>, Vec<u8>>>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extent_walk_rejects_non_monotonic_and_invalid_offsets() {
+        use super::walk_extents;
+        use std::{collections::VecDeque, io};
+
+        let run = |values: Vec<(i32, u64)>| {
+            let mut values = VecDeque::from(values);
+            let result = walk_extents(16, |_, whence| {
+                let (expected, offset) = values.pop_front().unwrap();
+                assert_eq!(whence, expected);
+                Ok(offset)
+            });
+            assert!(values.is_empty());
+            result
+        };
+        assert_eq!(
+            run(vec![
+                (libc::SEEK_DATA, 1),
+                (libc::SEEK_HOLE, 4),
+                (libc::SEEK_DATA, 8),
+                (libc::SEEK_HOLE, 20)
+            ])
+            .unwrap(),
+            Some(vec![(1, 4), (8, 16)])
+        );
+        for values in [
+            vec![
+                (libc::SEEK_DATA, 1),
+                (libc::SEEK_HOLE, 4),
+                (libc::SEEK_DATA, 3),
+            ],
+            vec![(libc::SEEK_DATA, 16)],
+            vec![(libc::SEEK_DATA, 3), (libc::SEEK_HOLE, 3)],
+        ] {
+            assert!(run(values).is_err());
+        }
+        assert_eq!(
+            walk_extents(8, |_, _| Err(io::Error::from_raw_os_error(libc::ENXIO))).unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            walk_extents(8, |_, _| Err(io::Error::from_raw_os_error(libc::EINVAL))).unwrap(),
+            None
+        );
+        assert!(walk_extents(i64::MAX as u64 + 1, |_, _| unreachable!()).is_err());
+    }
+
     #[test]
     fn open_root_comparison_reports_content_and_unsupported_symlinks() {
         use super::{Limits, Verdict, compare_open_roots};
