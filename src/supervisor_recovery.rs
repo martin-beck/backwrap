@@ -833,6 +833,26 @@ pub(crate) unsafe fn receive_helper_identity_retaining(
     };
     retained.push(identity);
     let identity = retained.last().expect("descriptor retained");
+    validate_live_helper_pidfd(identity, target)?;
+    unsafe { cgroup.verify_gated_process(target) }?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "helper identity timed out",
+        ));
+    }
+    worker.transfer.set_write_timeout(Some(remaining))?;
+    if worker.transfer.send(b"A")? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "helper identity acknowledgement failed",
+        ));
+    }
+    Ok(target)
+}
+
+fn validate_live_helper_pidfd(identity: &std::os::fd::OwnedFd, target: u32) -> io::Result<()> {
     let result = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
@@ -857,23 +877,7 @@ pub(crate) unsafe fn receive_helper_identity_retaining(
     if result != 0 {
         return Err(io::Error::other("helper exited or pidfd unavailable"));
     }
-    crate::supervisor_transfer::verify_pidfd_target(identity, target)?;
-    unsafe { cgroup.verify_gated_process(target) }?;
-    let remaining = timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "helper identity timed out",
-        ));
-    }
-    worker.transfer.set_write_timeout(Some(remaining))?;
-    if worker.transfer.send(b"A")? != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "helper identity acknowledgement failed",
-        ));
-    }
-    Ok(target)
+    crate::supervisor_transfer::verify_pidfd_target(identity, target)
 }
 
 /// Verify the worker-reported helper gate and tracer without releasing it.
@@ -5653,6 +5657,75 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn helper_pidfd_requires_a_live_exact_target() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::process::Command;
+        let invalid: OwnedFd = tempfile::tempfile().unwrap().into();
+        assert!(super::validate_live_helper_pidfd(&invalid, std::process::id()).is_err());
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as i32;
+        assert!(raw >= 0);
+        let identity = unsafe { OwnedFd::from_raw_fd(raw) };
+        assert!(super::validate_live_helper_pidfd(&identity, child.id()).is_ok());
+        assert!(super::validate_live_helper_pidfd(&identity, std::process::id()).is_err());
+        child.kill().unwrap();
+        let mut watched = libc::pollfd {
+            fd: identity.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut watched, 1, 3000) }, 1);
+        assert!(super::validate_live_helper_pidfd(&identity, child.id()).is_err());
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn helper_readiness_rejects_malformed_and_times_out_without_gate_release() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        use std::process::Command;
+        use std::time::Duration;
+        for scenario in ["malformed", "wrong-pid", "timeout", "disconnect"] {
+            let (mut peer, channel) = UnixStream::pair().unwrap();
+            let (transfer, _other) = UnixDatagram::pair().unwrap();
+            let (mut reader, gate) = crate::supervisor::create_gate().unwrap();
+            let child = Command::new("/bin/true").spawn().unwrap();
+            let mut worker = super::GatedWorker {
+                child,
+                gate,
+                channel,
+                transfer,
+                identity: None,
+            };
+            match scenario {
+                "malformed" => peer.write_all(b"BAD!\0\0\0\x01\0\0\0\x03").unwrap(),
+                "wrong-pid" => peer.write_all(b"BWR2\0\0\0\x02\0\0\0\x03").unwrap(),
+                "disconnect" => peer.shutdown(std::net::Shutdown::Both).unwrap(),
+                _ => {}
+            }
+            assert!(
+                unsafe { super::observe_helper_ready(&mut worker, 1, Duration::from_millis(50)) }
+                    .is_err()
+            );
+            let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            let mut byte = [0];
+            assert_eq!(
+                std::io::Read::read(&mut reader, &mut byte)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            worker.child.wait().unwrap();
+        }
+    }
+
     #[test]
     fn guardian_command_discards_ambient_environment() {
         use std::{os::unix::ffi::OsStrExt, path::Path, process::Command};
