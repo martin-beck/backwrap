@@ -92,6 +92,15 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         mount -t btrfs /dev/vda /btrfs || result=$?
     fi
     if [ "$result" -eq 0 ]; then
+        [ -x /recovery-manager-test ] || result=1
+        if [ "$result" -eq 0 ]; then
+            TMPDIR=/btrfs BACKWRAP_TEST_STORAGE_MANAGER=/backwrap-storage-manager /recovery-manager-test --nocapture > /tmp/recovery-manager.log 2>&1 || result=$?
+            cat /tmp/recovery-manager.log
+            grep -q "^test result: ok. 5 passed; 0 failed;" /tmp/recovery-manager.log || result=1
+            if [ "$result" -eq 0 ]; then echo "RECOVERY_MANAGER_EXECUTABLE_TEST=passed"; fi
+        fi
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --exact recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence --ignored --nocapture > /tmp/journal-layout.log 2>&1 || result=$?
         cat /tmp/journal-layout.log
         grep -q "^test recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence ... ok$" /tmp/journal-layout.log || result=1

@@ -68,6 +68,9 @@ if [ -z "${BACKWRAP_BTRFS_CONTROL:-}" ] && [ "${BACKWRAP_REBOOT_TEST:-0}" != 1 ]
     : "${BACKWRAP_CUSTODIAN_MANAGER_TEST:?set BACKWRAP_CUSTODIAN_MANAGER_TEST to the built integration test}"
     [ -x "$BACKWRAP_CUSTODIAN_MANAGER_TEST" ] || exit 1
     cp "$BACKWRAP_CUSTODIAN_MANAGER_TEST" "$root/custodian-manager-test"
+    : "${BACKWRAP_RECOVERY_MANAGER_TEST:?set BACKWRAP_RECOVERY_MANAGER_TEST to the built recovery manager integration test}"
+    [ -x "$BACKWRAP_RECOVERY_MANAGER_TEST" ] || exit 1
+    cp "$BACKWRAP_RECOVERY_MANAGER_TEST" "$root/recovery-manager-test"
 fi
 : "${BACKWRAP_RECOVERY_CUSTODIAN:?set BACKWRAP_RECOVERY_CUSTODIAN to the built custodian binary}"
 [ -x "$BACKWRAP_RECOVERY_CUSTODIAN" ] || exit 1
