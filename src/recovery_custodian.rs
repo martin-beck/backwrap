@@ -45,6 +45,11 @@ pub struct MonitoredIdentities<'a> {
 }
 
 impl CustodianProcess {
+    #[cfg(test)]
+    pub(crate) fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Spawn and await the initial monitor readiness byte.
     ///
     /// # Safety
@@ -148,6 +153,49 @@ impl CustodianProcess {
         journal: &crate::transaction_record::ProtectedJournal,
         timeout: Duration,
     ) -> Result<Self, Box<StartError>> {
+        unsafe {
+            Self::spawn_with_journal_bundle(executable, group, identities, journal, None, timeout)
+        }
+    }
+
+    /// Retain the pinned journal and a caller-protected status listener.
+    ///
+    /// # Safety
+    /// Satisfy both `spawn_with_journal_descriptors` and
+    /// `spawn_with_journal_status`; neither status nor retention grants authority.
+    pub unsafe fn spawn_with_journal_descriptors_status(
+        executable: &Path,
+        group: &Cgroup,
+        identities: &MonitoredIdentities<'_>,
+        journal: &crate::transaction_record::ProtectedJournal,
+        listener: &UnixListener,
+        timeout: Duration,
+    ) -> Result<Self, Box<StartError>> {
+        let listener = listener
+            .try_clone()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        require_nonblocking_status(&listener)
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        unsafe {
+            Self::spawn_with_journal_bundle(
+                executable,
+                group,
+                identities,
+                journal,
+                Some(listener),
+                timeout,
+            )
+        }
+    }
+
+    unsafe fn spawn_with_journal_bundle(
+        executable: &Path,
+        group: &Cgroup,
+        identities: &MonitoredIdentities<'_>,
+        journal: &crate::transaction_record::ProtectedJournal,
+        listener: Option<UnixListener>,
+        timeout: Duration,
+    ) -> Result<Self, Box<StartError>> {
         let bundle = journal
             .duplicate_for_custodian()
             .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
@@ -171,7 +219,7 @@ impl CustodianProcess {
                 group,
                 identities,
                 Some(lock),
-                None,
+                listener,
                 Some(directories),
                 timeout,
             )
@@ -539,14 +587,14 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// Entry point for the internal executable.
 ///
 /// # Safety
-/// An authenticated, single-threaded launcher must supply seven to eleven distinct
+/// An authenticated, single-threaded launcher must supply seven to twelve distinct
 /// open descriptors and exclude all other threads, descriptor changes and waiters.
 /// The launcher must authenticate distinct launcher and writer identities,
 /// protect the exact identities and dedicated cgroup, and
 /// retain independent recovery across startup failure and custodian death. If
 /// supplied, the eighth descriptor is the authenticated shared journal lock, and
-/// the ninth is a protected nonblocking Unix status listener, or descriptors
-/// nine through eleven are protected journal root, entries and staging.
+/// the ninth may be a protected nonblocking Unix status listener, followed
+/// optionally by protected journal root, entries and staging descriptors.
 /// For a journal bundle the launcher must authenticate that the lock and all
 /// three directories are correctly paired to the same journal and protect
 /// every alias; this entry point checks descriptor types, not their pairing.
@@ -584,14 +632,18 @@ pub unsafe fn child_main() -> io::Result<()> {
         .iter()
         .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
         .collect();
-    let has_directories = values.len() == 11;
-    let listener_end = if has_directories { 8 } else { values.len() };
+    let has_directories = matches!(values.len(), 11 | 12);
+    let listener_end = if has_directories {
+        values.len() - 3
+    } else {
+        values.len()
+    };
     let listeners: Vec<OwnedFd> = values[values.len().min(8)..listener_end]
         .iter()
         .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
         .collect();
     let directories: Vec<OwnedFd> = if has_directories {
-        values[8..]
+        values[listener_end..]
             .iter()
             .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
             .collect()
