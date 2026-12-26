@@ -1262,6 +1262,16 @@ impl ProtectedJournal {
             recovery: false,
         };
         intent.validate()?;
+        if self
+            .head_position()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .as_ref()
+            != Some(&intent.previous)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "journal changed before transition authorization",
+            )));
+        }
         authorize(&intent).map_err(PublishError::PublishedButNotDurable)?;
         self.publish_transition_intent_with(&intent, intent_inject)?;
         if self
@@ -1986,6 +1996,48 @@ fn publish_staged<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authorization_rejects_replaced_entries_before_callback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::cell::Cell;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let initial = record();
+        unsafe { journal.initialize(&initial) }?;
+        std::fs::rename(root.join("entries"), root.join("original-entries"))?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::copy(
+            root.join("original-entries/00000000000000000000.json"),
+            root.join("entries/00000000000000000000.json"),
+        )?;
+        let calls = Cell::new(0);
+        let mut gate = OneShotTransitionAuthorizer::new(|_: &TransitionIntent| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(matches!(
+            unsafe { journal.append_authorized_once(State::Active, &mut gate) },
+            Err(PublishError::PublishedButNotDurable(_))
+        ));
+        assert_eq!(calls.get(), 0);
+        assert!(unsafe { journal.append_authorized_once(State::Active, &mut gate) }.is_err());
+        assert!(!root.join("transition-intent.json").exists());
+        assert!(!root.join("entries/00000000000000000001.json").exists());
+        assert!(
+            !root
+                .join("original-entries/00000000000000000001.json")
+                .exists()
+        );
+        assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
