@@ -148,6 +148,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(target_os = "linux")]
+fn manager_worker_arguments(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(bool, Vec<std::ffi::OsString>), &'static str> {
+    let pause = match args.next() {
+        Some(value) if value == "pause-after-authorization" => {
+            if args.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
+                return Err("missing worker argument separator");
+            }
+            true
+        }
+        Some(value) if value == "--" => false,
+        _ => return Err("missing worker argument separator"),
+    };
+    let arguments: Vec<_> = args.collect();
+    if pause && !arguments.is_empty() {
+        return Err("stopped fixture cannot accept payload arguments");
+    }
+    Ok((pause, arguments))
+}
+
+#[cfg(target_os = "linux")]
 fn manager_worker(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -175,13 +196,9 @@ fn manager_worker(
         .filter(|v| *v >= 3)
         .ok_or("invalid root descriptor")?;
     let target = PathBuf::from(args.next().ok_or("missing target")?);
-    let pause_after_authorization = match args.next() {
-        None => false,
-        Some(value) if value == "pause-after-authorization" => true,
-        _ => return Err("invalid worker fixture option".into()),
-    };
-    if namespace == root || args.next().is_some() {
-        return Err("duplicate descriptor or extra input".into());
+    let (pause_after_authorization, payload_args) = manager_worker_arguments(args)?;
+    if namespace == root {
+        return Err("duplicate descriptor".into());
     }
     for fd in [namespace, root] {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -201,9 +218,10 @@ fn manager_worker(
                 &target,
             )
         } else {
-            backwrap::supervisor_recovery::run_manager_gated_worker(
+            backwrap::supervisor_recovery::run_manager_gated_worker_with_args(
                 &helper,
                 &payload,
+                &payload_args,
                 Duration::from_millis(timeout),
                 namespace,
                 root,
@@ -326,6 +344,46 @@ fn nested_worker(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn manager_worker_preserves_payload_argument_bytes_and_separator() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let payload = vec![
+            OsString::from("--"),
+            OsString::from("pause-after-authorization"),
+            OsString::from(""),
+            OsString::from_vec(vec![0xff, b'x']),
+        ];
+        let mut input = vec![OsString::from("--")];
+        input.extend(payload.iter().cloned());
+        assert_eq!(
+            super::manager_worker_arguments(input.into_iter()),
+            Ok((false, payload))
+        );
+        assert_eq!(
+            super::manager_worker_arguments(
+                [
+                    OsString::from("pause-after-authorization"),
+                    OsString::from("--")
+                ]
+                .into_iter()
+            ),
+            Ok((true, Vec::new()))
+        );
+        for bad in [
+            vec![],
+            vec![OsString::from("unknown")],
+            vec![OsString::from("pause-after-authorization")],
+            vec![
+                OsString::from("pause-after-authorization"),
+                OsString::from("--"),
+                OsString::from("extra"),
+            ],
+        ] {
+            assert!(super::manager_worker_arguments(bad.into_iter()).is_err());
+        }
+    }
+
     #[test]
     fn nonce_validation_rejects_invalid_and_zero() {
         use super::parse_nonce;
