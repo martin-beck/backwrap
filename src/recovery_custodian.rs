@@ -1150,6 +1150,113 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires disposable cgroup, Btrfs and the real custodian executable"]
+    fn execed_custodian_failed_cgroup_fence_never_transfers_journal() -> io::Result<()> {
+        use std::io::Read;
+        use std::os::unix::net::{UnixDatagram, UnixListener};
+        let group_dir = tempfile::Builder::new()
+            .prefix("custodian-fence-error-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT")
+                    .ok_or_else(|| io::Error::other("missing cgroup parent"))?,
+            )?;
+        let group = unsafe { Cgroup::open(group_dir.path()) }?;
+        let parent = tempfile::Builder::new()
+            .prefix("custodian-fence-journal-")
+            .tempdir_in(
+                std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+                    .ok_or_else(|| io::Error::other("missing Btrfs parent"))?,
+            )?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&root) }?;
+        let listener = UnixListener::bind(parent.path().join("status"))?;
+        listener.set_nonblocking(true)?;
+        let (handoff, receiver) = UnixDatagram::pair()?;
+        let (mut manager, manager_fd) = child();
+        let (mut guardian, guardian_fd) = child();
+        let (mut launcher, launcher_fd) = child();
+        let (mut owner, owner_fd) = child();
+        let (mut watchdog, watchdog_fd) = child();
+        let identities = MonitoredIdentities {
+            manager: &manager_fd,
+            guardian: &guardian_fd,
+            launcher: &launcher_fd,
+            owner: &owner_fd,
+            watchdog: &watchdog_fd,
+        };
+        let custodian = unsafe {
+            CustodianProcess::spawn_with_recovery_handoff(
+                Path::new("/backwrap-recovery-custodian"),
+                &group,
+                &identities,
+                &journal,
+                &listener,
+                &handoff,
+                [11; 16],
+                Duration::from_secs(8),
+            )
+        }
+        .map_err(|failure| match *failure {
+            StartError::BeforeSpawn(error) => error,
+            StartError::AfterSpawn { error, process } => {
+                let (child, control) = process.into_parts();
+                let _guard = Process(child);
+                drop(control);
+                error
+            }
+        })?;
+        let (child, mut control) = custodian.into_parts();
+        let mut custodian = Process(child);
+        let mut control = control
+            .take()
+            .ok_or_else(|| io::Error::other("missing control"))?;
+        control.set_read_timeout(Some(Duration::from_secs(10)))?;
+        std::fs::remove_dir(group_dir.path())?;
+        guardian.0.kill()?;
+        wait_child(&mut guardian.0)?;
+        let mut status = [0];
+        control.read_exact(&mut status)?;
+        assert_eq!(status, *b"E");
+        let failure = unsafe {
+            crate::recovery_handoff::receive(&receiver, [11; 16], Duration::from_millis(250))
+        }
+        .unwrap_err();
+        assert_eq!(failure.error.kind(), io::ErrorKind::TimedOut);
+        assert!(failure.descriptors.is_empty());
+        for process in [&mut manager, &mut owner, &mut watchdog] {
+            assert!(!wait_child(&mut process.0)?.success());
+        }
+        assert!(launcher.0.try_wait()?.is_none());
+        assert!(custodian.0.try_wait()?.is_none());
+        assert_child_retains_objects(
+            &custodian.0,
+            &[
+                &root,
+                &root.join("entries"),
+                &root.join("staging"),
+                &root.join("lock"),
+            ],
+        )?;
+        drop(journal);
+        assert_eq!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&root) }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        custodian.0.kill()?;
+        wait_child(&mut custodian.0)?;
+        wait_for_journal_unlock(&root)?;
+        eprintln!("EXECED_CUSTODIAN_FAILED_FENCE_RETAINS_JOURNAL=passed");
+        Ok(())
+    }
+
+    #[test]
     fn writer_fence_attempts_every_identity_after_errors_with_one_deadline() {
         use std::cell::{Cell, RefCell};
         let identities: [OwnedFd; 5] =
