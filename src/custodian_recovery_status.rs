@@ -30,6 +30,16 @@ struct Response {
 /// guardian or other journal writers stopped, that a mount is quiescent, or
 /// that any operation is authorized by this point-in-time observation.
 pub fn observe(mut stream: UnixStream, timeout: Duration) -> io::Result<CustodianStatus> {
+    observe_with(timeout, |remaining, chunk| {
+        stream.set_read_timeout(Some(remaining))?;
+        stream.read(chunk)
+    })
+}
+
+fn observe_with(
+    timeout: Duration,
+    mut read: impl FnMut(Duration, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<CustodianStatus> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .filter(|_| !timeout.is_zero())
@@ -42,9 +52,11 @@ pub fn observe(mut stream: UnixStream, timeout: Duration) -> io::Result<Custodia
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::TimedOut, "custodian status deadline expired")
             })?;
-        stream.set_read_timeout(Some(remaining))?;
         let mut chunk = [0; 256];
-        let count = stream.read(&mut chunk)?;
+        let count = match read(remaining, &mut chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if count == 0 {
             break;
         }
@@ -146,6 +158,37 @@ mod tests {
             observe(client, Duration::ZERO).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn interrupted_read_retries_without_losing_response() {
+        let mut attempts = 0;
+        let status = observe_with(Duration::from_secs(1), |_, chunk| {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                2 => {
+                    let response = br#"{"version":1,"manager_and_group_fenced":true,"recovery_authorized":false}"#;
+                    chunk[..response.len()].copy_from_slice(response);
+                    Ok(response.len())
+                }
+                _ => Ok(0),
+            }
+        }).unwrap();
+        assert_eq!(attempts, 3);
+        assert!(status.manager_and_group_fenced);
+    }
+
+    #[test]
+    fn repeated_interruption_does_not_extend_deadline() {
+        let started = Instant::now();
+        let error = observe_with(Duration::from_millis(20), |remaining, _| {
+            std::thread::sleep(remaining + Duration::from_millis(1));
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
