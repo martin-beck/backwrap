@@ -58,6 +58,9 @@ pub fn decide_release<W: Write>(
 
 /// Check independently observed launch state after readiness and before release.
 /// The callback must fail closed; it does not itself authenticate the peer.
+/// A callback that returns after the deadline cannot release the gate. The
+/// deadline cannot interrupt a callback that blocks, and independent recovery
+/// is required if the callback or the process does not return.
 /// If it unwinds, revocation is attempted before resuming the original panic.
 /// Abort-mode panics and process termination require independent recovery.
 pub fn decide_release_with<W: Write>(
@@ -171,6 +174,13 @@ pub(crate) fn decide_release_with_writer<W: Write>(
                             let _ = gate.revoke();
                             std::panic::resume_unwind(panic);
                         }
+                    }
+                    if started.elapsed() >= timeout {
+                        gate.revoke()?;
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "release verification timed out",
+                        ));
                     }
                     // Recheck HUP before writing, but peer death can race the
                     // write: a separate watchdog must clean up either way.
@@ -550,6 +560,48 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(gate.decision(), GateDecision::Revoked);
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn verification_finishing_after_deadline_revokes_without_releasing() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        send_ready(&mut peer, 42, 3).unwrap();
+        let mut bytes = Vec::new();
+        let mut gate = Gate::new(&mut bytes);
+        let error = decide_release_with(
+            &mut gate,
+            &owner,
+            READY,
+            42,
+            Duration::from_millis(10),
+            |_| {
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(gate.decision(), GateDecision::Revoked);
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn zero_deadline_revokes_without_invoking_verification() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        send_ready(&mut peer, 42, 3).unwrap();
+        let mut bytes = Vec::new();
+        let mut gate = Gate::new(&mut bytes);
+        let error = decide_release_with(&mut gate, &owner, READY, 42, Duration::ZERO, |_| {
+            panic!("verification must not run after the deadline")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(gate.decision(), GateDecision::Revoked);
         assert!(bytes.is_empty());
     }
