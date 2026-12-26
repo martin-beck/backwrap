@@ -633,7 +633,6 @@ mod tests {
         if matches!(run, crate::test_process::Run::Parent) {
             return Ok(());
         }
-        let mut completed_scenarios = Vec::new();
         for scenario in [
             "head",
             "bad-entry",
@@ -888,6 +887,7 @@ mod tests {
             }
         }
 
+        let mut completed_scenarios = Vec::new();
         for scenario in [
             "success",
             "failed",
