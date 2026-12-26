@@ -814,6 +814,13 @@ mod tests {
     fn manager_finalizes_retained_workspace_once() -> io::Result<()> {
         use crate::intent_exchange::{IntentRequester, IntentResponder};
         use std::os::unix::net::UnixStream;
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
 
         for scenario in [
             "success",
@@ -822,6 +829,8 @@ mod tests {
             "lost-response",
             "finalizing-sync",
             "retained-sync",
+            "populated",
+            "busy-unmount",
         ] {
             let parent = tempfile::Builder::new()
                 .prefix("manager-finalize-")
@@ -921,7 +930,29 @@ mod tests {
                     .join()
                     .map_err(|_| io::Error::other("requester panicked"))??;
             }
-            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            assert_eq!(
+                unsafe { ProtectedJournal::open(&journal_path) }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let mut child = if scenario == "populated" || scenario == "busy-unmount" {
+                let mut command = std::process::Command::new("/bin/busybox");
+                command.args(["sleep", "30"]);
+                if scenario == "busy-unmount" {
+                    command.current_dir(&target);
+                }
+                Some(ChildGuard(command.spawn()?))
+            } else {
+                None
+            };
+            if scenario == "populated" {
+                let child = &child.as_ref().unwrap().0;
+                let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(child) }?;
+                unsafe { group.attach_gated_child(&identity, child) }?;
+                assert!(group.populated()?);
+            }
             let result = unsafe {
                 mounted.finalize_retained_with(
                     if scenario == "wrong-cgroup" {
@@ -952,6 +983,7 @@ mod tests {
                 "success" => State::Retained,
                 "failed" => State::FailedRetained,
                 "finalizing-sync" => State::Finalizing,
+                "busy-unmount" => State::Finalizing,
                 "retained-sync" => State::Retained,
                 _ => State::Active,
             };
@@ -971,10 +1003,29 @@ mod tests {
                     Some(crate::transaction_record::InterruptedTransition::Target)
                 );
             }
-            assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+            assert_eq!(
+                unsafe { ProtectedJournal::open(&journal_path) }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
             if matches!(
                 scenario,
-                "wrong-cgroup" | "lost-response" | "finalizing-sync"
+                "wrong-cgroup" | "lost-response" | "finalizing-sync" | "populated"
+            ) {
+                mounted.verify_active_root()?;
+            }
+            if scenario == "busy-unmount" {
+                assert!(mounted.verify_active_root().is_err());
+            }
+            if let Some(child) = child.as_mut() {
+                child.0.kill()?;
+                child.0.wait()?;
+            }
+            if matches!(
+                scenario,
+                "wrong-cgroup" | "lost-response" | "finalizing-sync" | "populated" | "busy-unmount"
             ) {
                 unsafe { mounted.unmount() }?;
             }

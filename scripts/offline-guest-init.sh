@@ -132,7 +132,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         cat /tmp/manager-finalize.log
         grep -q "^test storage_manager::tests::manager_finalizes_retained_workspace_once ... ok$" /tmp/manager-finalize.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-finalize.log || result=1
-        for scenario in success failed wrong-cgroup lost-response finalizing-sync retained-sync; do
+        for scenario in success failed wrong-cgroup lost-response finalizing-sync retained-sync populated busy-unmount; do
             grep -q "^MANAGER_FINALIZE_SCENARIO=$scenario$" /tmp/manager-finalize.log || result=1
         done
     fi
