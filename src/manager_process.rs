@@ -4132,29 +4132,57 @@ mod tests {
                         || scenario == "gated-worker-nested-missing-helper"
                     {
                         unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
+                        eprintln!("GUARDED_NESTED_STAGE=mount-verified");
                         let result = unsafe {
                             guarded
                                 .0
                                 .prepare_nested_worker_helper_once(Duration::from_secs(8))
                         };
                         if scenario == "gated-worker-nested" {
-                            let helper = result?;
+                            let helper = result.map_err(|error| {
+                                io::Error::other(format!("nested helper preparation: {error}"))
+                            })?;
+                            eprintln!("GUARDED_NESTED_STAGE=helper-prepared");
                             assert_eq!(guarded.0.helper_descriptors.len(), 1);
                             let root = format!("/proc/{helper}/root");
                             assert!(
-                                std::fs::metadata(format!("{root}/work/payload-fixture"))?
+                                std::fs::metadata(format!("{root}/work/payload-fixture"))
+                                    .map_err(|error| io::Error::other(format!(
+                                        "nested fixture from helper root: {error}"
+                                    )))?
                                     .is_file()
                             );
                             assert!(
                                 !std::path::Path::new(&format!("{root}{}", journal_path.display()))
                                     .exists()
                             );
-                            let expected = std::fs::metadata(target.join("file"))?;
-                            let actual = std::fs::metadata(format!("{root}/work/file"))?;
-                            use std::os::unix::fs::MetadataExt;
-                            assert_eq!(
-                                (actual.dev(), actual.ino()),
-                                (expected.dev(), expected.ino())
+                            let namespace_path = format!(
+                                "/proc/{}/ns/mnt",
+                                guarded.0.gated_worker.as_ref().unwrap().child.id()
+                            );
+                            let namespace = std::fs::File::open(namespace_path)?;
+                            use std::os::unix::process::CommandExt;
+                            let status = unsafe {
+                                Command::new("/usr/bin/test")
+                                    .arg(target.join("file"))
+                                    .arg("-ef")
+                                    .arg(format!("{root}/work/file"))
+                                    .pre_exec(move || {
+                                        if libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS)
+                                            != 0
+                                        {
+                                            return Err(io::Error::last_os_error());
+                                        }
+                                        Ok(())
+                                    })
+                                    .status()
+                            }
+                            .map_err(|error| {
+                                io::Error::other(format!("nested workspace comparison: {error}"))
+                            })?;
+                            assert!(
+                                status.success(),
+                                "nested workspace does not match manager mount"
                             );
                             let bytes = std::fs::read(format!("/proc/{helper}/cmdline"))?;
                             let fields: Vec<_> = bytes.split(|byte| *byte == 0).collect();
@@ -4169,7 +4197,9 @@ mod tests {
                                 &fields[fields.len() - expected.len() - 1..fields.len() - 1],
                                 expected.as_slice()
                             );
-                            assert!(!target.join("payload-ran").exists());
+                            assert!(
+                                !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
+                            );
                             std::thread::sleep(Duration::from_secs(9));
                             assert!(
                                 guarded
@@ -4187,7 +4217,9 @@ mod tests {
                                 revents: 0,
                             };
                             assert_eq!(unsafe { libc::poll(&mut watched, 1, 0) }, 0);
-                            assert!(!target.join("payload-ran").exists());
+                            assert!(
+                                !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
+                            );
                             eprintln!("GUARDED_NESTED_DELAYED_GATE_RETAINED=passed");
                             eprintln!("GUARDED_NESTED_HELPER_GATE_CLOSED=passed");
                         } else {
