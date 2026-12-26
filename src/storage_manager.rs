@@ -43,6 +43,48 @@ pub struct ManagerConstructionError {
     pub journal: ProtectedJournal,
 }
 
+/// A terminal finalization failure with its last attempted stage.
+#[derive(Debug)]
+pub struct ManagerFinalizationError {
+    pub stage: ManagerFinalizationStage,
+    pub source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerFinalizationStage {
+    Precheck,
+    ActiveFailed,
+    Finalizing,
+    Unmount,
+    Retained,
+}
+
+impl std::fmt::Display for ManagerFinalizationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "manager finalization failed at {:?}; retain authority and reconcile: {}",
+            self.stage, self.source
+        )
+    }
+}
+
+impl std::error::Error for ManagerFinalizationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn finalization_error(
+    stage: ManagerFinalizationStage,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> ManagerFinalizationError {
+    ManagerFinalizationError {
+        stage,
+        source: Box::new(source),
+    }
+}
+
 impl StorageManager {
     /// Retain an existing journal as the sole manager writer.
     ///
@@ -353,7 +395,7 @@ impl ManagedWorkspace<'_> {
         &mut self,
         cgroup: &Cgroup,
         succeeded: bool,
-    ) -> Result<(), crate::transaction_record::PublishError> {
+    ) -> Result<(), ManagerFinalizationError> {
         // SAFETY: this wrapper retains the caller's full obligations.
         unsafe { self.finalize_retained_with(cgroup, succeeded, &mut |_, _| Ok(())) }
     }
@@ -363,25 +405,43 @@ impl ManagedWorkspace<'_> {
         cgroup: &Cgroup,
         succeeded: bool,
         inject: &mut impl FnMut(State, crate::transaction_record::Stage) -> io::Result<()>,
-    ) -> Result<(), crate::transaction_record::PublishError> {
+    ) -> Result<(), ManagerFinalizationError> {
         if self.finalization_attempted {
-            return Err(io::Error::other("manager finalization already attempted").into());
+            return Err(finalization_error(
+                ManagerFinalizationStage::Precheck,
+                io::Error::other("manager finalization already attempted"),
+            ));
         }
         self.finalization_attempted = true;
         if !self.active_responded {
-            return Err(io::Error::other("active publication response is unresolved").into());
+            return Err(finalization_error(
+                ManagerFinalizationStage::Precheck,
+                io::Error::other("active publication response is unresolved"),
+            ));
         }
         let journal = self.mounted.journal();
-        journal.verify_cgroup_identity(cgroup)?;
-        if journal.pending_transition()?.is_some()
+        journal
+            .verify_cgroup_identity(cgroup)
+            .map_err(|error| finalization_error(ManagerFinalizationStage::Precheck, error))?;
+        if journal
+            .pending_transition()
+            .map_err(|error| finalization_error(ManagerFinalizationStage::Precheck, error))?
+            .is_some()
             || journal
-                .head_position()?
+                .head_position()
+                .map_err(|error| finalization_error(ManagerFinalizationStage::Precheck, error))?
                 .is_none_or(|head| head.sequence != 1 || head.record.state != State::Active)
-            || cgroup.populated()?
+            || cgroup
+                .populated()
+                .map_err(|error| finalization_error(ManagerFinalizationStage::Precheck, error))?
         {
-            return Err(io::Error::other("manager finalization preconditions unresolved").into());
+            return Err(finalization_error(
+                ManagerFinalizationStage::Precheck,
+                io::Error::other("manager finalization preconditions unresolved"),
+            ));
         }
-        self.verify_active_root()?;
+        self.verify_active_root()
+            .map_err(|error| finalization_error(ManagerFinalizationStage::Precheck, error))?;
         if !succeeded {
             // SAFETY: the caller accepts the same exclusive-writer obligations.
             unsafe {
@@ -389,7 +449,8 @@ impl ManagedWorkspace<'_> {
                     .append_mounted_intent_with(State::ActiveFailed, &mut |stage| {
                         inject(State::ActiveFailed, stage)
                     })
-            }?;
+            }
+            .map_err(|error| finalization_error(ManagerFinalizationStage::ActiveFailed, error))?;
         }
         let finalizing = if succeeded {
             State::Finalizing
@@ -400,9 +461,11 @@ impl ManagedWorkspace<'_> {
         unsafe {
             self.mounted
                 .append_mounted_intent_with(finalizing, &mut |stage| inject(finalizing, stage))
-        }?;
+        }
+        .map_err(|error| finalization_error(ManagerFinalizationStage::Finalizing, error))?;
         // SAFETY: the caller independently established mount quiescence.
-        unsafe { self.mounted.unmount() }?;
+        unsafe { self.mounted.unmount() }
+            .map_err(|error| finalization_error(ManagerFinalizationStage::Unmount, error))?;
         let retained = if succeeded {
             State::Retained
         } else {
@@ -411,9 +474,11 @@ impl ManagedWorkspace<'_> {
         // SAFETY: the caller protects the unmounted layer and journal.
         unsafe {
             self.mounted
-                .unmounted_journal_mut()?
+                .unmounted_journal_mut()
+                .map_err(|error| finalization_error(ManagerFinalizationStage::Retained, error))?
                 .append_with(retained, &mut |stage| inject(retained, stage))
-        }?;
+        }
+        .map_err(|error| finalization_error(ManagerFinalizationStage::Retained, error))?;
         Ok(())
     }
 
@@ -978,6 +1043,24 @@ mod tests {
                 matches!(scenario, "success" | "failed"),
                 "{scenario}"
             );
+            if scenario == "busy-unmount" {
+                let error = result.as_ref().unwrap_err();
+                assert_eq!(error.stage, ManagerFinalizationStage::Unmount);
+                assert_eq!(
+                    error
+                        .source
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error),
+                    Some(libc::EBUSY)
+                );
+                assert!(error.to_string().contains("retain authority and reconcile"));
+                let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+                assert!(
+                    mountinfo
+                        .lines()
+                        .any(|line| line.split_whitespace().nth(4) == target.to_str())
+                );
+            }
             assert!(unsafe { mounted.finalize_retained_once(&group, true) }.is_err());
             let expected_state = match scenario {
                 "success" => State::Retained,
