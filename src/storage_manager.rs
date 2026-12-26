@@ -887,6 +887,7 @@ mod tests {
             }
         }
 
+        let namespace = PrivateMountNamespace::enter()?;
         let mut completed_scenarios = Vec::new();
         for scenario in [
             "success",
@@ -941,7 +942,6 @@ mod tests {
             let mut manager =
                 unsafe { StorageManager::from_initialized_journal(journal, "finalize".into()) }
                     .map_err(|failure| failure.error)?;
-            let namespace = PrivateMountNamespace::enter()?;
             let parent_fd = std::fs::File::open(parent.path())?;
             let source_fd = std::fs::File::open(&source)?;
             unsafe { manager.prepare_layer(&parent_fd, "overlay") }?;
