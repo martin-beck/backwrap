@@ -149,6 +149,16 @@ pub struct RetainedHelper {
 }
 
 impl RetainedHelper {
+    /// Duplicate and validate a retained pidfd without consuming the original
+    /// recovery handle. This does not authenticate its sender.
+    pub(crate) fn duplicate_for_trace(pidfd: BorrowedFd<'_>, target: u32) -> io::Result<Self> {
+        verify_pidfd_target(&pidfd, target)?;
+        Ok(Self {
+            pidfd: pidfd.try_clone_to_owned()?,
+            outer_pid: target,
+        })
+    }
+
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.pidfd.as_fd()
     }
@@ -473,6 +483,37 @@ pub(crate) fn pidfd_target(pidfd: &impl AsFd) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_duplicate_rejects_bad_identity_and_preserves_original() -> io::Result<()> {
+        use std::os::fd::FromRawFd;
+        let invalid = tempfile::tempfile()?;
+        assert!(RetainedHelper::duplicate_for_trace(invalid.as_fd(), std::process::id()).is_err());
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let identity = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        assert!(
+            RetainedHelper::duplicate_for_trace(identity.as_fd(), std::process::id() + 1).is_err()
+        );
+        let duplicate = RetainedHelper::duplicate_for_trace(identity.as_fd(), std::process::id())?;
+        verify_pidfd_target(&identity, std::process::id())?;
+        verify_pidfd_target(&duplicate.as_fd(), std::process::id())?;
+        drop(duplicate);
+        verify_pidfd_target(&identity, std::process::id())?;
+        let mut child = std::process::Command::new("/bin/true").spawn()?;
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
+        if raw < 0 {
+            let _ = child.wait();
+            return Err(io::Error::last_os_error());
+        }
+        let dead = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        let pid = child.id();
+        child.wait()?;
+        assert!(RetainedHelper::duplicate_for_trace(dead.as_fd(), pid).is_err());
+        Ok(())
+    }
 
     #[test]
     fn generic_descriptor_transfer_preserves_open_file_description() {
