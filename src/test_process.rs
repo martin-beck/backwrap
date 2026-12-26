@@ -208,6 +208,73 @@ fn forked_child_retains_cloexec_lock_until_exit() -> io::Result<()> {
 }
 
 #[test]
+fn forked_child_retains_rejected_handoff_lock_until_exit() -> io::Result<()> {
+    use crate::recovery_handoff::{receive, send};
+    use crate::transaction_record::ProtectedJournal;
+    use std::os::unix::net::UnixDatagram;
+
+    let run = run_isolated("test_process::forked_child_retains_rejected_handoff_lock_until_exit")?;
+    if matches!(run, Run::Parent) {
+        return Ok(());
+    }
+    let parent = tempfile::tempdir()?;
+    let root = parent.path().join("journal");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(root.join("entries"))?;
+    std::fs::create_dir(root.join("staging"))?;
+    std::fs::write(root.join("lock"), b"")?;
+    let journal = unsafe { ProtectedJournal::open(&root) }?;
+    let bundle = journal.duplicate_for_custodian()?;
+    let (sender, receiver) = UnixDatagram::pair()?;
+    send(&sender, [7; 16], bundle.as_fds())?;
+    let rejected = unsafe { receive(&receiver, [8; 16], Duration::from_secs(1)) }.unwrap_err();
+    assert_eq!(rejected.error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(rejected.descriptors.len(), 4);
+    let (control, child_control) = UnixDatagram::pair()?;
+    control.set_read_timeout(Some(Duration::from_secs(3)))?;
+    child_control.set_read_timeout(Some(Duration::from_secs(3)))?;
+    // SAFETY: this isolated helper has no other test threads, and the child
+    // performs only async-signal-safe syscalls before exiting.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        unsafe {
+            let fd = child_control.as_raw_fd();
+            libc::send(fd, b"R".as_ptr().cast(), 1, 0);
+            let mut byte = 0u8;
+            libc::recv(fd, (&mut byte as *mut u8).cast(), 1, 0);
+            libc::_exit(0);
+        }
+    }
+    let mut child_guard = ChildGuard(Some(pid));
+    drop(child_control);
+    let mut marker = [0];
+    control.recv(&mut marker)?;
+    assert_eq!(marker, *b"R");
+    drop(bundle);
+    drop(journal);
+    drop(rejected);
+    assert_eq!(
+        unsafe { ProtectedJournal::open(&root) }
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    control.send(b"X")?;
+    let mut status = 0;
+    // SAFETY: pid is our forked child; ChildGuard reaps it on every exit path.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    child_guard.0 = None;
+    assert!(libc::WIFEXITED(status));
+    assert_eq!(libc::WEXITSTATUS(status), 0);
+    assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
+    run.finish()
+}
+
+#[test]
 fn isolated_unknown_test_cannot_succeed() {
     assert!(run_isolated("test_process::no_such_test").is_err());
 }
