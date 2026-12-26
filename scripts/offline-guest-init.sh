@@ -107,6 +107,13 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         fi
     fi
     if [ "$result" -eq 0 ]; then
+        TMPDIR=/btrfs /identity-test --exact transaction_record::tests::authorization_rejects_replaced_entries_before_callback --nocapture > /tmp/authorization-journal-identity.log 2>&1 || result=$?
+        cat /tmp/authorization-journal-identity.log
+        grep -q "^test transaction_record::tests::authorization_rejects_replaced_entries_before_callback ... ok$" /tmp/authorization-journal-identity.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/authorization-journal-identity.log || result=1
+        if [ "$result" -eq 0 ]; then echo "JOURNAL_AUTHORIZATION_IDENTITY=passed"; fi
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --exact recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence --ignored --nocapture > /tmp/journal-layout.log 2>&1 || result=$?
         cat /tmp/journal-layout.log
         grep -q "^test recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence ... ok$" /tmp/journal-layout.log || result=1
