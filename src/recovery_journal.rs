@@ -1,0 +1,162 @@
+// Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+//! No-clobber creation of a service-owned journal layout.
+//! Creation alone does not establish a recovery authority or exclude writers.
+
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+/// A created layout remains on disk on every outcome; no cleanup is implied.
+pub struct CreatedJournal {
+    root: PathBuf,
+}
+
+impl CreatedJournal {
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// Create an empty, private journal layout without replacing an existing entry.
+/// An error can leave any prefix of the layout behind; retain it for inspection.
+///
+/// # Safety
+/// The service must exclusively control the parent and its ancestors, prevent
+/// mounts, renames and all noncooperating access for the entire operation, and
+/// authenticate the intended parent. Permissions do not fence same-UID or
+/// privileged processes. This function neither authenticates writers nor
+/// establishes restart recovery, durable publication or payload authority.
+pub unsafe fn create(parent: &Path, name: &str) -> io::Result<CreatedJournal> {
+    create_with(parent, name, &mut |_| Ok(()))
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Root,
+    Entries,
+    Staging,
+    Lock,
+}
+
+fn create_with(
+    parent: &Path,
+    name: &str,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> io::Result<CreatedJournal> {
+    if !parent.is_absolute()
+        || !matches!(Path::new(name).components().collect::<Vec<_>>().as_slice(), [Component::Normal(component)] if *component == std::ffi::OsStr::new(name))
+        || name == "."
+        || name == ".."
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected absolute parent and single journal name",
+        ));
+    }
+    let root = parent.join(name);
+    std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+    inject(Stage::Root)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("entries"))?;
+    inject(Stage::Entries)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("staging"))?;
+    inject(Stage::Staging)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root.join("lock"))?;
+    inject(Stage::Lock)?;
+    Ok(CreatedJournal { root })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn creates_private_layout_and_never_replaces_existing_root() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let created = unsafe { create(parent.path(), "transaction") }?;
+        assert_eq!(
+            std::fs::metadata(created.path())?.permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(
+            std::fs::metadata(created.path().join("lock"))?
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        assert!(created.path().join("entries").is_dir());
+        assert!(created.path().join("staging").is_dir());
+        std::fs::write(created.path().join("lock"), b"evidence")?;
+        assert_eq!(
+            unsafe { create(parent.path(), "transaction") }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(created.path().join("lock"))?, b"evidence");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_names_and_relative_parent() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        for name in ["", ".", "..", "a/b", "a/", "/absolute"] {
+            assert_eq!(
+                unsafe { create(parent.path(), name) }.err().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            unsafe { create(Path::new("relative"), "name") }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_creation_preserves_every_created_artifact_and_rejects_retry() -> io::Result<()> {
+        for failed in 0..4 {
+            let parent = tempfile::tempdir()?;
+            let mut observed = 0;
+            let result = create_with(parent.path(), "transaction", &mut |_| {
+                let current = observed;
+                observed += 1;
+                if current == failed {
+                    Err(io::Error::other("injected interruption"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+            let root = parent.path().join("transaction");
+            assert!(root.is_dir());
+            assert_eq!(root.join("entries").exists(), failed >= 1);
+            assert_eq!(root.join("staging").exists(), failed >= 2);
+            assert_eq!(root.join("lock").exists(), failed >= 3);
+            assert_eq!(
+                unsafe { create(parent.path(), "transaction") }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+        Ok(())
+    }
+}
