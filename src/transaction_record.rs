@@ -3847,6 +3847,7 @@ mod tests {
                 serde_json::from_slice(&original_intent).map_err(io::Error::other)?;
             conflict.previous.record.transaction_id = "other".into();
             conflict.target.record.transaction_id = "other".into();
+            conflict.validate()?;
             std::fs::write(
                 &intent_path,
                 serde_json::to_vec(&conflict).map_err(io::Error::other)?,
