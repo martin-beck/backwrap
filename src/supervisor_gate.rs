@@ -588,4 +588,21 @@ mod tests {
         assert_eq!(gate.decision(), GateDecision::Revoked);
         assert!(bytes.is_empty());
     }
+
+    #[test]
+    fn zero_deadline_revokes_without_invoking_verification() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        send_ready(&mut peer, 42, 3).unwrap();
+        let mut bytes = Vec::new();
+        let mut gate = Gate::new(&mut bytes);
+        let error = decide_release_with(&mut gate, &owner, READY, 42, Duration::ZERO, |_| {
+            panic!("verification must not run after the deadline")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(gate.decision(), GateDecision::Revoked);
+        assert!(bytes.is_empty());
+    }
 }
