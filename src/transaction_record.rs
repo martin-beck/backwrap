@@ -62,6 +62,30 @@ impl RetainedJournalDescriptors {
             self.lock.as_fd(),
         ]
     }
+
+    /// Observe the retained journal without resolving an intent. This may block
+    /// on filesystem I/O and must not run in a supervision loop. It does not
+    /// authenticate the bundle, exclude writers, or authorize recovery. The
+    /// caller must protect every alias and ensure quiescence throughout; the
+    /// result is not an atomic snapshot in the presence of concurrent writes.
+    pub fn inspect_pending_transition(&self) -> io::Result<Option<InterruptedTransition>> {
+        let Some(intent) = read_pending_transition_at(&self.root)? else {
+            return Ok(None);
+        };
+        let (sequence, record) = discover_journal_at(&self.entries)?
+            .ok_or_else(|| io::Error::other("journal is empty"))?;
+        let head = JournalPosition { sequence, record };
+        if head == intent.previous {
+            Ok(Some(InterruptedTransition::Previous))
+        } else if head == intent.target {
+            Ok(Some(InterruptedTransition::Target))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal position conflicts with intent",
+            ))
+        }
+    }
 }
 
 /// A durable description of a journal publication, not evidence that the
@@ -797,41 +821,9 @@ impl ProtectedJournal {
     /// Read a bounded pending transition. Its contents are not authority.
     pub fn pending_transition(&self) -> io::Result<Option<TransitionIntent>> {
         self.verify_observed_directories()?;
-        let file = match rustix::fs::openat(
-            &self.root_fd,
-            "transition-intent.json",
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::NONBLOCK
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        ) {
-            Ok(file) => std::fs::File::from(file),
-            Err(error) if error == rustix::io::Errno::NOENT => {
-                self.verify_observed_directories()?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "intent is not a regular file",
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_RECORD_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "intent exceeds size limit",
-            ));
-        }
-        let intent: TransitionIntent = serde_json::from_slice(&bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid transition intent"))?;
-        intent.validate()?;
+        let intent = read_pending_transition_at(&self.root_fd)?;
         self.verify_observed_directories()?;
-        Ok(Some(intent))
+        Ok(intent)
     }
 
     /// Compare a pending transition with the current exact journal position.
@@ -1567,6 +1559,41 @@ pub fn read(path: &Path) -> io::Result<Record> {
     })?;
     record.validate()?;
     Ok(record)
+}
+
+#[cfg(target_os = "linux")]
+fn read_pending_transition_at(root: &impl AsFd) -> io::Result<Option<TransitionIntent>> {
+    let file = match rustix::fs::openat(
+        root,
+        "transition-intent.json",
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(file) => std::fs::File::from(file),
+        Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "intent is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "intent exceeds size limit",
+        ));
+    }
+    let intent: TransitionIntent = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid transition intent"))?;
+    intent.validate()?;
+    Ok(Some(intent))
 }
 
 #[cfg(target_os = "linux")]
@@ -3766,6 +3793,61 @@ mod tests {
         drop(descriptors);
         assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
         run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_descriptors_inspect_interrupted_positions_and_reject_bad_evidence() -> io::Result<()>
+    {
+        for stage in [Stage::Write, Stage::DirectorySync] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }.map_err(io::Error::other)?;
+            let descriptors = journal.duplicate_for_custodian()?;
+            assert_eq!(descriptors.inspect_pending_transition()?, None);
+            let mut gate = OneShotTransitionAuthorizer::new(|_: &TransitionIntent| Ok(()));
+            let result = unsafe {
+                journal.append_authorized_once_with(State::Active, &mut gate, &mut |at| {
+                    if at == stage {
+                        Err(io::Error::other("injected publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            assert!(result.is_err());
+            let expected = if stage == Stage::Write {
+                InterruptedTransition::Previous
+            } else {
+                InterruptedTransition::Target
+            };
+            assert_eq!(descriptors.inspect_pending_transition()?, Some(expected));
+            drop(journal);
+            let moved = parent.path().join("moved");
+            std::fs::rename(&root, &moved)?;
+            std::fs::create_dir(&root)?;
+            assert_eq!(descriptors.inspect_pending_transition()?, Some(expected));
+            let intent = moved.join("transition-intent.json");
+            std::fs::write(&intent, b"invalid")?;
+            assert_eq!(
+                descriptors.inspect_pending_transition().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            std::fs::write(&intent, vec![b'x'; MAX_RECORD_SIZE as usize + 1])?;
+            assert_eq!(
+                descriptors.inspect_pending_transition().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            std::fs::remove_file(&intent)?;
+            std::os::unix::fs::symlink("entries", &intent)?;
+            assert!(descriptors.inspect_pending_transition().is_err());
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
