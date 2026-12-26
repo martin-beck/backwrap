@@ -1162,6 +1162,41 @@ mod tests {
         mounted.verify_active_root()?;
         assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         assert_eq!(std::fs::read(target.join("file"))?, b"original");
+        let export_directory = parent.path().join("exports");
+        std::fs::create_dir(&export_directory)?;
+        let unrelated = std::fs::File::open(&source)?;
+        assert!(
+            unsafe {
+                crate::result_image::ManagerExportOwner::create(
+                    &mut mounted,
+                    unrelated,
+                    &export_directory,
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&export_directory)?.count(), 0);
+        mounted.verify_active_root()?;
+        let export = unsafe {
+            crate::result_image::ManagerExportOwner::create(
+                &mut mounted,
+                std::fs::File::open(&target)?,
+                &export_directory,
+            )
+        }?;
+        let mut export = match export.into_published() {
+            Ok(_) => return Err(io::Error::other("unpublished manager export was accepted")),
+            Err(owner) => *owner,
+        };
+        assert_eq!(
+            export.export().phase(),
+            crate::result_image::ExportPhase::Staged
+        );
+        let (held_mount, exporter) = export.into_parts();
+        assert_eq!(exporter.phase(), crate::result_image::ExportPhase::Staged);
+        held_mount.verify_active_root()?;
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        drop(exporter);
         let nested = target.join("nested");
         std::fs::create_dir(&nested)?;
         rustix::mount::mount(

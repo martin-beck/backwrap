@@ -102,6 +102,113 @@ pub struct PublishedFixtureExport<'a, 'b, 'c> {
     inspected: InspectedImage,
 }
 
+/// Retains a managed workspace while exporting its observed active root.
+/// The borrow does not prevent independent aliases or establish quiescence.
+///
+/// ```compile_fail
+/// # fn example(workspace: &mut backwrap::storage_manager::ManagedWorkspace<'_>, source: std::fs::File, directory: &std::path::Path) {
+/// let held = unsafe { backwrap::result_image::ManagerExportOwner::create(workspace, source, directory) }.unwrap();
+/// unsafe { workspace.unmount() }.unwrap();
+/// drop(held);
+/// # }
+/// ```
+#[must_use = "retain workspace and independent recovery authority until safe"]
+pub struct ManagerExportOwner<'a, 'b> {
+    workspace: &'a mut crate::storage_manager::ManagedWorkspace<'b>,
+    export: ExportOwner,
+}
+
+/// A published image and its retained manager after releasing the source root.
+/// This does not establish crash recovery or authorize finalization.
+#[must_use = "retain workspace and independent recovery authority until safe"]
+pub struct PublishedManagerExport<'a, 'b> {
+    workspace: &'a mut crate::storage_manager::ManagedWorkspace<'b>,
+    stage: StagedImage,
+    inspected: InspectedImage,
+}
+
+impl<'a, 'b> ManagerExportOwner<'a, 'b> {
+    /// Create an exporter after observing that the source is the manager root.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::create`; authenticate the manager
+    /// and paths, exclude writable aliases and mount changes, independently
+    /// establish quiescence, and retain fencing and recovery across failures.
+    /// Prevent independent aliases from outliving their required protections.
+    /// Dropping this owner, including during unwinding, drops its exporter
+    /// handles without resolving an incomplete or ambiguous publication.
+    pub unsafe fn create(
+        workspace: &'a mut crate::storage_manager::ManagedWorkspace<'b>,
+        source: File,
+        directory: &Path,
+    ) -> io::Result<Self> {
+        workspace.verify_active_root()?;
+        if !crate::overlay_mount::same_live_directory(&source, &workspace.mounted_root()?)? {
+            return Err(io::Error::other(
+                "export source is not the manager active workspace root",
+            ));
+        }
+        // SAFETY: the caller accepts the same protected, quiescent source obligations.
+        let export = unsafe { ExportOwner::create(source, directory) }?;
+        Ok(Self { workspace, export })
+    }
+
+    /// Borrow the exporter while retaining the manager workspace.
+    pub fn export(&mut self) -> &mut ExportOwner {
+        &mut self.export
+    }
+
+    /// Release the source handle only after publication and detached cleanup.
+    /// An error returns the entire owner without releasing its retained handles.
+    /// This does not close independent source or mount aliases.
+    pub fn into_published(self) -> Result<PublishedManagerExport<'a, 'b>, Box<Self>> {
+        if self.export.phase != ExportPhase::Published
+            || self.export.loop_device.is_some()
+            || self.export.mount_target.is_some()
+            || self.export.copy.is_some()
+            || self.export.inspected.is_none()
+        {
+            return Err(Box::new(self));
+        }
+        let Self { workspace, export } = self;
+        let ExportOwner {
+            source,
+            stage,
+            inspected,
+            ..
+        } = export;
+        drop(source);
+        Ok(PublishedManagerExport {
+            workspace,
+            stage,
+            inspected: inspected.expect("published image has inspection evidence"),
+        })
+    }
+
+    /// Return the workspace and exporter without cleanup or authorization.
+    pub fn into_parts(
+        self,
+    ) -> (
+        &'a mut crate::storage_manager::ManagedWorkspace<'b>,
+        ExportOwner,
+    ) {
+        (self.workspace, self.export)
+    }
+}
+
+impl<'a, 'b> PublishedManagerExport<'a, 'b> {
+    /// Return the retained workspace and evidence without authorizing cleanup.
+    pub fn into_parts(
+        self,
+    ) -> (
+        &'a mut crate::storage_manager::ManagedWorkspace<'b>,
+        StagedImage,
+        InspectedImage,
+    ) {
+        (self.workspace, self.stage, self.inspected)
+    }
+}
+
 impl<'a, 'b, 'c> FixtureExportOwner<'a, 'b, 'c> {
     /// Create an exporter after observing that the source is the fixture root.
     ///
