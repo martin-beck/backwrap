@@ -2362,6 +2362,9 @@ pub(crate) fn validate_stream_descriptor(fd: BorrowedFd<'_>) -> io::Result<()> {
 /// Input descriptors are duplicated before being converted to owned handles.
 /// Correct operation still depends on a trusted launcher and protected paths.
 pub fn child_main() -> io::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--recovery-only")) {
+        return recovery_only_child();
+    }
     let mut args = std::env::args_os().skip(1);
     let mut parse_fd = || {
         args.next()
@@ -2601,6 +2604,49 @@ pub fn child_main() -> io::Result<()> {
         hold(&(mounted, group, retained_group, responder));
     }
     hold(&mounted)
+}
+
+/// Acquire fresh process-owned journal custody without authorizing any writes.
+/// This diagnostic mode assumes trusted paths and a protected parent channel;
+/// it does not fence other writers or establish restart recovery authority.
+fn recovery_only_child() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(2);
+    let fd = args
+        .next()
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|value| *value >= 3)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid recovery channel"))?;
+    let root = args
+        .next()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid journal path"))?;
+    if args.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unexpected recovery arguments",
+        ));
+    }
+    let channel = duplicate_channel(fd)?;
+    // The launcher gives this mode sole ownership of the inherited endpoint.
+    // Keep only the validated duplicate, which is already close-on-exec.
+    if unsafe { libc::close(fd) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: this internal diagnostic entrypoint requires a trusted launcher
+    // to protect the journal paths and exclude unrelated writers.
+    let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&root) }?;
+    // The status conveys no authority; loss or hostile input retains custody.
+    let _ = unsafe {
+        libc::send(
+            channel.as_raw_fd(),
+            b"R".as_ptr().cast(),
+            1,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    hold(&journal)
 }
 
 #[cfg(test)]
