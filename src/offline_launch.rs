@@ -593,13 +593,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
                 Ok(())
             },
         );
-        let recovery = &evidence.recovery;
-        let complete = evidence.exchange.is_ok()
-            && matches!((&recovery.wait, &recovery.reaped_status),
-                (Ok(wait), Some(reaped)) if wait.success() && wait == reaped)
-            && recovery.termination_error.is_none()
-            && recovery.cgroup_cleanup.is_ok()
-            && matches!(&evidence.watchdog_result, Some(Ok(_)));
+        let complete = evidence.completed_outcome().is_ok();
         self.evidence = Some(evidence);
         if complete {
             Ok(())
@@ -665,25 +659,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         let evidence = self.evidence.as_ref().ok_or_else(|| {
             io::Error::other("launch observations are unavailable; retain authority")
         })?;
-        let recovery = &evidence.recovery;
-        if evidence.exchange.is_err()
-            || !matches!((&recovery.wait, &recovery.reaped_status),
-                (Ok(wait), Some(reaped)) if wait.success() && wait == reaped)
-            || recovery.termination_error.is_some()
-            || recovery.cgroup_cleanup.is_err()
-        {
-            return Err(
-                io::Error::other("launch observations are incomplete; retain authority").into(),
-            );
-        }
-        let succeeded = match &evidence.watchdog_result {
-            Some(Ok(outcome)) => outcome.success(),
-            _ => {
-                return Err(
-                    io::Error::other("payload outcome is unknown; retain authority").into(),
-                );
-            }
-        };
+        let succeeded = evidence.completed_outcome()?.success();
         if self.workspace.journal().head()?.as_ref() != Some(&self.active_record) {
             return Err(io::Error::other("active journal changed; retain authority").into());
         }

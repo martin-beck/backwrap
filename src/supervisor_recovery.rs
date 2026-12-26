@@ -5610,6 +5610,42 @@ pub struct WatchdogExchangeEvidence {
     pub watchdog_result: Option<io::Result<WatchdogOutcome>>,
 }
 
+impl WatchdogExchangeEvidence {
+    /// Return an outcome only when the exchange, direct-child wait and reap,
+    /// and cgroup cleanup observations all completed consistently.
+    ///
+    /// This does not authenticate the result, establish mount quiescence,
+    /// prevent later cgroup migration, or authorize finalization or recovery.
+    pub fn completed_outcome(&self) -> io::Result<&WatchdogOutcome> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let recovery = &self.recovery;
+        if self.exchange.is_err()
+            || !matches!((&recovery.wait, &recovery.reaped_status),
+                (Ok(wait), Some(reaped)) if wait.success() && wait == reaped)
+            || recovery.termination_error.is_some()
+            || recovery.cgroup_cleanup.is_err()
+        {
+            return Err(io::Error::other(
+                "launch observations are incomplete; retain recovery authority",
+            ));
+        }
+        match self.watchdog_result.as_ref() {
+            Some(Ok(outcome))
+                if [outcome.payload_status, outcome.worker_status]
+                    .into_iter()
+                    .map(ExitStatusExt::into_raw)
+                    .all(|status| libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) =>
+            {
+                Ok(outcome)
+            }
+            _ => Err(io::Error::other(
+                "payload outcome is unknown; retain recovery authority",
+            )),
+        }
+    }
+}
+
 /// Separate observations from watchdog recovery and its terminal payload result.
 /// Neither observation alone authorizes unmounting or proves crash recovery.
 #[must_use = "inspect both watchdog recovery and payload result"]
@@ -6089,6 +6125,74 @@ fn wait_and_recover_evidence_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completed_outcome_requires_consistent_exchange_and_recovery() {
+        use super::{WatchdogExchangeEvidence, WatchdogOutcome, WatchdogRecoveryEvidence};
+        use std::{io, os::unix::process::ExitStatusExt};
+
+        let status = |code| std::process::ExitStatus::from_raw(code << 8);
+        let mut evidence = WatchdogExchangeEvidence {
+            exchange: Ok(()),
+            recovery: WatchdogRecoveryEvidence {
+                wait: Ok(status(0)),
+                termination_error: None,
+                reaped_status: Some(status(0)),
+                cgroup_cleanup: Ok(()),
+            },
+            watchdog_result: Some(Ok(WatchdogOutcome {
+                payload_status: status(0),
+                worker_status: status(0),
+            })),
+        };
+        assert!(evidence.completed_outcome().unwrap().success());
+        evidence
+            .watchdog_result
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .payload_status = status(1);
+        assert!(!evidence.completed_outcome().unwrap().success());
+        for raw in [0x7f, 0xffff] {
+            let outcome = evidence.watchdog_result.as_mut().unwrap().as_mut().unwrap();
+            outcome.payload_status = std::process::ExitStatus::from_raw(raw);
+            outcome.worker_status = status(0);
+            assert!(evidence.completed_outcome().is_err());
+            let outcome = evidence.watchdog_result.as_mut().unwrap().as_mut().unwrap();
+            outcome.payload_status = status(0);
+            outcome.worker_status = std::process::ExitStatus::from_raw(raw);
+            assert!(evidence.completed_outcome().is_err());
+        }
+        let outcome = evidence.watchdog_result.as_mut().unwrap().as_mut().unwrap();
+        outcome.payload_status = std::process::ExitStatus::from_raw(libc::SIGKILL);
+        outcome.worker_status = status(0);
+        assert!(!evidence.completed_outcome().unwrap().success());
+        evidence.exchange = Err(io::Error::other("exchange"));
+        assert!(evidence.completed_outcome().is_err());
+        evidence.exchange = Ok(());
+        evidence.recovery.wait = Err(io::Error::other("wait"));
+        assert!(evidence.completed_outcome().is_err());
+        evidence.recovery.wait = Ok(status(1));
+        evidence.recovery.reaped_status = Some(status(1));
+        assert!(evidence.completed_outcome().is_err());
+        evidence.recovery.wait = Ok(status(0));
+        evidence.recovery.reaped_status = Some(status(1));
+        assert!(evidence.completed_outcome().is_err());
+        evidence.recovery.reaped_status = None;
+        assert!(evidence.completed_outcome().is_err());
+        evidence.recovery.reaped_status = Some(status(0));
+        evidence.recovery.termination_error = Some(io::Error::other("termination"));
+        assert!(evidence.completed_outcome().is_err());
+        evidence.recovery.termination_error = None;
+        evidence.recovery.cgroup_cleanup = Err(io::Error::other("cleanup"));
+        assert!(evidence.completed_outcome().is_err());
+        evidence.recovery.cgroup_cleanup = Ok(());
+        evidence.watchdog_result = None;
+        assert!(evidence.completed_outcome().is_err());
+        evidence.watchdog_result = Some(Err(io::Error::other("outcome")));
+        assert!(evidence.completed_outcome().is_err());
+    }
+
     #[test]
     fn nested_gate_deadline_and_failure_revoke_without_release() {
         use std::io::{ErrorKind, Read};
