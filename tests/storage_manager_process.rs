@@ -140,7 +140,13 @@ fn recovery_only_full_status_queue_and_closed_peer_retain_lock() -> std::io::Res
         let mut status = 0;
         let observed = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
         if observed < 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted
+                && std::time::Instant::now() < deadline
+            {
+                continue;
+            }
+            return Err(error);
         }
         if observed == 0 {
             assert!(
