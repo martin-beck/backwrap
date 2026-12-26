@@ -128,12 +128,13 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/offline-payload-test.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
-        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact storage_manager::tests::manager_finalizes_retained_workspace_once --nocapture > /tmp/manager-finalize.log 2>&1 || result=$?
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_FINALIZATION_MARKERS=/tmp/manager-finalize-markers /identity-test --ignored --exact storage_manager::tests::manager_finalizes_retained_workspace_once --nocapture > /tmp/manager-finalize.log 2>&1 || result=$?
         cat /tmp/manager-finalize.log
         grep -q "^test storage_manager::tests::manager_finalizes_retained_workspace_once ... ok$" /tmp/manager-finalize.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-finalize.log || result=1
+        cat /tmp/manager-finalize-markers || result=1
         for scenario in success failed wrong-cgroup lost-response finalizing-sync retained-sync populated busy-unmount; do
-            grep -q "^MANAGER_FINALIZE_SCENARIO=$scenario$" /tmp/manager-finalize.log || result=1
+            grep -q "^MANAGER_FINALIZE_SCENARIO=$scenario$" /tmp/manager-finalize-markers || result=1
         done
     fi
     if [ "$result" -eq 0 ]; then

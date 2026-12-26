@@ -633,6 +633,7 @@ mod tests {
         if matches!(run, crate::test_process::Run::Parent) {
             return Ok(());
         }
+        let mut completed_scenarios = Vec::new();
         for scenario in [
             "head",
             "bad-entry",
@@ -1112,7 +1113,10 @@ mod tests {
             ) {
                 unsafe { mounted.unmount() }?;
             }
-            eprintln!("MANAGER_FINALIZE_SCENARIO={scenario}");
+            completed_scenarios.push(format!("MANAGER_FINALIZE_SCENARIO={scenario}\n"));
+        }
+        if let Some(path) = std::env::var_os("BACKWRAP_FINALIZATION_MARKERS") {
+            std::fs::write(path, completed_scenarios.concat())?;
         }
         Ok(())
     }
