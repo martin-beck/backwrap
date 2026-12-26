@@ -145,7 +145,7 @@ pub unsafe fn observe_nested_gate(
     }
 }
 
-unsafe fn observe_nested_gate_with_check(
+pub(crate) unsafe fn observe_nested_gate_with_check(
     cgroup: &Cgroup,
     observer: &mut crate::exec_observation::NestedTracee,
     helper_pid: u32,

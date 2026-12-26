@@ -1099,6 +1099,111 @@ impl GuardedManager {
         ))
     }
 
+    /// Observe the prepared helper at its closed gate while checking retained
+    /// participants. An error retains the trace and all recovery authority.
+    /// Point-in-time liveness does not authorize release or prove recovery.
+    /// An attached tracee can prevent cgroup fencing from completing; on error
+    /// the same tracing thread must resolve it before awaiting fence evidence.
+    ///
+    /// # Safety
+    /// Satisfy the obligations of `take_nested_trace_once` and
+    /// `observe_nested_gate`, including exclusive same-thread trace ownership,
+    /// authenticated participants, and independently retained recovery.
+    pub unsafe fn observe_retained_nested_gate(
+        &mut self,
+        trace: &mut crate::exec_observation::NestedTracee,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        unsafe { self.observe_retained_nested_gate_with(trace, timeout, &mut |_| Ok(())) }
+    }
+
+    unsafe fn observe_retained_nested_gate_with(
+        &mut self,
+        trace: &mut crate::exec_observation::NestedTracee,
+        timeout: Duration,
+        probe: &mut impl FnMut(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.nested_trace_attempted || !self.nested_helper_prepared {
+            return Err(io::Error::other("nested trace unavailable"));
+        }
+        probe(self)?;
+        self.custodian_process_live()?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| io::Error::other("nested observation deadline overflow"))?;
+        let (pid, gate_fd) = self
+            .nested_helper
+            .ok_or_else(|| io::Error::other("nested helper not prepared"))?;
+        let writer = self
+            .gated_worker
+            .as_ref()
+            .ok_or_else(|| io::Error::other("gated worker unavailable"))?
+            .gate
+            .try_clone()?;
+        let cgroup = self.cgroup.try_clone()?;
+        unsafe {
+            crate::supervisor_recovery::observe_nested_gate_with_check(
+                &cgroup,
+                trace,
+                pid,
+                gate_fd,
+                &writer,
+                exchange_remaining(deadline)?,
+                &mut || {
+                    exchange_remaining(deadline)?;
+                    probe(self)?;
+                    self.custodian_process_live()?;
+                    self.custodian_monitor_live()?;
+                    self.watchdog
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("watchdog missing"))?
+                        .death_monitor_live()?;
+                    ensure_manager_live(&self.manager.child)?;
+                    ensure_manager_live(
+                        self.owner
+                            .as_ref()
+                            .ok_or_else(|| io::Error::other("owner missing"))?,
+                    )?;
+                    self.gated_worker_live()
+                },
+            )
+        }?;
+        exchange_remaining(deadline)?;
+        self.custodian_process_live()?;
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)?;
+        ensure_manager_live(
+            self.owner
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner missing"))?,
+        )?;
+        self.gated_worker_live()
+    }
+
+    fn custodian_process_live(&self) -> io::Result<()> {
+        let identity = self
+            .custodian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian identity missing"))?;
+        let mut watched = libc::pollfd {
+            fd: identity.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut watched, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result != 0 {
+            return Err(io::Error::other("custodian exited or identity unavailable"));
+        }
+        Ok(())
+    }
+
     /// Attempt bounded termination and reaping of the retained worker only.
     /// Closing its gate writer does not prove helper or descendant fencing;
     /// retained helper descriptors and cgroup authority remain with the caller.
@@ -3804,6 +3909,8 @@ mod tests {
             "retained-intent-monitor-loss",
             "gated-worker",
             "gated-worker-nested",
+            "gated-worker-nested-custodian-loss",
+            "gated-worker-nested-custodian-loss-before-attach",
             "gated-worker-nested-missing-helper",
             "gated-worker-invalid-argument",
             "gated-worker-oversized-argument",
@@ -3894,6 +4001,8 @@ mod tests {
                     "gated-worker"
                         | "gated-worker-helper-worker-only-fence"
                         | "gated-worker-nested"
+                        | "gated-worker-nested-custodian-loss"
+                        | "gated-worker-nested-custodian-loss-before-attach"
                 ) {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::write(
@@ -3903,7 +4012,10 @@ mod tests {
                             payload_marker.display()
                         ),
                     )?;
-                    if scenario == "gated-worker-nested" {
+                    if scenario == "gated-worker-nested"
+                        || scenario == "gated-worker-nested-custodian-loss"
+                        || scenario == "gated-worker-nested-custodian-loss-before-attach"
+                    {
                         std::fs::write(
                             source.join("payload-fixture"),
                             "#!/bin/sh\nprintf executed > /work/payload-ran\n",
@@ -4049,7 +4161,10 @@ mod tests {
                             } else {
                                 Path::new("/backwrap-exec-helper")
                             },
-                            if scenario == "gated-worker-nested" {
+                            if scenario == "gated-worker-nested"
+                                || scenario == "gated-worker-nested-custodian-loss"
+                                || scenario == "gated-worker-nested-custodian-loss-before-attach"
+                            {
                                 Path::new("/work/payload-fixture")
                             } else if matches!(
                                 scenario,
@@ -4059,7 +4174,11 @@ mod tests {
                             } else {
                                 Path::new("/backwrap-restricted-payload")
                             },
-                            if scenario == "gated-worker" || scenario == "gated-worker-nested" {
+                            if scenario == "gated-worker"
+                                || scenario == "gated-worker-nested"
+                                || scenario == "gated-worker-nested-custodian-loss"
+                                || scenario == "gated-worker-nested-custodian-loss-before-attach"
+                            {
                                 &payload_arguments
                             } else if scenario == "gated-worker-invalid-argument" {
                                 &invalid_arguments
@@ -4226,9 +4345,11 @@ mod tests {
                         }
                         eprintln!("GUARDED_HELPER_START_FAILURE_RETAINED=passed");
                     } else if scenario == "gated-worker-nested"
+                        || scenario == "gated-worker-nested-custodian-loss"
+                        || scenario == "gated-worker-nested-custodian-loss-before-attach"
                         || scenario == "gated-worker-nested-missing-helper"
                     {
-                        if scenario == "gated-worker-nested" {
+                        if scenario != "gated-worker-nested-missing-helper" {
                             unsafe {
                                 guarded.0.exchange_retained_intent_once(
                                     &expected,
@@ -4244,7 +4365,7 @@ mod tests {
                                 .0
                                 .prepare_nested_worker_helper_once(Duration::from_secs(8))
                         };
-                        if scenario == "gated-worker-nested" {
+                        if scenario != "gated-worker-nested-missing-helper" {
                             let helper = result.map_err(|error| {
                                 io::Error::other(format!("nested helper preparation: {error}"))
                             })?;
@@ -4347,21 +4468,119 @@ mod tests {
                             assert!(
                                 !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
                             );
-                            let (mut trace, gate_fd) =
+                            let (mut trace, _gate_fd) =
                                 unsafe { guarded.0.take_nested_trace_once() }?;
                             assert_eq!(
                                 crate::supervisor_transfer::pidfd_target(&trace.identity())?,
                                 helper
                             );
                             assert!(unsafe { guarded.0.take_nested_trace_once() }.is_err());
-                            let writer = &guarded.0.gated_worker.as_ref().unwrap().gate;
+                            if scenario == "gated-worker-nested-custodian-loss"
+                                || scenario == "gated-worker-nested-custodian-loss-before-attach"
+                            {
+                                let mut checks = 0;
+                                let error = unsafe {
+                                    guarded.0.observe_retained_nested_gate_with(
+                                        &mut trace,
+                                        Duration::from_secs(8),
+                                        &mut |guarded| {
+                                            checks += 1;
+                                            if checks
+                                                == if scenario.ends_with("before-attach") {
+                                                    1
+                                                } else {
+                                                    2
+                                                }
+                                            {
+                                                guarded
+                                                    .custodian_identity
+                                                    .as_ref()
+                                                    .unwrap()
+                                                    .kill()?;
+                                                let identity = guarded
+                                                    .custodian_identity
+                                                    .as_ref()
+                                                    .unwrap()
+                                                    .as_fd();
+                                                let deadline =
+                                                    Instant::now() + Duration::from_secs(3);
+                                                loop {
+                                                    let left = deadline
+                                                        .saturating_duration_since(Instant::now());
+                                                    if left.is_zero() {
+                                                        return Err(io::Error::new(
+                                                            io::ErrorKind::TimedOut,
+                                                            "custodian death not observed",
+                                                        ));
+                                                    }
+                                                    let mut watched = libc::pollfd {
+                                                        fd: identity.as_raw_fd(),
+                                                        events: libc::POLLIN,
+                                                        revents: 0,
+                                                    };
+                                                    let result = libc::poll(
+                                                        &mut watched,
+                                                        1,
+                                                        left.as_millis().min(i32::MAX as u128)
+                                                            as i32,
+                                                    );
+                                                    if result > 0
+                                                        && watched.revents & libc::POLLIN != 0
+                                                    {
+                                                        break;
+                                                    }
+                                                    if result < 0
+                                                        && io::Error::last_os_error().kind()
+                                                            != io::ErrorKind::Interrupted
+                                                    {
+                                                        return Err(io::Error::last_os_error());
+                                                    }
+                                                }
+                                            }
+                                            Ok(())
+                                        },
+                                    )
+                                }
+                                .unwrap_err();
+                                assert_eq!(
+                                    checks,
+                                    if scenario.ends_with("before-attach") {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                );
+                                eprintln!("GUARDED_NESTED_CUSTODIAN_LOSS_ERROR={error}");
+                                assert!(error.to_string().contains("custodian"), "{error}");
+                                if !scenario.ends_with("before-attach") {
+                                    let trace_cleanup =
+                                        trace.terminate_and_wait(Duration::from_secs(5));
+                                    assert!(trace_cleanup.is_ok(), "{trace_cleanup:?}");
+                                }
+                                let evidence =
+                                    guarded.0.custodian_loss_evidence(Duration::from_secs(12))?;
+                                assert!(evidence.observation.is_ok(), "{:?}", evidence.observation);
+                                assert!(evidence.fencing.is_ok(), "{:?}", evidence.fencing);
+                                assert!(!guarded.0.cgroup.populated()?);
+                                assert!(
+                                    !std::path::Path::new(&format!("{root}/work/payload-ran"))
+                                        .exists()
+                                );
+                                match unsafe { ProtectedJournal::open(&journal_path) } {
+                                    Err(error) => {
+                                        assert_eq!(error.kind(), io::ErrorKind::WouldBlock)
+                                    }
+                                    Ok(_) => {
+                                        panic!("retained journal lock was unexpectedly available")
+                                    }
+                                }
+                                eprintln!("GUARDED_NESTED_CUSTODIAN_LOSS_FENCED={scenario}");
+                                guarded.cleanup_checked()?;
+                                continue;
+                            }
                             unsafe {
-                                crate::supervisor_recovery::observe_nested_gate(
-                                    &guarded.0.cgroup,
+                                guarded.0.observe_retained_nested_gate(
                                     &mut trace,
-                                    helper,
-                                    gate_fd,
-                                    writer,
                                     Duration::from_secs(8),
                                 )
                             }?;
