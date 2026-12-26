@@ -1152,9 +1152,21 @@ unsafe fn run_manager_gated_worker_inner(
         crate::supervisor::spawn_restricted_helper_with_gate(helper, executable, &[], gate, timeout)
     } {
         Ok(child) => child,
-        Err(_) => {
+        Err(crate::supervisor::HelperSpawnError::BeforeSpawn(_)) => {
             return Err(io::Error::other(
-                "gated helper setup failed; ancestor must recover",
+                "gated helper spawn failed; ancestor must recover",
+            ));
+        }
+        Err(crate::supervisor::HelperSpawnError::AfterSpawn(failure)) => {
+            let _ = control.write_all(&failure.child.id().to_be_bytes());
+            if let Ok(identity) =
+                unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&failure.child) }
+            {
+                let _ = crate::supervisor_transfer::send_descriptor(&transfer, identity.as_fd());
+            }
+            std::hint::black_box(&failure.child);
+            return Err(io::Error::other(
+                "gated helper startup failed after spawn; ancestor must recover",
             ));
         }
     };
@@ -5661,23 +5673,30 @@ mod tests {
     fn helper_pidfd_requires_a_live_exact_target() {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::process::Command;
+        struct TestChild(std::process::Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         let invalid: OwnedFd = tempfile::tempfile().unwrap().into();
         assert!(super::validate_live_helper_pidfd(&invalid, std::process::id()).is_err());
-        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as i32;
+        let mut child = TestChild(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.0.id(), 0) } as i32;
         assert!(raw >= 0);
         let identity = unsafe { OwnedFd::from_raw_fd(raw) };
-        assert!(super::validate_live_helper_pidfd(&identity, child.id()).is_ok());
+        assert!(super::validate_live_helper_pidfd(&identity, child.0.id()).is_ok());
         assert!(super::validate_live_helper_pidfd(&identity, std::process::id()).is_err());
-        child.kill().unwrap();
+        child.0.kill().unwrap();
         let mut watched = libc::pollfd {
             fd: identity.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         assert_eq!(unsafe { libc::poll(&mut watched, 1, 3000) }, 1);
-        assert!(super::validate_live_helper_pidfd(&identity, child.id()).is_err());
-        child.wait().unwrap();
+        assert!(super::validate_live_helper_pidfd(&identity, child.0.id()).is_err());
+        child.0.wait().unwrap();
     }
 
     #[test]
@@ -5687,18 +5706,25 @@ mod tests {
         use std::os::unix::net::{UnixDatagram, UnixStream};
         use std::process::Command;
         use std::time::Duration;
+        struct Worker(super::GatedWorker);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                let _ = self.0.child.kill();
+                let _ = self.0.child.wait();
+            }
+        }
         for scenario in ["malformed", "wrong-pid", "timeout", "disconnect"] {
             let (mut peer, channel) = UnixStream::pair().unwrap();
             let (transfer, _other) = UnixDatagram::pair().unwrap();
             let (mut reader, gate) = crate::supervisor::create_gate().unwrap();
             let child = Command::new("/bin/true").spawn().unwrap();
-            let mut worker = super::GatedWorker {
+            let mut worker = Worker(super::GatedWorker {
                 child,
                 gate,
                 channel,
                 transfer,
                 identity: None,
-            };
+            });
             match scenario {
                 "malformed" => peer.write_all(b"BAD!\0\0\0\x01\0\0\0\x03").unwrap(),
                 "wrong-pid" => peer.write_all(b"BWR2\0\0\0\x02\0\0\0\x03").unwrap(),
@@ -5706,7 +5732,7 @@ mod tests {
                 _ => {}
             }
             assert!(
-                unsafe { super::observe_helper_ready(&mut worker, 1, Duration::from_millis(50)) }
+                unsafe { super::observe_helper_ready(&mut worker.0, 1, Duration::from_millis(50)) }
                     .is_err()
             );
             let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
@@ -5722,7 +5748,7 @@ mod tests {
                     .kind(),
                 std::io::ErrorKind::WouldBlock
             );
-            worker.child.wait().unwrap();
+            worker.0.child.wait().unwrap();
         }
     }
 

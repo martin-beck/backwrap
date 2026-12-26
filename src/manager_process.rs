@@ -726,6 +726,32 @@ impl GuardedManager {
             .and_then(|worker| worker.identity())
     }
 
+    fn gated_worker_live(&mut self) -> io::Result<()> {
+        let worker = self
+            .gated_worker
+            .as_mut()
+            .filter(|worker| worker.identity().is_some())
+            .ok_or_else(|| io::Error::other("placed worker unavailable"))?;
+        if worker.child.try_wait()?.is_some() {
+            return Err(io::Error::other("gated worker exited"));
+        }
+        let mut poll = libc::pollfd {
+            fd: worker.identity().expect("worker identified").as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut poll, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result != 0 {
+            return Err(io::Error::other(
+                "gated worker exited or identity unavailable",
+            ));
+        }
+        Ok(())
+    }
+
     /// Ask the retained worker to enter and verify the manager mount. This
     /// exchanges setup messages only and never opens its payload gate.
     ///
@@ -757,6 +783,7 @@ impl GuardedManager {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("owner missing"))?,
         )?;
+        self.gated_worker_live()?;
         let worker = self
             .gated_worker
             .as_mut()
@@ -870,6 +897,7 @@ impl GuardedManager {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("owner missing"))?,
         )?;
+        self.gated_worker_live()?;
         let worker = self
             .gated_worker
             .as_mut()
@@ -905,6 +933,7 @@ impl GuardedManager {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("owner missing"))?,
         )?;
+        self.gated_worker_live()?;
         Ok(pid)
     }
 
@@ -3540,6 +3569,9 @@ mod tests {
             "gated-worker-wrong-root",
             "gated-worker-bad-namespace",
             "gated-worker-post-authorization-death",
+            "gated-worker-helper-start-failure",
+            "gated-worker-helper-after-spawn",
+            "gated-worker-helper-worker-only-fence",
             "custodian-success",
             "custodian-loss",
             "custodian-monitor-fault",
@@ -3717,7 +3749,13 @@ mod tests {
                         )?;
                         let attached = guarded.0.retain_gated_worker_once(
                             Path::new("/backwrap-fixture-supervisor"),
-                            Path::new("/backwrap-exec-helper"),
+                            if scenario == "gated-worker-helper-start-failure" {
+                                Path::new("/missing-helper")
+                            } else if scenario == "gated-worker-helper-after-spawn" {
+                                Path::new("/bin/true")
+                            } else {
+                                Path::new("/backwrap-exec-helper")
+                            },
                             Path::new("/backwrap-restricted-payload"),
                             if scenario == "gated-worker-timeout" {
                                 Duration::from_millis(500)
@@ -3819,7 +3857,33 @@ mod tests {
                         assert!(guarded.0.worker_setup_attempted);
                         assert!(guarded.0.gated_worker_identity().is_some());
                         eprintln!("GUARDED_WORKER_MOUNT_DISCONNECT=passed");
-                    } else if scenario == "gated-worker" {
+                    } else if scenario == "gated-worker-helper-start-failure"
+                        || scenario == "gated-worker-helper-after-spawn"
+                    {
+                        unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
+                        assert!(
+                            unsafe { guarded.0.prepare_worker_helper_once(Duration::from_secs(3)) }
+                                .is_err()
+                        );
+                        if scenario == "gated-worker-helper-start-failure" {
+                            assert!(guarded.0.helper_descriptors.is_empty());
+                        } else {
+                            assert_eq!(guarded.0.helper_descriptors.len(), 1);
+                            eprintln!("GUARDED_HELPER_AFTER_SPAWN_RETAINED=passed");
+                        }
+                        assert!(guarded.0.gated_worker_identity().is_some());
+                        assert_eq!(
+                            guarded.0.journal.head_position()?,
+                            Some(expected.previous.clone())
+                        );
+                        match unsafe { ProtectedJournal::open(&journal_path) } {
+                            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                            Ok(_) => panic!("retained journal lock was unexpectedly available"),
+                        }
+                        eprintln!("GUARDED_HELPER_START_FAILURE_RETAINED=passed");
+                    } else if scenario == "gated-worker"
+                        || scenario == "gated-worker-helper-worker-only-fence"
+                    {
                         unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
                         let helper = unsafe {
                             guarded.0.prepare_worker_helper_once(Duration::from_secs(3))
@@ -3843,21 +3907,35 @@ mod tests {
                         };
                         assert_eq!(unsafe { libc::poll(&mut watched, 1, 0) }, 0);
                         eprintln!("GUARDED_WORKER_HELPER_PREPARED_GATE_CLOSED=passed");
-                        assert!(
-                            guarded
-                                .0
-                                .gated_worker
-                                .as_mut()
-                                .unwrap()
-                                .child
-                                .try_wait()?
-                                .is_none()
-                        );
-                        assert!(
-                            unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(1)) }
+                        if scenario == "gated-worker-helper-worker-only-fence" {
+                            guarded.0.fence_gated_worker(Duration::from_secs(3))?;
+                            assert_eq!(guarded.0.helper_descriptors.len(), 1);
+                            assert!(!target.join("payload-ran").exists());
+                            assert_eq!(
+                                guarded.0.journal.head_position()?,
+                                Some(expected.previous.clone())
+                            );
+                            eprintln!("GUARDED_HELPER_WORKER_ONLY_FENCE_RETAINS_IDENTITY=passed");
+                        }
+                        if scenario == "gated-worker" {
+                            assert!(
+                                guarded
+                                    .0
+                                    .gated_worker
+                                    .as_mut()
+                                    .unwrap()
+                                    .child
+                                    .try_wait()?
+                                    .is_none()
+                            );
+                            assert!(
+                                unsafe {
+                                    guarded.0.verify_worker_mount_once(Duration::from_secs(1))
+                                }
                                 .is_err()
-                        );
-                        eprintln!("GUARDED_WORKER_MOUNT_VERIFIED=passed");
+                            );
+                            eprintln!("GUARDED_WORKER_MOUNT_VERIFIED=passed");
+                        }
                     } else if scenario == "gated-worker-before-placement" {
                         assert!(
                             unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(1)) }
