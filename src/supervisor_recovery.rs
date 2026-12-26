@@ -5617,6 +5617,8 @@ impl WatchdogExchangeEvidence {
     /// This does not authenticate the result, establish mount quiescence,
     /// prevent later cgroup migration, or authorize finalization or recovery.
     pub fn completed_outcome(&self) -> io::Result<&WatchdogOutcome> {
+        use std::os::unix::process::ExitStatusExt;
+
         let recovery = &self.recovery;
         if self.exchange.is_err()
             || !matches!((&recovery.wait, &recovery.reaped_status),
@@ -5629,7 +5631,14 @@ impl WatchdogExchangeEvidence {
             ));
         }
         match self.watchdog_result.as_ref() {
-            Some(Ok(outcome)) => Ok(outcome),
+            Some(Ok(outcome))
+                if [outcome.payload_status, outcome.worker_status]
+                    .into_iter()
+                    .map(ExitStatusExt::into_raw)
+                    .all(|status| libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) =>
+            {
+                Ok(outcome)
+            }
             _ => Err(io::Error::other(
                 "payload outcome is unknown; retain recovery authority",
             )),
@@ -6143,6 +6152,20 @@ mod tests {
             .as_mut()
             .unwrap()
             .payload_status = status(1);
+        assert!(!evidence.completed_outcome().unwrap().success());
+        for raw in [0x7f, 0xffff] {
+            let outcome = evidence.watchdog_result.as_mut().unwrap().as_mut().unwrap();
+            outcome.payload_status = std::process::ExitStatus::from_raw(raw);
+            outcome.worker_status = status(0);
+            assert!(evidence.completed_outcome().is_err());
+            let outcome = evidence.watchdog_result.as_mut().unwrap().as_mut().unwrap();
+            outcome.payload_status = status(0);
+            outcome.worker_status = std::process::ExitStatus::from_raw(raw);
+            assert!(evidence.completed_outcome().is_err());
+        }
+        let outcome = evidence.watchdog_result.as_mut().unwrap().as_mut().unwrap();
+        outcome.payload_status = std::process::ExitStatus::from_raw(libc::SIGKILL);
+        outcome.worker_status = status(0);
         assert!(!evidence.completed_outcome().unwrap().success());
         evidence.exchange = Err(io::Error::other("exchange"));
         assert!(evidence.completed_outcome().is_err());
