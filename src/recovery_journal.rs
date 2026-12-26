@@ -180,6 +180,52 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires disposable Btrfs guest filesystem"]
+    fn btrfs_guest_layout_and_sync_failure_preserve_evidence() -> io::Result<()> {
+        let parent = std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT")
+            .ok_or_else(|| io::Error::other("missing Btrfs test parent"))?;
+        let parent = tempfile::tempdir_in(parent)?;
+        let complete = unsafe { create(parent.path(), "complete") }?;
+        assert!(complete.path().join("entries").is_dir());
+        assert!(complete.path().join("staging").is_dir());
+        assert!(complete.path().join("lock").is_file());
+        assert_eq!(
+            unsafe { create(parent.path(), "complete") }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        for failed in 4..9 {
+            let name = format!("sync-failure-{failed}");
+            let mut observed = 0;
+            let result = create_with(parent.path(), &name, &mut |_| {
+                let current = observed;
+                observed += 1;
+                if current == failed {
+                    Err(io::Error::other("injected sync failure"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+            let root = parent.path().join(&name);
+            assert!(root.join("entries").is_dir());
+            assert!(root.join("staging").is_dir());
+            assert!(root.join("lock").is_file());
+            assert_eq!(
+                unsafe { create(parent.path(), &name) }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+        println!("BTRFS_JOURNAL_LAYOUT_SYNC_FAILURE=passed");
+        Ok(())
+    }
+
+    #[test]
     fn restrictive_umask_never_adds_permissions() -> io::Result<()> {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
