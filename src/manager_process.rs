@@ -78,6 +78,9 @@ pub struct GuardedManager {
     owner_attempted: bool,
     worker_attempted: bool,
     worker_setup_attempted: bool,
+    worker_setup_succeeded: bool,
+    helper_attempted: bool,
+    helper_descriptors: Vec<OwnedFd>,
     gated_worker: Option<crate::supervisor_recovery::GatedWorker>,
     #[cfg(test)]
     worker_before_placement_fault: bool,
@@ -254,6 +257,9 @@ impl GuardedManager {
             owner_attempted: false,
             worker_attempted: false,
             worker_setup_attempted: false,
+            worker_setup_succeeded: false,
+            helper_attempted: false,
+            helper_descriptors: Vec::new(),
             gated_worker: None,
             #[cfg(test)]
             worker_before_placement_fault: false,
@@ -827,11 +833,85 @@ impl GuardedManager {
             .expect("watchdog retained")
             .death_monitor_live()?;
         ensure_manager_live(&self.manager.child)?;
+        self.worker_setup_succeeded = true;
         Ok(())
     }
 
-    /// Attempt bounded termination and reaping of the retained worker.
-    /// Failure preserves the worker and both closed gates for recovery.
+    /// Ask the mount-verified worker to prepare its restricted helper while
+    /// retaining the execution gate closed. Success is a point-in-time
+    /// observation, not authority to execute a payload or release the gate.
+    ///
+    /// # Safety
+    /// All `retain_gated_worker_once` obligations remain in force, including
+    /// protected paths, exclusive channels and independent failure recovery.
+    pub unsafe fn prepare_worker_helper_once(&mut self, timeout: Duration) -> io::Result<u32> {
+        if self.helper_attempted {
+            return Err(io::Error::other("helper preparation already attempted"));
+        }
+        self.helper_attempted = true;
+        if !self.worker_setup_succeeded
+            || timeout.is_zero()
+            || self.fence_attempted
+            || self.guardian_fence_attempted
+        {
+            return Err(io::Error::other("worker helper preparation unavailable"));
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| io::Error::other("helper preparation deadline overflow"))?;
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)?;
+        ensure_manager_live(
+            self.owner
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner missing"))?,
+        )?;
+        let worker = self
+            .gated_worker
+            .as_mut()
+            .filter(|worker| worker.identity().is_some())
+            .ok_or_else(|| io::Error::other("placed worker unavailable"))?;
+        worker
+            .channel
+            .set_write_timeout(Some(exchange_remaining(deadline)?))?;
+        worker.channel.write_all(b"H")?;
+        let pid = unsafe {
+            crate::supervisor_recovery::receive_helper_identity_retaining(
+                &self.cgroup,
+                worker,
+                exchange_remaining(deadline)?,
+                &mut self.helper_descriptors,
+            )
+        }?;
+        unsafe {
+            crate::supervisor_recovery::observe_helper_ready(
+                worker,
+                pid,
+                exchange_remaining(deadline)?,
+            )
+        }?;
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .expect("watchdog retained")
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)?;
+        ensure_manager_live(
+            self.owner
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner missing"))?,
+        )?;
+        Ok(pid)
+    }
+
+    /// Attempt bounded termination and reaping of the retained worker only.
+    /// Closing its gate writer does not prove helper or descendant fencing;
+    /// retained helper descriptors and cgroup authority remain with the caller.
+    /// Failure preserves the worker for recovery.
     pub fn fence_gated_worker(&mut self, timeout: Duration) -> io::Result<()> {
         let worker = self
             .gated_worker
@@ -1500,6 +1580,7 @@ impl GuardedManager {
         association?;
         cleanup?;
         exited?;
+        self.helper_descriptors.clear();
         self.fenced = true;
         Ok(())
     }
@@ -3740,6 +3821,28 @@ mod tests {
                         eprintln!("GUARDED_WORKER_MOUNT_DISCONNECT=passed");
                     } else if scenario == "gated-worker" {
                         unsafe { guarded.0.verify_worker_mount_once(Duration::from_secs(3)) }?;
+                        let helper = unsafe {
+                            guarded.0.prepare_worker_helper_once(Duration::from_secs(3))
+                        }?;
+                        assert_ne!(helper, 0);
+                        assert_eq!(guarded.0.helper_descriptors.len(), 1);
+                        assert!(
+                            unsafe { guarded.0.prepare_worker_helper_once(Duration::from_secs(1)) }
+                                .is_err()
+                        );
+                        assert_eq!(
+                            guarded.0.journal.head_position()?,
+                            Some(expected.previous.clone())
+                        );
+                        assert!(!target.join("payload-ran").exists());
+                        let pidfd = guarded.0.helper_descriptors[0].as_raw_fd();
+                        let mut watched = libc::pollfd {
+                            fd: pidfd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        assert_eq!(unsafe { libc::poll(&mut watched, 1, 0) }, 0);
+                        eprintln!("GUARDED_WORKER_HELPER_PREPARED_GATE_CLOSED=passed");
                         assert!(
                             guarded
                                 .0
