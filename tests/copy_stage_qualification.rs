@@ -199,6 +199,10 @@ fn manager_export_is_published_before_retained_finalization() -> io::Result<()> 
     }
     let image_root = std::fs::File::open(&readonly)?;
     let candidate = std::fs::File::open(readonly.join("payload"))?;
+    assert_eq!(
+        std::fs::read(readonly.join("payload/file"))?,
+        b"manager result"
+    );
     let device_number = candidate.metadata()?.dev();
     let device_path = root.join("readonly-loop");
     let device_c = std::ffi::CString::new(device_path.as_os_str().as_encoded_bytes())?;
