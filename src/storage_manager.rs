@@ -365,6 +365,7 @@ mod tests {
         if matches!(run, crate::test_process::Run::Parent) {
             return Ok(());
         }
+        let parent = std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT");
         for fault in [
             Stage::Write,
             Stage::FileSync,
@@ -372,7 +373,15 @@ mod tests {
             Stage::DirectorySync,
             Stage::StagingSync,
         ] {
-            let root = root()?;
+            let root = if let Some(parent) = &parent {
+                let root = tempfile::tempdir_in(parent)?;
+                std::fs::create_dir(root.path().join("entries"))?;
+                std::fs::create_dir(root.path().join("staging"))?;
+                std::fs::write(root.path().join("lock"), b"")?;
+                root
+            } else {
+                root()?
+            };
             let journal = unsafe { ProtectedJournal::open(root.path()) }?;
             let mut manager =
                 unsafe { StorageManager::from_protected_journal(journal, "managed".into()) }
@@ -395,6 +404,9 @@ mod tests {
             drop(manager);
             let restarted = unsafe { ProtectedJournal::open(root.path()) }?;
             assert_eq!(restarted.head_position()?.is_some(), published);
+        }
+        if parent.is_some() {
+            println!("BTRFS_MANAGER_INITIALIZATION_FAULTS=passed");
         }
         run.finish()
     }
