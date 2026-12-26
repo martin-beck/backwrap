@@ -16,6 +16,7 @@ use std::process::{Child, Command, Stdio};
 use crate::manager_process::ManagerProcess;
 
 pub(crate) enum OwnerMode<'a> {
+    #[cfg(test)]
     Observer,
     Restricted {
         probe: Option<&'a Path>,
@@ -94,10 +95,19 @@ pub(crate) unsafe fn spawn(
     let deny_landlock = matches!(mode, OwnerMode::Unavailable { .. });
     #[cfg(not(test))]
     let deny_landlock = false;
-    if matches!(mode, OwnerMode::Custodian { .. }) {
-        command.arg("--manager-owned-custodian-observer");
-    } else if !matches!(mode, OwnerMode::Observer) {
-        command.arg("--manager-owned-no-journal");
+    match &mode {
+        OwnerMode::Custodian { .. } => {
+            command.arg("--manager-owned-custodian-observer");
+        }
+        OwnerMode::Restricted { .. } => {
+            command.arg("--manager-owned-no-journal");
+        }
+        #[cfg(test)]
+        OwnerMode::Unavailable { .. } => {
+            command.arg("--manager-owned-no-journal");
+        }
+        #[cfg(test)]
+        OwnerMode::Observer => {}
     }
     for fd in &fds {
         command.arg(fd.to_string());

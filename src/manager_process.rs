@@ -210,6 +210,7 @@ enum RetainedExchangeFault {
     PartialWrite,
     LostAck,
     MonitorLoss,
+    CustodianBeforeIntent,
 }
 
 /// A rejected composition returns all original custody to the caller.
@@ -507,9 +508,7 @@ impl GuardedManager {
                 channel,
                 bootstrap,
                 target,
-                false,
-                None,
-                None,
+                crate::manager_observer_composition::OwnerMode::Observer,
             )
         }
     }
@@ -533,7 +532,13 @@ impl GuardedManager {
         probe: Option<&Path>,
     ) -> io::Result<Child> {
         unsafe {
-            self.spawn_no_journal_child(executable, channel, bootstrap, target, true, probe, None)
+            self.spawn_no_journal_child(
+                executable,
+                channel,
+                bootstrap,
+                target,
+                crate::manager_observer_composition::OwnerMode::Restricted { probe },
+            )
         }
     }
 
@@ -632,9 +637,11 @@ impl GuardedManager {
                 channel,
                 &child_bootstrap,
                 target,
-                true,
-                probe,
-                custodian,
+                if let Some(channel) = custodian {
+                    crate::manager_observer_composition::OwnerMode::Custodian { probe, channel }
+                } else {
+                    crate::manager_observer_composition::OwnerMode::Restricted { probe }
+                },
             )
         }?;
         self.owner_bootstrap = Some(bootstrap);
@@ -1349,21 +1356,25 @@ impl GuardedManager {
         if status != *b"R" {
             return Err(io::Error::other("invalid owner readiness"));
         }
-        let sender = self
-            .owner_custodian_sender
-            .as_ref()
-            .ok_or_else(|| io::Error::other("custodian bootstrap channel missing"))?;
-        sender.set_write_timeout(Some(exchange_remaining(deadline)?))?;
-        let custodian = self
-            .custodian_identity
-            .as_ref()
-            .ok_or_else(|| io::Error::other("custodian identity missing"))?;
-        crate::supervisor_transfer::send_descriptor(sender, custodian.as_fd())?;
-        bootstrap.set_read_timeout(Some(exchange_remaining(deadline)?))?;
-        bootstrap.read_exact(&mut status)?;
-        if status != *b"C" {
-            return Err(io::Error::other("invalid custodian readiness"));
+        if let Some(sender) = self.owner_custodian_sender.as_ref() {
+            sender.set_write_timeout(Some(exchange_remaining(deadline)?))?;
+            let custodian = self
+                .custodian_identity
+                .as_ref()
+                .ok_or_else(|| io::Error::other("custodian identity missing"))?;
+            crate::supervisor_transfer::send_descriptor(sender, custodian.as_fd())?;
+            bootstrap.set_read_timeout(Some(exchange_remaining(deadline)?))?;
+            bootstrap.read_exact(&mut status)?;
+            if status != *b"C" {
+                return Err(io::Error::other("invalid custodian readiness"));
+            }
         }
+        #[cfg(test)]
+        if self.retained_exchange_fault == Some(RetainedExchangeFault::CustodianBeforeIntent) {
+            self.custodian_identity.as_ref().unwrap().kill()?;
+            self.custodian_loss_evidence(exchange_remaining(deadline)?)?;
+        }
+        self.custodian_monitor_live()?;
         #[cfg(test)]
         if self.retained_exchange_fault == Some(RetainedExchangeFault::OwnerStall) {
             let owner = self.owner.as_ref().expect("owner retained");
@@ -1897,9 +1908,7 @@ impl GuardedManager {
         channel: &UnixStream,
         bootstrap: &UnixStream,
         target: &Path,
-        manager_owned: bool,
-        probe: Option<&Path>,
-        custodian: Option<&UnixDatagram>,
+        mode: crate::manager_observer_composition::OwnerMode<'_>,
     ) -> io::Result<Child> {
         if !self.handed_off || self.fence_attempted || self.guardian_fence_attempted {
             return Err(io::Error::other("guarded manager unavailable"));
@@ -1920,13 +1929,7 @@ impl GuardedManager {
                 channel,
                 bootstrap,
                 target,
-                if let Some(channel) = custodian {
-                    crate::manager_observer_composition::OwnerMode::Custodian { probe, channel }
-                } else if manager_owned {
-                    crate::manager_observer_composition::OwnerMode::Restricted { probe }
-                } else {
-                    crate::manager_observer_composition::OwnerMode::Observer
-                },
+                mode,
             )
         }
     }
@@ -3983,6 +3986,8 @@ mod tests {
             "guardian-death-before-delivery",
             "preparation-post-fault",
             "retained-intent-success",
+            "retained-intent-legacy",
+            "retained-intent-custodian-before-intent",
             "retained-intent-owner-stall",
             "retained-intent-manager-stall",
             "retained-intent-partial-write",
@@ -4861,14 +4866,28 @@ mod tests {
                         }
                         "retained-intent-lost-ack" => Some(RetainedExchangeFault::LostAck),
                         "retained-intent-monitor-loss" => Some(RetainedExchangeFault::MonitorLoss),
+                        "retained-intent-custodian-before-intent" => {
+                            Some(RetainedExchangeFault::CustodianBeforeIntent)
+                        }
                         _ => None,
                     };
                     unsafe {
-                        guarded.0.retain_private_no_journal_owner_once(
-                            Path::new("/backwrap-transaction-owner"),
-                            &target,
-                            Some(&journal_path.join("lock")),
-                        )?;
+                        if scenario == "retained-intent-legacy" {
+                            let (owner, responder) = UnixStream::pair()?;
+                            guarded.0.retain_no_journal_owner_once(
+                                Path::new("/backwrap-transaction-owner"),
+                                &owner,
+                                &target,
+                                Some(&journal_path.join("lock")),
+                            )?;
+                            guarded.0.owner_responder = Some(responder);
+                        } else {
+                            guarded.0.retain_private_no_journal_owner_once(
+                                Path::new("/backwrap-transaction-owner"),
+                                &target,
+                                Some(&journal_path.join("lock")),
+                            )?;
+                        }
                         guarded.0.retain_custodian_once(
                             Path::new("/backwrap-recovery-custodian"),
                             Duration::from_secs(8),
@@ -4882,7 +4901,10 @@ mod tests {
                     let started = Instant::now();
                     let exchange =
                         unsafe { guarded.0.exchange_retained_intent_once(&expected, timeout) };
-                    if scenario == "retained-intent-success" {
+                    if matches!(
+                        scenario,
+                        "retained-intent-success" | "retained-intent-legacy"
+                    ) {
                         exchange?;
                         assert_eq!(
                             guarded.0.journal.head_position()?,
@@ -4922,6 +4944,14 @@ mod tests {
                             "retained-intent-monitor-loss" => {
                                 assert_eq!(error.to_string(), "custodian lost during exchange");
                             }
+                            "retained-intent-custodian-before-intent" => {
+                                assert!(guarded.0.owner_responder.is_some());
+                                assert!(!guarded.0.manager.publication_attempted);
+                                assert_eq!(
+                                    guarded.0.journal.head_position()?,
+                                    Some(expected.previous.clone())
+                                );
+                            }
                             _ => unreachable!(),
                         }
                         if scenario.ends_with("stall") {
@@ -4948,7 +4978,10 @@ mod tests {
                         Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
                         Ok(_) => panic!("retained journal lock was unexpectedly available"),
                     }
-                    if scenario != "retained-intent-monitor-loss" {
+                    if !matches!(
+                        scenario,
+                        "retained-intent-monitor-loss" | "retained-intent-custodian-before-intent"
+                    ) {
                         guarded.0.custodian_identity.as_ref().unwrap().kill()?;
                     }
                     let evidence = guarded.0.custodian_loss_evidence(Duration::from_secs(12))?;
