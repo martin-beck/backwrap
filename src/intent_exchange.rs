@@ -58,6 +58,19 @@ impl IntentRequester {
         self.request_inner(intent, timeout, &[guardian, manager])
     }
 
+    /// Also watch the independently retained custodian. This is observation,
+    /// not authentication, fencing, recovery or permission to execute.
+    pub fn request_with_custodian(
+        &mut self,
+        intent: &TransitionIntent,
+        timeout: Duration,
+        guardian: &crate::execution_authorization::Guardian,
+        manager: &crate::execution_authorization::Guardian,
+        custodian: &crate::execution_authorization::Guardian,
+    ) -> io::Result<()> {
+        self.request_inner(intent, timeout, &[guardian, manager, custodian])
+    }
+
     fn request_inner(
         &mut self,
         intent: &TransitionIntent,
@@ -682,6 +695,53 @@ mod tests {
             assert_eq!(requester.state(), ExchangeState::Uncertain);
             drop(children);
         }
+    }
+
+    #[test]
+    fn custodian_death_aborts_inflight_request_and_consumes_attempt() {
+        let (_guardian_child, guardian) = TestChild::start();
+        let (_manager_child, manager) = TestChild::start();
+        let (mut custodian_child, custodian) = TestChild::start();
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        let (ready, wait) = std::sync::mpsc::sync_channel(0);
+        let (release, released) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let end = deadline(Duration::from_secs(2)).unwrap();
+            read_frame(&mut peer, end).unwrap();
+            require_eof(&mut peer, end).unwrap();
+            ready.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let killer = std::thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            custodian_child.0.kill().unwrap();
+            custodian_child
+        });
+        let mut requester = IntentRequester::new(owner);
+        let result = requester.request_with_custodian(
+            &intent(),
+            Duration::from_secs(2),
+            &guardian,
+            &manager,
+            &custodian,
+        );
+        let custodian_child = killer.join().unwrap();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(requester.state(), ExchangeState::Uncertain);
+        assert!(
+            requester
+                .request_with_custodian(
+                    &intent(),
+                    Duration::from_secs(1),
+                    &guardian,
+                    &manager,
+                    &custodian,
+                )
+                .is_err()
+        );
+        drop(custodian_child);
     }
 
     #[test]

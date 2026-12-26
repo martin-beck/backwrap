@@ -300,7 +300,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         for scenario in gated-worker-wrong-root gated-worker-bad-namespace gated-worker-post-authorization-death; do
             grep -q "^GUARDED_WORKER_MOUNT_REJECTED=$scenario$" /tmp/guarded-observer.log || result=1
         done
-        for scenario in success owner-stall manager-stall partial-write lost-ack monitor-loss; do
+        for scenario in success legacy custodian-before-intent owner-stall manager-stall partial-write lost-ack monitor-loss; do
             grep -q "^RETAINED_OWNER_MANAGER_INTENT=retained-intent-$scenario$" /tmp/guarded-observer.log || result=1
         done
         grep -q "^GUARDED_CUSTODIAN_DEATH_FENCED=passed$" /tmp/guarded-observer.log || result=1
