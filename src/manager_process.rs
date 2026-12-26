@@ -3868,6 +3868,12 @@ mod tests {
                             assert!(guarded.0.helper_descriptors.is_empty());
                         } else {
                             assert_eq!(guarded.0.helper_descriptors.len(), 1);
+                            let mut watched = libc::pollfd {
+                                fd: guarded.0.helper_descriptors[0].as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            assert_eq!(unsafe { libc::poll(&mut watched, 1, 0) }, 0);
                             eprintln!("GUARDED_HELPER_AFTER_SPAWN_RETAINED=passed");
                         }
                         assert!(guarded.0.gated_worker_identity().is_some());
