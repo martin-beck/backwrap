@@ -380,6 +380,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-writer-fence.log || result=1
         grep -q "^MANAGER_GUARDIAN_WRITER_FENCE=passed$" /tmp/guardian-writer-fence.log || result=1
         grep -q "^MANAGER_GUARDIAN_IDENTITY_FAILURE=passed$" /tmp/guardian-writer-fence.log || result=1
+        grep -q "^MANAGER_GUARDIAN_RECOVERY_MISMATCH=passed$" /tmp/guardian-writer-fence.log || result=1
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-reconcile.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
