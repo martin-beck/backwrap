@@ -277,6 +277,21 @@ pub struct GuardedManagerError {
     pub manager: ManagerProcess,
 }
 
+/// Identifies the step that failed while retaining the caller-owned trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedExecStage {
+    ObserveGate,
+    ReleaseGate,
+    ObserveExec,
+}
+
+/// A failed guarded exec does not resolve tracing or recovery authority.
+#[derive(Debug)]
+pub struct GuardedExecError {
+    pub stage: GuardedExecStage,
+    pub error: io::Error,
+}
+
 impl GuardedManager {
     /// Retain the handles before any journal handoff.
     ///
@@ -1474,6 +1489,61 @@ impl GuardedManager {
             self.gated_worker_live()
         })?;
         Ok(evidence)
+    }
+
+    /// Observe the gate, attempt release once, and observe the kernel exec
+    /// transition while retaining this manager and the caller-owned trace.
+    /// Success leaves the tracee stopped; errors require explicit recovery.
+    /// Timeout is shared across the bounded observation steps, but does not
+    /// bound arbitrary filesystem or kernel operations during gate release.
+    ///
+    /// # Safety
+    /// The caller must meet all obligations of `observe_retained_nested_gate`,
+    /// `release_observed_nested_gate_once` and `observe_released_nested_exec`,
+    /// retain independent recovery, and preserve same-thread trace ownership.
+    /// Neither success nor failure proves continuous custody or quiescence.
+    pub unsafe fn observe_guarded_nested_exec_once(
+        &mut self,
+        trace: &mut crate::exec_observation::NestedTracee,
+        timeout: Duration,
+    ) -> Result<crate::exec_observation::StartEvidence, GuardedExecError> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .filter(|_| !timeout.is_zero())
+            .ok_or_else(|| GuardedExecError {
+                stage: GuardedExecStage::ObserveGate,
+                error: io::Error::new(io::ErrorKind::InvalidInput, "invalid guarded exec timeout"),
+            })?;
+        let remaining = exchange_remaining(deadline).map_err(|error| GuardedExecError {
+            stage: GuardedExecStage::ObserveGate,
+            error,
+        })?;
+        unsafe { self.observe_retained_nested_gate(trace, remaining) }.map_err(|error| {
+            GuardedExecError {
+                stage: GuardedExecStage::ObserveGate,
+                error,
+            }
+        })?;
+        exchange_remaining(deadline).map_err(|error| GuardedExecError {
+            stage: GuardedExecStage::ReleaseGate,
+            error,
+        })?;
+        unsafe { self.release_observed_nested_gate_once(trace) }.map_err(|error| {
+            GuardedExecError {
+                stage: GuardedExecStage::ReleaseGate,
+                error,
+            }
+        })?;
+        let remaining = exchange_remaining(deadline).map_err(|error| GuardedExecError {
+            stage: GuardedExecStage::ObserveExec,
+            error,
+        })?;
+        unsafe { self.observe_released_nested_exec(trace, remaining) }.map_err(|error| {
+            GuardedExecError {
+                stage: GuardedExecStage::ObserveExec,
+                error,
+            }
+        })
     }
 
     fn custodian_process_live(&self) -> io::Result<()> {
@@ -4783,6 +4853,10 @@ mod tests {
             "gated-worker",
             "gated-worker-nested",
             "gated-worker-nested-release",
+            "gated-worker-nested-exec-composed-success",
+            "gated-worker-nested-exec-composed-release-failure",
+            "gated-worker-nested-exec-composed-observe-failure",
+            "gated-worker-nested-exec-composed-invalid-timeout",
             "gated-worker-nested-exec-fault",
             "gated-worker-nested-exec-custodian-death",
             "gated-worker-nested-exec-manager-death",
@@ -5478,6 +5552,66 @@ mod tests {
                                 }
                                 eprintln!("GUARDED_NESTED_CUSTODIAN_LOSS_FENCED={scenario}");
                                 guarded.cleanup_checked()?;
+                                continue;
+                            }
+                            if scenario.starts_with("gated-worker-nested-exec-composed-") {
+                                let retained_root =
+                                    guarded.0.manager.root().ok_or_else(|| {
+                                        io::Error::other("manager root unavailable")
+                                    })?;
+                                let retained_marker = format!(
+                                    "/proc/self/fd/{}/payload-ran",
+                                    retained_root.as_raw_fd()
+                                );
+                                if scenario.ends_with("release-failure") {
+                                    guarded.0.nested_release_test_fault = true;
+                                } else if scenario.ends_with("observe-failure") {
+                                    guarded.0.nested_exec_monitor_fault = true;
+                                }
+                                let timeout = if scenario.ends_with("invalid-timeout") {
+                                    Duration::ZERO
+                                } else {
+                                    Duration::from_secs(8)
+                                };
+                                let result = unsafe {
+                                    guarded
+                                        .0
+                                        .observe_guarded_nested_exec_once(&mut trace, timeout)
+                                };
+                                if scenario.ends_with("success") {
+                                    assert_eq!(result.unwrap(), crate::exec_observation::StartEvidence::KernelExecTransition);
+                                    assert!(!std::path::Path::new(&retained_marker).try_exists()?);
+                                    trace.detach_after_exec()?;
+                                    let deadline = Instant::now() + Duration::from_secs(8);
+                                    while !std::path::Path::new(&retained_marker).try_exists()? {
+                                        if Instant::now() >= deadline {
+                                            return Err(io::Error::other(
+                                                "composed payload did not run",
+                                            ));
+                                        }
+                                        std::thread::sleep(Duration::from_millis(10));
+                                    }
+                                    assert_eq!(std::fs::read(&retained_marker)?, b"executed");
+                                } else {
+                                    let error = result.unwrap_err();
+                                    let expected = if scenario.ends_with("release-failure") {
+                                        GuardedExecStage::ReleaseGate
+                                    } else if scenario.ends_with("observe-failure") {
+                                        GuardedExecStage::ObserveExec
+                                    } else {
+                                        GuardedExecStage::ObserveGate
+                                    };
+                                    assert_eq!(error.stage, expected);
+                                    if scenario.ends_with("invalid-timeout") {
+                                        assert_eq!(error.error.kind(), io::ErrorKind::InvalidInput);
+                                    } else {
+                                        trace.terminate_and_wait(Duration::from_secs(8))?;
+                                    }
+                                    assert!(!std::path::Path::new(&retained_marker).try_exists()?);
+                                }
+                                unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+                                guarded.cleanup_checked()?;
+                                eprintln!("GUARDED_COMPOSED_EXEC_CASE={scenario}");
                                 continue;
                             }
                             unsafe {
