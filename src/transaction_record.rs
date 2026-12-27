@@ -358,6 +358,153 @@ impl BtrfsIdentityRecord {
 
 #[cfg(target_os = "linux")]
 impl ProtectedJournal {
+    /// Complete a previously persisted result intent after independent image
+    /// verification. The supplied descriptors must remain protected and the
+    /// writer fenced for the whole operation. Every error, including
+    /// `BeforePublication`, leaves the overall result publication unresolved:
+    /// preserve all evidence and reconcile before publication or cleanup.
+    ///
+    /// # Safety
+    /// Authenticate and protect the journal, destination, image and every
+    /// alias; exclude all competing writers and independently verify the full
+    /// image contents and quiescence. Device/inode values are not credentials.
+    pub unsafe fn complete_result_publication(
+        &self,
+        expected: &ResultPublicationIntent,
+        destination: &std::fs::File,
+        image: &std::fs::File,
+    ) -> Result<(), PublishError> {
+        // SAFETY: the caller accepts and enforces the completion obligations.
+        unsafe {
+            self.complete_result_publication_with(expected, destination, image, &mut |_| Ok(()))
+        }
+    }
+
+    unsafe fn complete_result_publication_with(
+        &self,
+        expected: &ResultPublicationIntent,
+        destination: &std::fs::File,
+        image: &std::fs::File,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        use std::os::unix::fs::MetadataExt;
+        expected.validate()?;
+        if self.head_position()?.as_ref() != Some(&expected.position)
+            || self.pending_transition()?.is_some()
+        {
+            return Err(io::Error::other("journal changed during result completion").into());
+        }
+        let intent = self.result_publication_intent()?;
+        if intent.as_ref().is_some_and(|intent| intent != expected) {
+            return Err(io::Error::other("result intent differs from expected").into());
+        }
+        let destination_meta = destination.metadata()?;
+        let image_meta = image.metadata()?;
+        if !destination_meta.is_dir()
+            || !image_meta.is_file()
+            || image_meta.nlink() != 1
+            || (destination_meta.dev(), destination_meta.ino())
+                != (expected.destination_device, expected.destination_inode)
+            || (image_meta.dev(), image_meta.ino()) != (expected.image_device, expected.image_inode)
+        {
+            return Err(io::Error::other("result descriptors do not match intent").into());
+        }
+        let result = std::fs::File::from(
+            rustix::fs::openat(
+                destination,
+                expected.result_name.as_str(),
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
+        let actual = result.metadata()?;
+        if !actual.is_file()
+            || actual.nlink() != 1
+            || (actual.dev(), actual.ino()) != (image_meta.dev(), image_meta.ino())
+        {
+            return Err(io::Error::other("published result identity changed").into());
+        }
+        match rustix::fs::statat(
+            destination,
+            expected.staged_name.as_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(rustix::io::Errno::NOENT) => {}
+            Ok(_) => return Err(io::Error::other("staged result remains").into()),
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        inject(Stage::FileSync)?;
+        image.sync_all()?;
+        inject(Stage::DirectorySync)?;
+        destination.sync_all()?;
+        self.sync_expected_position_with(&expected.position, inject)?;
+        let receipt = ResultPublicationReceipt {
+            version: 1,
+            intent: expected.clone(),
+        };
+        let existing = self
+            .result_publication_receipts()?
+            .into_iter()
+            .find(|item| item.intent.publication_id == expected.publication_id);
+        match existing {
+            Some(existing) if existing != receipt => {
+                return Err(io::Error::other("conflicting result receipt").into());
+            }
+            Some(_) => {}
+            None if intent.is_some() => publish_staged(
+                &self.root.join(format!(
+                    "result-publication-{}-{}.json",
+                    expected.position.sequence, expected.publication_id
+                )),
+                &self.staging,
+                &receipt,
+                inject,
+            )?,
+            None => return Err(io::Error::other("no result intent or receipt").into()),
+        }
+        self.verify_observed_directories()
+            .map_err(PublishError::PublishedButNotDurable)?;
+        inject(Stage::DirectorySync)
+            .and_then(|()| rustix::fs::fsync(&self.root_fd).map_err(io::Error::from))
+            .map_err(PublishError::PublishedButNotDurable)?;
+        if intent.is_some() {
+            inject(Stage::Publish).map_err(PublishError::PublishedButNotDurable)?;
+            rustix::fs::unlinkat(
+                &self.root_fd,
+                "result-publication-intent.json",
+                rustix::fs::AtFlags::empty(),
+            )
+            .map_err(io::Error::from)
+            .map_err(PublishError::PublishedButNotDurable)?;
+            inject(Stage::DirectorySync)
+                .and_then(|()| rustix::fs::fsync(&self.root_fd).map_err(io::Error::from))
+                .map_err(PublishError::PublishedButNotDurable)?;
+        }
+        if self
+            .result_publication_intent()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .is_some()
+            || !self
+                .result_publication_receipts()
+                .map_err(PublishError::PublishedButNotDurable)?
+                .contains(&receipt)
+            || self
+                .head_position()
+                .map_err(PublishError::PublishedButNotDurable)?
+                .as_ref()
+                != Some(&expected.position)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "result completion changed",
+            )));
+        }
+        Ok(())
+    }
+
     /// Observe a bounded inventory of indexed result receipts against journal
     /// history. This is not an atomic snapshot or authorization for recovery,
     /// publication, or cleanup. Callers must protect aliases and fence writers.
@@ -2298,6 +2445,296 @@ fn publish_staged<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_completion_faults_preserve_reconcilable_evidence() -> std::io::Result<()> {
+        use super::{ProtectedJournal, ResultPublicationIntent};
+        use std::os::unix::fs::MetadataExt;
+        for fail_at in 0..12 {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+            let output = parent.path().join("output");
+            std::fs::create_dir(&output)?;
+            std::fs::write(output.join("result"), b"result image")?;
+            let destination = std::fs::File::open(&output)?;
+            let image = std::fs::File::open(output.join("result"))?;
+            let dir_meta = destination.metadata()?;
+            let image_meta = image.metadata()?;
+            let intent = ResultPublicationIntent {
+                version: 1,
+                publication_id: format!("{fail_at:032x}"),
+                position: journal.head_position()?.unwrap(),
+                staged_name: "stage".into(),
+                result_name: "result".into(),
+                destination_device: dir_meta.dev(),
+                destination_inode: dir_meta.ino(),
+                image_device: image_meta.dev(),
+                image_inode: image_meta.ino(),
+            };
+            unsafe { journal.persist_result_publication_intent(&intent) }
+                .map_err(std::io::Error::other)?;
+            let mut count = 0;
+            let result = unsafe {
+                journal.complete_result_publication_with(&intent, &destination, &image, &mut |_| {
+                    let current = count;
+                    count += 1;
+                    if current == fail_at {
+                        Err(std::io::Error::other("injected"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            assert!(result.is_err(), "fault {fail_at} was not reached");
+            let pending = journal.result_publication_intent()?;
+            let receipts = journal.result_publication_receipts()?;
+            assert!(pending.is_some() || receipts.iter().any(|receipt| receipt.intent == intent));
+            drop(journal);
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.complete_result_publication(&intent, &destination, &image) }
+                .map_err(std::io::Error::other)?;
+            assert_eq!(journal.result_publication_intent()?, None);
+            assert_eq!(journal.result_publication_receipts()?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_completion_recovers_after_process_exit_post_unlink() -> std::io::Result<()> {
+        use super::{ProtectedJournal, ResultPublicationIntent};
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD_ROOT: &str = "BACKWRAP_COMPLETION_EXIT_ROOT";
+        const TEST: &str =
+            "transaction_record::tests::result_completion_recovers_after_process_exit_post_unlink";
+        if let Some(path) = std::env::var_os(CHILD_ROOT) {
+            let parent = std::path::Path::new(&path);
+            let journal = unsafe { ProtectedJournal::open(&parent.join("journal")) }?;
+            let destination = std::fs::File::open(parent.join("output"))?;
+            let image = std::fs::File::open(parent.join("output/result"))?;
+            let intent = journal.result_publication_intent()?.expect("intent");
+            let mut count = 0;
+            let _ = unsafe {
+                journal.complete_result_publication_with(&intent, &destination, &image, &mut |_| {
+                    let current = count;
+                    count += 1;
+                    if current == 11 {
+                        // The receipt was synced and the intent unlinked; exit
+                        // before the following root-directory sync.
+                        libc::_exit(73)
+                    }
+                    Ok(())
+                })
+            };
+            return Err(std::io::Error::other("post-unlink boundary not reached"));
+        }
+
+        let run = crate::test_process::run_isolated(TEST)?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+        let output = parent.path().join("output");
+        std::fs::create_dir(&output)?;
+        std::fs::write(output.join("result"), b"result image")?;
+        let destination = std::fs::File::open(&output)?;
+        let image = std::fs::File::open(output.join("result"))?;
+        let dir_meta = destination.metadata()?;
+        let image_meta = image.metadata()?;
+        let intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: "00000000000000000000000000000002".into(),
+            position: journal.head_position()?.unwrap(),
+            staged_name: "stage".into(),
+            result_name: "result".into(),
+            destination_device: dir_meta.dev(),
+            destination_inode: dir_meta.ino(),
+            image_device: image_meta.dev(),
+            image_inode: image_meta.ino(),
+        };
+        unsafe { journal.persist_result_publication_intent(&intent) }
+            .map_err(std::io::Error::other)?;
+        drop(journal);
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ROOT, parent.path())
+            .env_remove("BACKWRAP_ISOLATED_LOCK_TEST_FD")
+            .env_remove("BACKWRAP_ISOLATED_LOCK_TEST_PARENT")
+            .env_remove("RUST_TEST_SKIP")
+            .env_remove("RUST_TEST_INCLUDE_IGNORED")
+            .status()?;
+        assert_eq!(
+            status.code(),
+            Some(73),
+            "child status {status:?}, signal {:?}",
+            status.signal()
+        );
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert_eq!(journal.result_publication_intent()?, None);
+        assert_eq!(journal.result_publication_receipts()?[0].intent, intent);
+        unsafe { journal.complete_result_publication(&intent, &destination, &image) }
+            .map_err(std::io::Error::other)?;
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_completion_supports_multiple_results_at_distinct_journal_heads() -> std::io::Result<()>
+    {
+        use super::{ProtectedJournal, ResultPublicationIntent, State};
+        use std::os::unix::fs::MetadataExt;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_completion_supports_multiple_results_at_distinct_journal_heads",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+        let output = parent.path().join("output");
+        std::fs::create_dir(&output)?;
+        let destination = std::fs::File::open(&output)?;
+        let directory = destination.metadata()?;
+        let mut previous = None;
+        for index in 0..2 {
+            let result_name = format!("result-{index}");
+            std::fs::write(output.join(&result_name), format!("image-{index}"))?;
+            let image = std::fs::File::open(output.join(&result_name))?;
+            let metadata = image.metadata()?;
+            let intent = ResultPublicationIntent {
+                version: 1,
+                publication_id: format!("{index:032x}"),
+                position: journal.head_position()?.unwrap(),
+                staged_name: format!("stage-{index}"),
+                result_name,
+                destination_device: directory.dev(),
+                destination_inode: directory.ino(),
+                image_device: metadata.dev(),
+                image_inode: metadata.ino(),
+            };
+            unsafe { journal.persist_result_publication_intent(&intent) }
+                .map_err(std::io::Error::other)?;
+            unsafe { journal.complete_result_publication(&intent, &destination, &image) }
+                .map_err(std::io::Error::other)?;
+            assert_eq!(journal.result_publication_receipts()?.len(), index + 1);
+            if let Some((old_intent, old_image)) = &previous {
+                assert!(
+                    unsafe {
+                        journal.complete_result_publication(old_intent, &destination, old_image)
+                    }
+                    .is_err()
+                );
+            }
+            if index == 0 {
+                unsafe { journal.append(State::Active) }.map_err(std::io::Error::other)?;
+            }
+            previous = Some((intent, image));
+        }
+        drop(journal);
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert_eq!(journal.result_publication_receipts()?.len(), 2);
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_completion_retains_intent_until_synced_receipt_and_reopens() -> std::io::Result<()> {
+        use super::{ProtectedJournal, ResultPublicationIntent};
+        use std::os::unix::fs::MetadataExt;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_completion_retains_intent_until_synced_receipt_and_reopens",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+        let output = parent.path().join("output");
+        std::fs::create_dir(&output)?;
+        std::fs::write(output.join("result"), b"result image")?;
+        let destination = std::fs::File::open(&output)?;
+        let image = std::fs::File::open(output.join("result"))?;
+        let dir_meta = destination.metadata()?;
+        let image_meta = image.metadata()?;
+        let intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: "00000000000000000000000000000001".into(),
+            position: journal.head_position()?.unwrap(),
+            staged_name: "stage".into(),
+            result_name: "result".into(),
+            destination_device: dir_meta.dev(),
+            destination_inode: dir_meta.ino(),
+            image_device: image_meta.dev(),
+            image_inode: image_meta.ino(),
+        };
+        assert!(
+            unsafe { journal.complete_result_publication(&intent, &destination, &image) }.is_err()
+        );
+        unsafe { journal.persist_result_publication_intent(&intent) }
+            .map_err(std::io::Error::other)?;
+        let wrong = std::fs::File::open(&root)?;
+        assert!(unsafe { journal.complete_result_publication(&intent, &wrong, &image) }.is_err());
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        std::fs::write(output.join("stage"), b"unexpected staging file")?;
+        assert!(
+            unsafe { journal.complete_result_publication(&intent, &destination, &image) }.is_err()
+        );
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        std::fs::remove_file(output.join("stage"))?;
+        std::fs::rename(output.join("result"), output.join("original"))?;
+        std::fs::write(output.join("result"), b"replacement")?;
+        assert!(
+            unsafe { journal.complete_result_publication(&intent, &destination, &image) }.is_err()
+        );
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        std::fs::remove_file(output.join("result"))?;
+        std::fs::rename(output.join("original"), output.join("result"))?;
+        std::fs::hard_link(output.join("result"), output.join("alias"))?;
+        assert!(
+            unsafe { journal.complete_result_publication(&intent, &destination, &image) }.is_err()
+        );
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        std::fs::remove_file(output.join("alias"))?;
+        unsafe { journal.complete_result_publication(&intent, &destination, &image) }
+            .map_err(std::io::Error::other)?;
+        assert_eq!(journal.result_publication_intent()?, None);
+        assert_eq!(journal.result_publication_receipts()?.len(), 1);
+        drop(journal);
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert_eq!(journal.result_publication_receipts()?[0].intent, intent);
+        unsafe { journal.complete_result_publication(&intent, &destination, &image) }
+            .map_err(std::io::Error::other)?;
+        assert_eq!(std::fs::read(output.join("result"))?, b"result image");
+        run.finish()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn result_receipt_inventory_bounds_unrelated_root_entries() -> std::io::Result<()> {
