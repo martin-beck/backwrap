@@ -124,6 +124,14 @@ pub struct GuardedManager {
     nested_gate_observation_attempted: bool,
     nested_gate_observed: bool,
     nested_release_attempted: bool,
+    nested_release_succeeded: bool,
+    nested_exec_observation_attempted: bool,
+    #[cfg(test)]
+    nested_exec_monitor_fault: bool,
+    #[cfg(test)]
+    nested_exec_test_action: Option<NestedExecTestAction>,
+    #[cfg(test)]
+    nested_release_test_fault: bool,
     gated_worker: Option<crate::supervisor_recovery::GatedWorker>,
     #[cfg(test)]
     worker_before_placement_fault: bool,
@@ -251,6 +259,16 @@ enum RetainedExchangeFault {
     CustodianBeforeIntent,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum NestedExecTestAction {
+    KillCustodian,
+    KillManager,
+    KillOwner,
+    KillWorker,
+    Timeout,
+}
+
 /// A rejected composition returns all original custody to the caller.
 #[must_use = "retain journal, cgroup and manager after rejected composition"]
 pub struct GuardedManagerError {
@@ -311,6 +329,14 @@ impl GuardedManager {
             nested_gate_observation_attempted: false,
             nested_gate_observed: false,
             nested_release_attempted: false,
+            nested_release_succeeded: false,
+            nested_exec_observation_attempted: false,
+            #[cfg(test)]
+            nested_exec_monitor_fault: false,
+            #[cfg(test)]
+            nested_exec_test_action: None,
+            #[cfg(test)]
+            nested_release_test_fault: false,
             gated_worker: None,
             #[cfg(test)]
             worker_before_placement_fault: false,
@@ -1338,7 +1364,116 @@ impl GuardedManager {
             .gated_worker
             .as_mut()
             .ok_or_else(|| io::Error::other("gated worker unavailable"))?;
-        worker.gate.write_all(b"G")
+        worker.gate.write_all(b"G")?;
+        // Model a write whose effect is possible even though confirmation fails.
+        #[cfg(test)]
+        if self.nested_release_test_fault {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "injected post-write failure",
+            ));
+        }
+        self.nested_release_succeeded = true;
+        Ok(())
+    }
+
+    /// Observe the released helper reaching its exec stop while retaining the
+    /// manager, worker, custodian and tracing authority. This does not detach
+    /// the tracee, prove payload initialization, or establish continuous custody.
+    /// A timeout or liveness failure leaves execution and tracing unresolved;
+    /// the caller must retain and explicitly reconcile both handles.
+    ///
+    /// # Safety
+    /// All obligations of `release_observed_nested_gate_once` remain in force.
+    /// No other thread or handler may change tracing or consume wait status.
+    pub unsafe fn observe_released_nested_exec(
+        &mut self,
+        trace: &mut crate::exec_observation::NestedTracee,
+        timeout: Duration,
+    ) -> io::Result<crate::exec_observation::StartEvidence> {
+        if self.nested_exec_observation_attempted {
+            return Err(io::Error::other(
+                "nested exec observation already attempted",
+            ));
+        }
+        self.nested_exec_observation_attempted = true;
+        if !self.nested_release_succeeded || !self.nested_gate_observed {
+            return Err(io::Error::other("nested release was not confirmed"));
+        }
+        if self.fence_attempted || self.guardian_fence_attempted {
+            return Err(io::Error::other("nested execution is being fenced"));
+        }
+        let (pid, _) = self
+            .nested_helper
+            .ok_or_else(|| io::Error::other("nested helper not prepared"))?;
+        crate::supervisor_transfer::verify_pidfd_target(&trace.identity(), pid)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .filter(|_| !timeout.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid exec timeout"))?;
+        let evidence = trace.wait_for_exec_with_check(timeout, &mut || {
+            #[cfg(test)]
+            if let Some(action) = self.nested_exec_test_action.take() {
+                if matches!(action, NestedExecTestAction::Timeout) {
+                    std::thread::sleep(timeout.saturating_add(Duration::from_millis(10)));
+                } else {
+                    let identity = match action {
+                        NestedExecTestAction::KillCustodian => {
+                            self.custodian_identity.as_ref().unwrap().as_fd()
+                        }
+                        NestedExecTestAction::KillManager => self.manager.child.identity().as_fd(),
+                        NestedExecTestAction::KillOwner => {
+                            self.owner.as_ref().unwrap().identity().as_fd()
+                        }
+                        NestedExecTestAction::KillWorker => {
+                            self.gated_worker.as_ref().unwrap().identity().unwrap()
+                        }
+                        NestedExecTestAction::Timeout => unreachable!(),
+                    };
+                    let result = unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            identity.as_raw_fd(),
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        )
+                    };
+                    if result != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let mut watched = libc::pollfd {
+                        fd: identity.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    if unsafe { libc::poll(&mut watched, 1, 2000) } <= 0 {
+                        return Err(io::Error::other(
+                            "injected participant death was not observed",
+                        ));
+                    }
+                }
+            }
+            exchange_remaining(deadline)?;
+            #[cfg(test)]
+            if self.nested_exec_monitor_fault {
+                return Err(io::Error::other("injected exec monitor failure"));
+            }
+            self.custodian_process_live()?;
+            self.custodian_monitor_live()?;
+            self.watchdog
+                .as_mut()
+                .ok_or_else(|| io::Error::other("watchdog missing"))?
+                .death_monitor_live()?;
+            ensure_manager_live(&self.manager.child)?;
+            ensure_manager_live(
+                self.owner
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("owner missing"))?,
+            )?;
+            self.gated_worker_live()
+        })?;
+        Ok(evidence)
     }
 
     fn custodian_process_live(&self) -> io::Result<()> {
@@ -4648,6 +4783,13 @@ mod tests {
             "gated-worker",
             "gated-worker-nested",
             "gated-worker-nested-release",
+            "gated-worker-nested-exec-fault",
+            "gated-worker-nested-exec-custodian-death",
+            "gated-worker-nested-exec-manager-death",
+            "gated-worker-nested-exec-owner-death",
+            "gated-worker-nested-exec-worker-death",
+            "gated-worker-nested-exec-timeout",
+            "gated-worker-nested-release-failure",
             "gated-worker-nested-custodian-loss",
             "gated-worker-nested-custodian-loss-before-attach",
             "gated-worker-nested-missing-helper",
@@ -4735,15 +4877,19 @@ mod tests {
                 ];
                 let invalid_arguments = vec![std::ffi::OsString::from_vec(vec![b'a', 0, b'b'])];
                 let oversized_arguments = vec![std::ffi::OsString::from("x".repeat(1 << 20))];
-                if matches!(
-                    scenario,
-                    "gated-worker"
-                        | "gated-worker-helper-worker-only-fence"
-                        | "gated-worker-nested"
-                        | "gated-worker-nested-release"
-                        | "gated-worker-nested-custodian-loss"
-                        | "gated-worker-nested-custodian-loss-before-attach"
-                ) {
+                if scenario.starts_with("gated-worker-nested-exec-")
+                    || scenario == "gated-worker-nested-release-failure"
+                    || matches!(
+                        scenario,
+                        "gated-worker"
+                            | "gated-worker-helper-worker-only-fence"
+                            | "gated-worker-nested"
+                            | "gated-worker-nested-release"
+                            | "gated-worker-nested-exec-fault"
+                            | "gated-worker-nested-custodian-loss"
+                            | "gated-worker-nested-custodian-loss-before-attach"
+                    )
+                {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::write(
                         &payload_fixture,
@@ -4752,8 +4898,11 @@ mod tests {
                             payload_marker.display()
                         ),
                     )?;
-                    if scenario == "gated-worker-nested"
+                    if scenario.starts_with("gated-worker-nested-exec-")
+                        || scenario == "gated-worker-nested-release-failure"
+                        || scenario == "gated-worker-nested"
                         || scenario == "gated-worker-nested-release"
+                        || scenario == "gated-worker-nested-exec-fault"
                         || scenario == "gated-worker-nested-custodian-loss"
                         || scenario == "gated-worker-nested-custodian-loss-before-attach"
                     {
@@ -4902,8 +5051,11 @@ mod tests {
                             } else {
                                 Path::new("/backwrap-exec-helper")
                             },
-                            if scenario == "gated-worker-nested"
+                            if scenario.starts_with("gated-worker-nested-exec-")
+                                || scenario == "gated-worker-nested-release-failure"
+                                || scenario == "gated-worker-nested"
                                 || scenario == "gated-worker-nested-release"
+                                || scenario == "gated-worker-nested-exec-fault"
                                 || scenario == "gated-worker-nested-custodian-loss"
                                 || scenario == "gated-worker-nested-custodian-loss-before-attach"
                             {
@@ -4916,9 +5068,12 @@ mod tests {
                             } else {
                                 Path::new("/backwrap-restricted-payload")
                             },
-                            if scenario == "gated-worker"
+                            if scenario.starts_with("gated-worker-nested-exec-")
+                                || scenario == "gated-worker-nested-release-failure"
+                                || scenario == "gated-worker"
                                 || scenario == "gated-worker-nested"
                                 || scenario == "gated-worker-nested-release"
+                                || scenario == "gated-worker-nested-exec-fault"
                                 || scenario == "gated-worker-nested-custodian-loss"
                                 || scenario == "gated-worker-nested-custodian-loss-before-attach"
                             {
@@ -5087,8 +5242,11 @@ mod tests {
                             Ok(_) => panic!("retained journal lock was unexpectedly available"),
                         }
                         eprintln!("GUARDED_HELPER_START_FAILURE_RETAINED=passed");
-                    } else if scenario == "gated-worker-nested"
+                    } else if scenario.starts_with("gated-worker-nested-exec-")
+                        || scenario == "gated-worker-nested-release-failure"
+                        || scenario == "gated-worker-nested"
                         || scenario == "gated-worker-nested-release"
+                        || scenario == "gated-worker-nested-exec-fault"
                         || scenario == "gated-worker-nested-custodian-loss"
                         || scenario == "gated-worker-nested-custodian-loss-before-attach"
                         || scenario == "gated-worker-nested-missing-helper"
@@ -5331,7 +5489,18 @@ mod tests {
                             assert!(
                                 !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
                             );
-                            if scenario == "gated-worker-nested-release" {
+                            if scenario == "gated-worker-nested-release"
+                                || scenario == "gated-worker-nested-release-failure"
+                                || scenario.starts_with("gated-worker-nested-exec-")
+                            {
+                                let retained_root =
+                                    guarded.0.manager.root().ok_or_else(|| {
+                                        io::Error::other("manager root unavailable")
+                                    })?;
+                                let retained_marker = format!(
+                                    "/proc/self/fd/{}/payload-ran",
+                                    retained_root.as_raw_fd()
+                                );
                                 assert!(
                                     unsafe {
                                         guarded.0.observe_retained_nested_gate(
@@ -5341,21 +5510,181 @@ mod tests {
                                     }
                                     .is_err()
                                 );
+                                if scenario == "gated-worker-nested-release-failure" {
+                                    guarded.0.nested_release_test_fault = true;
+                                    assert_eq!(
+                                        unsafe {
+                                            guarded.0.release_observed_nested_gate_once(&trace)
+                                        }
+                                        .unwrap_err()
+                                        .kind(),
+                                        io::ErrorKind::BrokenPipe
+                                    );
+                                    assert!(guarded.0.nested_release_attempted);
+                                    assert!(!guarded.0.nested_release_succeeded);
+                                    assert!(
+                                        unsafe {
+                                            guarded.0.release_observed_nested_gate_once(&trace)
+                                        }
+                                        .is_err()
+                                    );
+                                    assert!(
+                                        unsafe {
+                                            guarded.0.observe_released_nested_exec(
+                                                &mut trace,
+                                                Duration::from_secs(1),
+                                            )
+                                        }
+                                        .is_err()
+                                    );
+                                    trace.terminate_and_wait(Duration::from_secs(8))?;
+                                    assert!(!std::path::Path::new(&retained_marker).try_exists()?);
+                                    unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+                                    guarded.cleanup_checked()?;
+                                    eprintln!("GUARDED_NESTED_RELEASE_FAILURE_RETAINED=passed");
+                                    continue;
+                                }
                                 unsafe { guarded.0.release_observed_nested_gate_once(&trace) }?;
                                 assert!(
                                     unsafe { guarded.0.release_observed_nested_gate_once(&trace) }
                                         .is_err()
                                 );
-                                trace.wait_for_exec(Duration::from_secs(8))?;
-                                trace.detach_after_exec()?;
-                                let retained_root =
-                                    guarded.0.manager.root().ok_or_else(|| {
-                                        io::Error::other("manager root unavailable")
-                                    })?;
-                                let retained_marker = format!(
-                                    "/proc/self/fd/{}/payload-ran",
-                                    retained_root.as_raw_fd()
+                                if scenario == "gated-worker-nested-exec-fault" {
+                                    guarded.0.nested_exec_monitor_fault = true;
+                                    let error = unsafe {
+                                        guarded.0.observe_released_nested_exec(
+                                            &mut trace,
+                                            Duration::from_secs(8),
+                                        )
+                                    }
+                                    .unwrap_err();
+                                    assert!(
+                                        error.to_string().contains("injected exec monitor failure")
+                                    );
+                                    assert!(
+                                        unsafe {
+                                            guarded.0.observe_released_nested_exec(
+                                                &mut trace,
+                                                Duration::from_secs(1),
+                                            )
+                                        }
+                                        .is_err()
+                                    );
+                                    trace.terminate_and_wait(Duration::from_secs(8))?;
+                                    assert!(!std::path::Path::new(&retained_marker).try_exists()?);
+                                    unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+                                    guarded.cleanup_checked()?;
+                                    eprintln!("GUARDED_NESTED_EXEC_FAILURE_RETAINED=passed");
+                                    continue;
+                                }
+                                let action = match scenario {
+                                    "gated-worker-nested-exec-custodian-death" => {
+                                        Some(NestedExecTestAction::KillCustodian)
+                                    }
+                                    "gated-worker-nested-exec-manager-death" => {
+                                        Some(NestedExecTestAction::KillManager)
+                                    }
+                                    "gated-worker-nested-exec-owner-death" => {
+                                        Some(NestedExecTestAction::KillOwner)
+                                    }
+                                    "gated-worker-nested-exec-worker-death" => {
+                                        Some(NestedExecTestAction::KillWorker)
+                                    }
+                                    "gated-worker-nested-exec-timeout" => {
+                                        Some(NestedExecTestAction::Timeout)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(action) = action {
+                                    guarded.0.nested_exec_test_action = Some(action);
+                                    let error = unsafe {
+                                        guarded.0.observe_released_nested_exec(
+                                            &mut trace,
+                                            Duration::from_secs(3),
+                                        )
+                                    }
+                                    .unwrap_err();
+                                    if matches!(action, NestedExecTestAction::Timeout) {
+                                        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                                    } else {
+                                        let message = error.to_string();
+                                        assert!(
+                                            matches!(
+                                                message.as_str(),
+                                                "custodian exited or identity unavailable"
+                                                    | "custodian loss already observed"
+                                                    | "custodian monitor disconnected"
+                                                    | "watchdog death already observed"
+                                                    | "watchdog death monitor disconnected"
+                                                    | "manager is not live"
+                                                    | "gated worker exited or identity unavailable"
+                                            ),
+                                            "unexpected rejection for {scenario}: {error}"
+                                        );
+                                        let participant_error = match action {
+                                            NestedExecTestAction::KillCustodian => {
+                                                guarded.0.custodian_process_live().unwrap_err()
+                                            }
+                                            NestedExecTestAction::KillManager => {
+                                                ensure_manager_live(&guarded.0.manager.child)
+                                                    .unwrap_err()
+                                            }
+                                            NestedExecTestAction::KillOwner => ensure_manager_live(
+                                                guarded.0.owner.as_ref().unwrap(),
+                                            )
+                                            .unwrap_err(),
+                                            NestedExecTestAction::KillWorker => {
+                                                guarded.0.gated_worker_live().unwrap_err()
+                                            }
+                                            NestedExecTestAction::Timeout => unreachable!(),
+                                        };
+                                        eprintln!(
+                                            "GUARDED_NESTED_EXEC_REJECTION={scenario}:{error}; participant={participant_error}"
+                                        );
+                                    }
+                                    assert!(
+                                        unsafe {
+                                            guarded.0.observe_released_nested_exec(
+                                                &mut trace,
+                                                Duration::from_secs(1),
+                                            )
+                                        }
+                                        .is_err()
+                                    );
+                                    trace.terminate_and_wait(Duration::from_secs(8))?;
+                                    assert!(!std::path::Path::new(&retained_marker).try_exists()?);
+                                    if matches!(action, NestedExecTestAction::KillCustodian) {
+                                        let evidence = guarded
+                                            .0
+                                            .custodian_loss_evidence(Duration::from_secs(12))?;
+                                        assert!(evidence.observation.is_ok());
+                                        assert!(evidence.fencing.is_ok());
+                                    } else {
+                                        unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+                                    }
+                                    guarded.cleanup_checked()?;
+                                    eprintln!("GUARDED_NESTED_EXEC_CASE={scenario}");
+                                    continue;
+                                }
+                                assert_eq!(
+                                    unsafe {
+                                        guarded.0.observe_released_nested_exec(
+                                            &mut trace,
+                                            Duration::from_secs(8),
+                                        )
+                                    }?,
+                                    crate::exec_observation::StartEvidence::KernelExecTransition
                                 );
+                                assert!(
+                                    unsafe {
+                                        guarded.0.observe_released_nested_exec(
+                                            &mut trace,
+                                            Duration::from_secs(1),
+                                        )
+                                    }
+                                    .is_err()
+                                );
+                                trace.detach_after_exec()?;
                                 let deadline = Instant::now() + Duration::from_secs(8);
                                 while !std::path::Path::new(&retained_marker).exists() {
                                     if Instant::now() >= deadline {
@@ -5367,6 +5696,7 @@ mod tests {
                                 }
                                 assert_eq!(std::fs::read(retained_marker)?, b"executed");
                                 eprintln!("GUARDED_NESTED_RELEASED_PAYLOAD=passed");
+                                eprintln!("GUARDED_NESTED_MONITORED_EXEC=passed");
                                 unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
                                 guarded.cleanup_checked()?;
                                 continue;
