@@ -278,6 +278,57 @@ pub(crate) unsafe fn test_pre_intent_sync_failure(
     Ok(())
 }
 
+/// Verify that replacing the stage during sync cannot publish or record intent.
+#[cfg(test)]
+pub(crate) unsafe fn test_pre_intent_name_replacement(
+    session: &mut crate::storage_manager::ManagerResultPublication<'_, '_>,
+    source: File,
+    directory: &Path,
+    cgroup: &crate::process_lifecycle::Cgroup,
+    kind: &str,
+) -> io::Result<()> {
+    let mut image = unsafe { IntentManagerExport::create(session, source, directory) }?;
+    let path = image.stage_path().to_path_buf();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    image.export.inspected = Some(InspectedImage {
+        image: unsafe { reopen_stage(directory, name) }?,
+    });
+    image.export.phase = ExportPhase::Inspected;
+    let held = directory.join("held-stage");
+    let alternate = directory.join("alternate-stage");
+    std::fs::write(&alternate, b"replacement")?;
+    let result = unsafe {
+        image.publish_once_with(
+            cgroup,
+            "0123456789abcdef0123456789abcdef",
+            "pre-intent-result",
+            &mut |stage| {
+                if stage == Stage::PreIntentFileSync {
+                    std::fs::rename(&path, &held)?;
+                    match kind {
+                        "file" => std::fs::write(&path, b"replacement")?,
+                        "symlink" => std::os::unix::fs::symlink(&alternate, &path)?,
+                        "hardlink" => std::fs::hard_link(&alternate, &path)?,
+                        _ => return Err(io::Error::other("unknown replacement")),
+                    }
+                }
+                Ok(())
+            },
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(IntentPublicationError::BeforeIntent(_))
+    ));
+    assert!(held.is_file());
+    assert!(!directory.join("pre-intent-result").exists());
+    assert!(matches!(
+        unsafe { image.publish_once(cgroup, "0123456789abcdef0123456789abcdef", "retry") },
+        Err(IntentPublicationError::AlreadyAttempted)
+    ));
+    Ok(())
+}
+
 impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, 'manager> {
     /// Begin staging while retaining the manager publication session.
     ///
@@ -760,6 +811,29 @@ impl ExportOwner {
         self.stage.file.sync_all()?;
         inject(Stage::PreIntentDirectorySync)?;
         dir.sync_all()?;
+        let current = File::from(
+            rustix::fs::openat(
+                &dir,
+                staged_name,
+                rustix::fs::OFlags::PATH
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        )
+        .metadata()?;
+        let synced = self.stage.file.metadata()?;
+        if !current.is_file()
+            || current.nlink() != 1
+            || synced.nlink() != 1
+            || (stage.dev(), stage.ino()) != (current.dev(), current.ino())
+            || (stage.dev(), stage.ino()) != (synced.dev(), synced.ino())
+        {
+            return Err(io::Error::other(
+                "stage name changed during sync; retain authority",
+            ));
+        }
         Ok(crate::transaction_record::ResultPublicationIntent {
             version: 1,
             publication_id: publication_id.to_owned(),
@@ -3232,6 +3306,59 @@ mod tests {
         );
         assert!(owner.stage_path().exists());
         assert!(!destination.join("result.ext4").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_intent_rejects_named_stage_replacement_during_sync() -> std::io::Result<()> {
+        use super::{ExportOwner, ExportPhase, InspectedImage, Stage, reopen_stage};
+        use crate::transaction_record::{Backend, JournalPosition, Record, State};
+        for kind in ["file", "symlink", "hardlink"] {
+            let parent = tempfile::tempdir()?;
+            let source = parent.path().join("source");
+            let destination = parent.path().join("destination");
+            std::fs::create_dir(&source)?;
+            std::fs::create_dir(&destination)?;
+            let mut owner =
+                unsafe { ExportOwner::create(std::fs::File::open(source)?, &destination) }?;
+            let path = owner.stage_path().to_path_buf();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            owner.inspected = Some(InspectedImage {
+                image: unsafe { reopen_stage(&destination, name) }?,
+            });
+            owner.phase = ExportPhase::Inspected;
+            let held = destination.join("held-stage");
+            let alternate = destination.join("alternate");
+            std::fs::write(&alternate, b"other")?;
+            let position = JournalPosition {
+                sequence: 1,
+                record: Record {
+                    version: 1,
+                    transaction_id: "intent-test".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Active,
+                },
+            };
+            let result = owner.publication_intent_with(
+                position,
+                "0123456789abcdef0123456789abcdef",
+                "result.ext4",
+                &mut |stage| {
+                    if stage == Stage::PreIntentFileSync {
+                        std::fs::rename(&path, &held)?;
+                        match kind {
+                            "file" => std::fs::write(&path, b"other")?,
+                            "symlink" => std::os::unix::fs::symlink(&alternate, &path)?,
+                            _ => std::fs::hard_link(&alternate, &path)?,
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err(), "replacement accepted: {kind}");
+            assert!(held.exists());
+            assert!(!destination.join("result.ext4").exists());
+        }
         Ok(())
     }
 

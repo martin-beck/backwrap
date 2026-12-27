@@ -1083,6 +1083,9 @@ mod tests {
             "publication-image-sync-failure",
             "publication-stage-file-sync-failure",
             "publication-stage-directory-sync-failure",
+            "publication-stage-file-replaced",
+            "publication-stage-symlink-replaced",
+            "publication-stage-hardlink-replaced",
             "publication-durable-begin",
             "publication-durable-unmount",
             "publication-durable-finalize",
@@ -1274,6 +1277,35 @@ mod tests {
                                 parent.path(),
                                 &group,
                                 scenario == "publication-stage-file-sync-failure",
+                            )
+                        }?;
+                        assert!(
+                            session
+                                ._workspace
+                                .mounted
+                                .journal()
+                                .result_publication_intent()?
+                                .is_none()
+                        );
+                        drop(session);
+                    }
+                    "publication-stage-file-replaced"
+                    | "publication-stage-symlink-replaced"
+                    | "publication-stage-hardlink-replaced" => {
+                        let source = std::fs::File::open(&target)?;
+                        let mut session = unsafe { mounted.begin_result_publication(&group) }?;
+                        let kind = match scenario {
+                            "publication-stage-file-replaced" => "file",
+                            "publication-stage-symlink-replaced" => "symlink",
+                            _ => "hardlink",
+                        };
+                        unsafe {
+                            crate::result_image::test_pre_intent_name_replacement(
+                                &mut session,
+                                source,
+                                parent.path(),
+                                &group,
+                                kind,
                             )
                         }?;
                         assert!(
