@@ -1564,10 +1564,13 @@ for a real caller, resolve unrelated sidecars, or qualify a mounted workload.
 The guarded manager also exposes its one-shot interrupted-intent resolution
 after its tracked manager, cgroup and retained guardian have been fenced. The
 caller must independently authenticate the expected intent and journal, fence
-all other writers (including the owner and watchdog if applicable), and resolve
+all other writers (including the watchdog if applicable), and resolve
 the represented operation and prior ambiguity. Once fencing preconditions hold,
 an attempted resolution consumes the handle even on error and retains
 authority; success is not a cleanup permit or a complete restart protocol.
+If an owner launch was attempted, resolution also requires successful fencing
+and reaping of the retained identified owner. A failed launch or an unidentified
+owner remains unresolved even after its raw child handle is transferred.
 Another controlled guest test leaves the journal preparing and the exec event
 unacknowledged, observes an actual payload marker, kills the watchdog, and
 records ExecutionUnknown. It demonstrates the release-to-publication gap,
