@@ -2224,8 +2224,8 @@ fn publish_with_identity(
         )
         .into());
     }
-    let staged_name = component(staged_name)?;
-    let result_name = component(result_name)?;
+    component(staged_name)?;
+    component(result_name)?;
     let dir = rustix::fs::openat2(
         rustix::fs::CWD,
         directory,
@@ -2234,10 +2234,38 @@ fn publish_with_identity(
         rustix::fs::ResolveFlags::NO_SYMLINKS,
     )
     .map_err(io::Error::from)?;
+    publish_with_identity_at(
+        &File::from(dir),
+        staged_name,
+        result_name,
+        expected_image,
+        inject,
+    )
+}
+
+fn publish_with_identity_at(
+    dir: &File,
+    staged_name: &str,
+    result_name: &str,
+    expected_image: Option<&File>,
+    inject: &mut impl FnMut(Stage) -> io::Result<()>,
+) -> Result<(), PublishError> {
+    if staged_name == result_name {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "image names must differ").into());
+    }
+    let staged_name = component(staged_name)?;
+    let result_name = component(result_name)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "publication destination is not a directory",
+        )
+        .into());
+    }
     let staged = std::ffi::OsStr::from_bytes(staged_name.as_bytes());
     let inspected = File::from(
         rustix::fs::openat(
-            &dir,
+            dir,
             staged,
             rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
@@ -2254,7 +2282,7 @@ fn publish_with_identity(
     }
     let file = File::from(
         rustix::fs::openat(
-            &dir,
+            dir,
             staged,
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::NOFOLLOW
@@ -2304,14 +2332,84 @@ fn publish_with_identity(
     if renamed != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let directory = File::from(dir);
     inject(Stage::DirectorySync)
-        .and_then(|()| directory.sync_all())
+        .and_then(|()| dir.sync_all())
         .map_err(PublishError::PublishedButNotDurable)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn descriptor_publication_uses_retained_directory_after_path_replacement() -> std::io::Result<()>
+    {
+        use super::{PublishError, Stage, publish_with_identity_at};
+        let parent = tempfile::tempdir()?;
+        let original = parent.path().join("output");
+        let renamed = parent.path().join("retained");
+        std::fs::create_dir(&original)?;
+        std::fs::write(original.join("stage"), b"expected")?;
+        let directory = std::fs::File::open(&original)?;
+        let image = std::fs::File::open(original.join("stage"))?;
+        std::fs::rename(&original, &renamed)?;
+        std::fs::create_dir(&original)?;
+        std::fs::write(original.join("stage"), b"replacement")?;
+        publish_with_identity_at(&directory, "stage", "result", Some(&image), &mut |_| Ok(()))
+            .map_err(std::io::Error::other)?;
+        assert_eq!(std::fs::read(renamed.join("result"))?, b"expected");
+        assert_eq!(std::fs::read(original.join("stage"))?, b"replacement");
+        assert!(!original.join("result").exists());
+
+        std::fs::write(renamed.join("stage"), b"next")?;
+        let next = std::fs::File::open(renamed.join("stage"))?;
+        assert!(matches!(
+            publish_with_identity_at(&directory, "stage", "result", Some(&next), &mut |_| Ok(())),
+            Err(PublishError::BeforePublication(_))
+        ));
+        assert_eq!(std::fs::read(renamed.join("result"))?, b"expected");
+        assert!(matches!(
+            publish_with_identity_at(&directory, "stage", "result-2", Some(&image), &mut |_| Ok(
+                ()
+            )),
+            Err(PublishError::BeforePublication(_))
+        ));
+        for fault in [Stage::FileSync, Stage::Publish] {
+            assert!(matches!(
+                publish_with_identity_at(&directory, "stage", "result-2", Some(&next), &mut |at| {
+                    if at == fault {
+                        Err(std::io::Error::other("injected pre-publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Err(PublishError::BeforePublication(_))
+            ));
+            assert_eq!(std::fs::read(renamed.join("stage"))?, b"next");
+            assert!(!renamed.join("result-2").exists());
+        }
+        assert!(matches!(
+            publish_with_identity_at(&directory, "stage", "result-2", Some(&next), &mut |at| {
+                if at == Stage::DirectorySync {
+                    Err(std::io::Error::other("injected sync"))
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(PublishError::PublishedButNotDurable(_))
+        ));
+        assert_eq!(std::fs::read(renamed.join("result-2"))?, b"next");
+        assert!(!renamed.join("stage").exists());
+        assert!(
+            publish_with_identity_at(&directory, "..", "invalid", None, &mut |_| Ok(())).is_err()
+        );
+        assert!(
+            publish_with_identity_at(&directory, "same", "same", None, &mut |_| Ok(())).is_err()
+        );
+        assert!(
+            publish_with_identity_at(&image, "stage", "result", None, &mut |_| Ok(())).is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn named_payload_stays_beneath_retained_root() {
         use super::open_named_payload;
