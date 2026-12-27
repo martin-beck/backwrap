@@ -76,6 +76,13 @@ if [ "$result" -eq 0 ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/copy-replacement-test.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        /copy-stage-test --exact manager_export_is_published_before_retained_finalization --ignored --nocapture > /tmp/manager-legacy-test.log 2>&1 || result=$?
+        cat /tmp/manager-legacy-test.log
+        grep -q "^test manager_export_is_published_before_retained_finalization ... ok$" /tmp/manager-legacy-test.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-legacy-test.log || result=1
+        grep -q "^MANAGER_EXPORT_PUBLISHED_BEFORE_RETAINED=passed$" /tmp/manager-legacy-test.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         /copy-stage-test --exact manager_export_records_intent_and_preserves_unresolved_finalization --ignored --nocapture > /tmp/manager-export-test.log 2>&1 || result=$?
         cat /tmp/manager-export-test.log
         grep -q "^test manager_export_records_intent_and_preserves_unresolved_finalization ... ok$" /tmp/manager-export-test.log || result=1

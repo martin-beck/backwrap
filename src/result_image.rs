@@ -132,10 +132,10 @@ pub struct PublishedManagerExport<'a, 'b> {
 /// The stage directory entry is not guaranteed durable before the intent.
 ///
 /// ```compile_fail
-/// # fn example(owner: &mut backwrap::result_image::IntentManagerExport<'_, '_, '_>) {
-/// let _ = owner.prepare(|export| unsafe {
-///     export.publish("result.ext4").map_err(std::io::Error::other)
-/// });
+/// # fn example(session: &mut backwrap::storage_manager::ManagerResultPublication<'_, '_>, source: std::fs::File, directory: &std::path::Path) {
+/// let held = unsafe { backwrap::result_image::IntentManagerExport::create(session, source, directory) }.unwrap();
+/// session.position();
+/// drop(held);
 /// # }
 /// ```
 #[must_use = "retain the owner and independent recovery authority"]
