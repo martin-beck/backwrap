@@ -63,6 +63,16 @@ helper command line while its execution gate is closed; this does not prove
 payload execution, full isolation, durable custody or crash recovery. Invalid
 NUL-containing and oversized arguments fail before a worker is started.
 
+A guarded manager can make one caller-protected release attempt after observing
+the exact nested helper stopped at its gate and confirming the active journal
+publication. A disposable guest exercises a real restricted payload in the
+retained workspace. Release is not execution evidence, and liveness checks do
+not establish continuous custody; a write failure or participant death is
+ambiguous and requires independent fencing and recovery. The caller must
+authenticate participants and protect all paths, descriptors and wait ownership.
+This internal step does not implement a production execution command, restart
+recovery, result export or a complete rollback guarantee.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,
