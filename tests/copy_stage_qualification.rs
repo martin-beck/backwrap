@@ -1987,4 +1987,3 @@ fn manager_export_is_published_before_retained_finalization() -> io::Result<()> 
     eprintln!("MANAGER_EXPORT_PUBLISHED_BEFORE_RETAINED=passed");
     Ok(())
 }
-
