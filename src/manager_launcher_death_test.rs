@@ -122,7 +122,7 @@ fn ensure_live(fd: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-fn launcher() -> io::Result<()> {
+fn launcher(nested: bool) -> io::Result<()> {
     let raw = std::env::var(CHILD_ENV)
         .map_err(io::Error::other)?
         .parse::<i32>()
@@ -167,6 +167,17 @@ fn launcher() -> io::Result<()> {
         return Err(io::Error::other("source subvolume creation failed"));
     }
     std::fs::write(source.join("file"), b"baseline")?;
+    if nested {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            source.join("payload-fixture"),
+            "#!/bin/sh\nprintf executed > /work/payload-ran\n",
+        )?;
+        std::fs::set_permissions(
+            source.join("payload-fixture"),
+            std::fs::Permissions::from_mode(0o700),
+        )?;
+    }
     std::fs::create_dir(&target)?;
     let paths = ManagerPaths {
         journal: &journal_path,
@@ -202,7 +213,7 @@ fn launcher() -> io::Result<()> {
             Duration::from_secs(8),
         )
     }?;
-    guarded.manager.prepare_once()?;
+    unsafe { guarded.prepare_gated_workspace_once() }?;
     let (owner_channel, owner_peer) = UnixStream::pair()?;
     unsafe {
         guarded.retain_no_journal_owner_once(
@@ -233,16 +244,42 @@ fn launcher() -> io::Result<()> {
         )
     }?;
     guarded.custodian_monitor_live()?;
-    let payload = TrackedChild(
-        Command::new("/bin/busybox")
-            .args(["sleep", "300"])
-            .spawn()?,
-    );
-    std::fs::write(group_path.join("cgroup.procs"), payload.0.id().to_string())?;
+    let payload = if nested {
+        unsafe {
+            guarded.retain_nested_gated_worker_with_args_once(
+                Path::new("/backwrap-fixture-supervisor"),
+                Path::new("/backwrap-exec-helper"),
+                Path::new("/work/payload-fixture"),
+                &[],
+                Path::new("/usr/bin/bwrap"),
+                Duration::from_secs(8),
+            )?;
+            guarded.verify_worker_mount_once(Duration::from_secs(8))?;
+            guarded.prepare_nested_worker_helper_once(Duration::from_secs(8))?;
+        }
+        None
+    } else {
+        let payload = TrackedChild(
+            Command::new("/bin/busybox")
+                .args(["sleep", "300"])
+                .spawn()?,
+        );
+        std::fs::write(group_path.join("cgroup.procs"), payload.0.id().to_string())?;
+        Some(payload)
+    };
     if !guarded.cgroup.populated()? {
         return Err(io::Error::other("payload cgroup not populated"));
     }
-    let payload_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&payload.0) }?;
+    let payload_id = if let Some(payload) = &payload {
+        unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&payload.0) }?
+            .as_fd()
+            .try_clone_to_owned()?
+    } else {
+        guarded
+            .gated_worker_identity()
+            .ok_or_else(|| io::Error::other("nested worker identity missing"))?
+            .try_clone_to_owned()?
+    };
     let injected = std::env::var_os("BACKWRAP_DEATH_FAIL_AFTER").is_some();
     crate::supervisor_transfer::send_descriptor(
         &channel,
@@ -296,6 +333,16 @@ fn launcher() -> io::Result<()> {
             .to_string()
             .as_bytes(),
     )?;
+    if nested {
+        crate::supervisor_transfer::send_descriptor(
+            &channel,
+            guarded
+                .helper_descriptors
+                .last()
+                .ok_or_else(|| io::Error::other("nested helper identity missing"))?
+                .as_fd(),
+        )?;
+    }
     channel.send(b"R")?;
     loop {
         std::thread::park();
@@ -307,7 +354,7 @@ fn launcher() -> io::Result<()> {
 #[ignore = "requires disposable Btrfs, cgroup-v2 and internal helper executables"]
 fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     if std::env::var_os(CHILD_ENV).is_some() {
-        return launcher();
+        return launcher(std::env::var_os("BACKWRAP_DEATH_NESTED").is_some());
     }
     let root = tempfile::Builder::new()
         .prefix("launcher-death-")
@@ -392,18 +439,30 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             .0
             .push(crate::supervisor_transfer::receive(&channel)?);
     }
+    let nested = std::env::var_os("BACKWRAP_DEATH_NESTED").is_some();
     let mut custodian_pid = [0; 32];
     let count = channel.recv(&mut custodian_pid)?;
     let custodian_pid: u32 = std::str::from_utf8(&custodian_pid[..count])
         .map_err(io::Error::other)?
         .parse()
         .map_err(io::Error::other)?;
+    if nested {
+        identities
+            .0
+            .push(crate::supervisor_transfer::receive(&channel)?);
+    }
     let mut ready = [0];
     if channel.recv(&mut ready)? != 1 || ready != *b"R" {
         return Err(io::Error::other("launcher did not report readiness"));
     }
     let group = unsafe { Cgroup::open(group_dir.path()) }?;
     assert!(group.populated()?);
+    if nested {
+        let helper_pid = crate::supervisor_transfer::pidfd_target(&identities.0[6])?;
+        let target_mount = format!("/proc/{helper_pid}/root/work");
+        assert!(Path::new(&target_mount).join("payload-fixture").is_file());
+        assert!(!Path::new(&target_mount).join("payload-ran").exists());
+    }
     assert_eq!(
         unsafe { ProtectedJournal::open(&root.path().join("journal")) }
             .err()
@@ -416,6 +475,12 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     wait_pidfd(&identities.0[0], Duration::from_secs(10))?;
     wait_pidfd(&identities.0[2], Duration::from_secs(10))?;
+    if nested {
+        wait_pidfd(&identities.0[6], Duration::from_secs(10))?;
+        assert!(!root.path().join("source/payload-ran").exists());
+        assert!(!root.path().join("overlay/upper/payload-ran").exists());
+        eprintln!("GUARDED_NESTED_LAUNCHER_DEATH_FENCED=passed");
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     while group.populated()? {
         if Instant::now() >= deadline {
