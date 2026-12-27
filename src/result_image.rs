@@ -144,6 +144,8 @@ pub struct IntentManagerExport<'session, 'workspace, 'manager> {
     session: &'session mut crate::storage_manager::ManagerResultPublication<'workspace, 'manager>,
     export: ExportOwner,
     attempted: bool,
+    completion_attempted: bool,
+    published_intent: Option<crate::transaction_record::ResultPublicationIntent>,
 }
 
 /// Distinguishes failures before intent from failures requiring journal reconciliation.
@@ -359,6 +361,8 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
             session,
             export,
             attempted: false,
+            completion_attempted: false,
+            published_intent: None,
         })
     }
 
@@ -504,7 +508,7 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
         cgroup: &crate::process_lifecycle::Cgroup,
         publication_id: &str,
         result_name: &str,
-    ) -> Result<(), IntentPublicationError> {
+    ) -> Result<crate::transaction_record::ResultPublicationIntent, IntentPublicationError> {
         // SAFETY: the caller accepts the same publication obligations.
         unsafe { self.publish_once_with(cgroup, publication_id, result_name, &mut |_| Ok(())) }
     }
@@ -515,8 +519,8 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
         publication_id: &str,
         result_name: &str,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
-    ) -> Result<(), IntentPublicationError> {
-        if self.attempted {
+    ) -> Result<crate::transaction_record::ResultPublicationIntent, IntentPublicationError> {
+        if self.attempted || self.completion_attempted {
             return Err(IntentPublicationError::AlreadyAttempted);
         }
         self.attempted = true;
@@ -537,7 +541,49 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
             .map_err(|error| IntentPublicationError::AfterIntent(error.into()))?;
         // SAFETY: the caller retains the image and directory protections.
         unsafe { self.export.publish_with(result_name, inject) }
-            .map_err(IntentPublicationError::AfterIntent)
+            .map_err(IntentPublicationError::AfterIntent)?;
+        self.published_intent = Some(intent.clone());
+        Ok(intent)
+    }
+
+    /// Complete the exact image published by this owner. An error consumes
+    /// the manager completion attempt and requires independent recovery.
+    ///
+    /// # Safety
+    /// Meet all `ManagerResultPublication::complete_once` obligations and
+    /// preserve the source, image, directory and aliases through completion.
+    pub unsafe fn complete_once(
+        &mut self,
+        cgroup: &crate::process_lifecycle::Cgroup,
+    ) -> Result<(), crate::transaction_record::PublishError> {
+        if self.completion_attempted {
+            return Err(io::Error::other("completion already attempted; retain authority").into());
+        }
+        self.completion_attempted = true;
+        let intent = self
+            .published_intent
+            .as_ref()
+            .ok_or_else(|| io::Error::other("successful publication required; retain authority"))?;
+        let directory =
+            self.export.stage.path.parent().ok_or_else(|| {
+                io::Error::other("publication directory missing; retain authority")
+            })?;
+        let destination = File::from(
+            rustix::fs::openat2(
+                rustix::fs::CWD,
+                directory,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+                rustix::fs::ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(io::Error::from)?,
+        );
+        unsafe {
+            self.session
+                .complete_once(cgroup, intent, &destination, &self.export.stage.file)
+        }
     }
 
     /// Return the retained session and image after a failed or completed

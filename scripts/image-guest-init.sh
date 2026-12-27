@@ -89,13 +89,20 @@ if [ "$result" -eq 0 ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-export-test.log || result=1
         grep -q "^MANAGER_EXPORT_INTENT_RETAINS_UNRESOLVED=passed$" /tmp/manager-export-test.log || result=1
     fi
-    for test_name in manager_export_records_intent_before_successful_publication manager_export_rejects_wrong_cgroup_before_publication; do
+    for test_name in manager_export_records_intent_before_successful_publication manager_export_rejects_wrong_cgroup_before_publication manager_export_rejects_premature_completion; do
         if [ "$result" -eq 0 ]; then
             /copy-stage-test --exact "$test_name" --ignored --nocapture > /tmp/manager-extra-test.log 2>&1 || result=$?
             cat /tmp/manager-extra-test.log
             grep -q "^test $test_name ... ok$" /tmp/manager-extra-test.log || result=1
             grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-extra-test.log || result=1
-            grep -q "^MANAGER_EXPORT_INTENT_RETAINS_UNRESOLVED=passed$" /tmp/manager-extra-test.log || result=1
+            case "$test_name" in
+                manager_export_records_intent_before_successful_publication)
+                    grep -q "^MANAGER_EXPORT_COMPLETION=passed$" /tmp/manager-extra-test.log || result=1 ;;
+                manager_export_rejects_premature_completion)
+                    grep -q "^MANAGER_EXPORT_PREMATURE_COMPLETION_REJECTED=passed$" /tmp/manager-extra-test.log || result=1 ;;
+                *)
+                    grep -q "^MANAGER_EXPORT_INTENT_RETAINS_UNRESOLVED=passed$" /tmp/manager-extra-test.log || result=1 ;;
+            esac
         fi
     done
     sync

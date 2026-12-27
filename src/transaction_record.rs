@@ -380,7 +380,7 @@ impl ProtectedJournal {
         }
     }
 
-    unsafe fn complete_result_publication_with(
+    pub(crate) unsafe fn complete_result_publication_with(
         &self,
         expected: &ResultPublicationIntent,
         destination: &std::fs::File,
