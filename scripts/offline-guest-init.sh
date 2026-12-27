@@ -325,6 +325,8 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_NESTED_DELAYED_CUSTODY_LIVE=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_TRACE_GATE_OBSERVED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_RELEASED_PAYLOAD=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_NESTED_MONITORED_EXEC=passed$" /tmp/guarded-observer.log || result=1
+        grep -q "^GUARDED_NESTED_EXEC_FAILURE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_TRACE_FAILED_WAIT_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_TRACE_FAILED_PREPARATION_DENIED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_CUSTODIAN_LOSS_FENCED=gated-worker-nested-custodian-loss$" /tmp/guarded-observer.log || result=1
