@@ -14,8 +14,8 @@ use crate::process_lifecycle::Cgroup;
 use crate::storage::DescriptorStorageOwner;
 use crate::storage_workspace::MountedDescriptorWorkspace;
 use crate::transaction_record::{
-    Backend, JournalPosition, OneShotTransitionAuthorizer, ProtectedJournal, Record, State,
-    TransitionIntent,
+    Backend, JournalPosition, OneShotTransitionAuthorizer, ProtectedJournal, PublishError, Record,
+    ResultPublicationIntent, State, TransitionIntent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,12 +321,44 @@ enum ResultPublicationState {
 pub struct ManagerResultPublication<'workspace, 'manager> {
     _workspace: &'workspace mut ManagedWorkspace<'manager>,
     position: JournalPosition,
+    intent_attempted: bool,
 }
 
 impl ManagerResultPublication<'_, '_> {
     /// Return the exact observed starting position; it is not authorization.
     pub fn position(&self) -> &JournalPosition {
         &self.position
+    }
+
+    /// Persist one intent using the retained manager journal. Any failure
+    /// consumes the attempt and leaves the workspace unresolved. This does
+    /// not publish an image or establish a durable completion receipt.
+    ///
+    /// # Safety
+    /// Authenticate and protect all participants, mount, journal, directory
+    /// names and writable aliases; independently establish image identity and
+    /// quiescence, exclude every competing writer, and retain independent
+    /// fencing and recovery across every failure.
+    pub unsafe fn persist_intent_once(
+        &mut self,
+        cgroup: &Cgroup,
+        intent: &ResultPublicationIntent,
+    ) -> Result<(), PublishError> {
+        if self.intent_attempted {
+            return Err(io::Error::other("intent already attempted; retain authority").into());
+        }
+        self.intent_attempted = true;
+        self.recheck(cgroup)?;
+        if intent.position != self.position {
+            return Err(io::Error::other("intent does not match manager position").into());
+        }
+        // SAFETY: the caller accepts and must enforce the writer obligations.
+        unsafe {
+            self._workspace
+                .mounted
+                .journal()
+                .persist_result_publication_intent(intent)
+        }
     }
 
     /// Recheck the retained mount, cgroup and journal before a publication
@@ -391,6 +423,7 @@ impl<'manager> ManagedWorkspace<'manager> {
         Ok(ManagerResultPublication {
             _workspace: self,
             position,
+            intent_attempted: false,
         })
     }
 
@@ -1041,6 +1074,8 @@ mod tests {
             "publication-drop",
             "publication-panic",
             "publication-wrong-cgroup",
+            "publication-persist",
+            "publication-persist-mismatch",
             "publication-durable-begin",
             "publication-durable-unmount",
             "publication-durable-finalize",
@@ -1200,6 +1235,53 @@ mod tests {
                     }
                     "publication-wrong-cgroup" => {
                         assert!(unsafe { mounted.begin_result_publication(&other) }.is_err());
+                    }
+                    "publication-persist" | "publication-persist-mismatch" => {
+                        let mut session = unsafe { mounted.begin_result_publication(&group) }?;
+                        let mut intent = crate::transaction_record::ResultPublicationIntent {
+                            version: 1,
+                            publication_id: "0123456789abcdef0123456789abcdef".into(),
+                            position: session.position().clone(),
+                            staged_name: "stage".into(),
+                            result_name: "result".into(),
+                            destination_device: 1,
+                            destination_inode: 1,
+                            image_device: 1,
+                            image_inode: 2,
+                        };
+                        if scenario == "publication-persist-mismatch" {
+                            intent.position.sequence += 1;
+                            assert!(
+                                unsafe { session.persist_intent_once(&group, &intent) }.is_err()
+                            );
+                            intent.position = session.position().clone();
+                            assert!(
+                                unsafe { session.persist_intent_once(&group, &intent) }.is_err()
+                            );
+                            assert!(
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .result_publication_intent()?
+                                    .is_none()
+                            );
+                        } else {
+                            unsafe { session.persist_intent_once(&group, &intent) }
+                                .map_err(io::Error::other)?;
+                            assert_eq!(
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .result_publication_intent()?,
+                                Some(intent.clone())
+                            );
+                            assert!(
+                                unsafe { session.persist_intent_once(&group, &intent) }.is_err()
+                            );
+                        }
+                        drop(session);
                     }
                     scenario
                         if scenario.starts_with("publication-durable-")
