@@ -120,6 +120,9 @@ pub struct GuardedManager {
     nested_helper: Option<(u32, i32)>,
     nested_helper_prepared: bool,
     nested_trace_attempted: bool,
+    nested_gate_observation_attempted: bool,
+    nested_gate_observed: bool,
+    nested_release_attempted: bool,
     gated_worker: Option<crate::supervisor_recovery::GatedWorker>,
     #[cfg(test)]
     worker_before_placement_fault: bool,
@@ -304,6 +307,9 @@ impl GuardedManager {
             nested_helper: None,
             nested_helper_prepared: false,
             nested_trace_attempted: false,
+            nested_gate_observation_attempted: false,
+            nested_gate_observed: false,
+            nested_release_attempted: false,
             gated_worker: None,
             #[cfg(test)]
             worker_before_placement_fault: false,
@@ -1206,6 +1212,12 @@ impl GuardedManager {
         timeout: Duration,
         probe: &mut impl FnMut(&mut Self) -> io::Result<()>,
     ) -> io::Result<()> {
+        if self.nested_gate_observation_attempted {
+            return Err(io::Error::other(
+                "nested gate observation already attempted",
+            ));
+        }
+        self.nested_gate_observation_attempted = true;
         if !self.nested_trace_attempted || !self.nested_helper_prepared {
             return Err(io::Error::other("nested trace unavailable"));
         }
@@ -1264,7 +1276,69 @@ impl GuardedManager {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("owner missing"))?,
         )?;
-        self.gated_worker_live()
+        self.gated_worker_live()?;
+        self.nested_gate_observed = true;
+        Ok(())
+    }
+
+    /// Attempt a single release of the previously observed nested helper.
+    /// A successful write is not evidence of execution or continuous custody.
+    /// An error retains the manager and trace; a write error is ambiguous.
+    ///
+    /// # Safety
+    /// Authenticate all participants and executable inputs, protect the gate,
+    /// journal, cgroup and mount, exclude competing waiters and writers, and
+    /// retain independently supervised recovery across launcher or custodian
+    /// death and every outcome. The caller must fence before reconciliation.
+    pub unsafe fn release_observed_nested_gate_once(
+        &mut self,
+        trace: &crate::exec_observation::NestedTracee,
+    ) -> io::Result<()> {
+        if self.nested_release_attempted {
+            return Err(io::Error::other("nested gate release already attempted"));
+        }
+        self.nested_release_attempted = true;
+        if !self.nested_gate_observed || self.fence_attempted || self.guardian_fence_attempted {
+            return Err(io::Error::other("observed nested gate unavailable"));
+        }
+        trace.require_observed_gate()?;
+        let (pid, _) = self
+            .nested_helper
+            .ok_or_else(|| io::Error::other("nested helper not prepared"))?;
+        crate::supervisor_transfer::verify_pidfd_target(&trace.identity(), pid)?;
+        self.custodian_process_live()?;
+        self.custodian_monitor_live()?;
+        self.watchdog
+            .as_mut()
+            .ok_or_else(|| io::Error::other("watchdog missing"))?
+            .death_monitor_live()?;
+        ensure_manager_live(&self.manager.child)?;
+        ensure_manager_live(
+            self.owner
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner missing"))?,
+        )?;
+        self.gated_worker_live()?;
+        if !self.manager.publication_confirmed
+            || self.journal.pending_transition()?.is_some()
+            || !matches!(
+                self.journal.head_position()?,
+                Some(crate::transaction_record::JournalPosition {
+                    sequence: 1,
+                    record: crate::transaction_record::Record {
+                        state: crate::transaction_record::State::Active,
+                        ..
+                    },
+                })
+            )
+        {
+            return Err(io::Error::other("active journal publication not confirmed"));
+        }
+        let worker = self
+            .gated_worker
+            .as_mut()
+            .ok_or_else(|| io::Error::other("gated worker unavailable"))?;
+        worker.gate.write_all(b"G")
     }
 
     fn custodian_process_live(&self) -> io::Result<()> {
@@ -4566,6 +4640,7 @@ mod tests {
             "retained-intent-monitor-loss",
             "gated-worker",
             "gated-worker-nested",
+            "gated-worker-nested-release",
             "gated-worker-nested-custodian-loss",
             "gated-worker-nested-custodian-loss-before-attach",
             "gated-worker-nested-missing-helper",
@@ -4658,6 +4733,7 @@ mod tests {
                     "gated-worker"
                         | "gated-worker-helper-worker-only-fence"
                         | "gated-worker-nested"
+                        | "gated-worker-nested-release"
                         | "gated-worker-nested-custodian-loss"
                         | "gated-worker-nested-custodian-loss-before-attach"
                 ) {
@@ -4670,6 +4746,7 @@ mod tests {
                         ),
                     )?;
                     if scenario == "gated-worker-nested"
+                        || scenario == "gated-worker-nested-release"
                         || scenario == "gated-worker-nested-custodian-loss"
                         || scenario == "gated-worker-nested-custodian-loss-before-attach"
                     {
@@ -4819,6 +4896,7 @@ mod tests {
                                 Path::new("/backwrap-exec-helper")
                             },
                             if scenario == "gated-worker-nested"
+                                || scenario == "gated-worker-nested-release"
                                 || scenario == "gated-worker-nested-custodian-loss"
                                 || scenario == "gated-worker-nested-custodian-loss-before-attach"
                             {
@@ -4833,6 +4911,7 @@ mod tests {
                             },
                             if scenario == "gated-worker"
                                 || scenario == "gated-worker-nested"
+                                || scenario == "gated-worker-nested-release"
                                 || scenario == "gated-worker-nested-custodian-loss"
                                 || scenario == "gated-worker-nested-custodian-loss-before-attach"
                             {
@@ -5002,6 +5081,7 @@ mod tests {
                         }
                         eprintln!("GUARDED_HELPER_START_FAILURE_RETAINED=passed");
                     } else if scenario == "gated-worker-nested"
+                        || scenario == "gated-worker-nested-release"
                         || scenario == "gated-worker-nested-custodian-loss"
                         || scenario == "gated-worker-nested-custodian-loss-before-attach"
                         || scenario == "gated-worker-nested-missing-helper"
@@ -5244,6 +5324,46 @@ mod tests {
                             assert!(
                                 !std::path::Path::new(&format!("{root}/work/payload-ran")).exists()
                             );
+                            if scenario == "gated-worker-nested-release" {
+                                assert!(
+                                    unsafe {
+                                        guarded.0.observe_retained_nested_gate(
+                                            &mut trace,
+                                            Duration::from_secs(1),
+                                        )
+                                    }
+                                    .is_err()
+                                );
+                                unsafe { guarded.0.release_observed_nested_gate_once(&trace) }?;
+                                assert!(
+                                    unsafe { guarded.0.release_observed_nested_gate_once(&trace) }
+                                        .is_err()
+                                );
+                                trace.wait_for_exec(Duration::from_secs(8))?;
+                                trace.detach_after_exec()?;
+                                let retained_root =
+                                    guarded.0.manager.root().ok_or_else(|| {
+                                        io::Error::other("manager root unavailable")
+                                    })?;
+                                let retained_marker = format!(
+                                    "/proc/self/fd/{}/payload-ran",
+                                    retained_root.as_raw_fd()
+                                );
+                                let deadline = Instant::now() + Duration::from_secs(8);
+                                while !std::path::Path::new(&retained_marker).exists() {
+                                    if Instant::now() >= deadline {
+                                        return Err(io::Error::other(
+                                            "released payload did not run",
+                                        ));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                                assert_eq!(std::fs::read(retained_marker)?, b"executed");
+                                eprintln!("GUARDED_NESTED_RELEASED_PAYLOAD=passed");
+                                unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+                                guarded.cleanup_checked()?;
+                                continue;
+                            }
                             assert_eq!(
                                 trace
                                     .wait_for_exec(Duration::from_millis(100))
