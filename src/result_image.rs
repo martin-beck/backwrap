@@ -144,6 +144,7 @@ pub struct IntentManagerExport<'session, 'workspace, 'manager> {
     session: &'session mut crate::storage_manager::ManagerResultPublication<'workspace, 'manager>,
     export: ExportOwner,
     attempted: bool,
+    completion_attempted: bool,
     published_intent: Option<crate::transaction_record::ResultPublicationIntent>,
 }
 
@@ -360,6 +361,7 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
             session,
             export,
             attempted: false,
+            completion_attempted: false,
             published_intent: None,
         })
     }
@@ -518,7 +520,7 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
         result_name: &str,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
     ) -> Result<crate::transaction_record::ResultPublicationIntent, IntentPublicationError> {
-        if self.attempted {
+        if self.attempted || self.completion_attempted {
             return Err(IntentPublicationError::AlreadyAttempted);
         }
         self.attempted = true;
@@ -554,6 +556,10 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
         &mut self,
         cgroup: &crate::process_lifecycle::Cgroup,
     ) -> Result<(), crate::transaction_record::PublishError> {
+        if self.completion_attempted {
+            return Err(io::Error::other("completion already attempted; retain authority").into());
+        }
+        self.completion_attempted = true;
         let intent = self
             .published_intent
             .as_ref()

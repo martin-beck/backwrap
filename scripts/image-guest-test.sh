@@ -23,7 +23,7 @@ for module in "$overlay_module" "$module_dir/lib/crypto/libblake2b.ko.zst" "$mod
 done
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-image-guest.XXXXXX")
 disk=$work_dir/scratch.img
-truncate -s 256M "$disk"
+truncate -s 512M "$disk"
 mke2fs -q -t ext4 -F "$disk"
 root=$work_dir/root
 mkdir -p "$root/bin" "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib/x86_64-linux-gnu" "$root/usr/lib64" "$root/dev" "$root/proc" "$root/sys" "$root/tmp"
