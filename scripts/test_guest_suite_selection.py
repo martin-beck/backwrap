@@ -101,6 +101,14 @@ class GuestSuiteSelectionTests(unittest.TestCase):
         self.assertIn("cp /usr/bin/bwrap", script)
         self.assertIn('cp /usr/bin/busybox "$work_dir/root/usr/bin/busybox"', script)
 
+    def test_manager_actual_execution_qualification_is_required(self):
+        script = (Path(__file__).parent / "offline-guest-init.sh").read_text()
+        name = "manager_execution_fixture::manager_retains_actual_watchdog_execution"
+        self.assertIn(f"--ignored --exact {name} --nocapture", script)
+        self.assertIn(f"test {name} ... ok", script)
+        self.assertIn("for scenario in success failed; do", script)
+        self.assertIn("MANAGER_ACTUAL_EXECUTION_RETAINED=$scenario", script)
+
 
 if __name__ == "__main__":
     unittest.main()
