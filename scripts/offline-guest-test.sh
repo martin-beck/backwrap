@@ -38,12 +38,16 @@ manager_observer=${14:?provide absolute path to the manager observer}
 if [ -n "$helper_gate_test" ]; then
     selections=$(sed -n "s|.* /helper-gate-test --ignored --exact \([A-Za-z0-9_][A-Za-z0-9_]*\).*|\1|p" "$script_dir/offline-guest-init.sh")
     [ -n "$selections" ] || { echo "No helper-gate selections found in guest init" >&2; exit 1; }
+    [ "$(printf "%s\n" "$selections" | sort -u | wc -l)" -eq "$(printf "%s\n" "$selections" | wc -l)" ] || {
+        echo "Duplicate helper-gate selection in guest init" >&2
+        exit 1
+    }
     listing=$(/usr/bin/timeout -k 2 10 "$helper_gate_test" --ignored --list) || {
         echo "Cannot enumerate ignored helper-gate tests: $helper_gate_test" >&2
         exit 1
     }
     for selection in $selections; do
-        printf "%s\n" "$listing" | grep -Fxq "$selection: test" || {
+        [ "$(printf "%s\n" "$listing" | grep -Fxc "$selection: test" || :)" -eq 1 ] || {
             echo "Missing ignored helper-gate test $selection in $helper_gate_test" >&2
             exit 1
         }

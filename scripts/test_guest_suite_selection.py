@@ -22,7 +22,7 @@ class GuestSuiteSelectionTests(unittest.TestCase):
             helper = root / "helper"
             env = {**os.environ, "BACKWRAP_GUEST_TMPDIR": directory}
             args = ["sh", str(wrapper)] + ["x"] * 6 + [str(helper)] + ["x"] * 7
-            for listing in ([], names[:-1]):
+            for listing in ([], names[:-1], names + [names[0]]):
                 helper.write_text("#!/bin/sh\n" + "".join(
                     f"echo {name}: test\n" for name in listing
                 ))
@@ -31,6 +31,11 @@ class GuestSuiteSelectionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Missing ignored helper-gate test", result.stderr)
                 self.assertEqual(sorted(path.name for path in root.iterdir()), ["helper"])
+            helper.write_text("#!/bin/sh\nexit 1\n")
+            result = subprocess.run(args, env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Cannot enumerate ignored helper-gate tests", result.stderr)
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["helper"])
             helper.write_text("#!/bin/sh\n" + "".join(
                 f"echo {name}: test\n" for name in names
             ))
