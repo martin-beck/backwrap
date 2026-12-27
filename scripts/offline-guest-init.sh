@@ -775,9 +775,10 @@ run_helper_gate_test() {
     selection="$1"
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent \
         BACKWRAP_TEST_HELPER=/backwrap-exec-helper \
-        /helper-gate-test --ignored --exact "$selection" > /tmp/helper-gate-test.log 2>&1
+        /helper-gate-test --ignored --exact "$selection" > /tmp/helper-gate-test.log 2> /tmp/helper-gate-test.err
     helper_result=$?
     cat /tmp/helper-gate-test.log
+    cat /tmp/helper-gate-test.err
     if [ "$(grep -Fxc "test $selection ... ok" /tmp/helper-gate-test.log)" -ne 1 ] ||
        [ "$(grep -Ec "^test $selection \.\.\. " /tmp/helper-gate-test.log)" -ne 1 ] ||
        [ "$(grep -Ec "^test result: ok\. 1 passed; 0 failed;" /tmp/helper-gate-test.log)" -ne 1 ] ||

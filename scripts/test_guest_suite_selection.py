@@ -24,7 +24,8 @@ class GuestSuiteSelectionTests(unittest.TestCase):
             root = Path(directory)
             helper = root / "helper"
             log = root / "log"
-            function = function.replace("/tmp/helper-gate-test.log", str(log)).replace("/helper-gate-test", str(helper))
+            err = root / "err"
+            function = function.replace("/tmp/helper-gate-test.log", str(log)).replace("/tmp/helper-gate-test.err", str(err)).replace("/helper-gate-test", str(helper))
             cases = (
                 (ok, 0, 0),
                 (ok, 1, 1),
@@ -42,6 +43,11 @@ class GuestSuiteSelectionTests(unittest.TestCase):
                     result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     self.assertIn(f"BACKWRAP_HELPER_GATE={name}:{expected}", result.stdout)
+            helper.write_text("#!/bin/sh\nprintf noisy >&2\ncat <<EOF\n" + ok + "EOF\n")
+            result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("noisy", result.stdout)
+            self.assertIn(f"BACKWRAP_HELPER_GATE={name}:0", result.stdout)
 
     def test_helper_gate_preflight_rejects_missing_selection_before_artifacts(self):
         scripts = Path(__file__).parent
