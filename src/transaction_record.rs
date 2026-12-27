@@ -367,12 +367,19 @@ impl ProtectedJournal {
         const PREFIX: &str = "result-publication-";
         const MAX_RECEIPTS: usize = 1_024;
         const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_ROOT_ENTRIES: usize = 2_048;
         self.verify_observed_directories()?;
         let mut receipts = Vec::new();
         let mut positions = BTreeMap::new();
         let mut ids = BTreeSet::new();
         let mut total_bytes = 0usize;
-        for entry in rustix::fs::Dir::read_from(&self.root_fd)? {
+        for (index, entry) in rustix::fs::Dir::read_from(&self.root_fd)?.enumerate() {
+            if index >= MAX_ROOT_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal root entry limit exceeded",
+                ));
+            }
             let entry = entry?;
             let raw_name = entry.file_name().to_bytes();
             if !raw_name.starts_with(PREFIX.as_bytes())
@@ -2291,6 +2298,32 @@ fn publish_staged<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_receipt_inventory_bounds_unrelated_root_entries() -> std::io::Result<()> {
+        use super::ProtectedJournal;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_receipt_inventory_bounds_unrelated_root_entries",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+        assert!(journal.result_publication_receipts()?.is_empty());
+        for index in 0..2_048 {
+            std::fs::write(root.join(format!("unrelated-{index}")), b"")?;
+        }
+        assert!(journal.result_publication_receipts().is_err());
+        run.finish()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn result_receipt_inventory_enforces_count_and_total_bytes() -> std::io::Result<()> {
