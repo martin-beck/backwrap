@@ -152,7 +152,7 @@ elif [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
 else
     timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m "$guest_memory" -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
-        -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
+        -append "console=ttyS0 panic=-1 rdinit=/init lsm=lockdown,yama,integrity,apparmor,landlock" | tee "$work_dir/console.log"
     python3 "$(dirname "$0")/check_guest_log.py" --result-marker BACKWRAP_GUEST_RESULT=0 "$work_dir/console.log"
     if [ -n "$helper_gate_test" ]; then
         python3 "$script_dir/check_helper_gate_log.py" "$script_dir/offline-guest-init.sh" "$work_dir/console.log"

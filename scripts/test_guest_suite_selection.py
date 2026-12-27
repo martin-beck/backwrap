@@ -10,6 +10,10 @@ import unittest
 
 
 class GuestSuiteSelectionTests(unittest.TestCase):
+    def test_normal_combined_guest_enables_landlock_lsm(self):
+        wrapper = (Path(__file__).parent / "offline-guest-test.sh").read_text()
+        self.assertIn("rdinit=/init lsm=lockdown,yama,integrity,apparmor,landlock", wrapper)
+
     def test_guest_helper_capture_rejects_bad_test_output_and_status(self):
         init = (Path(__file__).parent / "offline-guest-init.sh").read_text()
         function = init.split("run_helper_gate_test() {\n", 1)[1].split("\n}\n", 1)[0]
