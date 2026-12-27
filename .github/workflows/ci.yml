@@ -9,11 +9,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 scripts/check_license_headers.py
-      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: |
+          scratch=$(mktemp -d)
+          trap 'rmdir -- "$scratch" || true' EXIT
+          BACKWRAP_DEV_SCRATCH_ROOT="$scratch" python3 scripts/dev-check.py
