@@ -534,6 +534,15 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
         );
     }
     eprintln!("GUARDED_LAUNCHER_RECOVERY_HANDOFF=passed");
+    // This fixture owns the protected journal and has fenced its known writers.
+    let recovered =
+        unsafe { ProtectedJournal::adopt_retained(&root.path().join("journal"), received) }
+            .map_err(|failure| failure.error)?;
+    let position = recovered
+        .head_position()?
+        .ok_or_else(|| io::Error::other("missing retained journal head"))?;
+    recovered.sync_expected_position(&position)?;
+    eprintln!("GUARDED_LAUNCHER_RECOVERY_ADOPTED=passed");
     ensure_live(&identities.0[1])?;
     let retained = std::fs::read_dir(format!("/proc/{custodian_pid}/fd"))?
         .map(|entry| {
@@ -574,7 +583,7 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             .kind(),
         io::ErrorKind::WouldBlock
     );
-    drop(received);
+    drop(recovered);
     assert!(unsafe { ProtectedJournal::open(&root.path().join("journal")) }.is_ok());
     eprintln!("GUARDED_LAUNCHER_DEATH_CUSTODY=passed");
     Ok(())
