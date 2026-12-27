@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::intent_exchange::{IntentRequester, IntentResponder};
-use crate::offline_launch::OfflineLaunchSpec;
+use crate::offline_launch::{OfflineLaunchSpec, RetainedWatchdog};
 use crate::overlay_mount::PrivateMountNamespace;
 use crate::process_lifecycle::Cgroup;
 use crate::storage_manager::StorageManager;
@@ -120,21 +120,23 @@ fn manager_retains_actual_watchdog_execution() -> Result<(), Box<dyn std::error:
             socket_policy: crate::isolation_plan::SocketPolicy::SeccompOffline,
         };
         let command = spec.command(&target)?;
-        let (mut watchdog, mut result, mut event, lifetime) =
+        let (watchdog, result, event, lifetime) =
             unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, group.try_clone()?) }?;
-        let evidence = watchdog.exchange_exec_and_wait_result_evidence(
-            &mut event,
-            &mut result,
-            [71; 16],
-            Duration::from_secs(15),
-            || {
-                if mounted.active_position(&group)? != expected {
-                    return Err(io::Error::other("manager position changed"));
-                }
-                Ok(())
-            },
+        // SAFETY: this disposable fixture retains the cgroup and watchdog handles.
+        let mut execution =
+            unsafe { RetainedWatchdog::from_owner(watchdog, result, event, lifetime, [71; 16]) };
+        execution.exchange(Duration::from_secs(15), || {
+            if mounted.active_position(&group)? != expected {
+                return Err(io::Error::other("manager position changed"));
+            }
+            Ok(())
+        })?;
+        assert!(
+            execution
+                .exchange(Duration::from_secs(15), || Ok(()))
+                .is_err()
         );
-        drop(lifetime);
+        let evidence = execution.evidence().ok_or("missing execution evidence")?;
         let outcome = evidence.completed_outcome()?;
         assert_eq!(outcome.success(), succeeds, "{scenario}");
         assert_eq!(
