@@ -1080,6 +1080,7 @@ mod tests {
             "publication-wrong-cgroup",
             "publication-persist",
             "publication-persist-mismatch",
+            "publication-image-sync-failure",
             "publication-durable-begin",
             "publication-durable-unmount",
             "publication-durable-finalize",
@@ -1239,6 +1240,26 @@ mod tests {
                     }
                     "publication-wrong-cgroup" => {
                         assert!(unsafe { mounted.begin_result_publication(&other) }.is_err());
+                    }
+                    "publication-image-sync-failure" => {
+                        let source = std::fs::File::open(&target)?;
+                        let mut session = unsafe { mounted.begin_result_publication(&group) }?;
+                        unsafe {
+                            crate::result_image::test_intent_sync_failure(
+                                &mut session,
+                                source,
+                                parent.path(),
+                                &group,
+                            )
+                        }?;
+                        let intent = session
+                            ._workspace
+                            .mounted
+                            .journal()
+                            .result_publication_intent()?
+                            .expect("intent retained after sync failure");
+                        assert_eq!(intent.result_name, "intent-sync-result");
+                        drop(session);
                     }
                     "publication-persist" | "publication-persist-mismatch" => {
                         let mut session = unsafe { mounted.begin_result_publication(&group) }?;

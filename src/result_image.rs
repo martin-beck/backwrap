@@ -177,6 +177,52 @@ impl std::fmt::Display for IntentPublicationError {
 
 impl std::error::Error for IntentPublicationError {}
 
+/// Exercise publication failure handling only inside a protected disposable guest.
+#[cfg(test)]
+pub(crate) unsafe fn test_intent_sync_failure(
+    session: &mut crate::storage_manager::ManagerResultPublication<'_, '_>,
+    source: File,
+    directory: &Path,
+    cgroup: &crate::process_lifecycle::Cgroup,
+) -> io::Result<()> {
+    let mut image = unsafe { IntentManagerExport::create(session, source, directory) }?;
+    let name = image
+        .stage_path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("invalid stage name"))?
+        .to_owned();
+    // This isolates publication ordering; image fidelity is qualified separately.
+    image.export.inspected = Some(InspectedImage {
+        image: unsafe { reopen_stage(directory, &name) }?,
+    });
+    image.export.phase = ExportPhase::Inspected;
+    let id = "0123456789abcdef0123456789abcdef";
+    let result = unsafe {
+        image.publish_once_with(cgroup, id, "intent-sync-result", &mut |stage| {
+            if stage == Stage::DirectorySync {
+                Err(io::Error::other("injected directory sync"))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    assert!(matches!(
+        result,
+        Err(IntentPublicationError::AfterIntent(
+            PublishError::PublishedButNotDurable(_)
+        ))
+    ));
+    assert_eq!(image.phase(), ExportPhase::PublicationUncertain);
+    assert!(!directory.join(&name).exists());
+    assert!(directory.join("intent-sync-result").is_file());
+    assert!(matches!(
+        unsafe { image.publish_once(cgroup, id, "retry") },
+        Err(IntentPublicationError::AlreadyAttempted)
+    ));
+    Ok(())
+}
+
 impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, 'manager> {
     /// Begin staging while retaining the manager publication session.
     ///
@@ -353,6 +399,17 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
         publication_id: &str,
         result_name: &str,
     ) -> Result<(), IntentPublicationError> {
+        // SAFETY: the caller accepts the same publication obligations.
+        unsafe { self.publish_once_with(cgroup, publication_id, result_name, &mut |_| Ok(())) }
+    }
+
+    unsafe fn publish_once_with(
+        &mut self,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        publication_id: &str,
+        result_name: &str,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), IntentPublicationError> {
         if self.attempted {
             return Err(IntentPublicationError::AlreadyAttempted);
         }
@@ -368,7 +425,8 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
             .recheck(cgroup)
             .map_err(|error| IntentPublicationError::AfterIntent(error.into()))?;
         // SAFETY: the caller retains the image and directory protections.
-        unsafe { self.export.publish(result_name) }.map_err(IntentPublicationError::AfterIntent)
+        unsafe { self.export.publish_with(result_name, inject) }
+            .map_err(IntentPublicationError::AfterIntent)
     }
 
     /// Return the retained session and image after a failed or completed
