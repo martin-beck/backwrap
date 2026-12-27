@@ -9,6 +9,9 @@ import unittest
 
 
 class GuestSuiteSelectionTests(unittest.TestCase):
+    def test_offline_guest_enables_landlock_for_full_qualification(self):
+        wrapper = (Path(__file__).parent / "offline-guest-test.sh").read_text()
+        self.assertIn("rdinit=/init lsm=lockdown,yama,integrity,apparmor,landlock", wrapper)
     def test_offline_guest_rejects_bad_timeout_before_creating_artifacts(self):
         script = Path(__file__).parent / "offline-guest-test.sh"
         for value in ("0", "000", "-1", "901", "1000", "1s", " 180"):

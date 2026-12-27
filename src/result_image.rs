@@ -129,6 +129,7 @@ pub struct PublishedManagerExport<'a, 'b> {
 
 /// Keeps the manager publication session borrowed while preparing one image.
 /// An intent does not prove exclusive ownership, quiescence, or crash recovery.
+/// The stage directory entry is not guaranteed durable before the intent.
 ///
 /// ```compile_fail
 /// # fn example(owner: &mut backwrap::result_image::IntentManagerExport<'_, '_, '_>) {
@@ -431,7 +432,9 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
 
     /// Return the retained session and image after a failed or completed
     /// attempt. This does not resolve intent, authorize cleanup, or establish
-    /// which effects reached durable storage.
+    /// which effects reached durable storage. The returned exporter exposes
+    /// unsafe publication APIs; callers must not use them to bypass intent
+    /// ordering, and must independently reconcile all prior effects.
     pub fn into_parts(
         self,
     ) -> (
