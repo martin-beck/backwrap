@@ -22,6 +22,61 @@ pub struct ReceiveError {
     pub descriptors: Vec<OwnedFd>,
 }
 
+/// A recovery owner which retains its adopted journal after every outcome.
+/// This object does not establish writer exclusion, authentication or quiescence.
+#[must_use = "retain journal authority on every recovery outcome"]
+pub struct RetainedRecovery {
+    journal: crate::transaction_record::ProtectedJournal,
+    attempted: bool,
+}
+
+impl RetainedRecovery {
+    /// Adopt an authenticated descriptor bundle without discarding it on failure.
+    ///
+    /// # Safety
+    /// Satisfy all `ProtectedJournal::adopt_retained` obligations and retain an
+    /// independent recovery owner if this process exits.
+    pub unsafe fn adopt(
+        root: &std::path::Path,
+        bundle: RetainedJournalDescriptors,
+    ) -> Result<Self, Box<crate::transaction_record::RetainedJournalAdoptionError>> {
+        let journal =
+            unsafe { crate::transaction_record::ProtectedJournal::adopt_retained(root, bundle) }?;
+        Ok(Self {
+            journal,
+            attempted: false,
+        })
+    }
+
+    /// Record unresolved execution after resyncing an independently known head.
+    /// The attempt is single-use, including on failure. No cleanup is authorized.
+    ///
+    /// # Safety
+    /// Authenticate the exact expected position, fence every possible writer,
+    /// protect all paths and aliases, independently resolve all prior ambiguous
+    /// publications and operations, establish that execution is unresolved,
+    /// and retain independent recovery if this process dies.
+    pub unsafe fn record_unknown_once(
+        &mut self,
+        expected: &crate::transaction_record::JournalPosition,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        if self.attempted {
+            return Err(io::Error::other("recovery already attempted; retain authority").into());
+        }
+        self.attempted = true;
+        unsafe { self.journal.sync_expected_no_pending_transition(expected) }?;
+        unsafe {
+            self.journal
+                .append(crate::transaction_record::State::ExecutionUnknown)
+        }
+    }
+
+    /// Observe the retained head without authorizing any recovery operation.
+    pub fn head_position(&self) -> io::Result<Option<crate::transaction_record::JournalPosition>> {
+        self.journal.head_position()
+    }
+}
+
 /// Send one atomic bundle. Originals remain with the sender on every outcome.
 pub(crate) fn send(
     socket: &UnixDatagram,
@@ -245,6 +300,73 @@ mod tests {
         std::fs::write(root.join("lock"), b"")?;
         let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&root) }?;
         Ok((parent, journal))
+    }
+
+    #[test]
+    fn retained_recovery_requires_exact_head_and_consumes_attempt() -> io::Result<()> {
+        use crate::transaction_record::{Backend, Record, State};
+        let (parent, journal) = journal()?;
+        unsafe {
+            journal.initialize(&Record {
+                version: 1,
+                transaction_id: "recovery-test".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Preparing,
+            })
+        }
+        .map_err(io::Error::other)?;
+        let expected = journal.head_position()?.unwrap();
+        let bundle = journal.duplicate_for_custodian()?;
+        let mut recovery =
+            unsafe { RetainedRecovery::adopt(&parent.path().join("journal"), bundle) }
+                .map_err(|failure| failure.error)?;
+        let mut wrong = expected.clone();
+        wrong.sequence += 1;
+        assert!(unsafe { recovery.record_unknown_once(&wrong) }.is_err());
+        assert_eq!(recovery.head_position()?, Some(expected.clone()));
+        assert!(unsafe { recovery.record_unknown_once(&expected) }.is_err());
+        assert_eq!(recovery.head_position()?, Some(expected));
+        assert!(
+            unsafe {
+                crate::transaction_record::ProtectedJournal::open(&parent.path().join("journal"))
+            }
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_recovery_publishes_unknown_once_and_retains_lock() -> io::Result<()> {
+        use crate::transaction_record::{Backend, JournalPosition, Record, State};
+        let (parent, journal) = journal()?;
+        let initial = Record {
+            version: 1,
+            transaction_id: "recovery-success".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.map_err(io::Error::other)?;
+        let expected = JournalPosition {
+            sequence: 0,
+            record: initial,
+        };
+        let bundle = journal.duplicate_for_custodian()?;
+        let mut recovery =
+            unsafe { RetainedRecovery::adopt(&parent.path().join("journal"), bundle) }
+                .map_err(|failure| failure.error)?;
+        let recorded =
+            unsafe { recovery.record_unknown_once(&expected) }.map_err(io::Error::other)?;
+        assert_eq!(recorded.state, State::ExecutionUnknown);
+        assert_eq!(recovery.head_position()?.unwrap().sequence, 1);
+        assert!(unsafe { recovery.record_unknown_once(&expected) }.is_err());
+        drop(journal);
+        assert!(
+            unsafe {
+                crate::transaction_record::ProtectedJournal::open(&parent.path().join("journal"))
+            }
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]
