@@ -282,9 +282,120 @@ fn invalid_policy_and_relative_executable_never_execute() {
 
 #[test]
 fn missing_status_reader_prevents_exec() {
+    const CHILD: &str = "BACKWRAP_STATUS_READER_ISOLATED";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "missing_status_reader_prevents_exec",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("RUST_TEST_SKIP")
+            .env_remove("RUST_TEST_INCLUDE_IGNORED")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("test missing_status_reader_prevents_exec ... ok")
+        );
+        return;
+    }
     let (output, _) = invoke("offline-seccomp", "/bin/echo", &["must-not-run"], true);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn cloexec_pipe_reader_survives_fork_until_exec() {
+    const CHILD: &str = "BACKWRAP_STATUS_READER_FORK_ISOLATED";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cloexec_pipe_reader_survives_fork_until_exec",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("RUST_TEST_SKIP")
+            .env_remove("RUST_TEST_INCLUDE_IGNORED")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("test cloexec_pipe_reader_survives_fork_until_exec ... ok")
+        );
+        return;
+    }
+    let mut pipe = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
+    let (parent, child) = UnixStream::pair().unwrap();
+    struct ChildGuard(libc::pid_t);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+                unsafe { libc::waitpid(self.0, std::ptr::null_mut(), 0) };
+            }
+        }
+    }
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        unsafe {
+            libc::close(parent.as_raw_fd());
+            libc::close(writer.as_raw_fd());
+            let mut signal = 0u8;
+            let result = libc::read(child.as_raw_fd(), (&mut signal as *mut u8).cast(), 1);
+            libc::_exit(if result == 1 { 0 } else { 1 });
+        }
+    }
+    let mut guard = ChildGuard(pid);
+    drop(child);
+    drop(reader);
+    // The forked child still holds the read end despite FD_CLOEXEC.
+    assert_eq!(
+        unsafe { libc::write(writer.as_raw_fd(), b"R".as_ptr().cast(), 1) },
+        1
+    );
+    (&parent).write_all(b"X").unwrap();
+    let mut status = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if result == pid {
+            guard.0 = 0;
+            break;
+        }
+        assert_eq!(result, 0, "waitpid failed");
+        assert!(std::time::Instant::now() < deadline, "fork child timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    let mut watched = libc::pollfd {
+        fd: writer.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut watched, 1, 0) }, 1);
+    assert_ne!(watched.revents & libc::POLLERR, 0);
 }
 
 #[test]
