@@ -14,8 +14,8 @@ use crate::process_lifecycle::Cgroup;
 use crate::storage::DescriptorStorageOwner;
 use crate::storage_workspace::MountedDescriptorWorkspace;
 use crate::transaction_record::{
-    Backend, JournalPosition, OneShotTransitionAuthorizer, ProtectedJournal, Record, State,
-    TransitionIntent,
+    Backend, JournalPosition, OneShotTransitionAuthorizer, ProtectedJournal, PublishError, Record,
+    ResultPublicationIntent, State, TransitionIntent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +284,7 @@ impl StorageManager {
             active_attempted: false,
             active_responded: false,
             finalization_attempted: false,
+            result_publication: ResultPublicationState::NotStarted,
         })
     }
 
@@ -304,9 +305,128 @@ pub struct ManagedWorkspace<'a> {
     active_attempted: bool,
     active_responded: bool,
     finalization_attempted: bool,
+    result_publication: ResultPublicationState,
 }
 
-impl ManagedWorkspace<'_> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultPublicationState {
+    NotStarted,
+    Unresolved,
+}
+
+/// A manager-owned, one-shot publication attempt. Dropping this session does
+/// not resolve it or authorize finalization. The latch is in memory only and
+/// does not survive manager death; it is not durable restart protection.
+#[must_use = "retain the session and independent recovery authority"]
+pub struct ManagerResultPublication<'workspace, 'manager> {
+    _workspace: &'workspace mut ManagedWorkspace<'manager>,
+    position: JournalPosition,
+    intent_attempted: bool,
+}
+
+impl ManagerResultPublication<'_, '_> {
+    /// Return the exact observed starting position; it is not authorization.
+    pub fn position(&self) -> &JournalPosition {
+        &self.position
+    }
+
+    /// Persist one intent using the retained manager journal. Any failure
+    /// consumes the attempt and leaves the workspace unresolved. This does
+    /// not publish an image or establish a durable completion receipt.
+    ///
+    /// # Safety
+    /// Authenticate and protect all participants, mount, journal, directory
+    /// names and writable aliases; independently establish image identity and
+    /// quiescence, exclude every competing writer, and retain independent
+    /// fencing and recovery across every failure.
+    pub unsafe fn persist_intent_once(
+        &mut self,
+        cgroup: &Cgroup,
+        intent: &ResultPublicationIntent,
+    ) -> Result<(), PublishError> {
+        if self.intent_attempted {
+            return Err(io::Error::other("intent already attempted; retain authority").into());
+        }
+        self.intent_attempted = true;
+        self.recheck(cgroup)?;
+        if intent.position != self.position {
+            return Err(io::Error::other("intent does not match manager position").into());
+        }
+        // SAFETY: the caller accepts and must enforce the writer obligations.
+        unsafe {
+            self._workspace
+                .mounted
+                .journal()
+                .persist_result_publication_intent(intent)
+        }
+    }
+
+    /// Recheck the retained mount, cgroup and journal before a publication
+    /// step. This observation does not authenticate peers or exclude writers.
+    pub fn recheck(&self, cgroup: &Cgroup) -> io::Result<()> {
+        self._workspace.verify_active_root()?;
+        let journal = self._workspace.mounted.journal();
+        journal.verify_cgroup_identity(cgroup)?;
+        if cgroup.populated()?
+            || journal.pending_transition()?.is_some()
+            || journal.head_position()?.as_ref() != Some(&self.position)
+        {
+            return Err(io::Error::other(
+                "publication prerequisites changed; retain authority",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<'manager> ManagedWorkspace<'manager> {
+    /// Start a manager-owned publication attempt. An error consumes the
+    /// attempt because prior I/O and external side effects may be ambiguous.
+    /// This initial boundary does not publish an image or establish a receipt.
+    /// An absent durable intent is not proof of completion or authorization.
+    ///
+    /// # Safety
+    /// Authenticate and protect all participants, mount, journal, and paths;
+    /// independently establish quiescence, exclude all other journal writers,
+    /// and retain independent fencing and recovery across every failure.
+    pub unsafe fn begin_result_publication(
+        &mut self,
+        cgroup: &Cgroup,
+    ) -> io::Result<ManagerResultPublication<'_, 'manager>> {
+        if self.result_publication != ResultPublicationState::NotStarted {
+            return Err(io::Error::other(
+                "result publication already attempted; retain authority",
+            ));
+        }
+        self.result_publication = ResultPublicationState::Unresolved;
+        if !self.active_responded || self.finalization_attempted {
+            return Err(io::Error::other(
+                "active manager is not ready for result publication",
+            ));
+        }
+        let position = self.active_position(cgroup)?;
+        if self
+            .mounted
+            .journal()
+            .result_publication_intent()?
+            .is_some()
+        {
+            return Err(io::Error::other(
+                "unresolved result publication intent requires recovery",
+            ));
+        }
+        if cgroup.populated()? {
+            return Err(io::Error::other(
+                "result publication requires an empty cgroup",
+            ));
+        }
+        Ok(ManagerResultPublication {
+            _workspace: self,
+            position,
+            intent_attempted: false,
+        })
+    }
+
     /// Observe the exact active journal position without exposing its writer.
     /// This point-in-time check grants no execution or recovery authority.
     pub fn active_position(&self, cgroup: &Cgroup) -> io::Result<JournalPosition> {
@@ -319,11 +439,10 @@ impl ManagedWorkspace<'_> {
         if journal.pending_transition()?.is_some() {
             return Err(io::Error::other("pending transition requires recovery"));
         }
-        let position = journal
+        journal
             .head_position()?
             .filter(|head| head.sequence == 1 && head.record.state == State::Active)
-            .ok_or_else(|| io::Error::other("active journal position unavailable"))?;
-        Ok(position)
+            .ok_or_else(|| io::Error::other("active journal position unavailable"))
     }
 
     /// Borrow the active root for a caller-protected transfer. A duplicate may
@@ -405,6 +524,7 @@ impl ManagedWorkspace<'_> {
     /// Retain the completed workspace through the manager-owned journal.
     /// Any failed or interrupted attempt requires independent reconciliation.
     /// This does not establish outcome, quiescence, or recovery authority.
+    /// An absent durable intent is not proof of publication or authorization.
     ///
     /// # Safety
     /// Independently establish the outcome, authenticate all participants and
@@ -432,6 +552,24 @@ impl ManagedWorkspace<'_> {
             ));
         }
         self.finalization_attempted = true;
+        if self
+            .mounted
+            .journal()
+            .result_publication_intent()
+            .map_err(|error| finalization_error(ManagerFinalizationStage::Precheck, error))?
+            .is_some()
+        {
+            return Err(finalization_error(
+                ManagerFinalizationStage::Precheck,
+                io::Error::other("durable result publication intent requires recovery"),
+            ));
+        }
+        if self.result_publication != ResultPublicationState::NotStarted {
+            return Err(finalization_error(
+                ManagerFinalizationStage::Precheck,
+                io::Error::other("result publication remains unresolved; retain authority"),
+            ));
+        }
         if !self.active_responded {
             return Err(finalization_error(
                 ManagerFinalizationStage::Precheck,
@@ -502,10 +640,26 @@ impl ManagedWorkspace<'_> {
     }
 
     /// Unmount after independently establishing all users have stopped.
+    /// An absent durable intent is not proof of publication or authorization.
     ///
     /// # Safety
     /// The caller must protect the mount and namespace and stop all users.
     pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        if self
+            .mounted
+            .journal()
+            .result_publication_intent()?
+            .is_some()
+        {
+            return Err(io::Error::other(
+                "durable result publication intent requires recovery",
+            ));
+        }
+        if self.result_publication != ResultPublicationState::NotStarted {
+            return Err(io::Error::other(
+                "result publication remains unresolved; retain authority",
+            ));
+        }
         unsafe { self.mounted.unmount() }
     }
 }
@@ -917,6 +1071,17 @@ mod tests {
             "retained-sync",
             "populated",
             "busy-unmount",
+            "publication-drop",
+            "publication-panic",
+            "publication-wrong-cgroup",
+            "publication-persist",
+            "publication-persist-mismatch",
+            "publication-durable-begin",
+            "publication-durable-unmount",
+            "publication-durable-finalize",
+            "publication-malformed-begin",
+            "publication-malformed-unmount",
+            "publication-malformed-finalize",
         ] {
             let parent = tempfile::Builder::new()
                 .prefix("manager-finalize-")
@@ -1040,6 +1205,137 @@ mod tests {
                 let identity = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(child) }?;
                 unsafe { group.attach_gated_child(&identity, child) }?;
                 assert!(group.populated()?);
+            }
+            if scenario.starts_with("publication-") {
+                match scenario {
+                    "publication-drop" => {
+                        let session = unsafe { mounted.begin_result_publication(&group) }?;
+                        assert_eq!(session.position().record.state, State::Active);
+                        session.recheck(&group)?;
+                        assert!(session.recheck(&other).is_err());
+                        let competing = std::process::Command::new("/bin/busybox")
+                            .args(["sleep", "30"])
+                            .spawn()?;
+                        let mut competing = ChildGuard(competing);
+                        let identity =
+                            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&competing.0) }?;
+                        unsafe { group.attach_gated_child(&identity, &competing.0) }?;
+                        assert!(session.recheck(&group).is_err());
+                        competing.0.kill()?;
+                        competing.0.wait()?;
+                        drop(session);
+                    }
+                    "publication-panic" => {
+                        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _session = unsafe { mounted.begin_result_publication(&group) }
+                                .expect("begin publication");
+                            panic!("injected publication panic");
+                        }));
+                        assert!(unwind.is_err());
+                    }
+                    "publication-wrong-cgroup" => {
+                        assert!(unsafe { mounted.begin_result_publication(&other) }.is_err());
+                    }
+                    "publication-persist" | "publication-persist-mismatch" => {
+                        let mut session = unsafe { mounted.begin_result_publication(&group) }?;
+                        let mut intent = crate::transaction_record::ResultPublicationIntent {
+                            version: 1,
+                            publication_id: "0123456789abcdef0123456789abcdef".into(),
+                            position: session.position().clone(),
+                            staged_name: "stage".into(),
+                            result_name: "result".into(),
+                            destination_device: 1,
+                            destination_inode: 1,
+                            image_device: 1,
+                            image_inode: 2,
+                        };
+                        if scenario == "publication-persist-mismatch" {
+                            intent.position.sequence += 1;
+                            assert!(
+                                unsafe { session.persist_intent_once(&group, &intent) }.is_err()
+                            );
+                            intent.position = session.position().clone();
+                            assert!(
+                                unsafe { session.persist_intent_once(&group, &intent) }.is_err()
+                            );
+                            assert!(
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .result_publication_intent()?
+                                    .is_none()
+                            );
+                        } else {
+                            unsafe { session.persist_intent_once(&group, &intent) }
+                                .map_err(io::Error::other)?;
+                            assert_eq!(
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .result_publication_intent()?,
+                                Some(intent.clone())
+                            );
+                            assert!(
+                                unsafe { session.persist_intent_once(&group, &intent) }.is_err()
+                            );
+                        }
+                        drop(session);
+                    }
+                    scenario
+                        if scenario.starts_with("publication-durable-")
+                            || scenario.starts_with("publication-malformed-") =>
+                    {
+                        let bytes = if scenario.starts_with("publication-durable-") {
+                            serde_json::to_vec(
+                                &crate::transaction_record::ResultPublicationIntent {
+                                    version: 1,
+                                    publication_id: "0123456789abcdef0123456789abcdef".into(),
+                                    position: mounted.mounted.journal().head_position()?.unwrap(),
+                                    staged_name: "stage".into(),
+                                    result_name: "result".into(),
+                                    destination_device: 1,
+                                    destination_inode: 1,
+                                    image_device: 1,
+                                    image_inode: 2,
+                                },
+                            )?
+                        } else {
+                            b"malformed".to_vec()
+                        };
+                        std::fs::write(journal_path.join("result-publication-intent.json"), bytes)?;
+                        if scenario.ends_with("-begin") {
+                            assert!(unsafe { mounted.begin_result_publication(&group) }.is_err());
+                        } else if scenario.ends_with("-unmount") {
+                            assert!(unsafe { mounted.unmount() }.is_err());
+                        } else {
+                            assert!(
+                                unsafe { mounted.finalize_retained_once(&group, true) }.is_err()
+                            );
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(unsafe { mounted.begin_result_publication(&group) }.is_err());
+                assert!(unsafe { mounted.unmount() }.is_err());
+                assert!(unsafe { mounted.finalize_retained_once(&group, true) }.is_err());
+                assert_eq!(
+                    mounted.mounted.journal().head()?.unwrap().state,
+                    State::Active
+                );
+                assert!(mounted.mounted.journal().pending_transition()?.is_none());
+                assert_eq!(
+                    unsafe { ProtectedJournal::open(&journal_path) }
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                // This test-only cleanup bypasses the manager latch after verifying it.
+                unsafe { mounted.mounted.unmount() }?;
+                completed_scenarios.push(format!("MANAGER_FINALIZE_SCENARIO={scenario}\n"));
+                continue;
             }
             let result = unsafe {
                 mounted.finalize_retained_with(
