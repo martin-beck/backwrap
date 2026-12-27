@@ -3572,6 +3572,96 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn transferred_retained_journal_reconciles_interrupted_transition()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::net::UnixDatagram;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::transferred_retained_journal_reconciles_interrupted_transition",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        for (stage, position) in [
+            (Stage::Write, InterruptedTransition::Previous),
+            (Stage::DirectorySync, InterruptedTransition::Target),
+        ] {
+            let parent = match std::env::var_os("BACKWRAP_BTRFS_TEST_PARENT") {
+                Some(path) => tempfile::tempdir_in(path)?,
+                None => tempfile::tempdir()?,
+            };
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }?;
+            let interrupted = unsafe {
+                journal.append_with(State::Active, &mut |at| {
+                    if at == stage {
+                        Err(io::Error::other("injected interrupted transition"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            assert!(interrupted.is_err());
+            let intent = journal.pending_transition()?.expect("intent retained");
+            let bundle = journal.duplicate_for_custodian()?;
+            let (sender, receiver) = UnixDatagram::pair()?;
+            crate::recovery_handoff::send(&sender, [41; 16], bundle.as_fds())?;
+            let received = unsafe {
+                crate::recovery_handoff::receive(
+                    &receiver,
+                    [41; 16],
+                    std::time::Duration::from_secs(1),
+                )
+            }
+            .map_err(|error| error.error)?;
+            drop(bundle);
+            drop(journal);
+            assert_eq!(received.inspect_pending_transition()?, Some(position));
+            assert_eq!(
+                unsafe { ProtectedJournal::open(&root) }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            // SAFETY: this fixture owns the journal, endpoints, and only writer.
+            let recovered = unsafe { ProtectedJournal::adopt_retained(&root, received) }
+                .map_err(|failure| failure.error)?;
+            let mut mismatch = intent.clone();
+            mismatch.target.sequence += 1;
+            assert!(unsafe { recovered.resolve_pending_transition(&mismatch) }.is_err());
+            assert_eq!(recovered.pending_transition()?, Some(intent.clone()));
+            // SAFETY: the isolated interrupted operation is independently known.
+            assert_eq!(
+                unsafe { recovered.resolve_pending_transition(&intent) }?,
+                position
+            );
+            assert_eq!(recovered.pending_transition()?, None);
+            let expected = match position {
+                InterruptedTransition::Previous => intent.previous,
+                InterruptedTransition::Target => intent.target,
+            };
+            assert_eq!(recovered.head_position()?, Some(expected));
+            assert_eq!(
+                unsafe { ProtectedJournal::open(&root) }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            drop(recovered);
+            assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
+        }
+        run.finish()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn malformed_transition_intent_blocks_writes_without_being_removed()
     -> Result<(), Box<dyn std::error::Error>> {
         let parent = tempfile::tempdir()?;
