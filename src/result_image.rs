@@ -127,6 +127,324 @@ pub struct PublishedManagerExport<'a, 'b> {
     inspected: InspectedImage,
 }
 
+/// Keeps the manager publication session borrowed while preparing one image.
+/// An intent does not prove exclusive ownership, quiescence, or crash recovery.
+/// The stage directory entry is not guaranteed durable before the intent.
+///
+/// ```compile_fail
+/// # fn example(session: &mut backwrap::storage_manager::ManagerResultPublication<'_, '_>, source: std::fs::File, directory: &std::path::Path) {
+/// let held = unsafe { backwrap::result_image::IntentManagerExport::create(session, source, directory) }.unwrap();
+/// session.position();
+/// drop(held);
+/// # }
+/// ```
+#[must_use = "retain the owner and independent recovery authority"]
+pub struct IntentManagerExport<'session, 'workspace, 'manager> {
+    session: &'session mut crate::storage_manager::ManagerResultPublication<'workspace, 'manager>,
+    export: ExportOwner,
+    attempted: bool,
+}
+
+/// Distinguishes failures before intent from failures requiring journal reconciliation.
+#[derive(Debug)]
+pub enum IntentPublicationError {
+    /// Intent publication was not attempted; no image rename was attempted.
+    BeforeIntent(io::Error),
+    /// Intent persistence was attempted; inspect the journal before any retry.
+    IntentUnresolved(crate::transaction_record::PublishError),
+    /// Intent was persisted but later checks or image publication failed.
+    AfterIntent(PublishError),
+    /// An earlier attempt occurred; its outcome must be reconciled.
+    AlreadyAttempted,
+}
+
+impl std::fmt::Display for IntentPublicationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeIntent(error) => write!(f, "before intent: {error}"),
+            Self::IntentUnresolved(error) => {
+                write!(f, "intent unresolved; reconcile journal: {error}")
+            }
+            Self::AfterIntent(error) => {
+                write!(f, "intent persisted; reconcile journal and image: {error}")
+            }
+            Self::AlreadyAttempted => write!(
+                f,
+                "earlier publication attempted; retain authority and reconcile"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IntentPublicationError {}
+
+/// Exercise publication failure handling only inside a protected disposable guest.
+#[cfg(test)]
+pub(crate) unsafe fn test_intent_sync_failure(
+    session: &mut crate::storage_manager::ManagerResultPublication<'_, '_>,
+    source: File,
+    directory: &Path,
+    cgroup: &crate::process_lifecycle::Cgroup,
+) -> io::Result<()> {
+    let mut image = unsafe { IntentManagerExport::create(session, source, directory) }?;
+    let name = image
+        .stage_path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("invalid stage name"))?
+        .to_owned();
+    // This isolates publication ordering; image fidelity is qualified separately.
+    image.export.inspected = Some(InspectedImage {
+        image: unsafe { reopen_stage(directory, &name) }?,
+    });
+    image.export.phase = ExportPhase::Inspected;
+    let id = "0123456789abcdef0123456789abcdef";
+    let result = unsafe {
+        image.publish_once_with(cgroup, id, "intent-sync-result", &mut |stage| {
+            if stage == Stage::DirectorySync {
+                Err(io::Error::other("injected directory sync"))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    assert!(matches!(
+        result,
+        Err(IntentPublicationError::AfterIntent(
+            PublishError::PublishedButNotDurable(_)
+        ))
+    ));
+    assert_eq!(image.phase(), ExportPhase::PublicationUncertain);
+    assert!(!directory.join(&name).exists());
+    assert!(directory.join("intent-sync-result").is_file());
+    assert!(matches!(
+        unsafe { image.publish_once(cgroup, id, "retry") },
+        Err(IntentPublicationError::AlreadyAttempted)
+    ));
+    Ok(())
+}
+
+impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, 'manager> {
+    /// Begin staging while retaining the manager publication session.
+    ///
+    /// # Safety
+    /// Protect all participants, directories, aliases and mounts; establish
+    /// quiescence and exclude competing writers. Retain independent fencing
+    /// and recovery authority for every error, interruption and process death.
+    pub unsafe fn create(
+        session: &'session mut crate::storage_manager::ManagerResultPublication<
+            'workspace,
+            'manager,
+        >,
+        source: File,
+        directory: &Path,
+    ) -> io::Result<Self> {
+        session.workspace().verify_active_root()?;
+        if !crate::overlay_mount::same_live_directory(
+            &source,
+            &session.workspace().mounted_root()?,
+        )? {
+            return Err(io::Error::other(
+                "export source is not the manager active root",
+            ));
+        }
+        // SAFETY: the caller accepts the same protected, quiescent source obligations.
+        let export = unsafe { ExportOwner::create(source, directory) }?;
+        Ok(Self {
+            session,
+            export,
+            attempted: false,
+        })
+    }
+
+    /// Observe the image preparation phase without releasing retained ownership.
+    pub fn phase(&self) -> ExportPhase {
+        self.export.phase()
+    }
+
+    /// Path retained for inspection and recovery; this does not authorize mutation.
+    pub fn stage_path(&self) -> &Path {
+        self.export.stage_path()
+    }
+
+    /// Attempt image formatting while retaining the publication session.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::format_ext4`.
+    pub unsafe fn format_ext4(
+        &mut self,
+        mke2fs: &Path,
+        image_bytes: u64,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        self.require_unattempted()?;
+        unsafe { self.export.format_ext4(mke2fs, image_bytes, timeout) }
+    }
+
+    /// Recover a formatter without releasing the publication session.
+    pub fn recover_formatter(&mut self, timeout: Duration) -> io::Result<()> {
+        self.export.recover_formatter(timeout)
+    }
+
+    /// Attach the formatted image to a caller-protected loop device.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::attach_loop`.
+    pub unsafe fn attach_loop(&mut self, device: File) -> Result<(), (io::Error, File)> {
+        if let Err(error) = self.require_unattempted() {
+            return Err((error, device));
+        }
+        unsafe { self.export.attach_loop(device) }
+    }
+
+    /// Detach the retained loop device after its users have stopped.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::detach_loop`.
+    pub unsafe fn detach_loop(&mut self) -> io::Result<()> {
+        unsafe { self.export.detach_loop() }
+    }
+
+    /// Mount the retained image.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::mount_ext4`.
+    pub unsafe fn mount_ext4(&mut self, device: &Path, target: &Path) -> io::Result<()> {
+        self.require_unattempted()?;
+        unsafe { self.export.mount_ext4(device, target) }
+    }
+
+    /// Unmount the retained image after its users have stopped.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::unmount`.
+    pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        unsafe { self.export.unmount() }
+    }
+
+    /// Start a supervised copy into a named payload.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::spawn_bound_rsync`.
+    pub unsafe fn spawn_bound_rsync(
+        &mut self,
+        spec: RsyncCopySpec<'_>,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        payload: &std::ffi::OsStr,
+    ) -> io::Result<()> {
+        self.require_unattempted()?;
+        unsafe { self.export.spawn_bound_rsync(spec, cgroup, payload) }
+    }
+
+    /// Observe the supervised copy without releasing its owner.
+    pub fn wait_copy(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogResultEvidence> {
+        self.export.wait_copy(timeout)
+    }
+
+    /// Recover the copy process without releasing its owner.
+    pub fn recover_copy(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<crate::supervisor_recovery::WatchdogRecoveryEvidence> {
+        self.export.recover_copy(timeout)
+    }
+
+    /// Transfer the retained copy owner for independent recovery.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::take_copy`.
+    pub unsafe fn take_copy(&mut self) -> io::Result<crate::supervisor_recovery::TrustedCopyOwner> {
+        unsafe { self.export.take_copy() }
+    }
+
+    /// Inspect the protected, read-only named payload.
+    ///
+    /// # Safety
+    /// Meet all obligations of `ExportOwner::inspect_bound_open_loop`.
+    pub unsafe fn inspect_bound_open_loop(
+        &mut self,
+        device: &File,
+        image_root: &File,
+        limits: crate::export_fidelity::Limits,
+    ) -> Result<(), InspectionFailure> {
+        self.require_unattempted()
+            .map_err(InspectionFailure::Owner)?;
+        unsafe {
+            self.export
+                .inspect_bound_open_loop(device, image_root, limits)
+        }
+    }
+
+    fn require_unattempted(&self) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "publication already attempted; retain authority",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persist the exact stage and destination identity before publishing it.
+    /// Every attempted publication consumes this owner; failures require
+    /// independent reconciliation and never imply a completion receipt.
+    ///
+    /// # Safety
+    /// Maintain the creation obligations and protect the final name and image
+    /// from replacement or writable aliases through completion or recovery.
+    pub unsafe fn publish_once(
+        &mut self,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        publication_id: &str,
+        result_name: &str,
+    ) -> Result<(), IntentPublicationError> {
+        // SAFETY: the caller accepts the same publication obligations.
+        unsafe { self.publish_once_with(cgroup, publication_id, result_name, &mut |_| Ok(())) }
+    }
+
+    unsafe fn publish_once_with(
+        &mut self,
+        cgroup: &crate::process_lifecycle::Cgroup,
+        publication_id: &str,
+        result_name: &str,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), IntentPublicationError> {
+        if self.attempted {
+            return Err(IntentPublicationError::AlreadyAttempted);
+        }
+        self.attempted = true;
+        let intent = self
+            .export
+            .publication_intent(self.session.position().clone(), publication_id, result_name)
+            .map_err(IntentPublicationError::BeforeIntent)?;
+        // SAFETY: the caller retains exclusive authority and protected paths.
+        unsafe { self.session.persist_intent_once(cgroup, &intent) }
+            .map_err(IntentPublicationError::IntentUnresolved)?;
+        self.session
+            .recheck(cgroup)
+            .map_err(|error| IntentPublicationError::AfterIntent(error.into()))?;
+        // SAFETY: the caller retains the image and directory protections.
+        unsafe { self.export.publish_with(result_name, inject) }
+            .map_err(IntentPublicationError::AfterIntent)
+    }
+
+    /// Return the retained session and image after a failed or completed
+    /// attempt. This does not resolve intent, authorize cleanup, or establish
+    /// which effects reached durable storage. The returned exporter exposes
+    /// unsafe publication APIs; callers must not use them to bypass intent
+    /// ordering, and must independently reconcile all prior effects.
+    pub fn into_parts(
+        self,
+    ) -> (
+        &'session mut crate::storage_manager::ManagerResultPublication<'workspace, 'manager>,
+        ExportOwner,
+    ) {
+        (self.session, self.export)
+    }
+}
+
 impl<'a, 'b> ManagerExportOwner<'a, 'b> {
     /// Create an exporter after observing that the source is the manager root.
     ///
@@ -296,6 +614,72 @@ impl<'a, 'b, 'c> PublishedFixtureExport<'a, 'b, 'c> {
 }
 
 impl ExportOwner {
+    fn publication_intent(
+        &self,
+        position: crate::transaction_record::JournalPosition,
+        publication_id: &str,
+        result_name: &str,
+    ) -> io::Result<crate::transaction_record::ResultPublicationIntent> {
+        if self.phase != ExportPhase::Inspected {
+            return Err(io::Error::other(
+                "an inspected unpublished image is required",
+            ));
+        }
+        let directory = self
+            .stage
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("stage directory missing"))?;
+        let staged_name = self
+            .stage
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("invalid stage name"))?;
+        component(staged_name)?;
+        component(result_name)?;
+        if staged_name == result_name {
+            return Err(io::Error::other("stage and result names must differ"));
+        }
+        let dir = File::from(
+            rustix::fs::openat2(
+                rustix::fs::CWD,
+                directory,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+                rustix::fs::ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(io::Error::from)?,
+        );
+        let parent = dir.metadata()?;
+        let stage = self.stage.file.metadata()?;
+        let inspected = self
+            .inspected
+            .as_ref()
+            .ok_or_else(|| io::Error::other("inspection handle missing"))?
+            .image
+            .file
+            .metadata()?;
+        if !stage.is_file()
+            || stage.nlink() != 1
+            || (stage.dev(), stage.ino()) != (inspected.dev(), inspected.ino())
+        {
+            return Err(io::Error::other("stage identity changed; retain authority"));
+        }
+        Ok(crate::transaction_record::ResultPublicationIntent {
+            version: 1,
+            publication_id: publication_id.to_owned(),
+            position,
+            staged_name: staged_name.to_owned(),
+            result_name: result_name.to_owned(),
+            destination_device: parent.dev(),
+            destination_inode: parent.ino(),
+            image_device: stage.dev(),
+            image_inode: stage.ino(),
+        })
+    }
     /// Create a stage without changing the source or starting a formatter.
     ///
     /// # Safety
@@ -2661,6 +3045,67 @@ mod tests {
         assert_eq!(owner.phase(), ExportPhase::Formatted);
         assert!(owner.stage_path().exists());
         assert!(unsafe { owner.publish("result.ext4") }.is_err());
+    }
+
+    #[test]
+    fn publication_intent_binds_stage_and_rejects_replaced_identity() -> std::io::Result<()> {
+        use super::{ExportOwner, ExportPhase, InspectedImage, reopen_stage};
+        use crate::transaction_record::{Backend, JournalPosition, Record, State};
+        let parent = tempfile::tempdir()?;
+        let source = parent.path().join("source");
+        let destination = parent.path().join("destination");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&destination)?;
+        let mut owner = unsafe { ExportOwner::create(std::fs::File::open(source)?, &destination) }?;
+        let stage_name = owner
+            .stage_path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        owner.inspected = Some(InspectedImage {
+            image: unsafe { reopen_stage(&destination, &stage_name) }?,
+        });
+        owner.phase = ExportPhase::Inspected;
+        let position = JournalPosition {
+            sequence: 1,
+            record: Record {
+                version: 1,
+                transaction_id: "intent-test".into(),
+                backend: Backend::BtrfsOverlay,
+                state: State::Active,
+            },
+        };
+        let id = "0123456789abcdef0123456789abcdef";
+        let intent = owner.publication_intent(position.clone(), id, "result.ext4")?;
+        assert_eq!(intent.staged_name, stage_name);
+        assert_eq!(intent.result_name, "result.ext4");
+        assert_eq!(intent.position, position);
+        assert_eq!(intent.publication_id, id);
+        assert!(
+            owner
+                .publication_intent(intent.position.clone(), id, "../escape")
+                .is_err()
+        );
+        assert!(
+            owner
+                .publication_intent(intent.position.clone(), id, &stage_name)
+                .is_err()
+        );
+        let replacement = destination.join("replacement");
+        std::fs::write(&replacement, b"other image")?;
+        owner.inspected = Some(InspectedImage {
+            image: unsafe { reopen_stage(&destination, "replacement") }?,
+        });
+        assert!(
+            owner
+                .publication_intent(intent.position, id, "result.ext4")
+                .is_err()
+        );
+        assert!(owner.stage_path().exists());
+        assert!(!destination.join("result.ext4").exists());
+        Ok(())
     }
 
     #[test]
