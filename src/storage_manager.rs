@@ -371,19 +371,11 @@ impl<'manager> ManagedWorkspace<'manager> {
                 "active manager is not ready for result publication",
             ));
         }
-        self.verify_active_root()?;
-        let journal = self.mounted.journal();
-        journal.verify_cgroup_identity(cgroup)?;
-        if cgroup.populated()? || journal.pending_transition()?.is_some() {
+        let position = self.active_position(cgroup)?;
+        if cgroup.populated()? {
             return Err(io::Error::other(
-                "result publication requires an empty cgroup and resolved journal",
+                "result publication requires an empty cgroup",
             ));
-        }
-        let position = journal
-            .head_position()?
-            .ok_or_else(|| io::Error::other("missing active journal"))?;
-        if position.sequence != 1 || position.record.state != State::Active {
-            return Err(io::Error::other("unexpected active journal position"));
         }
         Ok(ManagerResultPublication {
             _workspace: self,
