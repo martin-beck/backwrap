@@ -108,6 +108,7 @@ pub struct GuardedManager {
     guardian_fenced: bool,
     owner: Option<OwnedChild>,
     owner_without_identity: Option<Child>,
+    owner_fenced: bool,
     owner_bootstrap: Option<UnixStream>,
     owner_responder: Option<UnixStream>,
     owner_custodian_sender: Option<UnixDatagram>,
@@ -294,6 +295,7 @@ impl GuardedManager {
             guardian_fenced: false,
             owner: None,
             owner_without_identity: None,
+            owner_fenced: false,
             owner_bootstrap: None,
             owner_responder: None,
             owner_custodian_sender: None,
@@ -2005,6 +2007,7 @@ impl GuardedManager {
         }
         wait(owner, timeout)?;
         self.owner = None;
+        self.owner_fenced = true;
         self.owner_bootstrap = None;
         self.owner_responder = None;
         self.owner_custodian_sender = None;
@@ -2139,9 +2142,10 @@ impl GuardedManager {
         if self.recovery_attempted
             || !self.fenced
             || (self.guardian.is_some() && !self.guardian_fenced)
+            || (self.owner_attempted && !self.owner_fenced)
         {
             return Err(io::Error::other(
-                "manager recovery not fenced or already attempted",
+                "manager, guardian, or attempted owner not fenced, or recovery already attempted",
             ));
         }
         self.recovery_attempted = true;
@@ -6914,6 +6918,30 @@ mod tests {
             payload.0.id().to_string(),
         )?;
         unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
+        // A launched owner is not assumed fenced merely because its raw child
+        // handle was handed out after pidfd acquisition failed.
+        guarded.0.owner_attempted = true;
+        guarded.0.owner_without_identity =
+            Some(Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?);
+        assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        let mut unidentified =
+            KillChildOnDrop(guarded.0.take_unidentified_no_journal_owner().unwrap());
+        assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        stop_and_reap_test_child(&mut unidentified.0)?;
+        assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        assert_eq!(
+            guarded.0.journal.pending_transition()?,
+            Some(intent.clone())
+        );
+        // Model the separate successfully identified-owner path in a fresh
+        // custody state; an unresolved raw child cannot be converted to one.
+        guarded.0.owner_attempted = false;
+        let child = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        guarded.0.owner = Some(unsafe { OwnedChild::acquire(child) }.map_err(|error| error.error)?);
+        guarded.0.owner_attempted = true;
+        assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+        guarded.0.fence_no_journal_owner(Duration::from_secs(3))?;
+        eprintln!("MANAGER_OWNER_RECOVERY_FENCE=passed");
         assert_eq!(
             unsafe { guarded.0.resolve_fenced_intent_once(&intent) }?,
             InterruptedTransition::Previous
