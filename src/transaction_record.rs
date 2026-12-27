@@ -28,6 +28,27 @@ pub struct ResultPublicationIntent {
     pub image_inode: u64,
 }
 
+/// A point-in-time record of a result-publication completion. Its contents
+/// do not authenticate an image or authorize transaction cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultPublicationReceipt {
+    pub version: u32,
+    pub intent: ResultPublicationIntent,
+}
+
+impl ResultPublicationReceipt {
+    fn validate(&self) -> io::Result<()> {
+        if self.version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid result receipt",
+            ));
+        }
+        self.intent.validate()
+    }
+}
+
 impl ResultPublicationIntent {
     fn validate(&self) -> io::Result<()> {
         self.position.record.validate()?;
@@ -337,6 +358,125 @@ impl BtrfsIdentityRecord {
 
 #[cfg(target_os = "linux")]
 impl ProtectedJournal {
+    /// Observe a bounded inventory of indexed result receipts against journal
+    /// history. This is not an atomic snapshot or authorization for recovery,
+    /// publication, or cleanup. Callers must protect aliases and fence writers.
+    pub fn result_publication_receipts(&self) -> io::Result<Vec<ResultPublicationReceipt>> {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::os::unix::fs::MetadataExt;
+        const PREFIX: &str = "result-publication-";
+        const MAX_RECEIPTS: usize = 1_024;
+        const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_ROOT_ENTRIES: usize = 2_048;
+        self.verify_observed_directories()?;
+        let mut receipts = Vec::new();
+        let mut positions = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        let mut total_bytes = 0usize;
+        for (index, entry) in rustix::fs::Dir::read_from(&self.root_fd)?.enumerate() {
+            if index >= MAX_ROOT_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal root entry limit exceeded",
+                ));
+            }
+            let entry = entry?;
+            let raw_name = entry.file_name().to_bytes();
+            if !raw_name.starts_with(PREFIX.as_bytes())
+                || raw_name == b"result-publication-intent.json"
+            {
+                continue;
+            }
+            let name = std::str::from_utf8(raw_name).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid result receipt name")
+            })?;
+            if receipts.len() == MAX_RECEIPTS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "result receipt limit exceeded",
+                ));
+            }
+            let file = std::fs::File::from(rustix::fs::openat(
+                &self.root_fd,
+                name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?);
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "result receipt is not a single-link regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+            total_bytes = total_bytes.checked_add(bytes.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "result receipt size overflow")
+            })?;
+            if bytes.len() as u64 > MAX_RECORD_SIZE || total_bytes > MAX_TOTAL_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "result receipt size limit exceeded",
+                ));
+            }
+            let receipt: ResultPublicationReceipt =
+                serde_json::from_slice(&bytes).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid result receipt")
+                })?;
+            receipt.validate()?;
+            let intent = &receipt.intent;
+            if name
+                != format!(
+                    "result-publication-{}-{}.json",
+                    intent.position.sequence, intent.publication_id
+                )
+                || !ids.insert(intent.publication_id.clone())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "result receipt name or identifier mismatch",
+                ));
+            }
+            match positions.entry(intent.position.sequence) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(intent.position.record.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(entry)
+                    if entry.get() != &intent.position.record =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "result receipts disagree on journal position",
+                    ));
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
+            receipts.push(receipt);
+        }
+        let mut mismatch = false;
+        visit_journal_at(&self.entries_fd, |index, record| {
+            if let Some(expected) = positions.remove(&index) {
+                mismatch |= expected != *record;
+            }
+        })?;
+        if mismatch || !positions.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result receipt journal position changed",
+            ));
+        }
+        self.verify_observed_directories()?;
+        receipts.sort_unstable_by(|a, b| {
+            (a.intent.position.sequence, &a.intent.publication_id)
+                .cmp(&(b.intent.position.sequence, &b.intent.publication_id))
+        });
+        Ok(receipts)
+    }
+
     /// Persist a result-publication intent bound to the exact current head.
     /// This does not publish an image, authorize cleanup, or establish that a
     /// recorded image exists. An uncertain result must be preserved for
@@ -1877,6 +2017,14 @@ fn discover_journal(directory: &Path) -> io::Result<Option<(usize, Record)>> {
 
 #[cfg(target_os = "linux")]
 fn discover_journal_at(directory: &impl AsFd) -> io::Result<Option<(usize, Record)>> {
+    visit_journal_at(directory, |_, _| {})
+}
+
+#[cfg(target_os = "linux")]
+fn visit_journal_at(
+    directory: &impl AsFd,
+    mut visit: impl FnMut(usize, &Record),
+) -> io::Result<Option<(usize, Record)>> {
     let mut names = Vec::new();
     for entry in rustix::fs::Dir::read_from(directory)? {
         let entry = entry?;
@@ -1980,6 +2128,7 @@ fn discover_journal_at(directory: &impl AsFd) -> io::Result<Option<(usize, Recor
                 "journal must start with preparing",
             ));
         }
+        visit(index, &current);
         head = Some(current);
     }
     Ok(head.map(|record| (names.len() - 1, record)))
@@ -2149,6 +2298,164 @@ fn publish_staged<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_receipt_inventory_bounds_unrelated_root_entries() -> std::io::Result<()> {
+        use super::ProtectedJournal;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_receipt_inventory_bounds_unrelated_root_entries",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+        assert!(journal.result_publication_receipts()?.is_empty());
+        for index in 0..2_048 {
+            std::fs::write(root.join(format!("unrelated-{index}")), b"")?;
+        }
+        assert!(journal.result_publication_receipts().is_err());
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_receipt_inventory_enforces_count_and_total_bytes() -> std::io::Result<()> {
+        use super::{ProtectedJournal, ResultPublicationIntent, ResultPublicationReceipt};
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_receipt_inventory_enforces_count_and_total_bytes",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+        let position = journal.head_position()?.unwrap();
+        for id in 0..=1_024u32 {
+            let id = format!("{id:032x}");
+            let receipt = ResultPublicationReceipt {
+                version: 1,
+                intent: ResultPublicationIntent {
+                    version: 1,
+                    publication_id: id.clone(),
+                    position: position.clone(),
+                    staged_name: "stage".into(),
+                    result_name: "result".into(),
+                    destination_device: 1,
+                    destination_inode: 1,
+                    image_device: 1,
+                    image_inode: 1,
+                },
+            };
+            std::fs::write(
+                root.join(format!("result-publication-0-{id}.json")),
+                serde_json::to_vec(&receipt)?,
+            )?;
+        }
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(root.join(format!("result-publication-0-{:032x}.json", 1_024)))?;
+        assert_eq!(journal.result_publication_receipts()?.len(), 1_024);
+        for id in 0..600u32 {
+            let path = root.join(format!("result-publication-0-{id:032x}.json"));
+            let mut bytes = std::fs::read(&path)?;
+            bytes.resize(8_000, b' ');
+            std::fs::write(path, bytes)?;
+        }
+        assert!(journal.result_publication_receipts().is_err());
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_receipt_inventory_validates_names_history_and_file_types() -> std::io::Result<()> {
+        use super::{ProtectedJournal, ResultPublicationIntent, ResultPublicationReceipt, State};
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_receipt_inventory_validates_names_history_and_file_types",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+        let previous = journal.head_position()?.unwrap();
+        unsafe { journal.append(State::Active) }.map_err(std::io::Error::other)?;
+        let current = journal.head_position()?.unwrap();
+        let make = |position, id: &str| ResultPublicationReceipt {
+            version: 1,
+            intent: ResultPublicationIntent {
+                version: 1,
+                publication_id: id.into(),
+                position,
+                staged_name: "stage".into(),
+                result_name: "result".into(),
+                destination_device: 1,
+                destination_inode: 1,
+                image_device: 1,
+                image_inode: 1,
+            },
+        };
+        let first = make(previous, "00000000000000000000000000000001");
+        let second = make(current.clone(), "00000000000000000000000000000002");
+        let name = |receipt: &ResultPublicationReceipt| {
+            root.join(format!(
+                "result-publication-{}-{}.json",
+                receipt.intent.position.sequence, receipt.intent.publication_id
+            ))
+        };
+        assert!(journal.result_publication_receipts()?.is_empty());
+        std::fs::write(name(&second), serde_json::to_vec(&second)?)?;
+        std::fs::write(name(&first), serde_json::to_vec(&first)?)?;
+        assert_eq!(
+            journal.result_publication_receipts()?,
+            vec![first.clone(), second.clone()]
+        );
+        let bad = root.join("result-publication-bad.json");
+        std::fs::write(&bad, serde_json::to_vec(&first)?)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(&bad)?;
+        let duplicate = make(current.clone(), &first.intent.publication_id);
+        std::fs::write(name(&duplicate), serde_json::to_vec(&duplicate)?)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(name(&duplicate))?;
+        let mut missing = make(current, "00000000000000000000000000000003");
+        missing.intent.position.sequence += 1;
+        std::fs::write(name(&missing), serde_json::to_vec(&missing)?)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(name(&missing))?;
+        let path = name(&second);
+        std::fs::write(&path, br#"{"version":1,"version":1}"#)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::write(&path, vec![120; (super::MAX_RECORD_SIZE + 1) as usize])?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(name(&first), &path)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(&path)?;
+        std::fs::hard_link(name(&first), &path)?;
+        assert!(journal.result_publication_receipts().is_err());
+        std::fs::remove_file(&path)?;
+        assert_eq!(journal.result_publication_receipts()?, vec![first]);
+        run.finish()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn result_intent_writer_binds_head_and_preserves_existing_intent() -> std::io::Result<()> {
