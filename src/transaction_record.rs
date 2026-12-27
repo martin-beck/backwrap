@@ -337,6 +337,60 @@ impl BtrfsIdentityRecord {
 
 #[cfg(target_os = "linux")]
 impl ProtectedJournal {
+    /// Persist a result-publication intent bound to the exact current head.
+    /// This does not publish an image, authorize cleanup, or establish that a
+    /// recorded image exists. An uncertain result must be preserved for
+    /// authenticated reconciliation rather than retried blindly.
+    ///
+    /// # Safety
+    /// Authenticate and protect the journal and all aliases, exclude every
+    /// competing writer, and independently establish the destination and
+    /// image identities and their quiescence. The journal lock alone does not
+    /// establish any of these obligations.
+    pub unsafe fn persist_result_publication_intent(
+        &self,
+        intent: &ResultPublicationIntent,
+    ) -> Result<(), PublishError> {
+        // SAFETY: the caller accepts the same protection obligations.
+        unsafe { self.persist_result_publication_intent_with(intent, &mut |_| Ok(())) }
+    }
+
+    unsafe fn persist_result_publication_intent_with(
+        &self,
+        intent: &ResultPublicationIntent,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        intent.validate()?;
+        self.verify_observed_directories()?;
+        if self.pending_transition()?.is_some()
+            || self.head_position()?.as_ref() != Some(&intent.position)
+        {
+            return Err(io::Error::other(
+                "journal position or pending transition does not permit intent",
+            )
+            .into());
+        }
+        publish_staged(
+            &self.root.join("result-publication-intent.json"),
+            &self.staging,
+            intent,
+            inject,
+        )?;
+        self.verify_observed_directories()
+            .map_err(PublishError::PublishedButNotDurable)?;
+        if self
+            .head_position()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .as_ref()
+            != Some(&intent.position)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "journal changed after intent publication",
+            )));
+        }
+        Ok(())
+    }
+
     /// Observe a strictly parsed, head-bound intent at one point in time.
     /// Neither absence nor presence proves completion or authorizes cleanup.
     /// The caller must protect all journal aliases against concurrent change and
@@ -2095,6 +2149,117 @@ fn publish_staged<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_intent_writer_binds_head_and_preserves_existing_intent() -> std::io::Result<()> {
+        use super::{ProtectedJournal, PublishError, ResultPublicationIntent, State, publish};
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_intent_writer_binds_head_and_preserves_existing_intent",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        publish(&root.join("entries/00000000000000000000.json"), &record())
+            .map_err(std::io::Error::other)?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: "00000000000000000000000000000001".into(),
+            position: journal.head_position()?.unwrap(),
+            staged_name: "stage".into(),
+            result_name: "result".into(),
+            destination_device: 1,
+            destination_inode: 1,
+            image_device: 1,
+            image_inode: 1,
+        };
+        let mut wrong = intent.clone();
+        wrong.image_device = 2;
+        assert!(matches!(
+            unsafe { journal.persist_result_publication_intent(&wrong) },
+            Err(PublishError::BeforePublication(_))
+        ));
+        wrong = intent.clone();
+        wrong.position.sequence += 1;
+        assert!(matches!(
+            unsafe { journal.persist_result_publication_intent(&wrong) },
+            Err(PublishError::BeforePublication(_))
+        ));
+        assert_eq!(journal.result_publication_intent()?, None);
+        unsafe { journal.persist_result_publication_intent(&intent) }
+            .map_err(std::io::Error::other)?;
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        assert!(unsafe { journal.persist_result_publication_intent(&intent) }.is_err());
+        drop(journal);
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert_eq!(journal.result_publication_intent()?, Some(intent));
+        assert_eq!(
+            journal.head_position()?.unwrap().record.state,
+            State::Preparing
+        );
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_intent_writer_preserves_fault_boundaries() -> std::io::Result<()> {
+        use super::{ProtectedJournal, PublishError, ResultPublicationIntent, Stage, publish};
+        for fault in [
+            Stage::Write,
+            Stage::FileSync,
+            Stage::Publish,
+            Stage::DirectorySync,
+            Stage::StagingSync,
+        ] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            publish(&root.join("entries/00000000000000000000.json"), &record())
+                .map_err(std::io::Error::other)?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            let intent = ResultPublicationIntent {
+                version: 1,
+                publication_id: "00000000000000000000000000000001".into(),
+                position: journal.head_position()?.unwrap(),
+                staged_name: "stage".into(),
+                result_name: "result".into(),
+                destination_device: 1,
+                destination_inode: 1,
+                image_device: 1,
+                image_inode: 1,
+            };
+            let result = unsafe {
+                journal.persist_result_publication_intent_with(&intent, &mut |at| {
+                    if at == fault {
+                        Err(std::io::Error::other("injected"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            if matches!(fault, Stage::DirectorySync | Stage::StagingSync) {
+                assert!(matches!(
+                    result,
+                    Err(PublishError::PublishedButNotDurable(_))
+                ));
+                assert_eq!(journal.result_publication_intent()?, Some(intent));
+            } else {
+                assert!(matches!(result, Err(PublishError::BeforePublication(_))));
+                assert_eq!(journal.result_publication_intent()?, None);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn result_publication_intent_observes_valid_and_rejects_bad_evidence() -> std::io::Result<()> {
