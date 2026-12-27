@@ -34,6 +34,25 @@ class GuestSuiteSelectionTests(unittest.TestCase):
         self.assertIn("timeout -k 5 90 /identity-test --ignored --exact transaction_owner::tests::owner_prepares_and_authorizes_guarded_payload", init)
         self.assertIn("BACKWRAP_TEST_END=owner_prepares_and_authorizes_guarded_payload STATUS=$result", init)
 
+    def test_offline_guest_rejects_bad_memory_before_creating_artifacts(self):
+        script = Path(__file__).parent / "offline-guest-test.sh"
+        for value in ("0", "000", "-1", "1G", " 1024", "8193", "10000"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    ["sh", str(script)] + ["x"] * 14,
+                    env={**os.environ, "BACKWRAP_GUEST_MEMORY_MIB": value,
+                         "BACKWRAP_GUEST_TMPDIR": directory},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("integer from 1 to 8192", result.stderr)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_offline_guest_memory_applies_to_all_modes(self):
+        wrapper = (Path(__file__).parent / "offline-guest-test.sh").read_text()
+        self.assertIn("${BACKWRAP_GUEST_MEMORY_MIB:-768}", wrapper)
+        self.assertEqual(wrapper.count("-m \"$guest_memory\" -smp 2"), 3)
+
     def test_guest_busybox_timeout_kills_term_ignoring_process(self):
         result = subprocess.run(
             ["/usr/bin/busybox", "timeout", "-k", "1", "1", "/usr/bin/busybox", "sh", "-c",

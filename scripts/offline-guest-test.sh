@@ -13,6 +13,14 @@ if [ "$guest_timeout" -gt 900 ]; then
     echo "BACKWRAP_GUEST_TIMEOUT_SECONDS must be an integer from 1 to 900" >&2
     exit 1
 fi
+guest_memory=${BACKWRAP_GUEST_MEMORY_MIB:-768}
+case "$guest_memory" in
+    ""|*[!0-9]*|0*|?????*) echo "BACKWRAP_GUEST_MEMORY_MIB must be an integer from 1 to 8192" >&2; exit 1 ;;
+esac
+if [ "$guest_memory" -gt 8192 ]; then
+    echo "BACKWRAP_GUEST_MEMORY_MIB must be an integer from 1 to 8192" >&2
+    exit 1
+fi
 test_binary=${1:?provide absolute path to the offline fixture test}
 fixture_child=${2:?provide absolute path to the fixture child}
 helper=${3:?provide absolute path to the execution helper}
@@ -105,7 +113,7 @@ fi
 if [ -n "${BACKWRAP_BTRFS_CONTROL:-}" ]; then
     case "$BACKWRAP_BTRFS_CONTROL" in mount-only|subvolume) ;; *) echo "invalid Btrfs control" >&2; exit 1 ;; esac
     [ -n "$disk" ] || { echo "Btrfs control requires a disposable image" >&2; exit 1; }
-    timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
+    timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m "$guest_memory" -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init backwrap_control=$BACKWRAP_BTRFS_CONTROL" > "$work_dir/control.log" 2>&1
     python3 "$(dirname "$0")/check_guest_log.py" --result-marker "BACKWRAP_CONTROL=$BACKWRAP_BTRFS_CONTROL RESULT=0" "$work_dir/control.log"
@@ -113,14 +121,14 @@ if [ -n "${BACKWRAP_BTRFS_CONTROL:-}" ]; then
 elif [ "${BACKWRAP_REBOOT_TEST:-0}" = 1 ]; then
     [ -n "$disk" ] || { echo "two-boot test requires a disposable Btrfs image" >&2; exit 1; }
     for phase in prepare verify; do
-        timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
+        timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m "$guest_memory" -smp 2 \
             -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
             -append "console=ttyS0 panic=-1 rdinit=/init backwrap_phase=$phase" > "$work_dir/$phase.log" 2>&1
         python3 "$(dirname "$0")/check_guest_log.py" --result-marker "BACKWRAP_REBOOT_PHASE=$phase RESULT=0" "$work_dir/$phase.log"
     done
     echo "Two-boot guest passed: $work_dir"
 else
-    timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m 768 -smp 2 \
+    timeout -k 5 "$guest_timeout" qemu-system-x86_64 -machine "accel=${BACKWRAP_GUEST_ACCEL:-tcg}" -m "$guest_memory" -smp 2 \
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
     python3 "$(dirname "$0")/check_guest_log.py" --result-marker BACKWRAP_GUEST_RESULT=0 "$work_dir/console.log"
