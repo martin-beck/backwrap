@@ -386,6 +386,17 @@ impl ManagerResultPublication<'_, '_> {
         destination: &std::fs::File,
         image: &std::fs::File,
     ) -> Result<(), PublishError> {
+        unsafe { self.complete_once_with(cgroup, expected, destination, image, &mut |_| Ok(())) }
+    }
+
+    pub(crate) unsafe fn complete_once_with(
+        &mut self,
+        cgroup: &Cgroup,
+        expected: &ResultPublicationIntent,
+        destination: &std::fs::File,
+        image: &std::fs::File,
+        inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
         if self.completion_attempted {
             return Err(PublishError::PublishedButNotDurable(io::Error::other(
                 "result completion already attempted; retain authority",
@@ -408,7 +419,7 @@ impl ManagerResultPublication<'_, '_> {
             )));
         }
         // SAFETY: the caller accepts and enforces the completion obligations.
-        unsafe { journal.complete_result_publication(expected, destination, image) }
+        unsafe { journal.complete_result_publication_with(expected, destination, image, inject) }
             .map_err(|error| PublishError::PublishedButNotDurable(io::Error::other(error)))?;
         self.recheck(cgroup)
             .map_err(PublishError::PublishedButNotDurable)?;
@@ -1138,6 +1149,8 @@ mod tests {
             "publication-complete-wrong-cgroup",
             "publication-complete-no-intent",
             "publication-complete-ambiguous-intent",
+            "publication-complete-receipt-fault",
+            "publication-complete-unlink-fault",
             "publication-complete-wrong-image",
             "publication-image-sync-failure",
             "publication-stage-file-sync-failure",
@@ -1330,13 +1343,41 @@ mod tests {
                         } else {
                             &image
                         };
-                        let completion = unsafe {
-                            session.complete_once(
-                                selected_group,
-                                &expected,
-                                &destination,
-                                selected_image,
-                            )
+                        let completion = if scenario == "publication-complete-receipt-fault"
+                            || scenario == "publication-complete-unlink-fault"
+                        {
+                            let fail_at = if scenario == "publication-complete-receipt-fault" {
+                                10
+                            } else {
+                                11
+                            };
+                            let mut count = 0;
+                            unsafe {
+                                session.complete_once_with(
+                                    selected_group,
+                                    &expected,
+                                    &destination,
+                                    selected_image,
+                                    &mut |_| {
+                                        let current = count;
+                                        count += 1;
+                                        if current == fail_at {
+                                            Err(io::Error::other("injected completion fault"))
+                                        } else {
+                                            Ok(())
+                                        }
+                                    },
+                                )
+                            }
+                        } else {
+                            unsafe {
+                                session.complete_once(
+                                    selected_group,
+                                    &expected,
+                                    &destination,
+                                    selected_image,
+                                )
+                            }
                         };
                         if scenario == "publication-complete-success" {
                             completion.map_err(io::Error::other)?;
@@ -1386,7 +1427,16 @@ mod tests {
                             unsafe { session.complete_once(&group, &intent, &destination, &image) }
                                 .is_err()
                         );
-                        if scenario != "publication-complete-no-intent" {
+                        if scenario == "publication-complete-receipt-fault"
+                            || scenario == "publication-complete-unlink-fault"
+                        {
+                            let journal = session._workspace.mounted.journal();
+                            assert_eq!(journal.result_publication_receipts()?.len(), 1);
+                            assert_eq!(
+                                journal.result_publication_intent()?.is_some(),
+                                scenario == "publication-complete-receipt-fault"
+                            );
+                        } else if scenario != "publication-complete-no-intent" {
                             assert_eq!(
                                 session
                                     ._workspace
@@ -1396,14 +1446,18 @@ mod tests {
                                 Some(intent)
                             );
                         }
-                        assert!(
-                            session
-                                ._workspace
-                                .mounted
-                                .journal()
-                                .result_publication_receipts()?
-                                .is_empty()
-                        );
+                        if scenario != "publication-complete-receipt-fault"
+                            && scenario != "publication-complete-unlink-fault"
+                        {
+                            assert!(
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .result_publication_receipts()?
+                                    .is_empty()
+                            );
+                        }
                         drop(session);
                     }
                     "publication-drop" => {

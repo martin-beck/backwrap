@@ -262,10 +262,14 @@ fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
         assert!(image.stage_path().is_file());
         assert!(!root.join("manager-result.ext4").exists());
     } else {
-        unsafe { image.publish_once(&cgroup, publication_id, "manager-result.ext4") }
+        let intent = unsafe { image.publish_once(&cgroup, publication_id, "manager-result.ext4") }
             .map_err(io::Error::other)?;
         assert!(!image.stage_path().exists());
         assert!(root.join("manager-result.ext4").is_file());
+        assert_eq!(intent.publication_id, publication_id);
+        unsafe { image.complete_once(&cgroup) }.map_err(io::Error::other)?;
+        assert!(!journal_path.join("result-publication-intent.json").exists());
+        assert!(unsafe { image.complete_once(&cgroup) }.is_err());
     }
     assert!(matches!(
         unsafe { image.publish_once(&cgroup, publication_id, "another.ext4") },
@@ -273,7 +277,7 @@ fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
     ));
     assert!(!root.join("another.ext4").exists());
     let intent_path = journal_path.join("result-publication-intent.json");
-    if scenario == "wrong-cgroup" {
+    if scenario == "wrong-cgroup" || scenario == "success" {
         assert!(!intent_path.exists());
     } else {
         let intent: backwrap::transaction_record::ResultPublicationIntent =
@@ -300,7 +304,11 @@ fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
     let (_session, export) = image.into_parts();
     drop(export);
     drop(session);
-    assert!(unsafe { workspace.finalize_retained_once(&cgroup, true) }.is_err());
+    if scenario == "success" {
+        unsafe { workspace.finalize_retained_once(&cgroup, true) }.map_err(io::Error::other)?;
+    } else {
+        assert!(unsafe { workspace.finalize_retained_once(&cgroup, true) }.is_err());
+    }
     assert_eq!(
         root.join("manager-result.ext4").is_file(),
         scenario != "wrong-cgroup"
