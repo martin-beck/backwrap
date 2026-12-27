@@ -89,7 +89,8 @@ class DevCheckTests(unittest.TestCase):
     def test_root_swap_at_cleanup_never_deletes_replacement_contents(self):
         original = dev_check.os.scandir
         def substitute(fd):
-            owned = next(p for p in self.root.iterdir() if p.is_dir())
+            with original(self.root) as entries:
+                owned = next(self.root / entry.name for entry in entries if entry.is_dir())
             owned.rename(owned.with_name(owned.name + "-original"))
             owned.mkdir()
             (owned / "evidence").write_text("preserve")
