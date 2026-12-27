@@ -318,7 +318,7 @@ fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
     let (_session, export) = image.into_parts();
     drop(export);
     drop(session);
-    if scenario == "success" || scenario == "premature-completion" {
+    if scenario == "success" {
         unsafe { workspace.finalize_retained_once(&cgroup, true) }.map_err(io::Error::other)?;
     } else {
         assert!(unsafe { workspace.finalize_retained_once(&cgroup, true) }.is_err());
