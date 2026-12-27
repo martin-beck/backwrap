@@ -4570,6 +4570,32 @@ impl GuardianOwnerRecovery {
         }
     }
 
+    /// Complete an independently verified published result after both retained
+    /// writers are fenced, then record the unresolved execution. A failure
+    /// retains all recovery authority and must not be blindly retried.
+    ///
+    /// # Safety
+    /// Satisfy `recover_after_reconciliation` and every obligation of
+    /// `ProtectedJournal::complete_result_publication`: authenticate the exact
+    /// expected intent and both descriptors, protect all aliases, exclude all
+    /// writers, and independently verify image contents and quiescence. This
+    /// method does not publish an image or establish crash-safe restart recovery.
+    pub unsafe fn recover_after_result_publication(
+        &mut self,
+        expected: &crate::transaction_record::ResultPublicationIntent,
+        destination: &std::fs::File,
+        image: &std::fs::File,
+        timeout: Duration,
+    ) -> io::Result<GuardianDeathEvidence> {
+        unsafe {
+            self.recover_after_reconciliation(timeout, |journal| {
+                journal
+                    .complete_result_publication(expected, destination, image)
+                    .map_err(io::Error::other)
+            })
+        }
+    }
+
     /// Recover after a previously removed transition intent has been synced
     /// absent against an independently established exact journal position.
     ///
@@ -13177,6 +13203,151 @@ mod tests {
             assert_eq!(evidence.publication.unwrap().state, State::ExecutionUnknown);
             assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires disposable cgroup"]
+    fn guardian_owner_recovers_verified_result_after_fencing() {
+        use crate::transaction_record::{
+            Backend, ProtectedJournal, Record, ResultPublicationIntent, State,
+        };
+        use std::os::unix::fs::MetadataExt;
+        let parent = std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap();
+        let group_dir = tempfile::Builder::new()
+            .prefix("backwrap-result-recovery-")
+            .tempdir_in(parent)
+            .unwrap();
+        let group = unsafe { Cgroup::open(group_dir.path()) }.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::write(root.path().join("lock"), b"").unwrap();
+        let journal = unsafe { ProtectedJournal::open(root.path()) }.unwrap();
+        let initial = Record {
+            version: 1,
+            transaction_id: "result-recovery".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        };
+        unsafe { journal.initialize(&initial) }.unwrap();
+        unsafe { journal.publish_cgroup_identity("result-recovery", &group) }.unwrap();
+        let output = tempfile::tempdir().unwrap();
+        std::fs::write(output.path().join("result"), b"result image").unwrap();
+        let destination = std::fs::File::open(output.path()).unwrap();
+        let image = std::fs::File::open(output.path().join("result")).unwrap();
+        let dir_meta = destination.metadata().unwrap();
+        let image_meta = image.metadata().unwrap();
+        let intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: "0123456789abcdef0123456789abcdef".into(),
+            position: journal.head_position().unwrap().unwrap(),
+            staged_name: "stage".into(),
+            result_name: "result".into(),
+            destination_device: dir_meta.dev(),
+            destination_inode: dir_meta.ino(),
+            image_device: image_meta.dev(),
+            image_inode: image_meta.ino(),
+        };
+        unsafe { journal.persist_result_publication_intent(&intent) }.unwrap();
+        let owner = unsafe {
+            crate::pidfd_lifecycle::OwnedChild::acquire(
+                Command::new("/bin/busybox")
+                    .args(["sleep", "30"])
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+        .unwrap_or_else(|_| panic!("pidfd unavailable"));
+        let (channel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut child = Command::new("/bin/busybox")
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        child.kill().unwrap();
+        let guardian = TransactionGuardianProcess {
+            child,
+            channel,
+            child_socket_fd: -1,
+        };
+        let recovery = unsafe { GuardianDeathRecovery::new(guardian, journal, group) };
+        let mut monitor = unsafe { GuardianOwnerRecovery::new(recovery, owner) };
+        assert!(
+            unsafe {
+                monitor.recover_after_result_publication(
+                    &intent,
+                    &destination,
+                    &image,
+                    Duration::from_secs(3),
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(
+            monitor
+                .recovery
+                .journal
+                .result_publication_intent()
+                .unwrap(),
+            Some(intent.clone())
+        );
+        let fence = unsafe { monitor.fence_owner(Duration::from_secs(3)) };
+        assert!(fence.guardian.is_ok() && fence.owner.is_ok());
+        let mut wrong = intent.clone();
+        wrong.publication_id = "fedcba9876543210fedcba9876543210".into();
+        assert!(
+            unsafe {
+                monitor.recover_after_result_publication(
+                    &wrong,
+                    &destination,
+                    &image,
+                    Duration::from_secs(3),
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(
+            monitor
+                .recovery
+                .journal
+                .result_publication_intent()
+                .unwrap(),
+            Some(intent.clone())
+        );
+        let evidence = unsafe {
+            monitor.recover_after_result_publication(
+                &intent,
+                &destination,
+                &image,
+                Duration::from_secs(3),
+            )
+        }
+        .unwrap();
+        evidence.guardian.unwrap();
+        evidence.cleanup.unwrap();
+        assert_eq!(evidence.publication.unwrap().state, State::ExecutionUnknown);
+        assert_eq!(
+            monitor
+                .recovery
+                .journal
+                .result_publication_intent()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            monitor
+                .recovery
+                .journal
+                .result_publication_receipts()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            std::fs::read(output.path().join("result")).unwrap(),
+            b"result image"
+        );
+        assert!(unsafe { ProtectedJournal::open(root.path()) }.is_err());
+        eprintln!("FENCED_RESULT_PUBLICATION_RECOVERY=passed");
     }
 
     #[test]
