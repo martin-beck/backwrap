@@ -1561,6 +1561,13 @@ after fencing. A controlled guest pauses a live journal writer before file sync
 and at both post-publication directory syncs, then fences it and checks mismatch
 rejection and expected-head re-sync. This does not identify the expected record
 for a real caller, resolve unrelated sidecars, or qualify a mounted workload.
+The guarded manager also exposes its one-shot interrupted-intent resolution
+after its tracked manager, cgroup and retained guardian have been fenced. The
+caller must independently authenticate the expected intent and journal, fence
+all other writers (including the owner and watchdog if applicable), and resolve
+the represented operation and prior ambiguity. Once fencing preconditions hold,
+an attempted resolution consumes the handle even on error and retains
+authority; success is not a cleanup permit or a complete restart protocol.
 Another controlled guest test leaves the journal preparing and the exec event
 unacknowledged, observes an actual payload marker, kills the watchdog, and
 records ExecutionUnknown. It demonstrates the release-to-publication gap,

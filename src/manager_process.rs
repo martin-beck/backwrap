@@ -153,7 +153,6 @@ pub struct GuardedManager {
     custodian_die_before_monitor: bool,
     #[cfg(test)]
     custodian_fail_after_spawn: bool,
-    #[cfg(test)]
     recovery_attempted: bool,
     #[cfg(test)]
     transfer_probe: Option<TransferProbe>,
@@ -340,7 +339,6 @@ impl GuardedManager {
             custodian_die_before_monitor: false,
             #[cfg(test)]
             custodian_fail_after_spawn: false,
-            #[cfg(test)]
             recovery_attempted: false,
             #[cfg(test)]
             transfer_probe: None,
@@ -2121,15 +2119,20 @@ impl GuardedManager {
         Ok(())
     }
 
-    /// Fixture-only resolution of an authenticated intent after fencing.
-    /// Any error is terminal and does not authorize subsequent publication.
+    /// Resolve an independently authenticated transition after the tracked
+    /// manager, cgroup, and retained guardian have been fenced. This does not
+    /// fence the owner, watchdog, or unknown writers, establish outcome, or
+    /// authorize cleanup. Once fencing preconditions hold, an attempted
+    /// resolution consumes the handle even on error and retains authority.
     ///
     /// # Safety
-    /// Maintain all `fence_once` obligations, independently authenticate the
-    /// expected intent and resolve its represented operation and all earlier
-    /// ambiguous publications. Observation alone is not recovery authority.
-    #[cfg(test)]
-    unsafe fn resolve_fenced_intent_once(
+    /// Maintain all `fence_once` and `fence_guardian_once` obligations,
+    /// independently fence every other writer, authenticate the journal and
+    /// expected intent, and resolve its represented operation and all earlier
+    /// ambiguous publications. Protect all paths and aliases through the
+    /// attempt and retain independent recovery on every error or owner loss.
+    /// Observation alone is not recovery authority.
+    pub unsafe fn resolve_fenced_intent_once(
         &mut self,
         expected: &crate::transaction_record::TransitionIntent,
     ) -> io::Result<crate::transaction_record::InterruptedTransition> {
@@ -6932,7 +6935,7 @@ mod tests {
         use crate::transaction_record::{
             Backend, InterruptedTransition, ProtectedJournal, Record, Stage, State,
         };
-        for scenario in ["normal", "missing-identity"] {
+        for scenario in ["normal", "missing-identity", "wrong-intent"] {
             let parent = tempfile::Builder::new()
                 .prefix("writer-fence-")
                 .tempdir_in(
@@ -7060,6 +7063,20 @@ mod tests {
             );
             unsafe { guarded.0.fence_guardian_once(Duration::from_secs(3)) }?;
             assert!(unsafe { guarded.0.fence_guardian_once(Duration::from_secs(3)) }.is_err());
+            if scenario == "wrong-intent" {
+                let mut mismatch = intent.clone();
+                mismatch.recovery = !mismatch.recovery;
+                assert!(unsafe { guarded.0.resolve_fenced_intent_once(&mismatch) }.is_err());
+                assert_eq!(
+                    guarded.0.journal.pending_transition()?,
+                    Some(intent.clone())
+                );
+                assert!(unsafe { guarded.0.resolve_fenced_intent_once(&intent) }.is_err());
+                assert_eq!(guarded.0.journal.pending_transition()?, Some(intent));
+                assert!(unsafe { ProtectedJournal::open(&journal_path) }.is_err());
+                eprintln!("MANAGER_GUARDIAN_RECOVERY_MISMATCH=passed");
+                continue;
+            }
             assert_eq!(
                 unsafe { guarded.0.resolve_fenced_intent_once(&intent) }?,
                 InterruptedTransition::Previous
