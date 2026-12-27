@@ -60,14 +60,35 @@ impl RetainedRecovery {
         &mut self,
         expected: &crate::transaction_record::JournalPosition,
     ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        unsafe {
+            self.record_unknown_once_with(expected, &mut |_| Ok(()), &mut |_| Ok(()), &mut |_| {
+                Ok(())
+            })
+        }
+    }
+
+    unsafe fn record_unknown_once_with(
+        &mut self,
+        expected: &crate::transaction_record::JournalPosition,
+        sync_inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+        intent_inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+        record_inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
         if self.attempted {
             return Err(io::Error::other("recovery already attempted; retain authority").into());
         }
         self.attempted = true;
-        unsafe { self.journal.sync_expected_no_pending_transition(expected) }?;
         unsafe {
             self.journal
-                .append(crate::transaction_record::State::ExecutionUnknown)
+                .sync_expected_no_pending_transition_with(expected, sync_inject)
+        }?;
+        unsafe {
+            self.journal.append_with_authorization_faults(
+                crate::transaction_record::State::ExecutionUnknown,
+                &mut |_| Ok(()),
+                intent_inject,
+                record_inject,
+            )
         }
     }
 
@@ -367,6 +388,95 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn retained_recovery_faults_consume_attempt_and_preserve_evidence() -> io::Result<()> {
+        use crate::transaction_record::{Backend, PublishError, Record, Stage, State};
+        let run = crate::test_process::run_isolated(
+            "recovery_handoff::tests::retained_recovery_faults_consume_attempt_and_preserve_evidence",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        for fault in 0..4 {
+            let (parent, journal) = journal()?;
+            unsafe {
+                journal.initialize(&Record {
+                    version: 1,
+                    transaction_id: "recovery-fault".into(),
+                    backend: Backend::BtrfsOverlay,
+                    state: State::Preparing,
+                })
+            }
+            .map_err(io::Error::other)?;
+            let expected = journal.head_position()?.unwrap();
+            let bundle = journal.duplicate_for_custodian()?;
+            let mut recovery =
+                unsafe { RetainedRecovery::adopt(&parent.path().join("journal"), bundle) }
+                    .map_err(|failure| failure.error)?;
+            drop(journal);
+            let mut reached = false;
+            let mut sync = |stage| {
+                if fault == 0 && stage == Stage::DirectorySync {
+                    reached = true;
+                    return Err(io::Error::other("injected resync failure"));
+                }
+                Ok(())
+            };
+            let mut intent_reached = false;
+            let mut intent = |stage| {
+                if fault == 1 && stage == Stage::DirectorySync {
+                    intent_reached = true;
+                    return Err(io::Error::other("injected intent sync failure"));
+                }
+                Ok(())
+            };
+            let mut record_reached = false;
+            let mut record = |stage| {
+                if (fault == 2 && stage == Stage::Publish)
+                    || (fault == 3 && stage == Stage::DirectorySync)
+                {
+                    record_reached = true;
+                    return Err(io::Error::other("injected record publication failure"));
+                }
+                Ok(())
+            };
+            let result = unsafe {
+                recovery.record_unknown_once_with(&expected, &mut sync, &mut intent, &mut record)
+            };
+            match fault {
+                0 => {
+                    assert!(reached);
+                    assert!(matches!(result, Err(PublishError::BeforePublication(_))));
+                }
+                1 => {
+                    assert!(intent_reached);
+                    assert!(matches!(
+                        result,
+                        Err(PublishError::PublishedButNotDurable(_))
+                    ));
+                }
+                _ => {
+                    assert!(record_reached);
+                    assert!(matches!(
+                        result,
+                        Err(PublishError::PublishedButNotDurable(_))
+                    ));
+                }
+            }
+            let root = parent.path().join("journal");
+            assert_eq!(root.join("transition-intent.json").exists(), fault != 0);
+            assert_eq!(
+                recovery.head_position()?.unwrap().sequence,
+                usize::from(fault == 3)
+            );
+            assert!(unsafe { recovery.record_unknown_once(&expected) }.is_err());
+            assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&root) }.is_err());
+            drop(recovery);
+            assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&root) }.is_ok());
+        }
+        run.finish()
     }
 
     #[test]

@@ -1483,7 +1483,7 @@ impl ProtectedJournal {
         unsafe { self.sync_expected_no_pending_transition_with(expected, &mut |_| Ok(())) }
     }
 
-    unsafe fn sync_expected_no_pending_transition_with(
+    pub(crate) unsafe fn sync_expected_no_pending_transition_with(
         &self,
         expected: &JournalPosition,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
@@ -1703,7 +1703,7 @@ impl ProtectedJournal {
         unsafe { self.append_with_authorization_faults(next, authorize, &mut |_| Ok(()), inject) }
     }
 
-    unsafe fn append_with_authorization_faults(
+    pub(crate) unsafe fn append_with_authorization_faults(
         &self,
         next: State,
         authorize: &mut impl FnMut(&TransitionIntent) -> io::Result<()>,
