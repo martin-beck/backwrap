@@ -281,6 +281,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_LAUNCHER_JOURNAL_DIRECTORIES_RETAINED=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_RECOVERY_HANDOFF=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_RECOVERY_ADOPTED=passed$" /tmp/guarded-launcher-death.log || result=1
+        grep -q "^GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^CUSTODIAN_STATUS_AFTER_LAUNCHER_DEATH=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^CUSTODIAN_KNOWN_WRITERS_FENCED=passed$" /tmp/guarded-launcher-death.log || result=1
     fi
@@ -292,6 +293,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_NESTED_LAUNCHER_DEATH_FENCED=passed$" /tmp/guarded-nested-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_RECOVERY_HANDOFF=passed$" /tmp/guarded-nested-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_RECOVERY_ADOPTED=passed$" /tmp/guarded-nested-launcher-death.log || result=1
+        grep -q "^GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed$" /tmp/guarded-nested-launcher-death.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
         BACKWRAP_DEATH_EXPECT_PARTIAL=1 BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock --nocapture > /tmp/guarded-launcher-partial.log 2>&1 || result=$?

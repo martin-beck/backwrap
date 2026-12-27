@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::process_lifecycle::Cgroup;
-use crate::transaction_record::{Backend, ProtectedJournal, Record, State};
+use crate::transaction_record::{Backend, JournalPosition, ProtectedJournal, Record, State};
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
@@ -535,13 +535,24 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     }
     eprintln!("GUARDED_LAUNCHER_RECOVERY_HANDOFF=passed");
     // This fixture owns the protected journal and has fenced its known writers.
-    let recovered =
-        unsafe { ProtectedJournal::adopt_retained(&root.path().join("journal"), received) }
-            .map_err(|failure| failure.error)?;
-    let position = recovered
-        .head_position()?
-        .ok_or_else(|| io::Error::other("missing retained journal head"))?;
-    recovered.sync_expected_position(&position)?;
+    let mut recovered = unsafe {
+        crate::recovery_handoff::RetainedRecovery::adopt(&root.path().join("journal"), received)
+    }
+    .map_err(|failure| failure.error)?;
+    let position = JournalPosition {
+        sequence: 0,
+        record: Record {
+            version: 1,
+            transaction_id: "launcher-death".into(),
+            backend: Backend::BtrfsOverlay,
+            state: State::Preparing,
+        },
+    };
+    assert_eq!(recovered.head_position()?, Some(position.clone()));
+    let recorded = unsafe { recovered.record_unknown_once(&position) }.map_err(io::Error::other)?;
+    assert_eq!(recorded.state, State::ExecutionUnknown);
+    assert!(unsafe { recovered.record_unknown_once(&position) }.is_err());
+    eprintln!("GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed");
     eprintln!("GUARDED_LAUNCHER_RECOVERY_ADOPTED=passed");
     ensure_live(&identities.0[1])?;
     let retained = std::fs::read_dir(format!("/proc/{custodian_pid}/fd"))?

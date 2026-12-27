@@ -1579,6 +1579,12 @@ authority; success is not a cleanup permit or a complete restart protocol.
 If an owner launch was attempted, resolution also requires successful fencing
 and reaping of the retained identified owner. A failed launch or an unidentified
 owner remains unresolved even after its raw child handle is transferred.
+An independently protected recovery owner can adopt a retained custodian bundle
+and attempt a single exact-head sync followed by `ExecutionUnknown` publication.
+Failure retains the journal handle and consumes the attempt. The caller must
+authenticate the head and bundle, fence all writers, resolve prior ambiguities,
+and retain another recovery owner; the handoff and resulting record alone do
+not establish restart safety or authorize cleanup.
 Another controlled guest test leaves the journal preparing and the exec event
 unacknowledged, observes an actual payload marker, kills the watchdog, and
 records ExecutionUnknown. It demonstrates the release-to-publication gap,
