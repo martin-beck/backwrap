@@ -40,7 +40,7 @@ if [ -z "${BACKWRAP_BTRFS_CONTROL:-}" ] && [ "${BACKWRAP_REBOOT_TEST:-0}" != 1 ]
     exit 1
 fi
 if [ -n "$helper_gate_test" ]; then
-    selections=$(sed -n "s|.* /helper-gate-test --ignored --exact \([A-Za-z0-9_][A-Za-z0-9_]*\).*|\1|p" "$script_dir/offline-guest-init.sh")
+    selections=$(sed -n "s|^[[:space:]]*run_helper_gate_test \([A-Za-z0-9_][A-Za-z0-9_]*\)$|\1|p" "$script_dir/offline-guest-init.sh")
     [ -n "$selections" ] || { echo "No helper-gate selections found in guest init" >&2; exit 1; }
     [ "$(printf "%s\n" "$selections" | sort -u | wc -l)" -eq "$(printf "%s\n" "$selections" | wc -l)" ] || {
         echo "Duplicate helper-gate selection in guest init" >&2

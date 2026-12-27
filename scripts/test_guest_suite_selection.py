@@ -10,11 +10,40 @@ import unittest
 
 
 class GuestSuiteSelectionTests(unittest.TestCase):
+    def test_guest_helper_capture_rejects_bad_test_output_and_status(self):
+        init = (Path(__file__).parent / "offline-guest-init.sh").read_text()
+        function = init.split("run_helper_gate_test() {\n", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("/helper-gate-test --ignored --exact", function)
+        name = "helper_example"
+        ok = f"running 1 test\ntest {name} ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "helper"
+            log = root / "log"
+            function = function.replace("/tmp/helper-gate-test.log", str(log)).replace("/helper-gate-test", str(helper))
+            cases = (
+                (ok, 0, 0),
+                (ok, 1, 1),
+                (ok.replace(f"test {name} ... ok", f"prefix test {name} ... ok"), 0, 1),
+                (ok.replace(f"test {name} ... ok", f"test {name} ... ok suffix"), 0, 1),
+                (ok + f"test {name} ... FAILED\n", 0, 1),
+                (ok + "test result: FAILED. 0 passed; 1 failed;\n", 0, 1),
+                (ok.replace("1 passed; 0 failed", "0 passed; 0 failed"), 0, 1),
+            )
+            for output, exit_status, expected in cases:
+                with self.subTest(output=output, exit_status=exit_status):
+                    helper.write_text("#!/bin/sh\ncat <<EOF\n" + output + "EOF\nexit " + str(exit_status) + "\n")
+                    helper.chmod(0o755)
+                    script = "result=0\nrun_helper_gate_test() {\n" + function + "\n}\nrun_helper_gate_test " + name + "\nexit $result\n"
+                    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertIn(f"BACKWRAP_HELPER_GATE={name}:{expected}", result.stdout)
+
     def test_helper_gate_preflight_rejects_missing_selection_before_artifacts(self):
         scripts = Path(__file__).parent
         wrapper = scripts / "offline-guest-test.sh"
         init = (scripts / "offline-guest-init.sh").read_text()
-        names = re.findall(r"/helper-gate-test --ignored --exact ([A-Za-z0-9_]+)", init)
+        names = re.findall(r"^\s*run_helper_gate_test ([A-Za-z0-9_]+)$", init, re.MULTILINE)
         self.assertEqual(len(names), 17)
         self.assertEqual(len(set(names)), len(names))
         with tempfile.TemporaryDirectory() as directory:
@@ -46,19 +75,29 @@ class GuestSuiteSelectionTests(unittest.TestCase):
     def test_helper_gate_requires_each_actual_success_marker(self):
         scripts = Path(__file__).parent
         init = (scripts / "offline-guest-init.sh").read_text()
-        names = re.findall(r"/helper-gate-test --ignored --exact ([A-Za-z0-9_]+)", init)
+        names = re.findall(r"^\s*run_helper_gate_test ([A-Za-z0-9_]+)$", init, re.MULTILINE)
         self.assertEqual(len(names), 17)
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "console.log"
             command = ["python3", str(scripts / "check_helper_gate_log.py"),
                        str(scripts / "offline-guest-init.sh"), str(log)]
-            log.write_text("\n".join(f"test {name} ... ok" for name in names[:-1]))
+            log.write_text("\n".join(f"BACKWRAP_HELPER_GATE={name}:0" for name in names[:-1]))
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn(names[-1], result.stderr)
-            log.write_text("\n".join(f"test {name} ... ok" for name in names))
+            self.assertIn("markers do not match", result.stderr)
+            log.write_text("\n".join(f"BACKWRAP_HELPER_GATE={name}:0" for name in names))
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
+            for markers in (
+                [f"prefix BACKWRAP_HELPER_GATE={name}:0" for name in names],
+                [f"BACKWRAP_HELPER_GATE={name}:0 suffix" for name in names],
+                [f"BACKWRAP_HELPER_GATE={name}:0" for name in names] + [f"BACKWRAP_HELPER_GATE={names[0]}:1"],
+                [f"BACKWRAP_HELPER_GATE={name}:0" for name in reversed(names)],
+                [f"BACKWRAP_HELPER_GATE={name}:0" for name in names] + ["BACKWRAP_HELPER_GATE=unexpected:0"],
+            ):
+                log.write_text("\n".join(markers))
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+                self.assertNotEqual(result.returncode, 0)
 
     def test_normal_combined_guest_requires_helper_gate_before_artifacts(self):
         wrapper = Path(__file__).parent / "offline-guest-test.sh"

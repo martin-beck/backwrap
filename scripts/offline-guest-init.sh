@@ -771,13 +771,29 @@ if [ "$result" -eq 0 ]; then
     /identity-test --ignored --test-threads=1 supervisor_transfer::tests::helper_pidfd_crosses_nested_pid_namespace
     result=$?
 fi
+run_helper_gate_test() {
+    selection="$1"
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent \
+        BACKWRAP_TEST_HELPER=/backwrap-exec-helper \
+        /helper-gate-test --ignored --exact "$selection" > /tmp/helper-gate-test.log 2>&1
+    helper_result=$?
+    cat /tmp/helper-gate-test.log
+    if [ "$(grep -Fxc "test $selection ... ok" /tmp/helper-gate-test.log)" -ne 1 ] ||
+       [ "$(grep -Ec "^test $selection \.\.\. " /tmp/helper-gate-test.log)" -ne 1 ] ||
+       [ "$(grep -Ec "^test result: ok\. 1 passed; 0 failed;" /tmp/helper-gate-test.log)" -ne 1 ] ||
+       [ "$(grep -Ec "^test result:" /tmp/helper-gate-test.log)" -ne 1 ]; then
+        helper_result=1
+    fi
+    if [ "$helper_result" -ne 0 ]; then
+        result="$helper_result"
+    fi
+    printf "\nBACKWRAP_HELPER_GATE=%s:%s\n" "$selection" "$helper_result"
+}
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact helper_transfers_pidfd_from_nested_pid_namespace
-    result=$?
+    run_helper_gate_test helper_transfers_pidfd_from_nested_pid_namespace
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact outer_tracer_observes_nested_helper_exec
-    result=$?
+    run_helper_gate_test outer_tracer_observes_nested_helper_exec
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     if ! grep -qs " cgroup2 " /proc/mounts; then
@@ -785,65 +801,50 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     fi
     if [ "$result" -eq 0 ]; then mkdir -p /sys/fs/cgroup/backwrap-test-parent || result=$?; fi
     if [ "$result" -eq 0 ]; then
-        BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact outer_tracer_observes_bwrap_helper_in_cgroup
-        result=$?
+        run_helper_gate_test outer_tracer_observes_bwrap_helper_in_cgroup
     fi
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact outer_tracer_observes_preplaced_bwrap_helper
-    result=$?
+    run_helper_gate_test outer_tracer_observes_preplaced_bwrap_helper
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact preplaced_bwrap_helper_gate_closure_denies_exec
-    result=$?
+    run_helper_gate_test preplaced_bwrap_helper_gate_closure_denies_exec
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_tracee_timeout_retains_identity_for_recovery
-    result=$?
+    run_helper_gate_test nested_tracee_timeout_retains_identity_for_recovery
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_observer_death_before_release_is_recovered
-    result=$?
+    run_helper_gate_test nested_observer_death_before_release_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_observer_death_after_release_is_recovered
-    result=$?
+    run_helper_gate_test nested_observer_death_after_release_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_observer_lost_ack_is_recovered
-    result=$?
+    run_helper_gate_test nested_observer_lost_ack_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_observer_lost_event_is_recovered
-    result=$?
+    run_helper_gate_test nested_observer_lost_event_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_wrapper_death_before_release_is_recovered
-    result=$?
+    run_helper_gate_test nested_wrapper_death_before_release_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_reparented_descendant_is_recovered
-    result=$?
+    run_helper_gate_test nested_reparented_descendant_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_unexpected_signal_stop_is_recovered
-    result=$?
+    run_helper_gate_test nested_unexpected_signal_stop_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_gate_read_is_verified_before_release
-    result=$?
+    run_helper_gate_test nested_gate_read_is_verified_before_release
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_wrong_gate_read_is_rejected_and_recovered
-    result=$?
+    run_helper_gate_test nested_wrong_gate_read_is_rejected_and_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_wrong_identity_is_rejected_and_recovered
-    result=$?
+    run_helper_gate_test nested_wrong_identity_is_rejected_and_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
-    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent BACKWRAP_TEST_HELPER=/backwrap-exec-helper /helper-gate-test --ignored --exact nested_dead_release_peer_is_rejected_and_recovered
-    result=$?
+    run_helper_gate_test nested_dead_release_peer_is_rejected_and_recovered
 fi
 echo "BACKWRAP_GUEST_RESULT=$result"
 poweroff -f
