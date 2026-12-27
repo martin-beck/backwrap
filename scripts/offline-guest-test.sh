@@ -35,6 +35,20 @@ owner=${11:?provide absolute path to the transaction owner}
 offline_supervisor=${12:?provide absolute path to the offline supervisor}
 storage_manager=${13:?provide absolute path to the storage manager}
 manager_observer=${14:?provide absolute path to the manager observer}
+if [ -n "$helper_gate_test" ]; then
+    selections=$(sed -n "s|.* /helper-gate-test --ignored --exact \([A-Za-z0-9_][A-Za-z0-9_]*\).*|\1|p" "$script_dir/offline-guest-init.sh")
+    [ -n "$selections" ] || { echo "No helper-gate selections found in guest init" >&2; exit 1; }
+    listing=$(/usr/bin/timeout -k 2 10 "$helper_gate_test" --ignored --list) || {
+        echo "Cannot enumerate ignored helper-gate tests: $helper_gate_test" >&2
+        exit 1
+    }
+    for selection in $selections; do
+        printf "%s\n" "$listing" | grep -Fxq "$selection: test" || {
+            echo "Missing ignored helper-gate test $selection in $helper_gate_test" >&2
+            exit 1
+        }
+    done
+fi
 work_dir=$(mktemp -d "${BACKWRAP_GUEST_TMPDIR:-/srv/data/projects}/backwrap-offline-guest.XXXXXX")
 root=$work_dir/root
 mkdir -p "$root/bin" "$root/usr/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
@@ -132,4 +146,12 @@ else
         -nographic -no-reboot -kernel "$kernel" -initrd "$work_dir/initramfs.cpio" "$@" \
         -append "console=ttyS0 panic=-1 rdinit=/init" | tee "$work_dir/console.log"
     python3 "$(dirname "$0")/check_guest_log.py" --result-marker BACKWRAP_GUEST_RESULT=0 "$work_dir/console.log"
+    if [ -n "$helper_gate_test" ]; then
+        for selection in $selections; do
+            grep -Fq "test $selection ... ok" "$work_dir/console.log" || {
+                echo "Helper-gate test $selection did not pass; inspect $work_dir/console.log" >&2
+                exit 1
+            }
+        done
+    fi
 fi

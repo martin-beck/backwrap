@@ -3,12 +3,49 @@
 
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 
 
 class GuestSuiteSelectionTests(unittest.TestCase):
+    def test_helper_gate_preflight_rejects_missing_selection_before_artifacts(self):
+        scripts = Path(__file__).parent
+        wrapper = scripts / "offline-guest-test.sh"
+        init = (scripts / "offline-guest-init.sh").read_text()
+        names = re.findall(r"/helper-gate-test --ignored --exact ([A-Za-z0-9_]+)", init)
+        self.assertEqual(len(names), 17)
+        self.assertEqual(len(set(names)), len(names))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "helper"
+            env = {**os.environ, "BACKWRAP_GUEST_TMPDIR": directory}
+            args = ["sh", str(wrapper)] + ["x"] * 6 + [str(helper)] + ["x"] * 7
+            for listing in ([], names[:-1]):
+                helper.write_text("#!/bin/sh\n" + "".join(
+                    f"echo {name}: test\n" for name in listing
+                ))
+                helper.chmod(0o755)
+                result = subprocess.run(args, env=env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Missing ignored helper-gate test", result.stderr)
+                self.assertEqual(sorted(path.name for path in root.iterdir()), ["helper"])
+            helper.write_text("#!/bin/sh\n" + "".join(
+                f"echo {name}: test\n" for name in names
+            ))
+            result = subprocess.run(args, env=env, capture_output=True, text=True, check=False)
+            self.assertNotIn("helper-gate test", result.stderr)
+            self.assertNotIn("Cannot enumerate", result.stderr)
+
+    def test_helper_gate_requires_each_actual_success_marker(self):
+        scripts = Path(__file__).parent
+        wrapper = (scripts / "offline-guest-test.sh").read_text()
+        init = (scripts / "offline-guest-init.sh").read_text()
+        names = re.findall(r"/helper-gate-test --ignored --exact ([A-Za-z0-9_]+)", init)
+        self.assertIn("test $selection ... ok", wrapper)
+        self.assertEqual(len(names), 17)
+
     def test_offline_guest_rejects_bad_timeout_before_creating_artifacts(self):
         script = Path(__file__).parent / "offline-guest-test.sh"
         for value in ("0", "000", "-1", "901", "1000", "1s", " 180"):
