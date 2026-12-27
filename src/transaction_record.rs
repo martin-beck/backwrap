@@ -13,6 +13,54 @@ use serde::{Deserialize, Serialize};
 const MAX_RECORD_SIZE: u64 = 16_384;
 const MAX_JOURNAL_ENTRIES: usize = 10_000;
 
+/// A bounded observation of an image-publication intent, not authorization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultPublicationIntent {
+    pub version: u32,
+    pub publication_id: String,
+    pub position: JournalPosition,
+    pub staged_name: String,
+    pub result_name: String,
+    pub destination_device: u64,
+    pub destination_inode: u64,
+    pub image_device: u64,
+    pub image_inode: u64,
+}
+
+impl ResultPublicationIntent {
+    fn validate(&self) -> io::Result<()> {
+        self.position.record.validate()?;
+        let valid_component = |name: &str| {
+            !name.is_empty()
+                && name.len() <= 255
+                && name != "."
+                && name != ".."
+                && !name.as_bytes().contains(&b'/')
+                && !name.as_bytes().contains(&0)
+        };
+        if self.version != 1
+            || self.publication_id.len() != 32
+            || !self
+                .publication_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || self.destination_inode == 0
+            || self.image_inode == 0
+            || self.destination_device != self.image_device
+            || !valid_component(&self.staged_name)
+            || !valid_component(&self.result_name)
+            || self.staged_name == self.result_name
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid result publication intent",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Exclusive advisory lock on a caller-protected journal lock file.
 /// This coordinates cooperating writers only; it is not an ownership proof.
 #[cfg(target_os = "linux")]
@@ -289,6 +337,58 @@ impl BtrfsIdentityRecord {
 
 #[cfg(target_os = "linux")]
 impl ProtectedJournal {
+    /// Observe a strictly parsed, head-bound intent at one point in time.
+    /// Neither absence nor presence proves completion or authorizes cleanup.
+    /// The caller must protect all journal aliases against concurrent change and
+    /// independently establish authority. This is not an atomic snapshot.
+    pub fn result_publication_intent(&self) -> io::Result<Option<ResultPublicationIntent>> {
+        self.verify_observed_directories()?;
+        let file = match rustix::fs::openat(
+            &self.root_fd,
+            "result-publication-intent.json",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(file) => std::fs::File::from(file),
+            Err(rustix::io::Errno::NOENT) => {
+                self.verify_observed_directories()?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result intent is not a single-link regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result intent exceeds size limit",
+            ));
+        }
+        let intent: ResultPublicationIntent = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid result intent"))?;
+        intent.validate()?;
+        if self.pending_transition()?.is_some()
+            || self.head_position()?.as_ref() != Some(&intent.position)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "result intent journal position changed",
+            ));
+        }
+        self.verify_observed_directories()?;
+        Ok(Some(intent))
+    }
     /// Publish an observed cgroup association before payload release. It does
     /// not authenticate the cgroup, protect it, or authorize cleanup.
     ///
@@ -1995,6 +2095,86 @@ fn publish_staged<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_publication_intent_observes_valid_and_rejects_bad_evidence() -> std::io::Result<()> {
+        use super::{MAX_RECORD_SIZE, ProtectedJournal, ResultPublicationIntent, State, publish};
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_publication_intent_observes_valid_and_rejects_bad_evidence",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        publish(&root.join("entries/00000000000000000000.json"), &record())
+            .map_err(std::io::Error::other)?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert_eq!(journal.result_publication_intent()?, None);
+        let intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: "00000000000000000000000000000001".into(),
+            position: journal.head_position()?.unwrap(),
+            staged_name: "stage".into(),
+            result_name: "result".into(),
+            destination_device: 1,
+            destination_inode: 1,
+            image_device: 1,
+            image_inode: 1,
+        };
+        let path = root.join("result-publication-intent.json");
+        std::fs::write(&path, serde_json::to_vec(&intent)?)?;
+        assert_eq!(journal.result_publication_intent()?, Some(intent.clone()));
+        let mut bad = serde_json::to_value(&intent)?;
+        bad["unknown"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&bad)?)?;
+        assert!(journal.result_publication_intent().is_err());
+        let mut bad = serde_json::to_value(&intent)?;
+        bad["position"]["record"]["unknown"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&bad)?)?;
+        assert!(journal.result_publication_intent().is_err());
+        for bytes in [
+            b"{bad".as_slice(),
+            br#"{"version":1,"version":1}"#.as_slice(),
+        ] {
+            std::fs::write(&path, bytes)?;
+            assert!(journal.result_publication_intent().is_err());
+        }
+        std::fs::write(&path, vec![b'x'; MAX_RECORD_SIZE as usize + 1])?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::remove_dir(&path)?;
+        std::os::unix::fs::symlink("entries", &path)?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::remove_file(&path)?;
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, serde_json::to_vec(&intent)?)?;
+        std::fs::hard_link(&path, root.join("hardlink"))?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::remove_file(root.join("hardlink"))?;
+        let changed = record().transition(State::Active)?;
+        std::fs::write(
+            root.join("entries/00000000000000000001.json"),
+            serde_json::to_vec(&changed)?,
+        )?;
+        assert!(journal.result_publication_intent().is_err());
+        std::fs::rename(&root, parent.path().join("moved"))?;
+        std::fs::create_dir(&root)?;
+        assert!(journal.result_publication_intent().is_err());
+        run.finish()
+    }
     use super::*;
 
     #[cfg(target_os = "linux")]
