@@ -49,9 +49,16 @@ enum NestedState {
     Unattached,
     Attached,
     Stopped,
+    GateStopped,
     RejectedStop,
     ExecStopped,
     Finished,
+}
+
+impl NestedState {
+    fn is_observed_gate(self) -> bool {
+        self == Self::GateStopped
+    }
 }
 
 fn rejected_nested_stop(state: &mut NestedState, status: libc::c_int) {
@@ -92,6 +99,15 @@ impl NestedTracee {
     /// Borrow the retained pidfd for independent, identity-safe recovery.
     pub fn identity(&self) -> std::os::fd::BorrowedFd<'_> {
         self.identity.as_fd()
+    }
+
+    /// Check that this exact retained tracee is stopped at its observed gate.
+    /// This is a local state check, not an authorization or liveness proof.
+    pub(crate) fn require_observed_gate(&self) -> io::Result<()> {
+        if !self.state.is_observed_gate() {
+            return Err(io::Error::other("nested tracee is not stopped at its gate"));
+        }
+        Ok(())
     }
 
     /// Seize and interrupt the gated tracee. Errors retain this owner, possibly
@@ -176,7 +192,7 @@ impl NestedTracee {
             self.state = NestedState::RejectedStop;
         }
         validate_gate_stop(pid, status, gate_fd)?;
-        self.state = NestedState::Stopped;
+        self.state = NestedState::GateStopped;
         Ok(())
     }
 
@@ -193,7 +209,7 @@ impl NestedTracee {
         timeout: Duration,
         check: &mut impl FnMut() -> io::Result<()>,
     ) -> io::Result<StartEvidence> {
-        if self.state != NestedState::Stopped {
+        if !matches!(self.state, NestedState::Stopped | NestedState::GateStopped) {
             return Err(io::Error::other("nested tracee is not stopped for exec"));
         }
         let pid = self.active_pid()?;
@@ -233,6 +249,7 @@ impl NestedTracee {
             self.state,
             NestedState::Attached
                 | NestedState::Stopped
+                | NestedState::GateStopped
                 | NestedState::RejectedStop
                 | NestedState::ExecStopped
         ) {
@@ -777,6 +794,21 @@ mod tests {
         let mut observed = NestedState::Attached;
         rejected_nested_stop(&mut observed, 0);
         assert!(matches!(observed, NestedState::Attached));
+    }
+
+    #[test]
+    fn only_a_validated_gate_stop_is_release_eligible() {
+        assert!(NestedState::GateStopped.is_observed_gate());
+        for state in [
+            NestedState::Unattached,
+            NestedState::Attached,
+            NestedState::Stopped,
+            NestedState::RejectedStop,
+            NestedState::ExecStopped,
+            NestedState::Finished,
+        ] {
+            assert!(!state.is_observed_gate());
+        }
     }
 
     #[test]
