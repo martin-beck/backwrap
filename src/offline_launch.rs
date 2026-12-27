@@ -161,17 +161,24 @@ impl OfflineLaunchSpec {
 #[must_use = "retain independent recovery authority until all users are stopped"]
 pub struct OfflinePayloadLaunch<'a, 'mount> {
     workspace: LaunchWorkspace<'a, 'mount>,
+    execution: RetainedWatchdog,
+    active_record: crate::transaction_record::Record,
+    finalization_attempted: bool,
+    #[cfg(test)]
+    finalization_fault: Option<FinalizationFault>,
+}
+
+/// Owns one watchdog exchange independently of journal publication.
+/// Completion is observation only and does not authorize finalization.
+#[must_use = "retain independent recovery authority on every outcome"]
+pub(crate) struct RetainedWatchdog {
     watchdog: WatchdogProcess,
     result: std::os::unix::net::UnixStream,
     event: std::os::unix::net::UnixStream,
     lifetime: Lifetime,
     nonce: [u8; 16],
-    active_record: crate::transaction_record::Record,
     evidence: Option<WatchdogExchangeEvidence>,
     attempted: bool,
-    finalization_attempted: bool,
-    #[cfg(test)]
-    finalization_fault: Option<FinalizationFault>,
 }
 
 enum LaunchWorkspace<'a, 'mount> {
@@ -259,6 +266,71 @@ enum Lifetime {
     Guardian(crate::execution_authorization::GuardianMonitor),
 }
 
+impl RetainedWatchdog {
+    /// The caller must retain the watchdog and cgroup recovery obligations
+    /// associated with the already-created handles.
+    pub(crate) unsafe fn from_owner(
+        watchdog: WatchdogProcess,
+        result: std::os::unix::net::UnixStream,
+        event: std::os::unix::net::UnixStream,
+        lifetime: std::os::unix::net::UnixStream,
+        nonce: [u8; 16],
+    ) -> Self {
+        Self::new(watchdog, result, event, Lifetime::Owner(lifetime), nonce)
+    }
+
+    fn new(
+        watchdog: WatchdogProcess,
+        result: std::os::unix::net::UnixStream,
+        event: std::os::unix::net::UnixStream,
+        lifetime: Lifetime,
+        nonce: [u8; 16],
+    ) -> Self {
+        Self {
+            watchdog,
+            result,
+            event,
+            lifetime,
+            nonce,
+            evidence: None,
+            attempted: false,
+        }
+    }
+
+    pub(crate) fn exchange(
+        &mut self,
+        timeout: Duration,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.attempted {
+            return Err(io::Error::other(
+                "launch exchange already attempted; retain recovery authority",
+            ));
+        }
+        self.attempted = true;
+        let evidence = self.watchdog.exchange_exec_and_wait_result_evidence(
+            &mut self.event,
+            &mut self.result,
+            self.nonce,
+            timeout,
+            check,
+        );
+        let complete = evidence.completed_outcome().is_ok();
+        self.evidence = Some(evidence);
+        if complete {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "launch observations are incomplete; retain recovery authority",
+            ))
+        }
+    }
+
+    pub(crate) fn evidence(&self) -> Option<&WatchdogExchangeEvidence> {
+        self.evidence.as_ref()
+    }
+}
+
 impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
     /// Start a watchdog for an already-prepared workspace and retained cgroup.
     ///
@@ -321,14 +393,11 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
             unsafe { WatchdogProcess::spawn_with_lifetime_channel(command, owned_cgroup) }?;
         Ok(Self {
             workspace,
-            watchdog,
-            result,
-            event,
-            lifetime: Lifetime::Owner(lifetime),
-            nonce: spec.nonce,
+            // SAFETY: this wrapper retains the caller watchdog obligations.
+            execution: unsafe {
+                RetainedWatchdog::from_owner(watchdog, result, event, lifetime, spec.nonce)
+            },
             active_record,
-            evidence: None,
-            attempted: false,
             finalization_attempted: false,
             #[cfg(test)]
             finalization_fault: None,
@@ -549,14 +618,14 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         }?;
         Ok(Self {
             workspace,
-            watchdog,
-            result,
-            event,
-            lifetime: Lifetime::Guardian(monitor),
-            nonce: spec.nonce,
+            execution: RetainedWatchdog::new(
+                watchdog,
+                result,
+                event,
+                Lifetime::Guardian(monitor),
+                spec.nonce,
+            ),
             active_record,
-            evidence: None,
-            attempted: false,
             finalization_attempted: false,
             #[cfg(test)]
             finalization_fault: None,
@@ -571,42 +640,21 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
     /// independent recovery authority alive. Value equality does not identify
     /// a particular journal sequence; the caller must exclude other writers.
     pub fn exchange(&mut self, timeout: Duration) -> io::Result<()> {
-        if self.attempted {
-            return Err(io::Error::other(
-                "launch exchange already attempted; retain recovery authority",
-            ));
-        }
-        self.attempted = true;
         let workspace = &mut self.workspace;
         let active_record = &self.active_record;
-        let evidence = self.watchdog.exchange_exec_and_wait_result_evidence(
-            &mut self.event,
-            &mut self.result,
-            self.nonce,
-            timeout,
-            || {
-                if workspace.journal().head()?.as_ref() != Some(active_record) {
-                    return Err(io::Error::other(
-                        "launch journal head changed; retain recovery authority",
-                    ));
-                }
-                Ok(())
-            },
-        );
-        let complete = evidence.completed_outcome().is_ok();
-        self.evidence = Some(evidence);
-        if complete {
+        self.execution.exchange(timeout, || {
+            if workspace.journal().head()?.as_ref() != Some(active_record) {
+                return Err(io::Error::other(
+                    "launch journal head changed; retain recovery authority",
+                ));
+            }
             Ok(())
-        } else {
-            Err(io::Error::other(
-                "launch observations are incomplete; retain recovery authority",
-            ))
-        }
+        })
     }
 
     /// The complete observations must be inspected before any cleanup decision.
     pub fn evidence(&self) -> Option<&WatchdogExchangeEvidence> {
-        self.evidence.as_ref()
+        self.execution.evidence()
     }
 
     /// Return the wrapper outcome after a completed exchange.
@@ -616,8 +664,8 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
     /// It is not an independently observed wait status of the nested payload.
     pub fn outcome(&self) -> io::Result<&crate::supervisor_recovery::WatchdogOutcome> {
         match self
-            .evidence
-            .as_ref()
+            .execution
+            .evidence()
             .and_then(|evidence| evidence.watchdog_result.as_ref())
         {
             Some(Ok(outcome)) => Ok(outcome),
@@ -656,7 +704,7 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         self.finalization_attempted = true;
         #[cfg(test)]
         self.fail_finalization_at(FinalizationFault::Precheck)?;
-        let evidence = self.evidence.as_ref().ok_or_else(|| {
+        let evidence = self.execution.evidence().ok_or_else(|| {
             io::Error::other("launch observations are unavailable; retain authority")
         })?;
         let succeeded = evidence.completed_outcome()?.success();
@@ -747,12 +795,12 @@ impl<'a, 'mount> OfflinePayloadLaunch<'a, 'mount> {
         &mut self,
         timeout: Duration,
     ) -> crate::supervisor_recovery::WatchdogRecoveryEvidence {
-        self.watchdog.wait_and_recover_evidence(timeout)
+        self.execution.watchdog.wait_and_recover_evidence(timeout)
     }
 
     /// Keep the owner lifetime stream available for explicit recovery handling.
     pub fn lifetime(&self) -> Option<&std::os::unix::net::UnixStream> {
-        match &self.lifetime {
+        match &self.execution.lifetime {
             Lifetime::Owner(lifetime) => Some(lifetime),
             Lifetime::Guardian(monitor) => {
                 std::hint::black_box(monitor);
