@@ -30,6 +30,8 @@ pub mod landlock_probe;
 #[cfg(target_os = "linux")]
 pub mod lifecycle;
 #[cfg(all(test, target_os = "linux"))]
+mod manager_execution_fixture;
+#[cfg(all(test, target_os = "linux"))]
 mod manager_fixture;
 #[cfg(all(test, target_os = "linux"))]
 mod manager_live_writer_fixture;
