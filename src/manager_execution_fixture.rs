@@ -24,7 +24,11 @@ fn manager_retains_actual_watchdog_execution() -> Result<(), Box<dyn std::error:
     let namespace = PrivateMountNamespace::enter()?;
     for (scenario, arguments, succeeds) in [
         ("success", vec!["--probe", "/work/file"], true),
-        ("failed", vec!["--probe", "/work/missing/file"], false),
+        (
+            "failed",
+            vec!["--probe", "/work/file", "--fail-after-write"],
+            false,
+        ),
     ] {
         let parent = tempfile::Builder::new()
             .prefix("manager-execution-")
@@ -133,13 +137,15 @@ fn manager_retains_actual_watchdog_execution() -> Result<(), Box<dyn std::error:
         drop(lifetime);
         let outcome = evidence.completed_outcome()?;
         assert_eq!(outcome.success(), succeeds, "{scenario}");
+        assert_eq!(
+            outcome.payload_status.code(),
+            Some(if succeeds { 0 } else { 42 })
+        );
         assert!(!group.populated()?);
-        if succeeds {
-            assert_eq!(
-                std::fs::read(target.join("file"))?,
-                b"RESTRICTED_PAYLOAD_PASSED"
-            );
-        }
+        assert_eq!(
+            std::fs::read(target.join("file"))?,
+            b"RESTRICTED_PAYLOAD_PASSED"
+        );
         assert_eq!(std::fs::read(source.join("file"))?, b"baseline");
         unsafe { mounted.finalize_retained_once(&group, outcome.success()) }?;
         assert!(unsafe { mounted.finalize_retained_once(&group, outcome.success()) }.is_err());
@@ -153,9 +159,7 @@ fn manager_retains_actual_watchdog_execution() -> Result<(), Box<dyn std::error:
             }
         );
         let retained = parent.path().join("overlay/upper/file");
-        if succeeds {
-            assert_eq!(std::fs::read(retained)?, b"RESTRICTED_PAYLOAD_PASSED");
-        }
+        assert_eq!(std::fs::read(retained)?, b"RESTRICTED_PAYLOAD_PASSED");
         assert_eq!(std::fs::read(source.join("file"))?, b"baseline");
         eprintln!("MANAGER_ACTUAL_EXECUTION_RETAINED={scenario}");
     }

@@ -32,6 +32,9 @@ fn main() {
     if let Some(path) = std::env::args_os().nth(2) {
         std::fs::write(path, b"RESTRICTED_PAYLOAD_PASSED").unwrap();
     }
+    if std::env::args_os().any(|arg| arg == "--fail-after-write") {
+        std::process::exit(42);
+    }
     if std::env::args_os().any(|arg| arg == "--hold") {
         loop {
             std::thread::park();
