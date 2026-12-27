@@ -6,9 +6,9 @@
 
 use backwrap::process_lifecycle::Cgroup;
 use backwrap::result_image::{
-    CopyResult, ExportPhase, FixtureExportOwner, FixtureImageCopy, ManagerExportOwner,
-    MountedImageCopy, MountedStagedCopy, PublishError, RsyncCopySpec, StagedLoop,
-    classify_copy_result, create_stage, inspect_open_loop_image_view,
+    CopyResult, ExportPhase, FixtureExportOwner, FixtureImageCopy, IntentManagerExport,
+    ManagerExportOwner, MountedImageCopy, MountedStagedCopy, PublishError, RsyncCopySpec,
+    StagedLoop, classify_copy_result, create_stage, inspect_open_loop_image_view,
 };
 use backwrap::supervisor_recovery::TrustedCopyOwner;
 use std::io;
@@ -20,7 +20,23 @@ use std::time::{Duration, Instant};
 
 #[test]
 #[ignore = "requires a disposable Btrfs and ext4 guest with cgroup v2, loop and rsync"]
-fn manager_export_is_published_before_retained_finalization() -> io::Result<()> {
+fn manager_export_records_intent_and_preserves_unresolved_finalization() -> io::Result<()> {
+    manager_export_intent_case("conflict")
+}
+
+#[test]
+#[ignore = "requires a disposable Btrfs and ext4 guest with cgroup v2, loop and rsync"]
+fn manager_export_records_intent_before_successful_publication() -> io::Result<()> {
+    manager_export_intent_case("success")
+}
+
+#[test]
+#[ignore = "requires a disposable Btrfs and ext4 guest with cgroup v2, loop and rsync"]
+fn manager_export_rejects_wrong_cgroup_before_publication() -> io::Result<()> {
+    manager_export_intent_case("wrong-cgroup")
+}
+
+fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
     use backwrap::intent_exchange::{IntentRequester, IntentResponder};
     use backwrap::storage_manager::StorageManager;
     use backwrap::transaction_record::{
@@ -29,7 +45,8 @@ fn manager_export_is_published_before_retained_finalization() -> io::Result<()> 
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixStream;
 
-    let root = Path::new("/scratch/manager-export");
+    let root_path = Path::new("/scratch").join(format!("manager-export-{scenario}"));
+    let root = root_path.as_path();
     std::fs::create_dir(root)?;
     let btrfs_image = root.join("btrfs.img");
     let btrfs_mount = root.join("btrfs");
@@ -141,13 +158,13 @@ fn manager_export_is_published_before_retained_finalization() -> io::Result<()> 
     }
     let wrong = std::fs::File::open(&source)?;
     assert!(unsafe { ManagerExportOwner::create(&mut workspace, wrong, root) }.is_err());
-    let export =
-        unsafe { ManagerExportOwner::create(&mut workspace, std::fs::File::open(&merged)?, root) }?;
-    let mut export = match export.into_published() {
-        Ok(_) => return Err(io::Error::other("unpublished manager export was accepted")),
-        Err(owner) => *owner,
-    };
-    let image = export.export();
+    let mut session = unsafe { workspace.begin_result_publication(&cgroup) }?;
+    assert!(
+        unsafe { IntentManagerExport::create(&mut session, std::fs::File::open(&source)?, root) }
+            .is_err()
+    );
+    let mut image =
+        unsafe { IntentManagerExport::create(&mut session, std::fs::File::open(&merged)?, root) }?;
     unsafe {
         image.format_ext4(
             Path::new("/usr/sbin/mke2fs"),
@@ -219,7 +236,57 @@ fn manager_export_is_published_before_retained_finalization() -> io::Result<()> 
         )
     }
     .map_err(|error| io::Error::other(format!("manager export inspection: {error:?}")))?;
-    unsafe { image.publish("manager-result.ext4") }.map_err(io::Error::other)?;
+    let publication_id = "0123456789abcdef0123456789abcdef";
+    let wrong_group = tempfile::Builder::new()
+        .prefix("manager-export-wrong-")
+        .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
+    let wrong_cgroup = unsafe { Cgroup::open(wrong_group.path()) }?;
+    if scenario == "conflict" {
+        std::fs::write(root.join("manager-result.ext4"), b"existing result")?;
+        assert!(matches!(
+            unsafe { image.publish_once(&cgroup, publication_id, "manager-result.ext4") },
+            Err(backwrap::result_image::IntentPublicationError::AfterIntent(
+                PublishError::BeforePublication(_)
+            ))
+        ));
+        assert_eq!(
+            std::fs::read(root.join("manager-result.ext4"))?,
+            b"existing result"
+        );
+        assert!(image.stage_path().is_file());
+    } else if scenario == "wrong-cgroup" {
+        assert!(matches!(
+            unsafe { image.publish_once(&wrong_cgroup, publication_id, "manager-result.ext4") },
+            Err(backwrap::result_image::IntentPublicationError::IntentUnresolved(_))
+        ));
+        assert!(image.stage_path().is_file());
+        assert!(!root.join("manager-result.ext4").exists());
+    } else {
+        unsafe { image.publish_once(&cgroup, publication_id, "manager-result.ext4") }
+            .map_err(io::Error::other)?;
+        assert!(!image.stage_path().exists());
+        assert!(root.join("manager-result.ext4").is_file());
+    }
+    assert!(matches!(
+        unsafe { image.publish_once(&cgroup, publication_id, "another.ext4") },
+        Err(backwrap::result_image::IntentPublicationError::AlreadyAttempted)
+    ));
+    assert!(!root.join("another.ext4").exists());
+    let intent_path = journal_path.join("result-publication-intent.json");
+    if scenario == "wrong-cgroup" {
+        assert!(!intent_path.exists());
+    } else {
+        let intent: backwrap::transaction_record::ResultPublicationIntent =
+            serde_json::from_slice(&std::fs::read(intent_path)?)?;
+        assert_eq!(intent.publication_id, publication_id);
+        assert_eq!(intent.result_name, "manager-result.ext4");
+        let image_path = if scenario == "success" {
+            root.join("manager-result.ext4")
+        } else {
+            image.stage_path().to_owned()
+        };
+        assert_eq!(intent.image_inode, std::fs::metadata(image_path)?.ino());
+    }
     drop(candidate);
     drop(image_root);
     drop(read_device);
@@ -230,21 +297,16 @@ fn manager_export_is_published_before_retained_finalization() -> io::Result<()> 
     {
         return Err(io::Error::other("manager export inspection unmount failed"));
     }
-    let published = match export.into_published() {
-        Ok(published) => published,
-        Err(_) => return Err(io::Error::other("published manager export was rejected")),
-    };
-    let (workspace, stage, inspected) = published.into_parts();
-    drop(stage);
-    drop(inspected);
-    unsafe { workspace.finalize_retained_once(&cgroup, true) }.map_err(io::Error::other)?;
+    let (_session, export) = image.into_parts();
+    drop(export);
+    drop(session);
+    assert!(unsafe { workspace.finalize_retained_once(&cgroup, true) }.is_err());
     assert_eq!(
-        manager.head_position()?.unwrap().record.state,
-        State::Retained
+        root.join("manager-result.ext4").is_file(),
+        scenario != "wrong-cgroup"
     );
-    assert!(root.join("manager-result.ext4").is_file());
     assert_eq!(std::fs::read(source.join("file"))?, b"baseline");
-    eprintln!("MANAGER_EXPORT_PUBLISHED_BEFORE_RETAINED=passed");
+    eprintln!("MANAGER_EXPORT_INTENT_RETAINS_UNRESOLVED=passed");
     Ok(())
 }
 

@@ -330,6 +330,10 @@ impl ManagerResultPublication<'_, '_> {
         &self.position
     }
 
+    pub(crate) fn workspace(&self) -> &ManagedWorkspace<'_> {
+        self._workspace
+    }
+
     /// Persist one intent using the retained manager journal. Any failure
     /// consumes the attempt and leaves the workspace unresolved. This does
     /// not publish an image or establish a durable completion receipt.
