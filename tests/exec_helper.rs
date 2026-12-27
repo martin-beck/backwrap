@@ -10,6 +10,112 @@ use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 
+fn bounded_reap(pid: libc::pid_t) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        if result == pid {
+            return true;
+        }
+        if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn isolated_child(name: &str) -> Option<UnixStream> {
+    const FD: &str = "BACKWRAP_STATUS_TEST_FD";
+    const PARENT: &str = "BACKWRAP_STATUS_TEST_PARENT";
+    match (std::env::var(FD).ok(), std::env::var(PARENT).ok()) {
+        (Some(fd), Some(parent)) => {
+            let fd: i32 = fd.parse().expect("invalid isolated descriptor");
+            let parent: libc::pid_t = parent.parse().expect("invalid isolated parent");
+            assert!(fd >= 3 && unsafe { libc::getppid() } == parent);
+            let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+            assert!(duplicate >= 0);
+            let mut channel = unsafe { UnixStream::from_raw_fd(duplicate) };
+            let mut socket_type = 0i32;
+            let mut len = std::mem::size_of_val(&socket_type) as libc::socklen_t;
+            assert_eq!(
+                unsafe {
+                    libc::getsockopt(
+                        duplicate,
+                        libc::SOL_SOCKET,
+                        libc::SO_TYPE,
+                        (&mut socket_type as *mut i32).cast(),
+                        &mut len,
+                    )
+                },
+                0
+            );
+            assert_eq!(socket_type, libc::SOCK_STREAM);
+            channel
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut byte = [0];
+            channel
+                .read_exact(&mut byte)
+                .expect("missing private test handshake");
+            assert_eq!(byte, *b"I");
+            Some(channel)
+        }
+        (None, None) => {
+            let (mut channel, child_channel) = UnixStream::pair().unwrap();
+            channel
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let fd = child_channel.as_raw_fd();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(FD, fd.to_string())
+                .env(PARENT, std::process::id().to_string())
+                .env_remove("RUST_TEST_SKIP")
+                .env_remove("RUST_TEST_INCLUDE_IGNORED")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn().unwrap();
+            drop(child_channel);
+            channel.write_all(b"I").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match child.try_wait().unwrap() {
+                    Some(status) => {
+                        assert!(status.success(), "isolated test failed");
+                        let mut byte = [0];
+                        channel
+                            .read_exact(&mut byte)
+                            .expect("isolated test did not finish");
+                        assert_eq!(byte, *b"D");
+                        return None;
+                    }
+                    None if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    None => {
+                        let _ = child.kill();
+                        let reaped = bounded_reap(child.id() as libc::pid_t);
+                        panic!("isolated test timed out; child reaped={reaped}");
+                    }
+                }
+            }
+        }
+        _ => panic!("incomplete isolated test handshake"),
+    }
+}
+
 fn invoke(policy: &str, executable: &str, args: &[&str], close_reader: bool) -> (Output, String) {
     let mut pipe = [0; 2];
     // SAFETY: pipe2 initializes both descriptors on success.
@@ -282,63 +388,20 @@ fn invalid_policy_and_relative_executable_never_execute() {
 
 #[test]
 fn missing_status_reader_prevents_exec() {
-    const CHILD: &str = "BACKWRAP_STATUS_READER_ISOLATED";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "missing_status_reader_prevents_exec",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .env_remove("RUST_TEST_SKIP")
-            .env_remove("RUST_TEST_INCLUDE_IGNORED")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains("test missing_status_reader_prevents_exec ... ok")
-        );
+    let Some(mut channel) = isolated_child("missing_status_reader_prevents_exec") else {
         return;
-    }
+    };
     let (output, _) = invoke("offline-seccomp", "/bin/echo", &["must-not-run"], true);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+    channel.write_all(b"D").unwrap();
 }
 
 #[test]
 fn cloexec_pipe_reader_survives_fork_until_exec() {
-    const CHILD: &str = "BACKWRAP_STATUS_READER_FORK_ISOLATED";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "cloexec_pipe_reader_survives_fork_until_exec",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .env_remove("RUST_TEST_SKIP")
-            .env_remove("RUST_TEST_INCLUDE_IGNORED")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains("test cloexec_pipe_reader_survives_fork_until_exec ... ok")
-        );
+    let Some(mut channel) = isolated_child("cloexec_pipe_reader_survives_fork_until_exec") else {
         return;
-    }
+    };
     let mut pipe = [0; 2];
     assert_eq!(
         unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
@@ -352,7 +415,9 @@ fn cloexec_pipe_reader_survives_fork_until_exec() {
         fn drop(&mut self) {
             if self.0 > 0 {
                 unsafe { libc::kill(self.0, libc::SIGKILL) };
-                unsafe { libc::waitpid(self.0, std::ptr::null_mut(), 0) };
+                if !bounded_reap(self.0) {
+                    eprintln!("fork child cleanup unresolved: {}", self.0);
+                }
             }
         }
     }
@@ -396,6 +461,12 @@ fn cloexec_pipe_reader_survives_fork_until_exec() {
     };
     assert_eq!(unsafe { libc::poll(&mut watched, 1, 0) }, 1);
     assert_ne!(watched.revents & libc::POLLERR, 0);
+    channel.write_all(b"D").unwrap();
+}
+
+#[test]
+fn isolated_unknown_test_cannot_succeed() {
+    assert!(std::panic::catch_unwind(|| isolated_child("no_such_status_test")).is_err());
 }
 
 #[test]
