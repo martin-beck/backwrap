@@ -29,6 +29,17 @@ invocation until an upstream release fixes its bytecode size scan.
    `python3 scripts/check_license_headers.py`, and
    `python3 -m unittest discover -s scripts -p 'test_*.py'`. Run guest-only and
    adversarial tests when applicable and report prerequisites and omissions.
+   For host checks, `BACKWRAP_DEV_SCRATCH_ROOT=/private/directory python3
+   scripts/dev-check.py` creates a unique disposable Cargo target below an
+   existing directory owned by the invoking user with mode 0700 or stricter.
+   The caller must prevent all other processes of the same user from changing
+   that parent and its ancestors while checks run. Cleanup removes only the
+   invocation-created build tree after the check process and its descendants
+   have terminated; it preserves the tree on uncertain termination, changed
+   identity or cleanup failure. It never removes test evidence, guest images,
+   logs, recordings, results or shared targets. Do not put retained evidence
+   in the disposable target. SIGKILL or host failure may leave it behind;
+   inspect and confirm no process is using it before any manual cleanup.
 5. Publish a clean exact-head PR, obtain independent technical review and green
    applicable branch CI, merge, and verify the merged result. Do not wait for
    main CI before starting unrelated work; investigate and repair failures.
