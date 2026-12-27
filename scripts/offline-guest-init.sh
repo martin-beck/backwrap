@@ -181,6 +181,15 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         done
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent timeout -k 5 90 /identity-test --ignored --exact manager_execution_fixture::manager_retains_actual_watchdog_execution --nocapture > /tmp/manager-actual-execution.log 2>&1 || result=$?
+        cat /tmp/manager-actual-execution.log
+        grep -q "^test manager_execution_fixture::manager_retains_actual_watchdog_execution ... ok$" /tmp/manager-actual-execution.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/manager-actual-execution.log || result=1
+        for scenario in success failed; do
+            grep -q "^MANAGER_ACTUAL_EXECUTION_RETAINED=$scenario$" /tmp/manager-actual-execution.log || result=1
+        done
+    fi
+    if [ "$result" -eq 0 ]; then
         [ -x /backwrap-storage-manager ] || result=1
         [ -x /backwrap-transaction-guardian ] || result=1
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::tests::interrupted_manager_publication_retains_journal_after_fencing --nocapture > /tmp/manager-interrupted-publication.log 2>&1 || result=$?
