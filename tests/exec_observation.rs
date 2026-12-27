@@ -16,6 +16,7 @@ fn gated(mode: &str, marker: Option<&std::path::Path>) -> Child {
         "exec" => {
             "printf r >&2; IFS= read -r line; exec /bin/sh -c 'printf ran > \"$1\"' sh \"$1\""
         }
+        "exec-wait" => "printf r >&2; IFS= read -r line; exec /bin/sh -c 'IFS= read -r line'",
         "missing" => "printf r >&2; IFS= read -r line; exec /backwrap-no-such-executable",
         "exit" => "printf r >&2; IFS= read -r line; exit 42",
         _ => unreachable!(),
@@ -107,9 +108,7 @@ fn failed_attach_returns_child_to_caller() {
 
 #[test]
 fn detach_failure_returns_child_for_recovery() {
-    let temp = tempfile::tempdir().unwrap();
-    let marker = temp.path().join("ran");
-    let mut child = gated("exec", Some(&marker));
+    let mut child = gated("exec-wait", None);
     let pid = child.id() as libc::pid_t;
     let mut gate = child.stdin.take().unwrap();
     // SAFETY: this test exclusively owns the gated, single-threaded shell.
