@@ -312,6 +312,7 @@ pub struct ManagedWorkspace<'a> {
 enum ResultPublicationState {
     NotStarted,
     Unresolved,
+    Completed,
 }
 
 /// A manager-owned, one-shot publication attempt. Dropping this session does
@@ -322,6 +323,8 @@ pub struct ManagerResultPublication<'workspace, 'manager> {
     _workspace: &'workspace mut ManagedWorkspace<'manager>,
     position: JournalPosition,
     intent_attempted: bool,
+    intent_persisted: bool,
+    completion_attempted: bool,
 }
 
 impl ManagerResultPublication<'_, '_> {
@@ -348,7 +351,7 @@ impl ManagerResultPublication<'_, '_> {
         cgroup: &Cgroup,
         intent: &ResultPublicationIntent,
     ) -> Result<(), PublishError> {
-        if self.intent_attempted {
+        if self.intent_attempted || self.completion_attempted {
             return Err(io::Error::other("intent already attempted; retain authority").into());
         }
         self.intent_attempted = true;
@@ -362,7 +365,55 @@ impl ManagerResultPublication<'_, '_> {
                 .mounted
                 .journal()
                 .persist_result_publication_intent(intent)
+        }?;
+        self.intent_persisted = true;
+        Ok(())
+    }
+
+    /// Complete one published result and retain its durable receipt. Every
+    /// error leaves the session unresolved and requires independent recovery.
+    /// A receipt is not authorization for cleanup or proof against power loss.
+    ///
+    /// # Safety
+    /// Protect and authenticate the journal, image, destination and all
+    /// aliases; exclude competing writers and new cgroup members, establish
+    /// quiescence and independently verify image contents. Retain fencing and
+    /// recovery authority across all failures.
+    pub unsafe fn complete_once(
+        &mut self,
+        cgroup: &Cgroup,
+        expected: &ResultPublicationIntent,
+        destination: &std::fs::File,
+        image: &std::fs::File,
+    ) -> Result<(), PublishError> {
+        if self.completion_attempted {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "result completion already attempted; retain authority",
+            )));
         }
+        self.completion_attempted = true;
+        self.recheck(cgroup)
+            .map_err(PublishError::PublishedButNotDurable)?;
+        let journal = self._workspace.mounted.journal();
+        if !self.intent_persisted
+            || expected.position != self.position
+            || journal
+                .result_publication_intent()
+                .map_err(PublishError::PublishedButNotDurable)?
+                .as_ref()
+                != Some(expected)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "exact pending result intent required; retain authority",
+            )));
+        }
+        // SAFETY: the caller accepts and enforces the completion obligations.
+        unsafe { journal.complete_result_publication(expected, destination, image) }
+            .map_err(|error| PublishError::PublishedButNotDurable(io::Error::other(error)))?;
+        self.recheck(cgroup)
+            .map_err(PublishError::PublishedButNotDurable)?;
+        self._workspace.result_publication = ResultPublicationState::Completed;
+        Ok(())
     }
 
     /// Recheck the retained mount, cgroup and journal before a publication
@@ -428,6 +479,8 @@ impl<'manager> ManagedWorkspace<'manager> {
             _workspace: self,
             position,
             intent_attempted: false,
+            intent_persisted: false,
+            completion_attempted: false,
         })
     }
 
@@ -568,7 +621,7 @@ impl<'manager> ManagedWorkspace<'manager> {
                 io::Error::other("durable result publication intent requires recovery"),
             ));
         }
-        if self.result_publication != ResultPublicationState::NotStarted {
+        if self.result_publication == ResultPublicationState::Unresolved {
             return Err(finalization_error(
                 ManagerFinalizationStage::Precheck,
                 io::Error::other("result publication remains unresolved; retain authority"),
@@ -659,7 +712,7 @@ impl<'manager> ManagedWorkspace<'manager> {
                 "durable result publication intent requires recovery",
             ));
         }
-        if self.result_publication != ResultPublicationState::NotStarted {
+        if self.result_publication == ResultPublicationState::Unresolved {
             return Err(io::Error::other(
                 "result publication remains unresolved; retain authority",
             ));
@@ -1080,6 +1133,12 @@ mod tests {
             "publication-wrong-cgroup",
             "publication-persist",
             "publication-persist-mismatch",
+            "publication-complete-success",
+            "publication-complete-mismatch",
+            "publication-complete-wrong-cgroup",
+            "publication-complete-no-intent",
+            "publication-complete-ambiguous-intent",
+            "publication-complete-wrong-image",
             "publication-image-sync-failure",
             "publication-stage-file-sync-failure",
             "publication-stage-directory-sync-failure",
@@ -1218,6 +1277,135 @@ mod tests {
             }
             if scenario.starts_with("publication-") {
                 match scenario {
+                    scenario if scenario.starts_with("publication-complete-") => {
+                        use std::os::unix::fs::MetadataExt;
+                        let destination = std::fs::File::open(parent.path())?;
+                        let result_path = parent.path().join("completed-result");
+                        std::fs::write(&result_path, b"verified image")?;
+                        let image = std::fs::File::open(&result_path)?;
+                        let wrong_path = parent.path().join("wrong-image");
+                        std::fs::write(&wrong_path, b"other image")?;
+                        let wrong_image = std::fs::File::open(&wrong_path)?;
+                        let destination_meta = destination.metadata()?;
+                        let image_meta = image.metadata()?;
+                        let mut session = unsafe { mounted.begin_result_publication(&group) }?;
+                        let intent = ResultPublicationIntent {
+                            version: 1,
+                            publication_id: "0123456789abcdef0123456789abcdef".into(),
+                            position: session.position().clone(),
+                            staged_name: "completed-stage".into(),
+                            result_name: "completed-result".into(),
+                            destination_device: destination_meta.dev(),
+                            destination_inode: destination_meta.ino(),
+                            image_device: image_meta.dev(),
+                            image_inode: image_meta.ino(),
+                        };
+                        if scenario == "publication-complete-ambiguous-intent" {
+                            assert!(
+                                unsafe { session.persist_intent_once(&other, &intent) }.is_err()
+                            );
+                            unsafe {
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .persist_result_publication_intent(&intent)
+                            }
+                            .map_err(io::Error::other)?;
+                        } else if scenario != "publication-complete-no-intent" {
+                            unsafe { session.persist_intent_once(&group, &intent) }
+                                .map_err(io::Error::other)?;
+                        }
+                        let mut expected = intent.clone();
+                        if scenario == "publication-complete-mismatch" {
+                            expected.publication_id = "fedcba9876543210fedcba9876543210".into();
+                        }
+                        let selected_group = if scenario == "publication-complete-wrong-cgroup" {
+                            &other
+                        } else {
+                            &group
+                        };
+                        let selected_image = if scenario == "publication-complete-wrong-image" {
+                            &wrong_image
+                        } else {
+                            &image
+                        };
+                        let completion = unsafe {
+                            session.complete_once(
+                                selected_group,
+                                &expected,
+                                &destination,
+                                selected_image,
+                            )
+                        };
+                        if scenario == "publication-complete-success" {
+                            completion.map_err(io::Error::other)?;
+                            assert_eq!(
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .result_publication_intent()?,
+                                None
+                            );
+                            assert_eq!(
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .result_publication_receipts()?
+                                    .len(),
+                                1
+                            );
+                            assert!(
+                                unsafe {
+                                    session.complete_once(&group, &intent, &destination, &image)
+                                }
+                                .is_err()
+                            );
+                            drop(session);
+                            assert!(unsafe { mounted.begin_result_publication(&group) }.is_err());
+                            unsafe { mounted.finalize_retained_once(&group, true) }
+                                .map_err(io::Error::other)?;
+                            assert_eq!(
+                                mounted.mounted.journal().head()?.unwrap().state,
+                                State::Retained
+                            );
+                            assert_eq!(std::fs::read(&result_path)?, b"verified image");
+                            completed_scenarios
+                                .push(format!("MANAGER_FINALIZE_SCENARIO={scenario}\n"));
+                            continue;
+                        }
+                        assert!(completion.is_err());
+                        if scenario == "publication-complete-no-intent" {
+                            assert!(
+                                unsafe { session.persist_intent_once(&group, &intent) }.is_err()
+                            );
+                        }
+                        assert!(
+                            unsafe { session.complete_once(&group, &intent, &destination, &image) }
+                                .is_err()
+                        );
+                        if scenario != "publication-complete-no-intent" {
+                            assert_eq!(
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .result_publication_intent()?,
+                                Some(intent)
+                            );
+                        }
+                        assert!(
+                            session
+                                ._workspace
+                                .mounted
+                                .journal()
+                                .result_publication_receipts()?
+                                .is_empty()
+                        );
+                        drop(session);
+                    }
                     "publication-drop" => {
                         let session = unsafe { mounted.begin_result_publication(&group) }?;
                         assert_eq!(session.position().record.state, State::Active);
