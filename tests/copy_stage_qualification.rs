@@ -36,6 +36,12 @@ fn manager_export_rejects_wrong_cgroup_before_publication() -> io::Result<()> {
     manager_export_intent_case("wrong-cgroup")
 }
 
+#[test]
+#[ignore = "requires a disposable Btrfs and ext4 guest with cgroup v2, loop and rsync"]
+fn manager_export_rejects_premature_completion() -> io::Result<()> {
+    manager_export_intent_case("premature-completion")
+}
+
 fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
     use backwrap::intent_exchange::{IntentRequester, IntentResponder};
     use backwrap::storage_manager::StorageManager;
@@ -241,7 +247,15 @@ fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
         .prefix("manager-export-wrong-")
         .tempdir_in("/sys/fs/cgroup/backwrap-image-parent")?;
     let wrong_cgroup = unsafe { Cgroup::open(wrong_group.path()) }?;
-    if scenario == "conflict" {
+    if scenario == "premature-completion" {
+        assert!(unsafe { image.complete_once(&cgroup) }.is_err());
+        assert!(unsafe { image.complete_once(&cgroup) }.is_err());
+        assert!(matches!(
+            unsafe { image.publish_once(&cgroup, publication_id, "manager-result.ext4") },
+            Err(backwrap::result_image::IntentPublicationError::AlreadyAttempted)
+        ));
+        assert!(image.stage_path().is_file());
+    } else if scenario == "conflict" {
         std::fs::write(root.join("manager-result.ext4"), b"existing result")?;
         assert!(matches!(
             unsafe { image.publish_once(&cgroup, publication_id, "manager-result.ext4") },
@@ -262,10 +276,14 @@ fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
         assert!(image.stage_path().is_file());
         assert!(!root.join("manager-result.ext4").exists());
     } else {
-        unsafe { image.publish_once(&cgroup, publication_id, "manager-result.ext4") }
+        let intent = unsafe { image.publish_once(&cgroup, publication_id, "manager-result.ext4") }
             .map_err(io::Error::other)?;
         assert!(!image.stage_path().exists());
         assert!(root.join("manager-result.ext4").is_file());
+        assert_eq!(intent.publication_id, publication_id);
+        unsafe { image.complete_once(&cgroup) }.map_err(io::Error::other)?;
+        assert!(!journal_path.join("result-publication-intent.json").exists());
+        assert!(unsafe { image.complete_once(&cgroup) }.is_err());
     }
     assert!(matches!(
         unsafe { image.publish_once(&cgroup, publication_id, "another.ext4") },
@@ -273,7 +291,7 @@ fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
     ));
     assert!(!root.join("another.ext4").exists());
     let intent_path = journal_path.join("result-publication-intent.json");
-    if scenario == "wrong-cgroup" {
+    if scenario == "wrong-cgroup" || scenario == "success" || scenario == "premature-completion" {
         assert!(!intent_path.exists());
     } else {
         let intent: backwrap::transaction_record::ResultPublicationIntent =
@@ -300,13 +318,23 @@ fn manager_export_intent_case(scenario: &str) -> io::Result<()> {
     let (_session, export) = image.into_parts();
     drop(export);
     drop(session);
-    assert!(unsafe { workspace.finalize_retained_once(&cgroup, true) }.is_err());
+    if scenario == "success" {
+        unsafe { workspace.finalize_retained_once(&cgroup, true) }.map_err(io::Error::other)?;
+    } else {
+        assert!(unsafe { workspace.finalize_retained_once(&cgroup, true) }.is_err());
+    }
     assert_eq!(
         root.join("manager-result.ext4").is_file(),
-        scenario != "wrong-cgroup"
+        scenario != "wrong-cgroup" && scenario != "premature-completion"
     );
     assert_eq!(std::fs::read(source.join("file"))?, b"baseline");
-    eprintln!("MANAGER_EXPORT_INTENT_RETAINS_UNRESOLVED=passed");
+    if scenario == "success" {
+        eprintln!("MANAGER_EXPORT_COMPLETION=passed");
+    } else if scenario == "premature-completion" {
+        eprintln!("MANAGER_EXPORT_PREMATURE_COMPLETION_REJECTED=passed");
+    } else {
+        eprintln!("MANAGER_EXPORT_INTENT_RETAINS_UNRESOLVED=passed");
+    }
     Ok(())
 }
 
