@@ -129,7 +129,8 @@ pub struct PublishedManagerExport<'a, 'b> {
 
 /// Keeps the manager publication session borrowed while preparing one image.
 /// An intent does not prove exclusive ownership, quiescence, or crash recovery.
-/// The stage directory entry is not guaranteed durable before the intent.
+/// Publication syncs the inspected stage and its parent before writing an
+/// intent. This does not establish restart recovery or power-loss durability.
 ///
 /// ```compile_fail
 /// # fn example(session: &mut backwrap::storage_manager::ManagerResultPublication<'_, '_>, source: std::fs::File, directory: &std::path::Path) {
@@ -219,6 +220,59 @@ pub(crate) unsafe fn test_intent_sync_failure(
     assert!(directory.join("intent-sync-result").is_file());
     assert!(matches!(
         unsafe { image.publish_once(cgroup, id, "retry") },
+        Err(IntentPublicationError::AlreadyAttempted)
+    ));
+    Ok(())
+}
+
+/// Verify that a stage sync failure cannot write intent or publish an image.
+#[cfg(test)]
+pub(crate) unsafe fn test_pre_intent_sync_failure(
+    session: &mut crate::storage_manager::ManagerResultPublication<'_, '_>,
+    source: File,
+    directory: &Path,
+    cgroup: &crate::process_lifecycle::Cgroup,
+    fail_file: bool,
+) -> io::Result<()> {
+    let mut image = unsafe { IntentManagerExport::create(session, source, directory) }?;
+    let name = image
+        .stage_path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    image.export.inspected = Some(InspectedImage {
+        image: unsafe { reopen_stage(directory, &name) }?,
+    });
+    image.export.phase = ExportPhase::Inspected;
+    let failed_stage = if fail_file {
+        Stage::PreIntentFileSync
+    } else {
+        Stage::PreIntentDirectorySync
+    };
+    let result = unsafe {
+        image.publish_once_with(
+            cgroup,
+            "0123456789abcdef0123456789abcdef",
+            "pre-intent-result",
+            &mut |stage| {
+                if stage == failed_stage {
+                    Err(io::Error::other("injected stage sync"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(IntentPublicationError::BeforeIntent(_))
+    ));
+    assert!(directory.join(name).is_file());
+    assert!(!directory.join("pre-intent-result").exists());
+    assert!(matches!(
+        unsafe { image.publish_once(cgroup, "0123456789abcdef0123456789abcdef", "retry") },
         Err(IntentPublicationError::AlreadyAttempted)
     ));
     Ok(())
@@ -417,7 +471,12 @@ impl<'session, 'workspace, 'manager> IntentManagerExport<'session, 'workspace, '
         self.attempted = true;
         let intent = self
             .export
-            .publication_intent(self.session.position().clone(), publication_id, result_name)
+            .publication_intent_with(
+                self.session.position().clone(),
+                publication_id,
+                result_name,
+                inject,
+            )
             .map_err(IntentPublicationError::BeforeIntent)?;
         // SAFETY: the caller retains exclusive authority and protected paths.
         unsafe { self.session.persist_intent_once(cgroup, &intent) }
@@ -614,11 +673,22 @@ impl<'a, 'b, 'c> PublishedFixtureExport<'a, 'b, 'c> {
 }
 
 impl ExportOwner {
+    #[cfg(test)]
     fn publication_intent(
         &self,
         position: crate::transaction_record::JournalPosition,
         publication_id: &str,
         result_name: &str,
+    ) -> io::Result<crate::transaction_record::ResultPublicationIntent> {
+        self.publication_intent_with(position, publication_id, result_name, &mut |_| Ok(()))
+    }
+
+    fn publication_intent_with(
+        &self,
+        position: crate::transaction_record::JournalPosition,
+        publication_id: &str,
+        result_name: &str,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
     ) -> io::Result<crate::transaction_record::ResultPublicationIntent> {
         if self.phase != ExportPhase::Inspected {
             return Err(io::Error::other(
@@ -668,6 +738,28 @@ impl ExportOwner {
         {
             return Err(io::Error::other("stage identity changed; retain authority"));
         }
+        let named = File::from(
+            rustix::fs::openat(
+                &dir,
+                staged_name,
+                rustix::fs::OFlags::PATH
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
+        let named_metadata = named.metadata()?;
+        if !named_metadata.is_file()
+            || named_metadata.nlink() != 1
+            || (stage.dev(), stage.ino()) != (named_metadata.dev(), named_metadata.ino())
+        {
+            return Err(io::Error::other("stage name changed; retain authority"));
+        }
+        inject(Stage::PreIntentFileSync)?;
+        self.stage.file.sync_all()?;
+        inject(Stage::PreIntentDirectorySync)?;
+        dir.sync_all()?;
         Ok(crate::transaction_record::ResultPublicationIntent {
             version: 1,
             publication_id: publication_id.to_owned(),
@@ -2510,6 +2602,8 @@ pub unsafe fn publish_verified(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    PreIntentFileSync,
+    PreIntentDirectorySync,
     FileSync,
     Publish,
     DirectorySync,
@@ -3093,6 +3187,39 @@ mod tests {
                 .publication_intent(intent.position.clone(), id, &stage_name)
                 .is_err()
         );
+        let mut observed = Vec::new();
+        owner.publication_intent_with(intent.position.clone(), id, "other.ext4", &mut |stage| {
+            observed.push(stage);
+            Ok(())
+        })?;
+        assert!(
+            observed
+                == [
+                    super::Stage::PreIntentFileSync,
+                    super::Stage::PreIntentDirectorySync
+                ]
+        );
+        for failed in [
+            super::Stage::PreIntentFileSync,
+            super::Stage::PreIntentDirectorySync,
+        ] {
+            assert!(
+                owner
+                    .publication_intent_with(
+                        intent.position.clone(),
+                        id,
+                        "other.ext4",
+                        &mut |stage| {
+                            if stage == failed {
+                                Err(std::io::Error::other("injected sync"))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    )
+                    .is_err()
+            );
+        }
         let replacement = destination.join("replacement");
         std::fs::write(&replacement, b"other image")?;
         owner.inspected = Some(InspectedImage {
