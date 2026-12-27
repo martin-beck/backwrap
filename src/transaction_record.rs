@@ -2450,6 +2450,12 @@ mod tests {
     fn result_completion_faults_preserve_reconcilable_evidence() -> std::io::Result<()> {
         use super::{ProtectedJournal, ResultPublicationIntent};
         use std::os::unix::fs::MetadataExt;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::result_completion_faults_preserve_reconcilable_evidence",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
         for fail_at in 0..12 {
             let parent = tempfile::tempdir()?;
             let root = parent.path().join("journal");
@@ -2502,7 +2508,7 @@ mod tests {
             assert_eq!(journal.result_publication_intent()?, None);
             assert_eq!(journal.result_publication_receipts()?.len(), 1);
         }
-        Ok(())
+        run.finish()
     }
 
     #[cfg(target_os = "linux")]
