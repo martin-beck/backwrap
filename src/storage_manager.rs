@@ -323,6 +323,7 @@ pub struct ManagerResultPublication<'workspace, 'manager> {
     _workspace: &'workspace mut ManagedWorkspace<'manager>,
     position: JournalPosition,
     intent_attempted: bool,
+    intent_persisted: bool,
     completion_attempted: bool,
 }
 
@@ -350,7 +351,7 @@ impl ManagerResultPublication<'_, '_> {
         cgroup: &Cgroup,
         intent: &ResultPublicationIntent,
     ) -> Result<(), PublishError> {
-        if self.intent_attempted {
+        if self.intent_attempted || self.completion_attempted {
             return Err(io::Error::other("intent already attempted; retain authority").into());
         }
         self.intent_attempted = true;
@@ -364,7 +365,9 @@ impl ManagerResultPublication<'_, '_> {
                 .mounted
                 .journal()
                 .persist_result_publication_intent(intent)
-        }
+        }?;
+        self.intent_persisted = true;
+        Ok(())
     }
 
     /// Complete one published result and retain its durable receipt. Every
@@ -392,7 +395,7 @@ impl ManagerResultPublication<'_, '_> {
         self.recheck(cgroup)
             .map_err(PublishError::PublishedButNotDurable)?;
         let journal = self._workspace.mounted.journal();
-        if !self.intent_attempted
+        if !self.intent_persisted
             || expected.position != self.position
             || journal
                 .result_publication_intent()
@@ -476,6 +479,7 @@ impl<'manager> ManagedWorkspace<'manager> {
             _workspace: self,
             position,
             intent_attempted: false,
+            intent_persisted: false,
             completion_attempted: false,
         })
     }
@@ -1133,6 +1137,7 @@ mod tests {
             "publication-complete-mismatch",
             "publication-complete-wrong-cgroup",
             "publication-complete-no-intent",
+            "publication-complete-ambiguous-intent",
             "publication-complete-wrong-image",
             "publication-image-sync-failure",
             "publication-stage-file-sync-failure",
@@ -1295,7 +1300,19 @@ mod tests {
                             image_device: image_meta.dev(),
                             image_inode: image_meta.ino(),
                         };
-                        if scenario != "publication-complete-no-intent" {
+                        if scenario == "publication-complete-ambiguous-intent" {
+                            assert!(
+                                unsafe { session.persist_intent_once(&other, &intent) }.is_err()
+                            );
+                            unsafe {
+                                session
+                                    ._workspace
+                                    .mounted
+                                    .journal()
+                                    .persist_result_publication_intent(&intent)
+                            }
+                            .map_err(io::Error::other)?;
+                        } else if scenario != "publication-complete-no-intent" {
                             unsafe { session.persist_intent_once(&group, &intent) }
                                 .map_err(io::Error::other)?;
                         }
@@ -1360,6 +1377,11 @@ mod tests {
                             continue;
                         }
                         assert!(completion.is_err());
+                        if scenario == "publication-complete-no-intent" {
+                            assert!(
+                                unsafe { session.persist_intent_once(&group, &intent) }.is_err()
+                            );
+                        }
                         assert!(
                             unsafe { session.complete_once(&group, &intent, &destination, &image) }
                                 .is_err()
