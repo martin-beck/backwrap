@@ -73,6 +73,14 @@ authenticate participants and protect all paths, descriptors and wait ownership.
 This internal step does not implement a production execution command, restart
 recovery, result export or a complete rollback guarantee.
 
+After a confirmed gate write, a one-shot exec observer can check the retained
+custodian, watchdog, manager, owner and worker while awaiting the nested
+helper’s kernel exec event. The tracee remains stopped for explicit detach.
+Errors leave the trace and manager with the caller for reconciliation; a
+failed release write cannot be treated as confirmation. The observations are
+sequential, can race later death, and do not authenticate the executable or
+establish initialization, continuous custody, cleanup or full recovery.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,
