@@ -1681,6 +1681,7 @@ impl ProtectedJournal {
         intent_inject: &mut impl FnMut(Stage) -> io::Result<()>,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,
     ) -> Result<Record, PublishError> {
+        self.require_no_result_publication_intent()?;
         let (index, previous) = discover_journal(&self.directory)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         let index = index + 1;
@@ -1714,6 +1715,7 @@ impl ProtectedJournal {
             )));
         }
         authorize(&intent).map_err(PublishError::PublishedButNotDurable)?;
+        self.require_no_result_publication_intent()?;
         self.publish_transition_intent_with(&intent, intent_inject)?;
         if self
             .head_position()
@@ -1743,6 +1745,7 @@ impl ProtectedJournal {
     /// ownership, quiescence and failed-phase prerequisites. All writers must
     /// use this intent protocol and retain authority on every failure.
     pub unsafe fn append_recovery(&self, next: State) -> Result<Record, PublishError> {
+        self.require_no_result_publication_intent()?;
         let (index, previous) = discover_journal(&self.directory)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "journal is empty"))?;
         let index = index + 1;
@@ -1785,6 +1788,19 @@ impl ProtectedJournal {
         .map_err(|error| PublishError::PublishedButNotDurable(io::Error::other(error)))?;
         self.finish_transition_intent()?;
         Ok(updated)
+    }
+
+    fn require_no_result_publication_intent(&self) -> Result<(), PublishError> {
+        if self
+            .result_publication_intent()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .is_some()
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "unresolved result publication intent; retain authority",
+            )));
+        }
+        Ok(())
     }
 
     fn publish_transition_intent(&self, intent: &TransitionIntent) -> Result<(), PublishError> {
@@ -2660,6 +2676,116 @@ mod tests {
         drop(journal);
         let journal = unsafe { ProtectedJournal::open(&root) }?;
         assert_eq!(journal.result_publication_receipts()?.len(), 2);
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unresolved_result_intent_fences_normal_authorized_and_recovery_transitions()
+    -> std::io::Result<()> {
+        use super::{
+            OneShotTransitionAuthorizer, ProtectedJournal, ResultPublicationIntent, State,
+        };
+        use std::os::unix::fs::MetadataExt;
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::unresolved_result_intent_fences_normal_authorized_and_recovery_transitions",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.initialize(&record()) }.map_err(std::io::Error::other)?;
+        let output = parent.path().join("output");
+        std::fs::create_dir(&output)?;
+        std::fs::write(output.join("result"), b"image")?;
+        let destination = std::fs::File::open(&output)?;
+        let image = std::fs::File::open(output.join("result"))?;
+        let directory = destination.metadata()?;
+        let metadata = image.metadata()?;
+        let intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: "0123456789abcdef0123456789abcdef".into(),
+            position: journal.head_position()?.unwrap(),
+            staged_name: "stage".into(),
+            result_name: "result".into(),
+            destination_device: directory.dev(),
+            destination_inode: directory.ino(),
+            image_device: metadata.dev(),
+            image_inode: metadata.ino(),
+        };
+        unsafe { journal.persist_result_publication_intent(&intent) }
+            .map_err(std::io::Error::other)?;
+        assert!(matches!(
+            unsafe { journal.append(State::Active) },
+            Err(super::PublishError::PublishedButNotDurable(_))
+        ));
+        let mut called = false;
+        let mut authorizer = OneShotTransitionAuthorizer::new(|_| {
+            called = true;
+            Ok(())
+        });
+        assert!(unsafe { journal.append_authorized_once(State::Active, &mut authorizer) }.is_err());
+        assert!(!called);
+        assert!(unsafe { journal.append_recovery(State::Preparing) }.is_err());
+        assert_eq!(journal.head_position()?.as_ref(), Some(&intent.position));
+        assert_eq!(journal.result_publication_intent()?.as_ref(), Some(&intent));
+        drop(journal);
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        assert!(unsafe { journal.append(State::Active) }.is_err());
+        unsafe { journal.complete_result_publication(&intent, &destination, &image) }
+            .map_err(std::io::Error::other)?;
+        std::fs::write(root.join("result-publication-intent.json"), b"malformed")?;
+        let mut malformed_authorizer = OneShotTransitionAuthorizer::new(|_| {
+            panic!("malformed intent must block authorization")
+        });
+        assert!(matches!(
+            unsafe { journal.append_authorized_once(State::Active, &mut malformed_authorizer) },
+            Err(super::PublishError::PublishedButNotDurable(_))
+        ));
+        std::fs::remove_file(root.join("result-publication-intent.json"))?;
+        let mut racing_authorizer = OneShotTransitionAuthorizer::new(|_| {
+            unsafe { journal.persist_result_publication_intent(&intent) }
+                .map_err(std::io::Error::other)
+        });
+        assert!(matches!(
+            unsafe { journal.append_authorized_once(State::Active, &mut racing_authorizer) },
+            Err(super::PublishError::PublishedButNotDurable(_))
+        ));
+        assert_eq!(journal.head_position()?.as_ref(), Some(&intent.position));
+        unsafe { journal.complete_result_publication(&intent, &destination, &image) }
+            .map_err(std::io::Error::other)?;
+        unsafe { journal.append(State::Active) }.map_err(std::io::Error::other)?;
+
+        let recovery_root = parent.path().join("recovery-journal");
+        std::fs::create_dir(&recovery_root)?;
+        std::fs::create_dir(recovery_root.join("entries"))?;
+        std::fs::create_dir(recovery_root.join("staging"))?;
+        std::fs::write(recovery_root.join("lock"), b"")?;
+        let recovery = unsafe { ProtectedJournal::open(&recovery_root) }?;
+        unsafe { recovery.initialize(&record()) }.map_err(std::io::Error::other)?;
+        unsafe { recovery.append(State::PreparingFailed) }.map_err(std::io::Error::other)?;
+        let mut recovery_intent = intent.clone();
+        recovery_intent.publication_id = "fedcba9876543210fedcba9876543210".into();
+        recovery_intent.position = recovery.head_position()?.unwrap();
+        unsafe { recovery.persist_result_publication_intent(&recovery_intent) }
+            .map_err(std::io::Error::other)?;
+        assert!(matches!(
+            unsafe { recovery.append_recovery(State::Preparing) },
+            Err(super::PublishError::PublishedButNotDurable(_))
+        ));
+        assert_eq!(
+            recovery.head_position()?.as_ref(),
+            Some(&recovery_intent.position)
+        );
+        unsafe { recovery.complete_result_publication(&recovery_intent, &destination, &image) }
+            .map_err(std::io::Error::other)?;
+        unsafe { recovery.append_recovery(State::Preparing) }.map_err(std::io::Error::other)?;
         run.finish()
     }
 
