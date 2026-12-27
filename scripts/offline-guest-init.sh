@@ -330,6 +330,9 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_NESTED_MONITORED_EXEC=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_EXEC_FAILURE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
         grep -q "^GUARDED_NESTED_RELEASE_FAILURE_RETAINED=passed$" /tmp/guarded-observer.log || result=1
+        for case in success release-failure observe-failure invalid-timeout; do
+            grep -q "^GUARDED_COMPOSED_EXEC_CASE=gated-worker-nested-exec-composed-$case$" /tmp/guarded-observer.log || result=1
+        done
         for case in custodian-death manager-death owner-death worker-death timeout; do
             grep -q "^GUARDED_NESTED_EXEC_CASE=gated-worker-nested-exec-$case$" /tmp/guarded-observer.log || result=1
         done

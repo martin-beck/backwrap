@@ -81,6 +81,13 @@ failed release write cannot be treated as confirmation. The observations are
 sequential, can race later death, and do not authenticate the executable or
 establish initialization, continuous custody, cleanup or full recovery.
 
+A caller-protected composition combines gate observation, one release attempt
+and exec observation under a shared deadline. It reports the failed stage and
+leaves the trace stopped on success or retained for recovery on failure. A
+release error remains ambiguous even when the write might have taken effect.
+The caller still owns authentication, tracing, independent recovery and all
+cleanup; this is not a production command or a complete isolation guarantee.
+
 The caller-protected real owner launch can now retain its launch authority
 while observing a payload outcome, and on observed guardian death transfer the
 same authority to `GuardianOwnerRecovery` and fence the exact owner. A timeout,
