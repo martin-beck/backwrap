@@ -351,6 +351,7 @@ impl<'manager> ManagedWorkspace<'manager> {
     /// Start a manager-owned publication attempt. An error consumes the
     /// attempt because prior I/O and external side effects may be ambiguous.
     /// This initial boundary does not publish an image or establish a receipt.
+    /// An absent durable intent is not proof of completion or authorization.
     ///
     /// # Safety
     /// Authenticate and protect all participants, mount, journal, and paths;
@@ -372,6 +373,16 @@ impl<'manager> ManagedWorkspace<'manager> {
             ));
         }
         let position = self.active_position(cgroup)?;
+        if self
+            .mounted
+            .journal()
+            .result_publication_intent()?
+            .is_some()
+        {
+            return Err(io::Error::other(
+                "unresolved result publication intent requires recovery",
+            ));
+        }
         if cgroup.populated()? {
             return Err(io::Error::other(
                 "result publication requires an empty cgroup",
@@ -480,6 +491,7 @@ impl<'manager> ManagedWorkspace<'manager> {
     /// Retain the completed workspace through the manager-owned journal.
     /// Any failed or interrupted attempt requires independent reconciliation.
     /// This does not establish outcome, quiescence, or recovery authority.
+    /// An absent durable intent is not proof of publication or authorization.
     ///
     /// # Safety
     /// Independently establish the outcome, authenticate all participants and
@@ -507,6 +519,18 @@ impl<'manager> ManagedWorkspace<'manager> {
             ));
         }
         self.finalization_attempted = true;
+        if self
+            .mounted
+            .journal()
+            .result_publication_intent()
+            .map_err(|error| finalization_error(ManagerFinalizationStage::Precheck, error))?
+            .is_some()
+        {
+            return Err(finalization_error(
+                ManagerFinalizationStage::Precheck,
+                io::Error::other("durable result publication intent requires recovery"),
+            ));
+        }
         if self.result_publication != ResultPublicationState::NotStarted {
             return Err(finalization_error(
                 ManagerFinalizationStage::Precheck,
@@ -583,10 +607,21 @@ impl<'manager> ManagedWorkspace<'manager> {
     }
 
     /// Unmount after independently establishing all users have stopped.
+    /// An absent durable intent is not proof of publication or authorization.
     ///
     /// # Safety
     /// The caller must protect the mount and namespace and stop all users.
     pub unsafe fn unmount(&mut self) -> io::Result<()> {
+        if self
+            .mounted
+            .journal()
+            .result_publication_intent()?
+            .is_some()
+        {
+            return Err(io::Error::other(
+                "durable result publication intent requires recovery",
+            ));
+        }
         if self.result_publication != ResultPublicationState::NotStarted {
             return Err(io::Error::other(
                 "result publication remains unresolved; retain authority",
@@ -1006,6 +1041,12 @@ mod tests {
             "publication-drop",
             "publication-panic",
             "publication-wrong-cgroup",
+            "publication-durable-begin",
+            "publication-durable-unmount",
+            "publication-durable-finalize",
+            "publication-malformed-begin",
+            "publication-malformed-unmount",
+            "publication-malformed-finalize",
         ] {
             let parent = tempfile::Builder::new()
                 .prefix("manager-finalize-")
@@ -1159,6 +1200,38 @@ mod tests {
                     }
                     "publication-wrong-cgroup" => {
                         assert!(unsafe { mounted.begin_result_publication(&other) }.is_err());
+                    }
+                    scenario
+                        if scenario.starts_with("publication-durable-")
+                            || scenario.starts_with("publication-malformed-") =>
+                    {
+                        let bytes = if scenario.starts_with("publication-durable-") {
+                            serde_json::to_vec(
+                                &crate::transaction_record::ResultPublicationIntent {
+                                    version: 1,
+                                    publication_id: "0123456789abcdef0123456789abcdef".into(),
+                                    position: mounted.mounted.journal().head_position()?.unwrap(),
+                                    staged_name: "stage".into(),
+                                    result_name: "result".into(),
+                                    destination_device: 1,
+                                    destination_inode: 1,
+                                    image_device: 1,
+                                    image_inode: 2,
+                                },
+                            )?
+                        } else {
+                            b"malformed".to_vec()
+                        };
+                        std::fs::write(journal_path.join("result-publication-intent.json"), bytes)?;
+                        if scenario.ends_with("-begin") {
+                            assert!(unsafe { mounted.begin_result_publication(&group) }.is_err());
+                        } else if scenario.ends_with("-unmount") {
+                            assert!(unsafe { mounted.unmount() }.is_err());
+                        } else {
+                            assert!(
+                                unsafe { mounted.finalize_retained_once(&group, true) }.is_err()
+                            );
+                        }
                     }
                     _ => unreachable!(),
                 }
