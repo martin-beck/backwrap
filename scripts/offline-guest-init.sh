@@ -141,6 +141,12 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         result=$?
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --exact transaction_record::tests::transferred_retained_journal_reconciles_interrupted_transition --nocapture > /tmp/retained-transition.log 2>&1 || result=$?
+        cat /tmp/retained-transition.log
+        grep -q "^test transaction_record::tests::transferred_retained_journal_reconciles_interrupted_transition ... ok$" /tmp/retained-transition.log || result=1
+        grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/retained-transition.log || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
         mkdir /btrfs/identity-test || result=$?
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs/identity-test /identity-test --exact storage_snapshot::tests::btrfs_snapshot_retains_tree_and_rejects_nested_subvolume --ignored --nocapture || result=$?
     fi
