@@ -1134,6 +1134,35 @@ impl ProtectedJournal {
         }
     }
 
+    /// Adopt a retained journal bundle only if all pinned objects still match
+    /// the protected root. A rejected bundle is returned with its lock held.
+    ///
+    /// # Safety
+    /// Meet all `adopt_lock` requirements, authenticate the bundle and its
+    /// sender, and independently fence every possible writer. Matching file
+    /// identities neither proves lock ownership nor authorizes recovery.
+    pub unsafe fn adopt_retained(
+        root: &Path,
+        bundle: RetainedJournalDescriptors,
+    ) -> Result<Self, Box<RetainedJournalAdoptionError>> {
+        let result = (|| -> io::Result<Self> {
+            bundle.verify_association()?;
+            let lock = bundle.lock.as_fd().try_clone_to_owned()?;
+            let journal =
+                unsafe { Self::adopt_lock(root, lock) }.map_err(|failure| failure.error)?;
+            if !crate::overlay_mount::same_live_directory(&bundle.root, &journal.root_fd)?
+                || !crate::overlay_mount::same_live_directory(&bundle.entries, &journal.entries_fd)?
+                || !crate::overlay_mount::same_live_directory(&bundle.staging, &journal.staging_fd)?
+            {
+                return Err(io::Error::other("retained journal root does not match"));
+            }
+            bundle.verify_association()?;
+            journal.verify_observed_directories()?;
+            Ok(journal)
+        })();
+        result.map_err(|error| Box::new(RetainedJournalAdoptionError { error, bundle }))
+    }
+
     unsafe fn open_with_lock(
         root: &Path,
         inherited: Option<std::os::fd::OwnedFd>,
@@ -5170,6 +5199,81 @@ mod tests {
         assert!(unsafe { ProtectedJournal::open(&root) }.is_err());
         drop(descriptors);
         assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
+        run.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_bundle_adoption_rejects_replacements_and_preserves_lock() -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "transaction_record::tests::retained_bundle_adoption_rejects_replacements_and_preserves_lock",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        for component in ["root", "entries", "staging", "lock"] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.initialize(&record()) }.map_err(io::Error::other)?;
+            let bundle = journal.duplicate_for_custodian()?;
+            drop(journal);
+
+            let path = if component == "root" {
+                root.clone()
+            } else {
+                root.join(component)
+            };
+            let saved = parent.path().join("saved");
+            std::fs::rename(&path, &saved)?;
+            if component == "lock" {
+                std::fs::write(&path, b"")?;
+            } else {
+                std::fs::create_dir(&path)?;
+                if component == "root" {
+                    std::fs::create_dir(path.join("entries"))?;
+                    std::fs::create_dir(path.join("staging"))?;
+                    std::fs::write(path.join("lock"), b"")?;
+                }
+            }
+            let failure = match unsafe { ProtectedJournal::adopt_retained(&root, bundle) } {
+                Ok(_) => panic!("replacement {component} unexpectedly adopted"),
+                Err(failure) => *failure,
+            };
+            if component == "root" {
+                std::fs::remove_file(path.join("lock"))?;
+                std::fs::remove_dir(path.join("entries"))?;
+                std::fs::remove_dir(path.join("staging"))?;
+            }
+            if component == "lock" {
+                std::fs::remove_file(&path)?;
+            } else {
+                std::fs::remove_dir(&path)?;
+            }
+            std::fs::rename(&saved, &path)?;
+            assert_eq!(
+                unsafe { ProtectedJournal::open(&root) }
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let recovered = unsafe { ProtectedJournal::adopt_retained(&root, failure.bundle) }
+                .map_err(|failure| failure.error)?;
+            assert_eq!(recovered.head()?, Some(record()));
+            assert_eq!(
+                unsafe { recovered.append(State::Active) }
+                    .map_err(io::Error::other)?
+                    .state,
+                State::Active
+            );
+            drop(recovered);
+            assert!(unsafe { ProtectedJournal::open(&root) }.is_ok());
+        }
         run.finish()
     }
 
