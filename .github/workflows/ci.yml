@@ -14,4 +14,5 @@ jobs:
           components: rustfmt, clippy
       - run: |
           scratch=$(mktemp -d)
+          trap 'rmdir -- "$scratch" || true' EXIT
           BACKWRAP_DEV_SCRATCH_ROOT="$scratch" python3 scripts/dev-check.py
