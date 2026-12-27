@@ -114,6 +114,16 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         if [ "$result" -eq 0 ]; then echo "JOURNAL_AUTHORIZATION_IDENTITY=passed"; fi
     fi
     if [ "$result" -eq 0 ]; then
+        for test in result_completion_faults_preserve_reconcilable_evidence result_completion_retains_intent_until_synced_receipt_and_reopens result_completion_recovers_after_process_exit_post_unlink result_completion_supports_multiple_results_at_distinct_journal_heads; do
+            TMPDIR=/btrfs /identity-test --exact "transaction_record::tests::$test" --nocapture > "/tmp/$test.log" 2>&1 || result=$?
+            cat "/tmp/$test.log"
+            grep -q "^test transaction_record::tests::$test ... ok$" "/tmp/$test.log" || result=1
+            grep -q "^test result: ok. 1 passed; 0 failed;" "/tmp/$test.log" || result=1
+            [ "$result" -eq 0 ] || break
+        done
+        if [ "$result" -eq 0 ]; then echo "RESULT_COMPLETION_BTRFS_TESTS=passed"; fi
+    fi
+    if [ "$result" -eq 0 ]; then
         BACKWRAP_BTRFS_TEST_PARENT=/btrfs /identity-test --exact recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence --ignored --nocapture > /tmp/journal-layout.log 2>&1 || result=$?
         cat /tmp/journal-layout.log
         grep -q "^test recovery_journal::tests::btrfs_guest_layout_and_sync_failure_preserve_evidence ... ok$" /tmp/journal-layout.log || result=1
