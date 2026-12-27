@@ -708,6 +708,13 @@ if [ "$result" -eq 0 ]; then
     grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-live-writer-test.log || result=1
 fi
 if [ "$result" -eq 0 ]; then
+    BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_recovers_verified_result_after_fencing --nocapture > /tmp/guardian-result-recovery-test.log 2>&1 || result=$?
+    cat /tmp/guardian-result-recovery-test.log
+    grep -q "^test supervisor_recovery::tests::guardian_owner_recovers_verified_result_after_fencing ... ok$" /tmp/guardian-result-recovery-test.log || result=1
+    grep -q "^FENCED_RESULT_PUBLICATION_RECOVERY=passed$" /tmp/guardian-result-recovery-test.log || result=1
+    grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guardian-result-recovery-test.log || result=1
+fi
+if [ "$result" -eq 0 ]; then
     BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact supervisor_recovery::tests::guardian_owner_recovers_after_uncertain_intent_removal --nocapture > /tmp/guardian-absent-intent-test.log 2>&1 || result=$?
     cat /tmp/guardian-absent-intent-test.log
     grep -q "^test supervisor_recovery::tests::guardian_owner_recovers_after_uncertain_intent_removal ... ok$" /tmp/guardian-absent-intent-test.log || result=1
