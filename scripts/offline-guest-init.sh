@@ -313,6 +313,9 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^CUSTODIAN_KNOWN_WRITERS_FENCED=passed$" /tmp/guarded-active-launcher-death.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
+        BACKWRAP_DEATH_SEPARATE_OWNER=1 BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock --nocapture > /tmp/guarded-separate-owner.log 2>&1 || result=$?
+        cat /tmp/guarded-separate-owner.log
+        grep -q "^GUARDED_SEPARATE_OWNER_RETAINS_REAL_HANDOFF=passed$" /tmp/guarded-separate-owner.log || result=1
         BACKWRAP_DEATH_EXPECT_PARTIAL=1 BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock --nocapture > /tmp/guarded-launcher-partial.log 2>&1 || result=$?
         cat /tmp/guarded-launcher-partial.log
         grep -q "^test manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock ... ok$" /tmp/guarded-launcher-partial.log || result=1

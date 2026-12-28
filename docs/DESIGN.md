@@ -1630,6 +1630,17 @@ Failure retains the journal handle and consumes the attempt. The caller must
 authenticate the head and bundle, fence all writers, resolve prior ambiguities,
 and retain another recovery owner; the handoff and resulting record alone do
 not establish restart safety or authorize cleanup.
+
+An experimental separate recovery-owner process can be started before the
+custodian, receive its pidfd through a private setup channel, and retain a
+validated journal, cgroup and writer bundle after a fenced handoff. It continues
+waiting across ordinary polling timeouts and reports observed custodian death
+while retaining the bundle. Guest tests exercise delayed handoff and death with
+real descriptors. These status bytes are observations only: private sockets
+and credentials do not authenticate hostile same-user or privileged peers,
+the owner is not independently supervised, and writer exclusion, restart and
+mount quiescence are not established. This process is not a production launcher
+and cannot authorize payload execution, reconciliation, rollback or cleanup.
 Another controlled guest test leaves the journal preparing and the exec event
 unacknowledged, observes an actual payload marker, kills the watchdog, and
 records ExecutionUnknown. It demonstrates the release-to-publication gap,

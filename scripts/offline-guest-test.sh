@@ -115,6 +115,9 @@ fi
 if [ -n "${BACKWRAP_RECOVERY_CUSTODIAN:-}" ]; then
     cp "$BACKWRAP_RECOVERY_CUSTODIAN" "$root/backwrap-recovery-custodian"
 fi
+: "${BACKWRAP_RECOVERY_OWNER:?set BACKWRAP_RECOVERY_OWNER to the built recovery owner binary}"
+[ -x "$BACKWRAP_RECOVERY_OWNER" ] || exit 1
+cp "$BACKWRAP_RECOVERY_OWNER" "$root/backwrap-recovery-owner"
 if [ -n "${BACKWRAP_MANAGER_CUSTODY_TEST:-}" ]; then
     cp "$BACKWRAP_MANAGER_CUSTODY_TEST" "$root/manager-custody-test"
 fi
