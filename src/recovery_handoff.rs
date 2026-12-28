@@ -1170,6 +1170,15 @@ mod tests {
                 .stdout(std::process::Stdio::null());
             unsafe {
                 command.pre_exec(move || {
+                    if libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
                     for fd in inherited {
                         if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                             return Err(io::Error::last_os_error());
@@ -1245,6 +1254,15 @@ mod tests {
                 .stdout(std::process::Stdio::null());
             unsafe {
                 command.pre_exec(move || {
+                    if libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
                     for fd in inherited {
                         if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                             return Err(io::Error::last_os_error());
@@ -1303,6 +1321,15 @@ mod tests {
             .stdout(std::process::Stdio::null());
         unsafe {
             command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 for fd in inherited {
                     if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                         return Err(io::Error::last_os_error());

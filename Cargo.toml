@@ -42,6 +42,10 @@ path = "src/bin/manager_observer.rs"
 name = "backwrap-recovery-custodian"
 path = "src/bin/recovery_custodian.rs"
 
+[[bin]]
+name = "backwrap-recovery-owner"
+path = "src/bin/recovery_owner.rs"
+
 [[test]]
 name = "landlock_fixture_child"
 path = "tests/support/landlock_fixture_child.rs"

@@ -248,16 +248,46 @@ fn launcher(nested: bool, active: bool) -> io::Result<()> {
     }
     let status_listener = UnixListener::bind(root.join("custodian-status.sock"))?;
     status_listener.set_nonblocking(true)?;
+    let separate_owner = std::env::var_os("BACKWRAP_DEATH_SEPARATE_OWNER").is_some();
+    let mut recovery_owner = if separate_owner {
+        Some(unsafe {
+            crate::recovery_owner::RecoveryOwnerProcess::spawn(
+                Path::new("/backwrap-recovery-owner"),
+                &journal_path,
+                NONCE,
+                Duration::from_secs(1),
+            )
+        }?)
+    } else {
+        None
+    };
+    let mut recovery_owner_cleanup = None;
+    let recovery_endpoint = recovery_owner
+        .as_ref()
+        .map_or(&recovery, |owner| owner.handoff());
     unsafe {
         guarded.retain_custodian_with_recovery_once(
             Path::new("/backwrap-recovery-custodian"),
             &status_listener,
-            &recovery,
+            recovery_endpoint,
             NONCE,
             Duration::from_secs(8),
         )
     }?;
     guarded.custodian_monitor_live()?;
+    if let Some(owner) = &mut recovery_owner {
+        let owner_id = unsafe { crate::pidfd_lifecycle::ChildIdentity::open(owner.child_mut()) }?
+            .as_fd()
+            .try_clone_to_owned()?;
+        recovery_owner_cleanup = Some(StopOnDrop(vec![owner_id]));
+        let identity = guarded
+            .custodian_identity()
+            .ok_or_else(|| io::Error::other("custodian missing"))?;
+        owner.set_custodian(&identity.try_clone_to_owned()?)?;
+        if owner.status()? != b"R"[0] {
+            return Err(io::Error::other("owner setup unresolved"));
+        }
+    }
     let payload = if nested {
         unsafe {
             guarded.retain_nested_gated_worker_with_args_once(
@@ -383,6 +413,14 @@ fn launcher(nested: bool, active: bool) -> io::Result<()> {
             .to_string()
             .as_bytes(),
     )?;
+    if let Some(owner) = &mut recovery_owner {
+        crate::supervisor_transfer::send_descriptor(
+            &channel,
+            unsafe { crate::pidfd_lifecycle::ChildIdentity::open(owner.child_mut())? }.as_fd(),
+        )?;
+        crate::supervisor_transfer::send_descriptor(&channel, owner.duplicate_status()?.as_fd())?;
+        channel.send(owner.child_mut().id().to_string().as_bytes())?;
+    }
     if nested {
         crate::supervisor_transfer::send_descriptor(
             &channel,
@@ -396,7 +434,14 @@ fn launcher(nested: bool, active: bool) -> io::Result<()> {
     channel.send(b"R")?;
     loop {
         std::thread::park();
-        std::hint::black_box((&guarded, &payload, &owner_channel, &owner_peer));
+        std::hint::black_box((
+            &guarded,
+            &payload,
+            &owner_channel,
+            &owner_peer,
+            &recovery_owner,
+            &recovery_owner_cleanup,
+        ));
     }
 }
 
@@ -509,6 +554,28 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
         .map_err(io::Error::other)?
         .parse()
         .map_err(io::Error::other)?;
+    let separate_owner = std::env::var_os("BACKWRAP_DEATH_SEPARATE_OWNER").is_some();
+    let mut owner_status = None;
+    let owner_pid = if separate_owner {
+        identities
+            .0
+            .push(crate::supervisor_transfer::receive(&channel)?);
+        let status_fd = crate::supervisor_transfer::receive_descriptor_retaining(&channel)
+            .map_err(|error| error.error)?;
+        let status = UnixDatagram::from(status_fd);
+        status.set_read_timeout(Some(Duration::from_secs(10)))?;
+        owner_status = Some(status);
+        let mut bytes = [0; 32];
+        let count = channel.recv(&mut bytes)?;
+        Some(
+            std::str::from_utf8(&bytes[..count])
+                .map_err(io::Error::other)?
+                .parse::<u32>()
+                .map_err(io::Error::other)?,
+        )
+    } else {
+        None
+    };
     if nested {
         identities
             .0
@@ -539,6 +606,9 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             .kind(),
         io::ErrorKind::WouldBlock
     );
+    if separate_owner {
+        std::thread::sleep(Duration::from_millis(2200));
+    }
     launcher.0.kill()?;
     let status = launcher.0.wait()?;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
@@ -589,6 +659,61 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     wait_pidfd(&identities.0[4], Duration::from_secs(10))?;
     wait_pidfd(&identities.0[5], Duration::from_secs(10))?;
     eprintln!("CUSTODIAN_KNOWN_WRITERS_FENCED=passed");
+    if let Some(owner_pid) = owner_pid {
+        let status = owner_status
+            .as_ref()
+            .ok_or_else(|| io::Error::other("owner status missing"))?;
+        let mut observed = [0];
+        if status.recv(&mut observed)? != 1 || observed != *b"O" {
+            return Err(io::Error::other("owner handoff observation missing"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let paths = [
+            root.path().join("journal"),
+            root.path().join("journal/entries"),
+            root.path().join("journal/staging"),
+        ];
+        loop {
+            let retained = std::fs::read_dir(format!("/proc/{owner_pid}/fd"))?
+                .filter_map(|entry| {
+                    entry
+                        .ok()
+                        .and_then(|entry| std::fs::metadata(entry.path()).ok())
+                })
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+                .collect::<Vec<_>>();
+            if paths.iter().all(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|metadata| retained.contains(&(metadata.dev(), metadata.ino())))
+            }) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("separate owner did not retain journal"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(2200));
+        stop_pidfd(&identities.0[1])?;
+        wait_pidfd(&identities.0[1], Duration::from_secs(10))?;
+        if status.recv(&mut observed)? != 1 || observed != *b"D" {
+            return Err(io::Error::other(
+                "owner custodian-death observation missing",
+            ));
+        }
+        assert_eq!(
+            unsafe { ProtectedJournal::open(&root.path().join("journal")) }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        stop_pidfd(&identities.0[6])?;
+        wait_pidfd(&identities.0[6], Duration::from_secs(10))?;
+        assert!(unsafe { ProtectedJournal::open(&root.path().join("journal")) }.is_ok());
+        eprintln!("GUARDED_SEPARATE_OWNER_RETAINS_REAL_HANDOFF=passed");
+        return Ok(());
+    }
     let observed = match unsafe {
         crate::recovery_handoff::receive_checked_fenced(
             &recovery,
