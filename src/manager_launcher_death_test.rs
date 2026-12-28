@@ -423,6 +423,7 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
         )?;
     let (channel, child_channel) = UnixDatagram::pair()?;
     let (recovery, child_recovery) = UnixDatagram::pair()?;
+    crate::supervisor_transfer::enable_kernel_sender_credentials(&recovery)?;
     channel.set_read_timeout(Some(Duration::from_secs(45)))?;
     let raw = child_channel.as_raw_fd();
     let recovery_raw = child_recovery.as_raw_fd();
@@ -579,9 +580,14 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     wait_pidfd(&identities.0[4], Duration::from_secs(10))?;
     wait_pidfd(&identities.0[5], Duration::from_secs(10))?;
     eprintln!("CUSTODIAN_KNOWN_WRITERS_FENCED=passed");
-    let received =
-        unsafe { crate::recovery_handoff::receive(&recovery, NONCE, Duration::from_secs(10)) }
-            .map_err(|error| error.error)?;
+    let observed = unsafe {
+        crate::recovery_handoff::receive_observed(&recovery, NONCE, Duration::from_secs(10))
+    }
+    .map_err(|error| error.error)?;
+    assert_eq!(observed.sender.pid, custodian_pid as libc::pid_t);
+    assert_eq!(observed.sender.uid, unsafe { libc::geteuid() });
+    let received = observed.descriptors;
+    eprintln!("GUARDED_RECOVERY_SENDER_OBSERVED=passed");
     assert_eq!(received.inspect_pending_transition()?, None);
     let [received_root, received_entries, received_staging, _] = received.as_fds();
     for (fd, path) in [received_root, received_entries, received_staging]
