@@ -677,6 +677,36 @@ mod tests {
     use super::*;
     use std::os::fd::AsFd;
 
+    fn wait_for_journal_unlock(root: &std::path::Path, timeout: Duration) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match unsafe { crate::transaction_record::ProtectedJournal::open(root) } {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[test]
+    fn journal_unlock_wait_rejects_retained_lock() -> io::Result<()> {
+        let (parent, journal) = journal()?;
+        let root = parent.path().join("journal");
+        assert_eq!(
+            wait_for_journal_unlock(&root, Duration::from_millis(30))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(journal);
+        wait_for_journal_unlock(&root, Duration::from_secs(5))
+    }
+
     #[test]
     fn checked_handoff_requires_live_matching_sender_and_retains_rejections() -> io::Result<()> {
         let (_parent, journal) = journal()?;
@@ -1216,7 +1246,7 @@ mod tests {
         }
         drop(bundle);
         drop(journal);
-        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&root_path) }.is_ok());
+        wait_for_journal_unlock(&root_path, Duration::from_secs(5))?;
         Ok(())
     }
 
@@ -1372,7 +1402,8 @@ mod tests {
         );
         crate::recovery_supervision::send_kill(&receiver.0)?;
         crate::recovery_supervision::wait_exited(&receiver.0, Duration::from_secs(3))?;
-        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&root_path) }.is_ok());
+        drop(sender);
+        wait_for_journal_unlock(&root_path, Duration::from_secs(5))?;
         Ok(())
     }
 

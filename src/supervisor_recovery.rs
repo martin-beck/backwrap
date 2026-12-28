@@ -315,7 +315,7 @@ pub unsafe fn decide_nested_gate_release(
 #[must_use = "retain the worker and clean it up before discarding recovery state"]
 pub struct GatedWorker {
     pub child: Child,
-    pub gate: std::fs::File,
+    pub gate: Option<std::fs::File>,
     pub channel: std::os::unix::net::UnixStream,
     pub transfer: std::os::unix::net::UnixDatagram,
     identity: Option<crate::pidfd_lifecycle::ChildIdentity>,
@@ -598,7 +598,7 @@ unsafe fn spawn_gated_worker_with(
     drop((reader, child_channel, child_transfer));
     let mut worker = GatedWorker {
         child,
-        gate: writer,
+        gate: Some(writer),
         channel: parent,
         transfer,
         identity: None,
@@ -972,7 +972,11 @@ pub(crate) unsafe fn observe_nested_helper_ready(
             "invalid nested readiness",
         ));
     }
-    let expected = worker.gate.metadata()?;
+    let expected = worker
+        .gate
+        .as_ref()
+        .ok_or_else(|| io::Error::other("gate transferred"))?
+        .metadata()?;
     unsafe { verify_helper_gate(expected_pid, gate_fd, &expected) }?;
     Ok(gate_fd)
 }
@@ -1049,7 +1053,11 @@ pub(crate) unsafe fn observe_helper_ready(
             "invalid helper readiness",
         ));
     }
-    let expected = worker.gate.metadata()?;
+    let expected = worker
+        .gate
+        .as_ref()
+        .ok_or_else(|| io::Error::other("gate transferred"))?
+        .metadata()?;
     unsafe { verify_worker_tracer(expected_pid, worker.child.id())? };
     unsafe { verify_helper_gate(expected_pid, gate_fd, &expected) }
 }
@@ -2392,7 +2400,7 @@ pub unsafe fn run_watchdog_with_event(
             return cleanup.and(Err(error));
         }
     };
-    let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+    let mut gate = crate::supervisor_gate::Gate::new(worker.gate.expect("gate retained"));
     let gate_identity = match gate.writer().expect("new gate owns its writer").metadata() {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -2509,7 +2517,7 @@ pub unsafe fn run_nested_watchdog_with_event(
             ));
         }
     };
-    let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+    let mut gate = crate::supervisor_gate::Gate::new(worker.gate.expect("gate retained"));
     let mut phase = "setup";
     let mut observer = None;
     let operation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
@@ -6398,7 +6406,7 @@ mod tests {
             let (mut reader, gate) = crate::supervisor::create_gate().unwrap();
             let mut worker = super::GatedWorker {
                 child: std::process::Command::new("/bin/true").spawn().unwrap(),
-                gate,
+                gate: Some(gate),
                 channel,
                 transfer,
                 identity: None,
@@ -6486,7 +6494,7 @@ mod tests {
             let child = Command::new("/bin/true").spawn().unwrap();
             let mut worker = Worker(super::GatedWorker {
                 child,
-                gate,
+                gate: Some(gate),
                 channel,
                 transfer,
                 identity: None,
@@ -8699,7 +8707,8 @@ mod tests {
                 unsafe { receive_helper_identity(&cgroup, &mut worker, Duration::from_secs(3)) }
                     .unwrap();
             if release {
-                let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+                let mut gate =
+                    crate::supervisor_gate::Gate::new(worker.gate.expect("gate retained"));
                 crate::supervisor_gate::decide_release(
                     &mut gate,
                     &worker.channel,
@@ -8949,7 +8958,7 @@ mod tests {
         let (identity, helper_pid) =
             unsafe { receive_helper_identity(&cgroup, &mut worker, Duration::from_secs(3)) }
                 .unwrap();
-        let mut gate = crate::supervisor_gate::Gate::new(worker.gate);
+        let mut gate = crate::supervisor_gate::Gate::new(worker.gate.expect("gate retained"));
         crate::supervisor_gate::decide_release(
             &mut gate,
             &worker.channel,

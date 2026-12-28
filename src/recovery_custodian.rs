@@ -8,7 +8,7 @@
 use std::io;
 use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -23,6 +23,7 @@ use crate::supervisor_recovery::validate_owner_pidfd;
 pub struct CustodianProcess {
     child: Child,
     channel: Option<UnixStream>,
+    gate_transfer: Option<UnixDatagram>,
 }
 
 /// A failure after spawn returns the child and channel instead of discarding them.
@@ -362,6 +363,11 @@ impl CustodianProcess {
         }
         let (channel, child_channel) =
             UnixStream::pair().map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let gate_pair = if additional.is_some() {
+            Some(UnixDatagram::pair().map_err(|error| Box::new(StartError::BeforeSpawn(error)))?)
+        } else {
+            None
+        };
         channel
             .set_read_timeout(Some(timeout))
             .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
@@ -400,6 +406,17 @@ impl CustodianProcess {
             validate_distinct_identities(&identities)
                 .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
             raw.extend(additional.iter().map(|fd| fd.as_raw_fd()));
+        }
+        if let Some((_, child_gate_transfer)) = &gate_pair {
+            raw.push(child_gate_transfer.as_raw_fd());
+        }
+        if let Some((parent_gate_transfer, _)) = &gate_pair {
+            parent_gate_transfer
+                .set_read_timeout(Some(timeout))
+                .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+            parent_gate_transfer
+                .set_write_timeout(Some(timeout))
+                .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
         }
         let mut preserve = raw.clone();
         preserve.sort_unstable();
@@ -453,6 +470,7 @@ impl CustodianProcess {
         let process = Self {
             child,
             channel: Some(channel),
+            gate_transfer: gate_pair.map(|(parent, _)| parent),
         };
         let mut ready = [0];
         let received = process
@@ -506,6 +524,47 @@ impl CustodianProcess {
         Ok(control)
     }
 
+    /// Transfer the gate over the private owner-supervisor channel.
+    /// The caller must drop every local writer regardless of this outcome.
+    pub(crate) fn transfer_gate(&self, gate: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+        let transfer = self
+            .gate_transfer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("supervisor gate transfer unavailable"))?;
+        crate::supervisor_transfer::send_descriptor(transfer, gate)?;
+        let mut acknowledgement = [0];
+        if receive_gate_ack(transfer, &mut acknowledgement)? != 1 || acknowledgement != *b"A" {
+            return Err(io::Error::other(
+                "supervisor gate transfer not acknowledged",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ask the supervisor to consume its retained gate exactly once.
+    /// A failed or missing acknowledgement leaves the release outcome unknown.
+    pub(crate) fn request_gate_release(&self) -> io::Result<()> {
+        let transfer = self
+            .gate_transfer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("supervisor gate transfer unavailable"))?;
+        if transfer.send(b"G")? != 1 {
+            return Err(io::Error::other("supervisor release request failed"));
+        }
+        let mut acknowledgement = [0];
+        if receive_gate_ack(transfer, &mut acknowledgement)? != 1 || acknowledgement != *b"G" {
+            return Err(io::Error::other("supervisor release outcome unknown"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revoke_gate_request_channel(&self) -> io::Result<()> {
+        self.gate_transfer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("supervisor gate transfer unavailable"))?
+            .shutdown(std::net::Shutdown::Both)
+    }
+
     /// Monitor the exact child without transferring wait ownership. The caller
     /// must keep the child unreaped and prevent competing waiters while opening.
     ///
@@ -515,6 +574,22 @@ impl CustodianProcess {
     pub unsafe fn identity(&self) -> io::Result<crate::pidfd_lifecycle::ChildIdentity> {
         // SAFETY: the caller provides exclusive wait ownership.
         unsafe { crate::pidfd_lifecycle::ChildIdentity::open(&self.child) }
+    }
+}
+
+fn receive_gate_ack(transfer: &UnixDatagram, acknowledgement: &mut [u8; 1]) -> io::Result<usize> {
+    let length = unsafe {
+        libc::recv(
+            transfer.as_raw_fd(),
+            acknowledgement.as_mut_ptr().cast(),
+            acknowledgement.len(),
+            libc::MSG_TRUNC,
+        )
+    };
+    if length < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(length as usize)
     }
 }
 
@@ -571,6 +646,7 @@ pub unsafe fn monitor_and_hold(
             timeout,
             Vec::new(),
             false,
+            None,
         )
     }
 }
@@ -587,8 +663,15 @@ unsafe fn monitor_and_hold_with_lock(
     timeout: Duration,
     additional: Vec<OwnedFd>,
     fence_launcher: bool,
+    gate_transfer: Option<UnixDatagram>,
 ) -> ! {
-    let _observed = observe_additional(&channel, identities.each_ref(), &additional, timeout);
+    let _observed = observe_with_gate(
+        &channel,
+        identities.each_ref(),
+        &additional,
+        timeout,
+        gate_transfer.as_ref(),
+    );
     // The launcher must not be able to write after any participant is lost.
     // Terminate it before waiting on other processes or cgroup I/O.
     let launcher_fence = if fence_launcher {
@@ -780,11 +863,53 @@ fn observe(channel: &UnixStream, ids: [&OwnedFd; 5], timeout: Duration) -> io::R
     observe_additional(channel, ids, &[], timeout)
 }
 
+#[cfg(test)]
 fn observe_additional(
     channel: &UnixStream,
     ids: [&OwnedFd; 5],
     additional: &[OwnedFd],
     timeout: Duration,
+) -> io::Result<()> {
+    observe_with_gate(channel, ids, additional, timeout, None)
+}
+
+fn observe_with_gate(
+    channel: &UnixStream,
+    ids: [&OwnedFd; 5],
+    additional: &[OwnedFd],
+    timeout: Duration,
+    gate_transfer: Option<&UnixDatagram>,
+) -> io::Result<()> {
+    observe_with_gate_hook(channel, ids, additional, timeout, gate_transfer, |_| Ok(()))
+}
+
+fn observe_with_gate_hook(
+    channel: &UnixStream,
+    ids: [&OwnedFd; 5],
+    additional: &[OwnedFd],
+    timeout: Duration,
+    gate_transfer: Option<&UnixDatagram>,
+    hook: impl FnMut(&'static str) -> io::Result<()>,
+) -> io::Result<()> {
+    observe_with_gate_hook_using(
+        channel,
+        ids,
+        additional,
+        timeout,
+        gate_transfer,
+        hook,
+        validate_owner_pidfd,
+    )
+}
+
+fn observe_with_gate_hook_using(
+    channel: &UnixStream,
+    ids: [&OwnedFd; 5],
+    additional: &[OwnedFd],
+    timeout: Duration,
+    gate_transfer: Option<&UnixDatagram>,
+    mut hook: impl FnMut(&'static str) -> io::Result<()>,
+    validate: impl Fn(&OwnedFd) -> io::Result<()>,
 ) -> io::Result<()> {
     if timeout.is_zero() || timeout.as_millis() > i32::MAX as u128 {
         return Err(io::Error::new(
@@ -793,7 +918,7 @@ fn observe_additional(
         ));
     }
     for id in ids.into_iter().chain(additional) {
-        validate_owner_pidfd(id)?;
+        validate(id)?;
     }
     channel.set_write_timeout(Some(timeout))?;
     channel.peer_addr()?;
@@ -834,6 +959,15 @@ fn observe_additional(
         events: libc::POLLIN,
         revents: 0,
     }));
+    if let Some(transfer) = gate_transfer {
+        transfer.set_read_timeout(Some(timeout))?;
+        transfer.set_write_timeout(Some(timeout))?;
+        fds.push(libc::pollfd {
+            fd: transfer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
     poll(&mut fds, Duration::ZERO)?;
     if fds.iter().any(signalled) {
         return Err(io::Error::other("identity exited before custody"));
@@ -849,12 +983,89 @@ fn observe_additional(
     if sent != 1 {
         return Err(io::Error::other("custodian readiness failed"));
     }
+    let mut gate = None;
+    let mut transferred = false;
     loop {
         poll(&mut fds, timeout)?;
-        if fds.iter().any(signalled) {
+        let transfer_index = gate_transfer.map(|_| fds.len() - 1);
+        if fds
+            .iter()
+            .enumerate()
+            .any(|(index, fd)| Some(index) != transfer_index && signalled(fd))
+        {
             return Ok(());
         }
+        if let (Some(transfer), Some(index)) = (gate_transfer, transfer_index) {
+            if signalled(&fds[index]) {
+                if fds[index].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    return Err(io::Error::other("supervisor gate channel closed"));
+                }
+                if !transferred {
+                    hook("before-transfer")?;
+                    let descriptor = crate::supervisor_transfer::receive_descriptor(transfer)?;
+                    validate_gate_writer(&descriptor)?;
+                    gate = Some(std::fs::File::from(descriptor));
+                    transferred = true;
+                    hook("before-transfer-ack")?;
+                    if transfer.send(b"A")? != 1 {
+                        return Err(io::Error::other("gate acknowledgement failed"));
+                    }
+                } else {
+                    let mut request = [0];
+                    let length = unsafe {
+                        libc::recv(
+                            transfer.as_raw_fd(),
+                            request.as_mut_ptr().cast(),
+                            request.len(),
+                            libc::MSG_TRUNC,
+                        )
+                    };
+                    if length != 1 || request != *b"G" {
+                        return Err(io::Error::other("invalid supervisor release request"));
+                    }
+                    hook("before-final-poll")?;
+                    poll(&mut fds, Duration::ZERO)?;
+                    if fds
+                        .iter()
+                        .enumerate()
+                        .any(|(i, fd)| i != index && signalled(fd))
+                    {
+                        return Err(io::Error::other(
+                            "participant lost before supervisor release",
+                        ));
+                    }
+                    use std::io::Write;
+                    let mut writer = gate
+                        .take()
+                        .ok_or_else(|| io::Error::other("gate already resolved"))?;
+                    hook("before-gate-write")?;
+                    writer.write_all(b"G")?;
+                    hook("before-release-ack")?;
+                    if transfer.send(b"G")? != 1 {
+                        return Err(io::Error::other("gate release acknowledgement failed"));
+                    }
+                }
+            }
+        }
+        std::hint::black_box(&gate);
     }
+}
+
+fn validate_gate_writer(descriptor: &OwnedFd) -> io::Result<()> {
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(descriptor.as_raw_fd(), metadata.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFIFO
+        || flags & (libc::O_ACCMODE | libc::O_NONBLOCK | libc::O_PATH) != libc::O_WRONLY
+    {
+        return Err(io::Error::other("invalid supervisor gate writer"));
+    }
+    Ok(())
 }
 
 fn signalled(fd: &libc::pollfd) -> bool {
@@ -916,9 +1127,9 @@ pub unsafe fn child_main() -> io::Result<()> {
         })
         .collect::<io::Result<Vec<_>>>()?;
     let owner_supervisor = std::env::var_os("BACKWRAP_OWNER_SUPERVISOR").is_some();
-    if owner_supervisor && values.len() != 13 {
+    if owner_supervisor && values.len() != 14 {
         return Err(io::Error::other(
-            "owner supervisor requires thirteen descriptors",
+            "owner supervisor requires fourteen descriptors",
         ));
     }
     if values.len() < 7
@@ -929,6 +1140,16 @@ pub unsafe fn child_main() -> io::Result<()> {
     {
         return Err(io::Error::other("expected distinct custodian descriptors"));
     }
+    let gate_raw = if owner_supervisor {
+        values.last().copied()
+    } else {
+        None
+    };
+    let gate_transfer = if owner_supervisor {
+        Some(unsafe { UnixDatagram::from_raw_fd(values.pop().expect("count checked")) })
+    } else {
+        None
+    };
     let additional: Vec<OwnedFd> = if owner_supervisor {
         values
             .split_off(11)
@@ -1016,6 +1237,30 @@ pub unsafe fn child_main() -> io::Result<()> {
     }
     for fd in &values {
         if unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            setup_failed = true;
+        }
+    }
+    if let Some(fd) = gate_raw {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            setup_failed = true;
+        }
+    }
+    if let Some(transfer) = &gate_transfer {
+        let mut socket_type: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                transfer.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut socket_type as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        } != 0
+            || length as usize != std::mem::size_of::<libc::c_int>()
+            || socket_type != libc::SOCK_DGRAM
+            || transfer.peer_addr().is_err()
+        {
             setup_failed = true;
         }
     }
@@ -1174,6 +1419,7 @@ pub unsafe fn child_main() -> io::Result<()> {
             Duration::from_secs(30),
             additional,
             owner_supervisor,
+            gate_transfer,
         )
     }
 }
@@ -1432,10 +1678,47 @@ mod tests {
     }
 
     fn child() -> (Process, OwnedFd) {
-        let process = Process(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        unsafe {
+            command.pre_exec(|| {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let process = Process(command.spawn().unwrap());
         let identity = unsafe { ChildIdentity::open(&process.0) }.unwrap();
         let descriptor = identity.as_fd().try_clone_to_owned().unwrap();
         (process, descriptor)
+    }
+
+    fn own_identity() -> OwnedFd {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) as i32 };
+        assert!(fd >= 0);
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    fn waitable_identity() -> OwnedFd {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(fd >= 0);
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    fn signal_waitable(fd: &OwnedFd) {
+        let value = 1u64;
+        assert_eq!(
+            unsafe { libc::write(fd.as_raw_fd(), (&value as *const u64).cast(), 8) },
+            8
+        );
     }
 
     fn child_object_identities(child: &Child) -> io::Result<Vec<(u64, u64, u32)>> {
@@ -1660,6 +1943,311 @@ mod tests {
             wait_child(&mut victim.0).unwrap();
             monitor.join().unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn supervisor_consumes_transferred_gate_and_rejects_repeated_release() {
+        use std::io::Read;
+        let [manager, guardian, launcher, owner, watchdog] =
+            std::array::from_fn(|_| own_identity());
+        let (control, mut peer) = UnixStream::pair().unwrap();
+        let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
+        transfer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let monitor = std::thread::spawn(move || {
+            observe_with_gate(
+                &control,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                &[],
+                Duration::from_secs(1),
+                Some(&supervisor_transfer),
+            )
+        });
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"R");
+        let (mut reader, writer) = crate::supervisor::create_gate().unwrap();
+        crate::supervisor_transfer::send_descriptor(&transfer, writer.as_fd()).unwrap();
+        assert_eq!(transfer.recv(&mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"A");
+        drop(writer);
+        transfer.send(b"G").unwrap();
+        assert_eq!(transfer.recv(&mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"G");
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"G");
+        transfer.send(b"G").unwrap();
+        assert!(monitor.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn supervisor_revokes_transferred_gate_when_launcher_channel_closes() {
+        use std::io::Read;
+        let [manager, guardian, launcher, owner, watchdog] =
+            std::array::from_fn(|_| own_identity());
+        let (control, mut peer) = UnixStream::pair().unwrap();
+        let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
+        transfer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let monitor = std::thread::spawn(move || {
+            observe_with_gate(
+                &control,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                &[],
+                Duration::from_secs(1),
+                Some(&supervisor_transfer),
+            )
+        });
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        let (mut reader, writer) = crate::supervisor::create_gate().unwrap();
+        crate::supervisor_transfer::send_descriptor(&transfer, writer.as_fd()).unwrap();
+        assert_eq!(transfer.recv(&mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"A");
+        drop(writer);
+        drop(peer);
+        monitor.join().unwrap().unwrap();
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn supervisor_rejects_non_gate_descriptor_before_acknowledgement() {
+        use std::io::Read;
+        let [manager, guardian, launcher, owner, watchdog] =
+            std::array::from_fn(|_| own_identity());
+        let (control, mut peer) = UnixStream::pair().unwrap();
+        let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
+        let monitor = std::thread::spawn(move || {
+            observe_with_gate(
+                &control,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                &[],
+                Duration::from_secs(1),
+                Some(&supervisor_transfer),
+            )
+        });
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        let bad = std::fs::File::open("/dev/null").unwrap();
+        crate::supervisor_transfer::send_descriptor(&transfer, bad.as_fd()).unwrap();
+        assert!(monitor.join().unwrap().is_err());
+        transfer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            transfer.recv(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn failed_gate_transfer_or_lost_release_ack_retains_unknown_outcome() {
+        use std::io::Read;
+        for lose_release_ack in [false, true] {
+            let [manager, guardian, launcher, owner, watchdog] =
+                std::array::from_fn(|_| own_identity());
+            let (control, mut peer) = UnixStream::pair().unwrap();
+            let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
+            transfer
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let monitor = std::thread::spawn(move || {
+                observe_with_gate(
+                    &control,
+                    [&manager, &guardian, &launcher, &owner, &watchdog],
+                    &[],
+                    Duration::from_secs(1),
+                    Some(&supervisor_transfer),
+                )
+            });
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            let (mut reader, writer) = crate::supervisor::create_gate().unwrap();
+            crate::supervisor_transfer::send_descriptor(&transfer, writer.as_fd()).unwrap();
+            if lose_release_ack {
+                assert_eq!(transfer.recv(&mut byte).unwrap(), 1);
+                drop(writer);
+                transfer.send(b"G").unwrap();
+                transfer.shutdown(std::net::Shutdown::Read).unwrap();
+                assert_eq!(reader.read(&mut byte).unwrap(), 1);
+                assert_eq!(byte, *b"G");
+            } else {
+                transfer.shutdown(std::net::Shutdown::Both).unwrap();
+                drop(writer);
+            }
+            assert!(monitor.join().unwrap().is_err());
+            assert_eq!(reader.read(&mut byte).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn dead_participant_before_release_revokes_the_transferred_gate() {
+        use std::io::Read;
+        let manager = waitable_identity();
+        let signal = manager.try_clone().unwrap();
+        let [guardian, launcher, owner, watchdog] = std::array::from_fn(|_| own_identity());
+        let (control, mut peer) = UnixStream::pair().unwrap();
+        let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
+        transfer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let monitor = std::thread::spawn(move || {
+            observe_with_gate_hook_using(
+                &control,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                &[],
+                Duration::from_secs(1),
+                Some(&supervisor_transfer),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+        });
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        let (mut reader, writer) = crate::supervisor::create_gate().unwrap();
+        crate::supervisor_transfer::send_descriptor(&transfer, writer.as_fd()).unwrap();
+        assert_eq!(transfer.recv(&mut byte).unwrap(), 1);
+        drop(writer);
+        signal_waitable(&signal);
+        let _ = transfer.send(b"G");
+        let _ = monitor.join().unwrap();
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn oversized_release_request_does_not_open_gate() {
+        use std::io::Read;
+        let [manager, guardian, launcher, owner, watchdog] =
+            std::array::from_fn(|_| own_identity());
+        let (control, mut peer) = UnixStream::pair().unwrap();
+        let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
+        transfer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let monitor = std::thread::spawn(move || {
+            observe_with_gate(
+                &control,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                &[],
+                Duration::from_secs(1),
+                Some(&supervisor_transfer),
+            )
+        });
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        let (mut reader, writer) = crate::supervisor::create_gate().unwrap();
+        crate::supervisor_transfer::send_descriptor(&transfer, writer.as_fd()).unwrap();
+        assert_eq!(transfer.recv(&mut byte).unwrap(), 1);
+        drop(writer);
+        transfer.send(b"Garbage").unwrap();
+        assert!(monitor.join().unwrap().is_err());
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn gate_protocol_failure_boundaries_revoke_or_leave_release_unknown() {
+        use std::io::Read;
+        for stage in [
+            "before-transfer",
+            "before-transfer-ack",
+            "before-final-poll",
+            "before-gate-write",
+            "before-release-ack",
+        ] {
+            let [manager, guardian, launcher, owner, watchdog] =
+                std::array::from_fn(|_| own_identity());
+            let (control, mut peer) = UnixStream::pair().unwrap();
+            let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
+            transfer
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let monitor = std::thread::spawn(move || {
+                observe_with_gate_hook(
+                    &control,
+                    [&manager, &guardian, &launcher, &owner, &watchdog],
+                    &[],
+                    Duration::from_secs(1),
+                    Some(&supervisor_transfer),
+                    |point| {
+                        if point == stage {
+                            Err(io::Error::other("injected boundary failure"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            });
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            let (mut reader, writer) = crate::supervisor::create_gate().unwrap();
+            crate::supervisor_transfer::send_descriptor(&transfer, writer.as_fd()).unwrap();
+            drop(writer);
+            if !matches!(stage, "before-transfer" | "before-transfer-ack") {
+                assert_eq!(transfer.recv(&mut byte).unwrap(), 1);
+                assert_eq!(byte, *b"A");
+                transfer.send(b"G").unwrap();
+            }
+            assert!(monitor.join().unwrap().is_err());
+            if stage == "before-release-ack" {
+                reader.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, *b"G");
+            }
+            assert_eq!(reader.read(&mut byte).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn launcher_exit_after_final_poll_demonstrates_release_race() {
+        use std::io::Read;
+        let [manager, guardian, owner, watchdog] = std::array::from_fn(|_| own_identity());
+        let launcher = waitable_identity();
+        let signal = launcher.try_clone().unwrap();
+        let (control, mut peer) = UnixStream::pair().unwrap();
+        let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
+        transfer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (at_write, wait_for_write) = std::sync::mpsc::sync_channel(0);
+        let (resume, wait_for_resume) = std::sync::mpsc::sync_channel(0);
+        let monitor = std::thread::spawn(move || {
+            observe_with_gate_hook_using(
+                &control,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                &[],
+                Duration::from_secs(1),
+                Some(&supervisor_transfer),
+                |stage| {
+                    if stage == "before-gate-write" {
+                        at_write.send(()).map_err(io::Error::other)?;
+                        wait_for_resume.recv().map_err(io::Error::other)?;
+                    }
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+        });
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        let (mut reader, writer) = crate::supervisor::create_gate().unwrap();
+        crate::supervisor_transfer::send_descriptor(&transfer, writer.as_fd()).unwrap();
+        transfer.recv(&mut byte).unwrap();
+        drop(writer);
+        transfer.send(b"G").unwrap();
+        wait_for_write.recv_timeout(Duration::from_secs(3)).unwrap();
+        signal_waitable(&signal);
+        resume.send(()).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"G");
+        assert!(monitor.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn gate_acknowledgement_rejects_trailing_bytes() {
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        sender.send(b"Garbage").unwrap();
+        let mut byte = [0];
+        assert_eq!(receive_gate_ack(&receiver, &mut byte).unwrap(), 7);
+        assert_eq!(byte, *b"G");
     }
 
     #[test]

@@ -1630,7 +1630,13 @@ owner, watchdog, custodian and recovery owner. It observes their loss and
 attempts to fence all of them and the cgroup, retaining the journal afterward.
 The launcher observes supervisor loss on a separate thread and attempts to
 fence the manager, guardian, transaction owner, watchdog and cgroup; a retained
-control endpoint wakes the supervisor if that monitor disappears. This is not
+control endpoint wakes the supervisor if that monitor disappears. The guarded
+launcher can transfer its single gate writer to that supervisor, which validates
+its pipe type, acknowledges custody, checks retained participants and performs
+the one-shot release. An interrupted handoff or missing release acknowledgement
+leaves the outcome unresolved and triggers shutdown of the request channel.
+The caller still protects every descriptor alias and must fence before recovery.
+This is not
 independent of launcher death or abort, and an observation-to-release race
 remains. Startup readiness is not continuous supervision and does not authorize
 payload release. It does not authenticate same-user peers,
