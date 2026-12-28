@@ -47,6 +47,182 @@ pub struct ObservedFencedHandoff {
     pub sender: SenderCredentials,
 }
 
+impl ObservedFencedHandoff {
+    /// Keep every descriptor if a later consistency check fails.
+    pub fn reject(self, error: io::Error) -> ReceiveError {
+        let mut descriptors = Vec::from(self.descriptors.into_fds());
+        descriptors.push(self.group);
+        descriptors.extend(self.writers);
+        ReceiveError { error, descriptors }
+    }
+    /// Validate boundary consistency while retaining the original bundle.
+    /// This is not authentication, exclusive ownership, or a recovery permit.
+    ///
+    /// # Safety
+    /// The caller must protect every descriptor and journal path from changes,
+    /// exclude unrelated writers and preserve all custody if this check fails.
+    pub unsafe fn validate_boundary(&self, root: &std::path::Path) -> io::Result<()> {
+        if !root.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal path must be absolute",
+            ));
+        }
+        let group =
+            unsafe { crate::process_lifecycle::Cgroup::from_owned_fd(self.group.try_clone()?) }?;
+        for writer in &self.writers {
+            match crate::recovery_supervision::wait_exited(writer, Duration::ZERO) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => (),
+                Err(error) => return Err(error),
+            }
+        }
+        let [root_fd, entries, staging, lock] = self.descriptors.as_fds();
+        let bundle = unsafe {
+            RetainedJournalDescriptors::from_received(
+                root_fd.try_clone_to_owned()?,
+                entries.try_clone_to_owned()?,
+                staging.try_clone_to_owned()?,
+                lock.try_clone_to_owned()?,
+            )
+        }
+        .map_err(|error| error.error)?;
+        let recovery =
+            unsafe { RetainedRecovery::adopt(root, bundle) }.map_err(|error| error.error)?;
+        recovery.journal.verify_cgroup_identity(&group)
+    }
+}
+
+/// A checked handoff or all descriptors retained after an authentication error.
+pub enum CheckedFencedHandoff {
+    Observed(ObservedFencedHandoff),
+    Rejected(ReceiveError),
+}
+
+/// A separate process can keep this terminal outcome alive after its launcher
+/// exits. A failed or rejected handoff remains unresolved and retains every fd.
+/// No status emitted here grants release, recovery, rollback or cleanup rights.
+///
+/// # Safety
+/// Satisfy `receive_checked_fenced` and retain independent recovery if this
+/// process is killed, the status is lost, or sender custody fails.
+pub unsafe fn receive_checked_and_hold(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    sender_identity: &OwnedFd,
+    expected_uid: libc::uid_t,
+    timeout: Duration,
+    status: &UnixDatagram,
+) -> ! {
+    let outcome =
+        unsafe { receive_checked_fenced(socket, nonce, sender_identity, expected_uid, timeout) };
+    unsafe { hold_checked_outcome(outcome, socket, sender_identity, status) }
+}
+
+/// Keep the entire received outcome after the caller has performed any
+/// additional, non-authorizing validation. No status is an execution grant.
+///
+/// # Safety
+/// Protect the retained handles and preserve independent recovery on process death.
+pub unsafe fn hold_checked_outcome(
+    outcome: CheckedFencedHandoff,
+    socket: &UnixDatagram,
+    sender_identity: &OwnedFd,
+    status: &UnixDatagram,
+) -> ! {
+    let byte = match &outcome {
+        CheckedFencedHandoff::Observed(_) => b"O",
+        CheckedFencedHandoff::Rejected(_) => b"E",
+    };
+    let _ = unsafe {
+        libc::send(
+            status.as_raw_fd(),
+            byte.as_ptr().cast(),
+            1,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    loop {
+        std::thread::park();
+        std::hint::black_box((&outcome, socket, sender_identity, status));
+    }
+}
+
+/// Receive and validate the retained boundary before reporting observation.
+/// The returned status remains diagnostic and never authorizes gate release.
+///
+/// # Safety
+/// Satisfy `receive_checked_fenced` and `ObservedFencedHandoff::validate_boundary`;
+/// retain independent recovery across receiver or custodian failure.
+pub unsafe fn receive_validated_and_hold(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    sender_identity: &OwnedFd,
+    expected_uid: libc::uid_t,
+    timeout: Duration,
+    status: &UnixDatagram,
+    root: &std::path::Path,
+) -> ! {
+    let outcome = match unsafe {
+        receive_checked_fenced(socket, nonce, sender_identity, expected_uid, timeout)
+    } {
+        CheckedFencedHandoff::Observed(observed) => {
+            match unsafe { observed.validate_boundary(root) } {
+                Ok(()) => CheckedFencedHandoff::Observed(observed),
+                Err(error) => CheckedFencedHandoff::Rejected(observed.reject(error)),
+            }
+        }
+        rejected => rejected,
+    };
+    unsafe { hold_checked_outcome(outcome, socket, sender_identity, status) }
+}
+
+/// Observe a credential-bound handoff against a separately retained sender identity.
+/// Matching kernel credentials and a live pidfd is a consistency check, not an
+/// authentication boundary against privileged or same-user hostile processes.
+///
+/// # Safety
+/// Satisfy `receive_fenced_observed`; protect the socket, sender and pidfd from
+/// substitution and retain every returned descriptor on all outcomes.
+pub unsafe fn receive_checked_fenced(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    sender_identity: &OwnedFd,
+    expected_uid: libc::uid_t,
+    timeout: Duration,
+) -> CheckedFencedHandoff {
+    let initial_identity = crate::supervisor_transfer::pidfd_target(sender_identity);
+    let observed = match unsafe { receive_fenced_observed(socket, nonce, timeout) } {
+        Ok(observed) => observed,
+        Err(error) => return CheckedFencedHandoff::Rejected(error),
+    };
+    let verification = initial_identity.and_then(|expected_pid| {
+        crate::supervisor_transfer::pidfd_target(sender_identity).and_then(|pid| {
+            if pid != expected_pid
+                || pid != observed.sender.pid as u32
+                || observed.sender.uid != expected_uid
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unexpected recovery handoff sender",
+                ));
+            }
+            match crate::recovery_supervision::wait_exited(sender_identity, Duration::ZERO) {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+                Ok(()) => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "recovery handoff sender exited",
+                )),
+                Err(error) => Err(error),
+            }
+        })
+    });
+    if let Err(error) = verification {
+        return CheckedFencedHandoff::Rejected(observed.reject(error));
+    }
+    CheckedFencedHandoff::Observed(observed)
+}
+
 /// A recovery owner which retains its adopted journal after every outcome.
 /// This object does not establish writer exclusion, authentication or quiescence.
 #[must_use = "retain journal authority on every recovery outcome"]
@@ -502,6 +678,678 @@ mod tests {
     use std::os::fd::AsFd;
 
     #[test]
+    fn checked_handoff_requires_live_matching_sender_and_retains_rejections() -> io::Result<()> {
+        let (_parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let filler = std::fs::File::open("/dev/null")?;
+        let fd = filler.as_fd();
+        let fds = [root, entries, staging, lock, fd, fd, fd, fd, fd, fd];
+        let (sender, receiver) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) as i32 };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let identity = unsafe { OwnedFd::from_raw_fd(raw) };
+        send_fenced(&sender, [4; 16], fds)?;
+        assert!(matches!(
+            unsafe {
+                receive_checked_fenced(
+                    &receiver,
+                    [4; 16],
+                    &identity,
+                    libc::geteuid(),
+                    Duration::from_secs(1),
+                )
+            },
+            CheckedFencedHandoff::Observed(_)
+        ));
+        send_fenced(&sender, [4; 16], fds)?;
+        let rejected = unsafe {
+            receive_checked_fenced(
+                &receiver,
+                [4; 16],
+                &identity,
+                libc::geteuid().wrapping_add(1),
+                Duration::from_secs(1),
+            )
+        };
+        assert!(
+            matches!(rejected, CheckedFencedHandoff::Rejected(ref failure) if failure.error.kind() == io::ErrorKind::PermissionDenied && failure.descriptors.len() == 10)
+        );
+        send_fenced(&sender, [4; 16], fds)?;
+        let invalid: OwnedFd = filler.try_clone()?.into();
+        let rejected = unsafe {
+            receive_checked_fenced(
+                &receiver,
+                [4; 16],
+                &invalid,
+                libc::geteuid(),
+                Duration::from_secs(1),
+            )
+        };
+        assert!(
+            matches!(rejected, CheckedFencedHandoff::Rejected(ref failure) if failure.descriptors.len() == 10)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checked_handoff_rejects_exited_sender_and_keeps_all_descriptors() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let (_parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let (sender, receiver) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+        let inherited = [
+            sender.as_raw_fd(),
+            root.as_raw_fd(),
+            entries.as_raw_fd(),
+            staging.as_raw_fd(),
+            lock.as_raw_fd(),
+        ];
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "recovery_handoff::tests::exited_sender_child",
+                "--nocapture",
+            ])
+            .env("BACKWRAP_EXITED_SENDER_CHILD", "1")
+            .env(
+                "BACKWRAP_EXITED_SENDER_FDS",
+                inherited.map(|fd| fd.to_string()).join(","),
+            )
+            .stdout(std::process::Stdio::null());
+        unsafe {
+            command.pre_exec(move || {
+                for fd in inherited {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = Child(command.spawn()?);
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.0.id(), 0) as i32 };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let identity = unsafe { OwnedFd::from_raw_fd(raw) };
+        assert!(child.0.wait()?.success());
+        let result = unsafe {
+            receive_checked_fenced(
+                &receiver,
+                [4; 16],
+                &identity,
+                libc::geteuid(),
+                Duration::from_secs(3),
+            )
+        };
+        assert!(
+            matches!(result, CheckedFencedHandoff::Rejected(ref error) if error.descriptors.len() == 10)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exited_sender_child() -> io::Result<()> {
+        if std::env::var_os("BACKWRAP_EXITED_SENDER_CHILD").is_none() {
+            return Ok(());
+        }
+        let fds: Vec<i32> = std::env::var("BACKWRAP_EXITED_SENDER_FDS")
+            .map_err(io::Error::other)?
+            .split(",")
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(io::Error::other)?;
+        if fds.len() != 5 {
+            return Err(io::Error::other("wrong descriptor count"));
+        }
+        let socket = unsafe { UnixDatagram::from_raw_fd(fds[0]) };
+        let owned: Vec<OwnedFd> = fds[1..]
+            .iter()
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
+            .collect();
+        let filler = std::fs::File::open("/dev/null")?;
+        let fd = filler.as_fd();
+        send_fenced(
+            &socket,
+            [4; 16],
+            [
+                owned[0].as_fd(),
+                owned[1].as_fd(),
+                owned[2].as_fd(),
+                owned[3].as_fd(),
+                fd,
+                fd,
+                fd,
+                fd,
+                fd,
+                fd,
+            ],
+        )?;
+        if std::env::var_os("BACKWRAP_EXITED_SENDER_WAIT").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checked_handoff_preserves_bundle_when_sender_dies_during_receive() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let (_parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let (sender, receiver) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+        let inherited = [
+            sender.as_raw_fd(),
+            root.as_raw_fd(),
+            entries.as_raw_fd(),
+            staging.as_raw_fd(),
+            lock.as_raw_fd(),
+        ];
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "recovery_handoff::tests::exited_sender_child",
+                "--nocapture",
+            ])
+            .env("BACKWRAP_EXITED_SENDER_CHILD", "1")
+            .env("BACKWRAP_EXITED_SENDER_WAIT", "1")
+            .env(
+                "BACKWRAP_EXITED_SENDER_FDS",
+                inherited.map(|fd| fd.to_string()).join(","),
+            )
+            .stdout(std::process::Stdio::null());
+        unsafe {
+            command.pre_exec(move || {
+                for fd in inherited {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = Child(command.spawn()?);
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.0.id(), 0) as i32 };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let identity = unsafe { OwnedFd::from_raw_fd(raw) };
+        crate::supervisor_transfer::pidfd_target(&identity)?;
+        let mut pollfd = libc::pollfd {
+            fd: receiver.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pollfd, 1, 3000) } != 1 {
+            return Err(io::Error::other("sender did not send"));
+        }
+        child.0.kill()?;
+        child.0.wait()?;
+        let outcome = unsafe {
+            receive_checked_fenced(
+                &receiver,
+                [4; 16],
+                &identity,
+                libc::geteuid(),
+                Duration::from_secs(3),
+            )
+        };
+        assert!(
+            matches!(outcome, CheckedFencedHandoff::Rejected(ref error) if error.descriptors.len() == 10)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn independent_receiver_child() -> io::Result<()> {
+        use std::os::fd::FromRawFd;
+        if std::env::var_os("BACKWRAP_HANDOFF_RECEIVER_CHILD").is_none() {
+            return Ok(());
+        }
+        let parse = |name| -> io::Result<i32> {
+            std::env::var(name)
+                .map_err(io::Error::other)?
+                .parse()
+                .map_err(io::Error::other)
+        };
+        let socket = unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_HANDOFF_SOCKET")?) };
+        let status = unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_HANDOFF_STATUS")?) };
+        let identity = unsafe { OwnedFd::from_raw_fd(parse("BACKWRAP_HANDOFF_SENDER")?) };
+        unsafe {
+            receive_checked_and_hold(
+                &socket,
+                [4; 16],
+                &identity,
+                libc::geteuid(),
+                Duration::from_secs(3),
+                &status,
+            )
+        }
+    }
+
+    #[test]
+    fn independent_sender_child() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("BACKWRAP_HANDOFF_SENDER_CHILD").is_none() {
+            return Ok(());
+        }
+        let parse = |name| -> io::Result<i32> {
+            std::env::var(name)
+                .map_err(io::Error::other)?
+                .parse()
+                .map_err(io::Error::other)
+        };
+        let send_socket = unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_SENDER_SOCKET")?) };
+        let receiver_socket =
+            unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_SENDER_RECEIVER")?) };
+        let status = unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_SENDER_STATUS")?) };
+        let control = unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_SENDER_CONTROL")?) };
+        let journal = unsafe {
+            crate::transaction_record::ProtectedJournal::open(std::path::Path::new(
+                &std::env::var_os("BACKWRAP_SENDER_ROOT")
+                    .ok_or_else(|| io::Error::other("missing root"))?,
+            ))
+        }?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let filler = std::fs::File::open("/dev/null")?;
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) as i32 };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let identity = unsafe { OwnedFd::from_raw_fd(raw) };
+        let inherited = [
+            receiver_socket.as_raw_fd(),
+            status.as_raw_fd(),
+            identity.as_raw_fd(),
+        ];
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "recovery_handoff::tests::independent_receiver_child",
+                "--nocapture",
+            ])
+            .env("BACKWRAP_HANDOFF_RECEIVER_CHILD", "1")
+            .env("BACKWRAP_HANDOFF_SOCKET", inherited[0].to_string())
+            .env("BACKWRAP_HANDOFF_STATUS", inherited[1].to_string())
+            .env("BACKWRAP_HANDOFF_SENDER", inherited[2].to_string())
+            .stdout(std::process::Stdio::null());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                for fd in inherited {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        control.send(&child.id().to_ne_bytes())?;
+        let fd = filler.as_fd();
+        send_fenced(
+            &send_socket,
+            [4; 16],
+            [root, entries, staging, lock, fd, fd, fd, fd, fd, fd],
+        )?;
+        std::thread::sleep(Duration::from_secs(30));
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_receiver_keeps_lock_after_sender_death() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        struct Receiver(OwnedFd);
+        impl Drop for Receiver {
+            fn drop(&mut self) {
+                let _ = crate::recovery_supervision::send_kill(&self.0);
+                let _ = crate::recovery_supervision::wait_exited(&self.0, Duration::from_secs(3));
+            }
+        }
+        let parent = tempfile::tempdir()?;
+        let created = unsafe { crate::recovery_journal::create(parent.path(), "journal") }?;
+        let root_path = created.path();
+        let (sender, receiver) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+        let (status, child_status) = UnixDatagram::pair()?;
+        let (control, child_control) = UnixDatagram::pair()?;
+        status.set_read_timeout(Some(Duration::from_secs(3)))?;
+        control.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let inherited = [
+            sender.as_raw_fd(),
+            receiver.as_raw_fd(),
+            child_status.as_raw_fd(),
+            child_control.as_raw_fd(),
+        ];
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "recovery_handoff::tests::independent_sender_child",
+                "--nocapture",
+            ])
+            .env("BACKWRAP_HANDOFF_SENDER_CHILD", "1")
+            .env("BACKWRAP_SENDER_SOCKET", inherited[0].to_string())
+            .env("BACKWRAP_SENDER_RECEIVER", inherited[1].to_string())
+            .env("BACKWRAP_SENDER_STATUS", inherited[2].to_string())
+            .env("BACKWRAP_SENDER_CONTROL", inherited[3].to_string())
+            .env("BACKWRAP_SENDER_ROOT", root_path)
+            .stdout(std::process::Stdio::null());
+        unsafe {
+            command.pre_exec(move || {
+                for fd in inherited {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = Child(command.spawn()?);
+        drop(sender);
+        drop(receiver);
+        drop(child_status);
+        drop(child_control);
+        let mut bytes = [0; 4];
+        assert_eq!(control.recv(&mut bytes)?, 4);
+        let raw =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, u32::from_ne_bytes(bytes), 0) as i32 };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let receiver = Receiver(unsafe { OwnedFd::from_raw_fd(raw) });
+        let mut byte = [0];
+        assert_eq!(status.recv(&mut byte)?, 1);
+        assert_eq!(&byte, b"O");
+        child.0.kill()?;
+        child.0.wait()?;
+        drop(status);
+        assert_eq!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(root_path) }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        crate::recovery_supervision::send_kill(&receiver.0)?;
+        crate::recovery_supervision::wait_exited(&receiver.0, Duration::from_secs(3))?;
+        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(root_path) }.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn separate_receiver_retains_handoff_after_status_disconnect() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let (parent, journal) = journal()?;
+        let root_path = parent.path().join("journal");
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let filler = std::fs::File::open("/dev/null")?;
+        let fd = filler.as_fd();
+        let fds = [root, entries, staging, lock, fd, fd, fd, fd, fd, fd];
+        // An invalid sender identity forces rejection after the descriptors arrive.
+        let identity = filler.try_clone()?;
+        for expected_accept in [false, true] {
+            let (sender, receiver) = UnixDatagram::pair()?;
+            crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+            let (status, child_status) = UnixDatagram::pair()?;
+            status.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let sender_fd = if expected_accept {
+                let raw =
+                    unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) as i32 };
+                if raw < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                unsafe { OwnedFd::from_raw_fd(raw) }
+            } else {
+                identity.try_clone()?.into()
+            };
+            let inherited = [
+                receiver.as_raw_fd(),
+                child_status.as_raw_fd(),
+                sender_fd.as_raw_fd(),
+            ];
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "recovery_handoff::tests::independent_receiver_child",
+                    "--nocapture",
+                ])
+                .env("BACKWRAP_HANDOFF_RECEIVER_CHILD", "1")
+                .env("BACKWRAP_HANDOFF_SOCKET", inherited[0].to_string())
+                .env("BACKWRAP_HANDOFF_STATUS", inherited[1].to_string())
+                .env("BACKWRAP_HANDOFF_SENDER", inherited[2].to_string())
+                .stdout(std::process::Stdio::null());
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in inherited {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = Child(command.spawn()?);
+            drop(receiver);
+            drop(child_status);
+            send_fenced(&sender, [4; 16], fds)?;
+            let mut byte = [0];
+            assert_eq!(status.recv(&mut byte)?, 1);
+            assert_eq!(&byte, if expected_accept { b"O" } else { b"E" });
+            drop(status);
+            assert!(child.0.try_wait()?.is_none());
+            use std::os::unix::fs::MetadataExt;
+            let expected = std::fs::metadata(root_path.join("lock"))?;
+            let held = std::fs::read_dir(format!("/proc/{}/fd", child.0.id()))?
+                .filter_map(|entry| {
+                    entry
+                        .ok()
+                        .and_then(|entry| std::fs::metadata(entry.path()).ok())
+                })
+                .any(|metadata| {
+                    (metadata.dev(), metadata.ino()) == (expected.dev(), expected.ino())
+                });
+            assert!(
+                held,
+                "independent receiver lost the transferred lock descriptor"
+            );
+            child.0.kill()?;
+            child.0.wait()?;
+        }
+        drop(bundle);
+        drop(journal);
+        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&root_path) }.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn receiver_outlives_launcher_and_keeps_received_lock() -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        const LAUNCHER: &str = "BACKWRAP_HANDOFF_LAUNCHER";
+        if std::env::var_os(LAUNCHER).is_some() {
+            let parse = |name| -> io::Result<i32> {
+                std::env::var(name)
+                    .map_err(io::Error::other)?
+                    .parse()
+                    .map_err(io::Error::other)
+            };
+            let socket = unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_OUTER_SOCKET")?) };
+            let report = unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_OUTER_REPORT")?) };
+            let status = unsafe { UnixDatagram::from_raw_fd(parse("BACKWRAP_OUTER_STATUS")?) };
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) as i32 };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let identity = unsafe { OwnedFd::from_raw_fd(raw) };
+            let inherited = [socket.as_raw_fd(), status.as_raw_fd(), identity.as_raw_fd()];
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "recovery_handoff::tests::independent_receiver_child",
+                    "--nocapture",
+                ])
+                .env("BACKWRAP_HANDOFF_RECEIVER_CHILD", "1")
+                .env("BACKWRAP_HANDOFF_SOCKET", inherited[0].to_string())
+                .env("BACKWRAP_HANDOFF_STATUS", inherited[1].to_string())
+                .env("BACKWRAP_HANDOFF_SENDER", inherited[2].to_string())
+                .stdout(std::process::Stdio::null());
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in inherited {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let child = command.spawn()?;
+            report.send(&child.id().to_ne_bytes())?;
+            std::thread::sleep(Duration::from_secs(30));
+            return Ok(());
+        }
+        struct Process(std::process::Child);
+        impl Drop for Process {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        struct Receiver(OwnedFd);
+        impl Drop for Receiver {
+            fn drop(&mut self) {
+                let _ = crate::recovery_supervision::send_kill(&self.0);
+                let _ = crate::recovery_supervision::wait_exited(&self.0, Duration::from_secs(3));
+            }
+        }
+        let (parent, journal) = journal()?;
+        let root_path = parent.path().join("journal");
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let filler = std::fs::File::open("/dev/null")?;
+        let fd = filler.as_fd();
+        let (sender, socket) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&socket)?;
+        let (report, child_report) = UnixDatagram::pair()?;
+        let (status, child_status) = UnixDatagram::pair()?;
+        report.set_read_timeout(Some(Duration::from_secs(3)))?;
+        status.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let inherited = [
+            socket.as_raw_fd(),
+            child_report.as_raw_fd(),
+            child_status.as_raw_fd(),
+        ];
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "recovery_handoff::tests::receiver_outlives_launcher_and_keeps_received_lock",
+                "--nocapture",
+            ])
+            .env(LAUNCHER, "1")
+            .env("BACKWRAP_OUTER_SOCKET", inherited[0].to_string())
+            .env("BACKWRAP_OUTER_REPORT", inherited[1].to_string())
+            .env("BACKWRAP_OUTER_STATUS", inherited[2].to_string())
+            .stdout(std::process::Stdio::null());
+        unsafe {
+            command.pre_exec(move || {
+                for fd in inherited {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut launcher = Process(command.spawn()?);
+        drop(socket);
+        drop(child_report);
+        drop(child_status);
+        let mut bytes = [0; 4];
+        assert_eq!(report.recv(&mut bytes)?, 4);
+        let receiver_pid = u32::from_ne_bytes(bytes);
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, receiver_pid, 0) as i32 };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let receiver = Receiver(unsafe { OwnedFd::from_raw_fd(raw) });
+        send_fenced(
+            &sender,
+            [4; 16],
+            [root, entries, staging, lock, fd, fd, fd, fd, fd, fd],
+        )?;
+        let mut byte = [0];
+        assert_eq!(status.recv(&mut byte)?, 1);
+        assert_eq!(&byte, b"E");
+        launcher.0.kill()?;
+        launcher.0.wait()?;
+        drop(bundle);
+        drop(journal);
+        drop(status);
+        assert_eq!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&root_path) }
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        crate::recovery_supervision::send_kill(&receiver.0)?;
+        crate::recovery_supervision::wait_exited(&receiver.0, Duration::from_secs(3))?;
+        assert!(unsafe { crate::transaction_record::ProtectedJournal::open(&root_path) }.is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn fenced_bundle_preserves_distinct_writer_identity_and_order() -> io::Result<()> {
         struct Child(std::process::Child);
         impl Drop for Child {
@@ -561,7 +1409,7 @@ mod tests {
 
     #[test]
     fn fenced_bundle_is_atomic_versioned_and_retains_all_rejected_descriptors() -> io::Result<()> {
-        let (_parent, journal) = journal()?;
+        let (parent, journal) = journal()?;
         let bundle = journal.duplicate_for_custodian()?;
         let [root, entries, staging, lock] = bundle.as_fds();
         let group = std::fs::File::open("/dev/null")?;
@@ -580,6 +1428,7 @@ mod tests {
         let observed =
             unsafe { receive_fenced_observed(&receiver, [7; 16], Duration::from_secs(1)) }
                 .map_err(|error| error.error)?;
+        assert!(unsafe { observed.validate_boundary(&parent.path().join("journal")) }.is_err());
         assert_eq!(observed.sender.pid, unsafe { libc::getpid() });
         for descriptor in observed
             .descriptors

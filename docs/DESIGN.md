@@ -149,6 +149,12 @@ arrives, so the recovery owner checks every retained identity before its one
 publication attempt and may recheck a transient liveness observation.
 The transfer is not authentication, proof that all writers are represented,
 or a restart-safe recovery service; sender and path protection remain required.
+An experimental separate receiver can compare sender credentials to a retained
+live pidfd, inspect journal/cgroup association and retain the whole bundle even
+when validation fails. Its observation status is not a gate grant. Privileged
+senders can forge credentials and same-user host processes remain trusted; the
+receiver has no independent death supervision, exclusive writer protocol,
+restart recovery or mount-quiescence guarantee. It is not a production owner.
 
 The internal transaction-owner launcher now retains a dedicated owner process,
 sole preparation gate, journal, cgroup and guardian handles. It permits its

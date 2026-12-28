@@ -308,6 +308,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_ACTIVE_LAUNCHER_DEATH_RECOVERED=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^GUARDED_FENCED_RECOVERY_CHECKS=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^GUARDED_COMPLETE_RECOVERY_HANDOFF=passed$" /tmp/guarded-active-launcher-death.log || result=1
+        grep -q "^GUARDED_RECEIVED_BOUNDARY_VALIDATED=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^GUARDED_RECOVERY_SENDER_OBSERVED=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^CUSTODIAN_KNOWN_WRITERS_FENCED=passed$" /tmp/guarded-active-launcher-death.log || result=1
     fi

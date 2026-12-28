@@ -589,12 +589,22 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     wait_pidfd(&identities.0[4], Duration::from_secs(10))?;
     wait_pidfd(&identities.0[5], Duration::from_secs(10))?;
     eprintln!("CUSTODIAN_KNOWN_WRITERS_FENCED=passed");
-    let observed = unsafe {
-        crate::recovery_handoff::receive_fenced_observed(&recovery, NONCE, Duration::from_secs(10))
-    }
-    .map_err(|error| error.error)?;
+    let observed = match unsafe {
+        crate::recovery_handoff::receive_checked_fenced(
+            &recovery,
+            NONCE,
+            &identities.0[1],
+            libc::geteuid(),
+            Duration::from_secs(10),
+        )
+    } {
+        crate::recovery_handoff::CheckedFencedHandoff::Observed(observed) => observed,
+        crate::recovery_handoff::CheckedFencedHandoff::Rejected(error) => return Err(error.error),
+    };
     assert_eq!(observed.sender.pid, custodian_pid as libc::pid_t);
     assert_eq!(observed.sender.uid, unsafe { libc::geteuid() });
+    unsafe { observed.validate_boundary(&root.path().join("journal")) }?;
+    eprintln!("GUARDED_RECEIVED_BOUNDARY_VALIDATED=passed");
     let transferred_group = unsafe { Cgroup::from_owned_fd(observed.group) }?;
     assert_eq!(
         transferred_group.observe_identity()?,
