@@ -45,6 +45,71 @@ pub struct RetainedRecovery {
     attempted: bool,
 }
 
+/// Recovery authority retained together with the protected execution boundary.
+/// It observes known identities only; it does not establish their completeness.
+#[must_use = "retain journal and writer custody on every recovery outcome"]
+pub struct RetainedFencedRecovery {
+    recovery: RetainedRecovery,
+    group: crate::process_lifecycle::Cgroup,
+    writers: [OwnedFd; 5],
+    attempted: bool,
+}
+
+impl RetainedFencedRecovery {
+    /// Retain the launcher, manager, guardian, owner and watchdog identities.
+    ///
+    /// # Safety
+    /// Authenticate and protect every retained handle, establish that these
+    /// are all possible outside-cgroup writers, prevent process migration and
+    /// journal aliases, and retain independent recovery if this process fails.
+    /// The identities and group must remain associated with this transaction.
+    pub unsafe fn new(
+        recovery: RetainedRecovery,
+        group: crate::process_lifecycle::Cgroup,
+        writers: [OwnedFd; 5],
+    ) -> Self {
+        Self {
+            recovery,
+            group,
+            writers,
+            attempted: false,
+        }
+    }
+
+    /// Record unresolved execution only after checking the retained boundary.
+    /// Every outcome consumes the attempt and retains all handles in this owner.
+    ///
+    /// # Safety
+    /// Continue to satisfy `new`, authenticate the exact expected position,
+    /// independently resolve prior ambiguous publications, and establish that
+    /// execution is unresolved. Observations do not establish mount quiescence
+    /// or authorize cleanup, rollback, or later journal publications.
+    pub unsafe fn record_unknown_once(
+        &mut self,
+        expected: &crate::transaction_record::JournalPosition,
+    ) -> Result<crate::transaction_record::Record, crate::transaction_record::PublishError> {
+        if self.attempted {
+            return Err(
+                io::Error::other("fenced recovery already attempted; retain authority").into(),
+            );
+        }
+        self.attempted = true;
+        self.recovery.journal.verify_cgroup_identity(&self.group)?;
+        for writer in &self.writers {
+            crate::recovery_supervision::wait_exited(writer, Duration::ZERO)?;
+        }
+        if self.group.populated()? {
+            return Err(io::Error::other("recovery cgroup remains populated").into());
+        }
+        unsafe { self.recovery.record_unknown_once(expected) }
+    }
+
+    /// Observe the retained head without authorizing any recovery operation.
+    pub fn head_position(&self) -> io::Result<Option<crate::transaction_record::JournalPosition>> {
+        self.recovery.head_position()
+    }
+}
+
 impl RetainedRecovery {
     /// Adopt an authenticated descriptor bundle without discarding it on failure.
     ///
@@ -110,6 +175,11 @@ impl RetainedRecovery {
     /// Observe the retained head without authorizing any recovery operation.
     pub fn head_position(&self) -> io::Result<Option<crate::transaction_record::JournalPosition>> {
         self.journal.head_position()
+    }
+
+    /// Duplicate the protected bundle without relinquishing this authority.
+    pub fn duplicate_for_custodian(&self) -> io::Result<RetainedJournalDescriptors> {
+        self.journal.duplicate_for_custodian()
     }
 }
 

@@ -607,10 +607,25 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     }
     eprintln!("GUARDED_LAUNCHER_RECOVERY_HANDOFF=passed");
     // This fixture owns the protected journal and has fenced its known writers.
-    let mut recovered = unsafe {
+    let recovered = unsafe {
         crate::recovery_handoff::RetainedRecovery::adopt(&root.path().join("journal"), received)
     }
     .map_err(|failure| failure.error)?;
+    let another_bundle = recovered.duplicate_for_custodian()?;
+    let launcher_id = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) as i32 };
+    if launcher_id < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let live_writer = unsafe { OwnedFd::from_raw_fd(launcher_id) };
+    let identities_for = |first: &OwnedFd| -> io::Result<[OwnedFd; 5]> {
+        Ok([
+            first.try_clone()?,
+            identities.0[2].try_clone()?,
+            identities.0[3].try_clone()?,
+            identities.0[4].try_clone()?,
+            identities.0[5].try_clone()?,
+        ])
+    };
     let position = JournalPosition {
         sequence: usize::from(active),
         record: Record {
@@ -625,9 +640,115 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
         },
     };
     assert_eq!(recovered.head_position()?, Some(position.clone()));
+    let mut live_recovery = unsafe {
+        crate::recovery_handoff::RetainedFencedRecovery::new(
+            recovered,
+            group.try_clone()?,
+            identities_for(&live_writer)?,
+        )
+    };
+    let error = unsafe { live_recovery.record_unknown_once(&position) }.unwrap_err();
+    assert!(
+        matches!(error, crate::transaction_record::PublishError::BeforePublication(ref e) if e.kind() == io::ErrorKind::TimedOut)
+    );
+    assert_eq!(live_recovery.head_position()?, Some(position.clone()));
+    assert!(unsafe { live_recovery.record_unknown_once(&position) }.is_err());
+    let recovered = unsafe {
+        crate::recovery_handoff::RetainedRecovery::adopt(
+            &root.path().join("journal"),
+            another_bundle,
+        )
+    }
+    .map_err(|failure| failure.error)?;
+    let another_bundle = recovered.duplicate_for_custodian()?;
+    let mut invalid_writers = identities_for(&identities.0[0])?;
+    invalid_writers[0] = std::fs::File::open("/dev/null")?.into();
+    let mut invalid_recovery = unsafe {
+        crate::recovery_handoff::RetainedFencedRecovery::new(
+            recovered,
+            group.try_clone()?,
+            invalid_writers,
+        )
+    };
+    let error = unsafe { invalid_recovery.record_unknown_once(&position) }.unwrap_err();
+    assert!(
+        matches!(error, crate::transaction_record::PublishError::BeforePublication(ref e) if e.raw_os_error() == Some(libc::EBADF))
+    );
+    assert_eq!(invalid_recovery.head_position()?, Some(position.clone()));
+    let recovered = unsafe {
+        crate::recovery_handoff::RetainedRecovery::adopt(
+            &root.path().join("journal"),
+            another_bundle,
+        )
+    }
+    .map_err(|failure| failure.error)?;
+    let another_bundle = recovered.duplicate_for_custodian()?;
+    let other_group_dir = tempfile::Builder::new()
+        .prefix("launcher-other-")
+        .tempdir_in(std::env::var_os("BACKWRAP_TEST_CGROUP_PARENT").unwrap())?;
+    let other_group = unsafe { Cgroup::open(other_group_dir.path()) }?;
+    let mut wrong_group_recovery = unsafe {
+        crate::recovery_handoff::RetainedFencedRecovery::new(
+            recovered,
+            other_group,
+            identities_for(&identities.0[0])?,
+        )
+    };
+    let error = unsafe { wrong_group_recovery.record_unknown_once(&position) }.unwrap_err();
+    assert!(
+        matches!(error, crate::transaction_record::PublishError::BeforePublication(ref e) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        wrong_group_recovery.head_position()?,
+        Some(position.clone())
+    );
+    let recovered = unsafe {
+        crate::recovery_handoff::RetainedRecovery::adopt(
+            &root.path().join("journal"),
+            another_bundle,
+        )
+    }
+    .map_err(|failure| failure.error)?;
+    let another_bundle = recovered.duplicate_for_custodian()?;
+    let mut extra = TrackedChild(Command::new("sleep").arg("30").spawn()?);
+    std::fs::write(
+        group_dir.path().join("cgroup.procs"),
+        extra.0.id().to_string(),
+    )?;
+    assert!(group.populated()?);
+    let mut populated_recovery = unsafe {
+        crate::recovery_handoff::RetainedFencedRecovery::new(
+            recovered,
+            group.try_clone()?,
+            identities_for(&identities.0[0])?,
+        )
+    };
+    let error = unsafe { populated_recovery.record_unknown_once(&position) }.unwrap_err();
+    assert!(
+        matches!(error, crate::transaction_record::PublishError::BeforePublication(ref e) if e.to_string() == "recovery cgroup remains populated")
+    );
+    assert_eq!(populated_recovery.head_position()?, Some(position.clone()));
+    extra.0.kill()?;
+    extra.0.wait()?;
+    assert!(!group.populated()?);
+    let recovered = unsafe {
+        crate::recovery_handoff::RetainedRecovery::adopt(
+            &root.path().join("journal"),
+            another_bundle,
+        )
+    }
+    .map_err(|failure| failure.error)?;
+    let mut recovered = unsafe {
+        crate::recovery_handoff::RetainedFencedRecovery::new(
+            recovered,
+            group.try_clone()?,
+            identities_for(&identities.0[0])?,
+        )
+    };
     let recorded = unsafe { recovered.record_unknown_once(&position) }.map_err(io::Error::other)?;
     assert_eq!(recorded.state, State::ExecutionUnknown);
     assert!(unsafe { recovered.record_unknown_once(&position) }.is_err());
+    eprintln!("GUARDED_FENCED_RECOVERY_CHECKS=passed");
     eprintln!("GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed");
     if active {
         eprintln!("GUARDED_ACTIVE_LAUNCHER_DEATH_RECOVERED=passed");
@@ -673,6 +794,10 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             .kind(),
         io::ErrorKind::WouldBlock
     );
+    drop(live_recovery);
+    drop(invalid_recovery);
+    drop(wrong_group_recovery);
+    drop(populated_recovery);
     drop(recovered);
     assert!(unsafe { ProtectedJournal::open(&root.path().join("journal")) }.is_ok());
     eprintln!("GUARDED_LAUNCHER_DEATH_CUSTODY=passed");
