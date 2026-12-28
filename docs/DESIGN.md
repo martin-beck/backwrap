@@ -118,6 +118,12 @@ was durable, the namespace is unmounted, or any cleanup or rollback is safe.
 Failed handoffs and monitoring errors may still retain authority without a
 status service. The listener does not transfer a lock or survive guardian death.
 
+A disposable guest exercises launcher death after a real nested payload has
+started and the journal reached Active. Its independent custodian fences the
+known writers and cgroup before transferring retained journal handles; the
+fixture then records ExecutionUnknown. This covers one protected fixture, not
+authentication, unknown writers, restart recovery, or storage quiescence.
+
 The internal transaction-owner launcher now retains a dedicated owner process,
 sole preparation gate, journal, cgroup and guardian handles. It permits its
 one-shot gate release only after both journal handoffs acknowledge and the
