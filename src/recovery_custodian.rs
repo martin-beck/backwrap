@@ -71,7 +71,7 @@ impl CustodianProcess {
     ) -> Result<Self, Box<StartError>> {
         unsafe {
             Self::spawn_inner(
-                executable, group, identities, None, None, None, None, timeout,
+                executable, group, identities, None, None, None, None, timeout, None,
             )
         }
     }
@@ -104,6 +104,7 @@ impl CustodianProcess {
                 None,
                 None,
                 timeout,
+                None,
             )
         }
     }
@@ -142,6 +143,7 @@ impl CustodianProcess {
                 None,
                 None,
                 timeout,
+                None,
             )
         }
     }
@@ -247,6 +249,7 @@ impl CustodianProcess {
                 Some(directories),
                 Some((handoff, nonce)),
                 timeout,
+                None,
             )
         }
     }
@@ -286,6 +289,55 @@ impl CustodianProcess {
                 Some(directories),
                 None,
                 timeout,
+                None,
+            )
+        }
+    }
+
+    /// Retain the journal while independently monitoring additional identities.
+    /// Unlike the ordinary custodian, fence the launcher on any observed loss.
+    ///
+    /// # Safety
+    /// Satisfy `spawn_with_journal_descriptors` and authenticate all additional
+    /// distinct pidfds. Protect every writer, including the launcher, and keep
+    /// another independent recovery path if this supervisor itself is lost.
+    pub unsafe fn spawn_owner_supervisor(
+        executable: &Path,
+        group: &Cgroup,
+        identities: &MonitoredIdentities<'_>,
+        additional: &[&OwnedFd; 2],
+        journal: &crate::transaction_record::ProtectedJournal,
+        timeout: Duration,
+    ) -> Result<Self, Box<StartError>> {
+        let bundle = journal
+            .duplicate_for_custodian()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let lock = lock
+            .try_clone_to_owned()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+        let directories = [root, entries, staging]
+            .map(|fd| fd.try_clone_to_owned())
+            .into_iter()
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?
+            .try_into()
+            .map_err(|_| {
+                Box::new(StartError::BeforeSpawn(io::Error::other(
+                    "journal descriptor count",
+                )))
+            })?;
+        unsafe {
+            Self::spawn_inner(
+                executable,
+                group,
+                identities,
+                Some(lock),
+                None,
+                Some(directories),
+                None,
+                timeout,
+                Some(additional),
             )
         }
     }
@@ -300,6 +352,7 @@ impl CustodianProcess {
         directories: Option<[OwnedFd; 3]>,
         handoff: Option<(std::os::unix::net::UnixDatagram, [u8; 16])>,
         timeout: Duration,
+        additional: Option<&[&OwnedFd; 2]>,
     ) -> Result<Self, Box<StartError>> {
         use std::io::Read;
         if timeout.is_zero() {
@@ -334,6 +387,20 @@ impl CustodianProcess {
         if let Some((handoff, _)) = &handoff {
             raw.push(handoff.as_raw_fd());
         }
+        if let Some(additional) = additional {
+            let identities = [
+                identities.manager,
+                identities.guardian,
+                identities.launcher,
+                identities.owner,
+                identities.watchdog,
+                additional[0],
+                additional[1],
+            ];
+            validate_distinct_identities(&identities)
+                .map_err(|error| Box::new(StartError::BeforeSpawn(error)))?;
+            raw.extend(additional.iter().map(|fd| fd.as_raw_fd()));
+        }
         let mut preserve = raw.clone();
         preserve.sort_unstable();
         if preserve[0] < 3 || preserve.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -351,6 +418,9 @@ impl CustodianProcess {
         if let Some((_, nonce)) = &handoff {
             let encoded: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
             command.env("BACKWRAP_RECOVERY_HANDOFF_NONCE", encoded);
+        }
+        if additional.is_some() {
+            command.env("BACKWRAP_OWNER_SUPERVISOR", "1");
         }
         // SAFETY: the caller prevents concurrent fd changes and protects inheritance.
         unsafe {
@@ -428,6 +498,20 @@ impl CustodianProcess {
     }
 }
 
+fn validate_distinct_identities(identities: &[&OwnedFd]) -> io::Result<()> {
+    let mut targets = Vec::new();
+    for identity in identities {
+        let target = crate::supervisor_transfer::pidfd_target(identity)?;
+        if targets.contains(&target) {
+            return Err(io::Error::other(
+                "duplicate owner-supervisor process identity",
+            ));
+        }
+        targets.push(target);
+    }
+    Ok(())
+}
+
 fn require_nonblocking_status(listener: &UnixListener) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
@@ -465,6 +549,8 @@ pub unsafe fn monitor_and_hold(
             Vec::new(),
             None,
             timeout,
+            Vec::new(),
+            false,
         )
     }
 }
@@ -479,10 +565,24 @@ unsafe fn monitor_and_hold_with_lock(
     directories: Vec<OwnedFd>,
     handoff: Option<(std::os::unix::net::UnixDatagram, [u8; 16])>,
     timeout: Duration,
+    additional: Vec<OwnedFd>,
+    fence_launcher: bool,
 ) -> ! {
-    let _observed = observe(&channel, identities.each_ref(), timeout);
+    let _observed = observe_additional(&channel, identities.each_ref(), &additional, timeout);
+    // The launcher must not be able to write after any participant is lost.
+    // Terminate it before waiting on other processes or cgroup I/O.
+    let launcher_fence = if fence_launcher {
+        crate::recovery_supervision::send_kill(&identities[2])
+    } else {
+        Ok(())
+    };
     // SAFETY: the caller authenticates and protects the retained handles.
-    let fenced = unsafe { fence_known_writers(&group, &identities, timeout) };
+    let fenced = if fence_launcher {
+        fence_all(&group, &identities, &additional, timeout)
+    } else {
+        unsafe { fence_known_writers(&group, &identities, timeout) }
+    }
+    .and(launcher_fence);
     let delivery = transfer_after_known_fence(
         &fenced,
         &handoff,
@@ -520,6 +620,7 @@ unsafe fn monitor_and_hold_with_lock(
             &listener,
             &directories,
             &handoff,
+            &additional,
         ));
     }
 }
@@ -577,6 +678,42 @@ unsafe fn fence_known_writers(
     )
 }
 
+fn fence_all(
+    group: &Cgroup,
+    identities: &[OwnedFd; 5],
+    additional: &[OwnedFd],
+    timeout: Duration,
+) -> io::Result<()> {
+    if timeout.is_zero() {
+        return Err(io::Error::other("zero owner-supervisor fence timeout"));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("owner-supervisor deadline overflow"))?;
+    let mut failure = None;
+    for id in std::iter::once(&identities[2])
+        .chain(identities.iter())
+        .chain(additional)
+    {
+        if let Err(error) = crate::recovery_supervision::send_kill(id) {
+            failure.get_or_insert(error);
+        }
+    }
+    if let Err(error) = group.terminate_and_wait(deadline.saturating_duration_since(Instant::now()))
+    {
+        failure.get_or_insert(error);
+    }
+    for id in identities.iter().chain(additional) {
+        if let Err(error) = crate::recovery_supervision::wait_exited(
+            id,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 fn fence_known_writers_with(
     identities: &[OwnedFd; 5],
     timeout: Duration,
@@ -618,19 +755,29 @@ fn fence_known_writers_with(
     failure.map_or(Ok(()), Err)
 }
 
+#[cfg(test)]
 fn observe(channel: &UnixStream, ids: [&OwnedFd; 5], timeout: Duration) -> io::Result<()> {
+    observe_additional(channel, ids, &[], timeout)
+}
+
+fn observe_additional(
+    channel: &UnixStream,
+    ids: [&OwnedFd; 5],
+    additional: &[OwnedFd],
+    timeout: Duration,
+) -> io::Result<()> {
     if timeout.is_zero() || timeout.as_millis() > i32::MAX as u128 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid monitor timeout",
         ));
     }
-    for id in ids {
+    for id in ids.into_iter().chain(additional) {
         validate_owner_pidfd(id)?;
     }
     channel.set_write_timeout(Some(timeout))?;
     channel.peer_addr()?;
-    let mut fds = [
+    let mut fds = vec![
         libc::pollfd {
             fd: ids[0].as_raw_fd(),
             events: libc::POLLIN,
@@ -662,6 +809,11 @@ fn observe(channel: &UnixStream, ids: [&OwnedFd; 5], timeout: Duration) -> io::R
             revents: 0,
         },
     ];
+    fds.extend(additional.iter().map(|id| libc::pollfd {
+        fd: id.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }));
     poll(&mut fds, Duration::ZERO)?;
     if fds.iter().any(signalled) {
         return Err(io::Error::other("identity exited before custody"));
@@ -734,7 +886,7 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
 /// three directories are correctly paired to the same journal and protect
 /// every alias; this entry point checks descriptor types, not their pairing.
 pub unsafe fn child_main() -> io::Result<()> {
-    let values = std::env::args_os()
+    let mut values = std::env::args_os()
         .skip(1)
         .map(|arg| {
             arg.to_str()
@@ -743,6 +895,12 @@ pub unsafe fn child_main() -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("invalid descriptor"))
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let owner_supervisor = std::env::var_os("BACKWRAP_OWNER_SUPERVISOR").is_some();
+    if owner_supervisor && values.len() != 13 {
+        return Err(io::Error::other(
+            "owner supervisor requires thirteen descriptors",
+        ));
+    }
     if values.len() < 7
         || values
             .iter()
@@ -751,6 +909,15 @@ pub unsafe fn child_main() -> io::Result<()> {
     {
         return Err(io::Error::other("expected distinct custodian descriptors"));
     }
+    let additional: Vec<OwnedFd> = if owner_supervisor {
+        values
+            .split_off(11)
+            .into_iter()
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // SAFETY: the internal launcher owns and explicitly transfers these descriptors.
     let (channel, group, manager, guardian, launcher, owner, watchdog) = unsafe {
         (
@@ -911,14 +1078,23 @@ pub unsafe fn child_main() -> io::Result<()> {
         Ok(validated) => validated,
         Err(_) => {
             let identities = [manager, guardian, launcher, owner, watchdog];
-            let _ = fence_known_writers_with(
-                &identities,
-                Duration::from_secs(30),
-                Instant::now,
-                crate::recovery_supervision::send_kill,
-                |_| Err(io::Error::other("unvalidated custodian cgroup")),
-                crate::recovery_supervision::wait_exited,
-            );
+            if owner_supervisor {
+                for id in std::iter::once(&identities[2])
+                    .chain(identities.iter())
+                    .chain(&additional)
+                {
+                    let _ = crate::recovery_supervision::send_kill(id);
+                }
+            } else {
+                let _ = fence_known_writers_with(
+                    &identities,
+                    Duration::from_secs(30),
+                    Instant::now,
+                    crate::recovery_supervision::send_kill,
+                    |_| Err(io::Error::other("unvalidated custodian cgroup")),
+                    crate::recovery_supervision::wait_exited,
+                );
+            }
             loop {
                 std::thread::park();
                 std::hint::black_box((
@@ -929,13 +1105,24 @@ pub unsafe fn child_main() -> io::Result<()> {
                     &listeners,
                     &directories,
                     &handoff_socket,
+                    &additional,
                 ));
             }
         }
     };
     let identities = [manager, guardian, launcher, owner, watchdog];
     if setup_failed {
-        let _ = unsafe { fence_known_writers(&validated, &identities, Duration::from_secs(30)) };
+        if owner_supervisor {
+            let _ = fence_all(
+                &validated,
+                &identities,
+                &additional,
+                Duration::from_secs(30),
+            );
+        } else {
+            let _ =
+                unsafe { fence_known_writers(&validated, &identities, Duration::from_secs(30)) };
+        }
         loop {
             std::thread::park();
             std::hint::black_box((
@@ -947,6 +1134,7 @@ pub unsafe fn child_main() -> io::Result<()> {
                 &listeners,
                 &directories,
                 &handoff_socket,
+                &additional,
             ));
         }
     }
@@ -964,6 +1152,8 @@ pub unsafe fn child_main() -> io::Result<()> {
             directories,
             handoff_socket.zip(nonce),
             Duration::from_secs(30),
+            additional,
+            owner_supervisor,
         )
     }
 }
@@ -1019,6 +1209,7 @@ mod tests {
             ),
             HandoffStatus::Sent
         );
+        receiver.shutdown(std::net::Shutdown::Both)?;
         drop(receiver);
         assert_eq!(
             transfer_after_known_fence(
@@ -1658,6 +1849,117 @@ mod tests {
     }
 
     #[test]
+    fn additional_owner_identity_is_monitored_after_readiness() -> io::Result<()> {
+        use std::io::Read;
+        let (_manager, manager) = child();
+        let (_guardian, guardian) = child();
+        let (_launcher, launcher) = child();
+        let (_owner, owner) = child();
+        let (_watchdog, watchdog) = child();
+        let (mut recovery_owner, recovery_owner_fd) = child();
+        let (_custodian, custodian_fd) = child();
+        let (mut channel, monitor_channel) = UnixStream::pair()?;
+        channel.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let monitor = std::thread::spawn(move || {
+            observe_additional(
+                &monitor_channel,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                &[recovery_owner_fd, custodian_fd],
+                Duration::from_millis(100),
+            )
+        });
+        let mut ready = [0];
+        channel.read_exact(&mut ready)?;
+        assert_eq!(ready, *b"R");
+        std::thread::sleep(Duration::from_millis(250));
+        recovery_owner.0.kill()?;
+        monitor
+            .join()
+            .map_err(|_| io::Error::other("monitor panicked"))??;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_additional_identity_rejects_readiness() -> io::Result<()> {
+        let (_manager, manager) = child();
+        let (_guardian, guardian) = child();
+        let (_launcher, launcher) = child();
+        let (_owner, owner) = child();
+        let (_watchdog, watchdog) = child();
+        let invalid: OwnedFd = std::fs::File::open("/dev/null")?.into();
+        let (channel, _) = UnixStream::pair()?;
+        assert!(
+            observe_additional(
+                &channel,
+                [&manager, &guardian, &launcher, &owner, &watchdog],
+                &[invalid],
+                Duration::from_secs(1),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_process_identity_is_rejected_even_with_different_fd() -> io::Result<()> {
+        let (_first, first) = child();
+        let (_second, second) = child();
+        let duplicate = first.try_clone()?;
+        assert!(validate_distinct_identities(&[&first, &second]).is_ok());
+        assert!(validate_distinct_identities(&[&first, &duplicate]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_exec_failure_has_no_started_child_and_retains_journal() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&root) }?;
+        let group = unsafe { Cgroup::open(Path::new("/sys/fs/cgroup")) }?;
+        let (_manager, manager) = child();
+        let (_guardian, guardian) = child();
+        let (_launcher, launcher) = child();
+        let (_owner, owner) = child();
+        let (_watchdog, watchdog) = child();
+        let (_recovery, recovery) = child();
+        let (_custodian, custodian) = child();
+        let identities = MonitoredIdentities {
+            manager: &manager,
+            guardian: &guardian,
+            launcher: &launcher,
+            owner: &owner,
+            watchdog: &watchdog,
+        };
+        let error = unsafe {
+            CustodianProcess::spawn_owner_supervisor(
+                Path::new("/missing-backwrap-owner-supervisor"),
+                &group,
+                &identities,
+                &[&recovery, &custodian],
+                &journal,
+                Duration::from_secs(1),
+            )
+        }
+        .err()
+        .ok_or_else(|| io::Error::other("unexpected spawn success"))?;
+        assert!(
+            matches!(*error, StartError::BeforeSpawn(ref e) if e.kind() == io::ErrorKind::NotFound)
+        );
+        assert_eq!(
+            unsafe { crate::transaction_record::ProtectedJournal::open(&root) }
+                .err()
+                .ok_or_else(|| io::Error::other("journal lock lost"))?
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires dedicated disposable cgroup and custodian executable"]
     fn execed_custodian_fences_process_after_observed_guardian_exit() -> io::Result<()> {
         use std::io::Read;
@@ -1703,6 +2005,7 @@ mod tests {
                     None,
                     None,
                     Duration::ZERO,
+                    None,
                 )
             }
             .is_err()
@@ -1745,6 +2048,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_millis(100),
+                None,
             )
         };
         let failed = match failed {
@@ -1810,6 +2114,7 @@ mod tests {
                 Some(directories),
                 None,
                 Duration::from_millis(100),
+                None,
             )
         };
         let failed = match failed {

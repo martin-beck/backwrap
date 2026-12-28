@@ -145,6 +145,8 @@ pub struct GuardedManager {
     custodian: Option<crate::recovery_custodian::CustodianProcess>,
     custodian_identity: Option<crate::pidfd_lifecycle::ChildIdentity>,
     custodian_attempted: bool,
+    recovery_owner_supervisor: Option<crate::recovery_custodian::CustodianProcess>,
+    recovery_owner_supervisor_attempted: bool,
     custodian_monitor: Option<Receiver<CustodianLossEvidence>>,
     custodian_evidence: Option<CustodianLossEvidence>,
     custodian_monitor_attempted: bool,
@@ -365,6 +367,8 @@ impl GuardedManager {
             custodian: None,
             custodian_identity: None,
             custodian_attempted: false,
+            recovery_owner_supervisor: None,
+            recovery_owner_supervisor_attempted: false,
             custodian_monitor: None,
             custodian_evidence: None,
             custodian_monitor_attempted: false,
@@ -2023,6 +2027,96 @@ impl GuardedManager {
         self.custodian_identity
             .as_ref()
             .map(|identity| identity.as_fd())
+    }
+
+    /// Retain a separate supervisor that fences the launcher and all known
+    /// writers when the recovery owner, custodian, or another participant dies.
+    /// This does not authorize execution or establish exclusive journal custody.
+    ///
+    /// # Safety
+    /// Authenticate and protect the executable, identities, journal and cgroup;
+    /// exclude migration, unknown writers and competing waiters. Independently
+    /// handle loss of this supervisor and every ambiguous startup outcome.
+    pub unsafe fn retain_recovery_owner_supervisor_once(
+        &mut self,
+        executable: &Path,
+        recovery_owner: &OwnedFd,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if self.recovery_owner_supervisor_attempted {
+            return Err(io::Error::other(
+                "recovery owner supervisor already attempted",
+            ));
+        }
+        self.recovery_owner_supervisor_attempted = true;
+        if self.fence_attempted || self.guardian_fence_attempted {
+            return Err(io::Error::other("guarded manager unavailable"));
+        }
+        self.custodian_monitor_live()?;
+        self.journal.verify_cgroup_identity(&self.cgroup)?;
+        let manager = self.manager.child.identity().as_fd().try_clone_to_owned()?;
+        let guardian = self
+            .guardian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("guardian identity missing"))?
+            .as_fd()
+            .try_clone_to_owned()?;
+        let owner = self
+            .owner
+            .as_ref()
+            .ok_or_else(|| io::Error::other("owner identity missing"))?
+            .identity()
+            .as_fd()
+            .try_clone_to_owned()?;
+        let watchdog = unsafe {
+            crate::pidfd_lifecycle::ChildIdentity::open(
+                self.watchdog
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("watchdog missing"))?
+                    .child_mut(),
+            )
+        }?
+        .as_fd()
+        .try_clone_to_owned()?;
+        let custodian = self
+            .custodian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian identity missing"))?
+            .as_fd()
+            .try_clone_to_owned()?;
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let launcher = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        let identities = crate::recovery_custodian::MonitoredIdentities {
+            manager: &manager,
+            guardian: &guardian,
+            launcher: &launcher,
+            owner: &owner,
+            watchdog: &watchdog,
+        };
+        let started = unsafe {
+            crate::recovery_custodian::CustodianProcess::spawn_owner_supervisor(
+                executable,
+                &self.cgroup,
+                &identities,
+                &[recovery_owner, &custodian],
+                &self.journal,
+                timeout,
+            )
+        };
+        match started {
+            Ok(process) => self.recovery_owner_supervisor = Some(process),
+            Err(error) => match *error {
+                crate::recovery_custodian::StartError::BeforeSpawn(error) => return Err(error),
+                crate::recovery_custodian::StartError::AfterSpawn { error, process } => {
+                    self.recovery_owner_supervisor = Some(process);
+                    return Err(error);
+                }
+            },
+        }
+        Ok(())
     }
 
     /// Continuously watch the retained custodian and fence retained processes on

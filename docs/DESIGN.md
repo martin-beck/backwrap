@@ -1624,6 +1624,15 @@ authority; success is not a cleanup permit or a complete restart protocol.
 If an owner launch was attempted, resolution also requires successful fencing
 and reaping of the retained identified owner. A failed launch or an unidentified
 owner remains unresolved even after its raw child handle is transferred.
+An experimental separate owner-loss supervisor can retain a journal bundle,
+the cgroup and exact pidfds for the launcher, manager, guardian, transaction
+owner, watchdog, custodian and recovery owner. It observes their loss and
+attempts to fence all of them and the cgroup, retaining the journal afterward.
+This process itself has no independent death monitor, so its death can leave a
+live launcher unprotected; startup readiness is not continuous supervision and
+does not authorize payload release. It does not authenticate same-user peers,
+eliminate journal aliases, prove mount quiescence or provide restart recovery.
+
 An independently protected recovery owner can adopt a retained custodian bundle
 and attempt a single exact-head sync followed by `ExecutionUnknown` publication.
 Failure retains the journal handle and consumes the attempt. The caller must
