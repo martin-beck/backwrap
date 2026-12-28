@@ -59,7 +59,7 @@ unsafe fn verify_worker_tracer(helper_pid: u32, worker_pid: u32) -> io::Result<(
 
 /// Observe pipe identity and access mode through trusted procfs. The helper
 /// must remain unreaped and its descriptor table must not be changed concurrently.
-unsafe fn verify_helper_gate(
+pub(crate) unsafe fn verify_helper_gate(
     helper_pid: u32,
     gate_fd: i32,
     expected: &std::fs::Metadata,
@@ -143,6 +143,70 @@ pub unsafe fn observe_nested_gate(
             &mut || Ok(()),
         )
     }
+}
+
+/// A same-thread, one-shot composition of a retained stopped helper, its sole
+/// gate writer and the protected journal. This is not a recovery service.
+/// Every error requires the caller to consider the attempt consumed and retain
+/// the trace and journal for independent fencing and reconciliation. The API
+/// cannot enforce nonretry across other release paths or after process death.
+///
+/// # Safety
+/// The caller must exclusively own the authenticated helper, trace, gate,
+/// journal and cgroup; protect all paths and descriptor aliases; enforce the
+/// intended confinement before release; and retain independent recovery for
+/// process death, escaped descendants, mounts and ambiguous publication.
+/// The caller must ensure this tracing thread cannot die independently while
+/// another thread retains journal authority. This function does not establish
+/// any of these obligations or authorize production execution.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn release_nested_with_durable_intent(
+    cgroup: &Cgroup,
+    journal: &crate::transaction_record::ProtectedJournal,
+    observer: &mut crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate_fd: i32,
+    mut gate_writer: std::fs::File,
+    attempt_nonce: [u8; 16],
+    timeout: Duration,
+) -> io::Result<crate::exec_observation::StartEvidence> {
+    use std::io::Write;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    observer.require_observed_gate()?;
+    crate::supervisor_transfer::verify_pidfd_target(&observer.identity(), helper_pid)?;
+    // SAFETY: the caller protects the live process and cgroup membership.
+    unsafe { cgroup.verify_gated_process(helper_pid) }?;
+    let gate = gate_writer.metadata()?;
+    let flags = unsafe { libc::fcntl(gate_writer.as_raw_fd(), libc::F_GETFL) };
+    if !gate.file_type().is_fifo()
+        || flags < 0
+        || flags & (libc::O_ACCMODE | libc::O_NONBLOCK | libc::O_PATH) != libc::O_WRONLY
+    {
+        return Err(io::Error::other("invalid sole gate writer"));
+    }
+    // SAFETY: the caller protects the helper descriptor table and procfs view.
+    unsafe { verify_helper_gate(helper_pid, gate_fd, &gate) }?;
+    let position = journal
+        .head_position()?
+        .ok_or_else(|| io::Error::other("journal has no active head"))?;
+    let intent = crate::transaction_record::ExecutionReleaseIntent {
+        version: 1,
+        position,
+        attempt_nonce,
+        boot_id: cgroup.observe_identity()?.boot_id,
+        helper_pid,
+        helper_gate_fd: gate_fd,
+        gate_device: gate.dev(),
+        gate_inode: gate.ino(),
+    };
+    // SAFETY: the caller supplies journal and identity protection.
+    unsafe { journal.persist_execution_release_intent(&intent) }.map_err(io::Error::other)?;
+    if journal.execution_release_intent()?.as_ref() != Some(&intent) {
+        return Err(io::Error::other("release intent did not revalidate"));
+    }
+    gate_writer.write_all(b"G")?;
+    drop(gate_writer);
+    observer.wait_for_exec(timeout)
 }
 
 pub(crate) unsafe fn observe_nested_gate_with_check(

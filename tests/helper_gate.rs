@@ -838,6 +838,18 @@ fn nested_gate_read_is_verified_before_release() {
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_release_with_durable_intent() {
+    nested_tracer_fixture(NestedFixture::DurableIntent);
+}
+
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_release_rejects_existing_intent() {
+    nested_tracer_fixture(NestedFixture::DurableIntentConflict);
+}
+
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_wrong_gate_read_is_rejected_and_recovered() {
     nested_tracer_fixture(NestedFixture::WrongGateRead);
 }
@@ -870,6 +882,8 @@ enum NestedFixture {
     SurvivingDescendant,
     UnexpectedSignal,
     VerifiedGateRead,
+    DurableIntent,
+    DurableIntentConflict,
     WrongGateRead,
     WrongIdentity,
     DeadReleasePeer,
@@ -1188,6 +1202,101 @@ fn nested_tracer_fixture(case: NestedFixture) {
         read_test_ready(reader, Duration::from_secs(5))?;
         if marker.exists() {
             return Err(std::io::Error::other("nested helper did not remain gated").into());
+        }
+        if matches!(
+            case,
+            NestedFixture::DurableIntent | NestedFixture::DurableIntentConflict
+        ) {
+            use backwrap::transaction_record::{Backend, ProtectedJournal, Record, State, publish};
+            let root = temp.path().join("release-journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            publish(
+                &root.join("entries/00000000000000000000.json"),
+                &Record {
+                    version: 1,
+                    transaction_id: "release-fixture".into(),
+                    backend: Backend::Btrfs,
+                    state: State::Preparing,
+                },
+            )
+            .map_err(std::io::Error::other)?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.append(State::Active) }.map_err(std::io::Error::other)?;
+            let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+            let writer = gate_writer.take().unwrap();
+            unsafe {
+                backwrap::supervisor_recovery::observe_nested_gate(
+                    group.as_ref().unwrap(),
+                    &mut observer,
+                    pid as u32,
+                    gate_fd,
+                    &writer,
+                    Duration::from_secs(5),
+                )
+            }?;
+            if case == NestedFixture::DurableIntentConflict {
+                std::fs::write(root.join("execution-release-intent.json"), b"conflict")?;
+                let result = unsafe {
+                    backwrap::supervisor_recovery::release_nested_with_durable_intent(
+                        group.as_ref().unwrap(),
+                        &journal,
+                        &mut observer,
+                        pid as u32,
+                        gate_fd,
+                        writer,
+                        [7; 16],
+                        Duration::from_secs(5),
+                    )
+                };
+                if result.is_ok() || marker.exists() || observer.detach_after_exec().is_ok() {
+                    return Err(std::io::Error::other("conflicting intent allowed release").into());
+                }
+                observer.terminate_and_wait(Duration::from_secs(5))?;
+                group
+                    .as_ref()
+                    .unwrap()
+                    .terminate_and_wait(Duration::from_secs(5))?;
+                let _ = wrapper.wait()?;
+                wrapper_reaped = true;
+                if std::fs::read(root.join("execution-release-intent.json"))? != b"conflict" {
+                    return Err(std::io::Error::other("conflicting intent was replaced").into());
+                }
+                return Ok(());
+            }
+            unsafe {
+                backwrap::supervisor_recovery::release_nested_with_durable_intent(
+                    group.as_ref().unwrap(),
+                    &journal,
+                    &mut observer,
+                    pid as u32,
+                    gate_fd,
+                    writer,
+                    [7; 16],
+                    Duration::from_secs(5),
+                )
+            }?;
+            let intent = journal
+                .execution_release_intent()?
+                .ok_or_else(|| std::io::Error::other("durable release intent missing"))?;
+            if intent.helper_pid != pid as u32 || intent.attempt_nonce != [7; 16] || marker.exists()
+            {
+                return Err(
+                    std::io::Error::other("invalid release intent or premature payload").into(),
+                );
+            }
+            observer.detach_after_exec()?;
+            if !wrapper.wait()?.success() || !marker.exists() {
+                return Err(std::io::Error::other("durable release payload failed").into());
+            }
+            wrapper_reaped = true;
+            group
+                .as_ref()
+                .unwrap()
+                .terminate_and_wait(Duration::from_secs(5))?;
+            return Ok(());
         }
         if case == NestedFixture::VerifiedGateRead {
             // SAFETY: this test owns the gated helper, descriptor and trace state.
