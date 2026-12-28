@@ -171,6 +171,64 @@ pub unsafe fn release_nested_with_durable_intent(
     timeout: Duration,
 ) -> io::Result<crate::exec_observation::StartEvidence> {
     use std::io::Write;
+    unsafe {
+        persist_nested_release_intent(
+            cgroup,
+            journal,
+            observer,
+            helper_pid,
+            gate_fd,
+            &gate_writer,
+            attempt_nonce,
+        )
+    }?;
+    gate_writer.write_all(b"G")?;
+    drop(gate_writer);
+    observer.wait_for_exec(timeout)
+}
+
+/// Bind a release intent to the observed helper and its retained gate.
+/// The caller retains the writer and must treat every failure as unresolved.
+/// This does not authorize or perform release.
+///
+/// # Safety
+/// The caller must satisfy the identity, exclusivity, confinement and
+/// independent recovery obligations of `release_nested_with_durable_intent`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn persist_nested_release_intent(
+    cgroup: &Cgroup,
+    journal: &crate::transaction_record::ProtectedJournal,
+    observer: &crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate_fd: i32,
+    gate_writer: &std::fs::File,
+    attempt_nonce: [u8; 16],
+) -> io::Result<()> {
+    unsafe {
+        persist_nested_release_intent_with(
+            cgroup,
+            journal,
+            observer,
+            helper_pid,
+            gate_fd,
+            gate_writer,
+            attempt_nonce,
+            &mut |_| Ok(()),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn persist_nested_release_intent_with(
+    cgroup: &Cgroup,
+    journal: &crate::transaction_record::ProtectedJournal,
+    observer: &crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate_fd: i32,
+    gate_writer: &std::fs::File,
+    attempt_nonce: [u8; 16],
+    inject: &mut impl FnMut(crate::transaction_record::Stage) -> io::Result<()>,
+) -> io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     observer.require_observed_gate()?;
     crate::supervisor_transfer::verify_pidfd_target(&observer.identity(), helper_pid)?;
@@ -200,13 +258,46 @@ pub unsafe fn release_nested_with_durable_intent(
         gate_inode: gate.ino(),
     };
     // SAFETY: the caller supplies journal and identity protection.
-    unsafe { journal.persist_execution_release_intent(&intent) }.map_err(io::Error::other)?;
+    unsafe { journal.persist_execution_release_intent_with(&intent, inject) }
+        .map_err(io::Error::other)?;
     if journal.execution_release_intent()?.as_ref() != Some(&intent) {
         return Err(io::Error::other("release intent did not revalidate"));
     }
-    gate_writer.write_all(b"G")?;
-    drop(gate_writer);
-    observer.wait_for_exec(timeout)
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn persist_nested_release_intent_faulted(
+    cgroup: &Cgroup,
+    journal: &crate::transaction_record::ProtectedJournal,
+    observer: &crate::exec_observation::NestedTracee,
+    helper_pid: u32,
+    gate_fd: i32,
+    gate_writer: &std::fs::File,
+    attempt_nonce: [u8; 16],
+    fault: Option<crate::transaction_record::Stage>,
+) -> io::Result<()> {
+    unsafe {
+        persist_nested_release_intent_with(
+            cgroup,
+            journal,
+            observer,
+            helper_pid,
+            gate_fd,
+            gate_writer,
+            attempt_nonce,
+            &mut |stage| {
+                if fault == Some(stage) {
+                    Err(io::Error::other(
+                        "injected release intent publication failure",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
 }
 
 pub(crate) unsafe fn observe_nested_gate_with_check(

@@ -1689,12 +1689,13 @@ every unresolved intent as potentially
 executed, never retries release, and requires fencing and reconciliation before
 any cleanup or journal outcome is published.
 
-An experimental same-thread composition now records a single head-bound
-execution-release intent before queuing the stopped helper gate and observing
-exec. Protected-journal transitions and result-publication intents reject an
-unresolved release intent. This is not a complete authority transfer: older
-launch paths do not use it, low-level raw journal publication can bypass the
-fence, and there is no authenticated intent-resolution or restart protocol.
+Experimental same-thread and guarded-manager compositions record a single
+head-bound execution-release intent before queuing or transferring the stopped
+helper gate. Protected-journal transitions and result-publication intents
+reject an unresolved release intent, including after launcher death and process
+fencing. This is not a complete authority transfer: other launch paths do not
+use it, low-level raw journal publication can bypass the fence, and there is no
+authenticated intent-resolution or restart protocol.
 Prepublication errors require caller-enforced nonretry; the API cannot enforce
 that rule across other paths or process death. It neither supplies an
 independent recovery owner nor closes the multi-party race in existing paths.
