@@ -236,6 +236,50 @@ pub struct TransitionIntent {
     pub recovery: bool,
 }
 
+/// Durable evidence that one identified helper may have been released.
+/// The values do not authenticate the helper or establish recovery authority.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionReleaseIntent {
+    pub version: u32,
+    pub position: JournalPosition,
+    pub attempt_nonce: [u8; 16],
+    pub boot_id: String,
+    pub helper_pid: u32,
+    pub helper_gate_fd: i32,
+    pub gate_device: u64,
+    pub gate_inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ExecutionReleaseIntent {
+    fn validate(&self) -> io::Result<()> {
+        self.position.record.validate()?;
+        if self.version != 1
+            || self.position.record.state != State::Active
+            || self.attempt_nonce == [0; 16]
+            || self.helper_pid == 0
+            || self.helper_gate_fd < 3
+            || self.gate_inode == 0
+            || self.boot_id.len() != 36
+            || !self.boot_id.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                }
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid execution release intent",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A single-use authorization callback. This is not a writer lock or a
 /// substitute for independently protected manager authority.
 #[cfg(target_os = "linux")]
@@ -624,6 +668,107 @@ impl ProtectedJournal {
         Ok(receipts)
     }
 
+    /// Publish one immutable, head-bound execution attempt. Any failure must
+    /// be treated as unresolved; the caller must not retry the release.
+    ///
+    /// # Safety
+    /// Authenticate and protect the journal, exclude all other writers and
+    /// independently bind the intent to the retained helper and gate. The
+    /// journal lock alone does not establish these obligations.
+    pub unsafe fn persist_execution_release_intent(
+        &self,
+        intent: &ExecutionReleaseIntent,
+    ) -> Result<(), PublishError> {
+        // SAFETY: this wrapper retains the caller obligations.
+        unsafe { self.persist_execution_release_intent_with(intent, &mut |_| Ok(())) }
+    }
+
+    unsafe fn persist_execution_release_intent_with(
+        &self,
+        intent: &ExecutionReleaseIntent,
+        inject: &mut impl FnMut(Stage) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        intent.validate()?;
+        self.verify_observed_directories()?;
+        if self.result_publication_intent()?.is_some()
+            || self.pending_transition()?.is_some()
+            || self.head_position()?.as_ref() != Some(&intent.position)
+        {
+            return Err(io::Error::other("journal does not permit release intent").into());
+        }
+        publish_staged(
+            &self.root.join("execution-release-intent.json"),
+            &self.staging,
+            intent,
+            inject,
+        )?;
+        self.verify_observed_directories()
+            .map_err(PublishError::PublishedButNotDurable)?;
+        if self
+            .execution_release_intent()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .as_ref()
+            != Some(intent)
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "release intent changed after publication",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Observe the immutable release intent. Presence, absence and parsed
+    /// identities do not prove execution, durability or recovery authority.
+    pub fn execution_release_intent(&self) -> io::Result<Option<ExecutionReleaseIntent>> {
+        self.verify_observed_directories()?;
+        let file = match rustix::fs::openat(
+            &self.root_fd,
+            "execution-release-intent.json",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(file) => std::fs::File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid release intent file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "release intent exceeds limit",
+            ));
+        }
+        let intent: ExecutionReleaseIntent = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid release intent"))?;
+        intent.validate()?;
+        let mut historical = None;
+        visit_journal_at(&self.entries_fd, |index, record| {
+            if index == intent.position.sequence {
+                historical = Some(record.clone());
+            }
+        })?;
+        if historical.as_ref() != Some(&intent.position.record) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "release intent history changed",
+            ));
+        }
+        self.verify_observed_directories()?;
+        Ok(Some(intent))
+    }
+
     /// Persist a result-publication intent bound to the exact current head.
     /// This does not publish an image, authorize cleanup, or establish that a
     /// recorded image exists. An uncertain result must be preserved for
@@ -649,7 +794,8 @@ impl ProtectedJournal {
     ) -> Result<(), PublishError> {
         intent.validate()?;
         self.verify_observed_directories()?;
-        if self.pending_transition()?.is_some()
+        if self.execution_release_intent()?.is_some()
+            || self.pending_transition()?.is_some()
             || self.head_position()?.as_ref() != Some(&intent.position)
         {
             return Err(io::Error::other(
@@ -1821,6 +1967,15 @@ impl ProtectedJournal {
 
     fn require_no_result_publication_intent(&self) -> Result<(), PublishError> {
         if self
+            .execution_release_intent()
+            .map_err(PublishError::PublishedButNotDurable)?
+            .is_some()
+        {
+            return Err(PublishError::PublishedButNotDurable(io::Error::other(
+                "unresolved execution release intent; retain authority",
+            )));
+        }
+        if self
             .result_publication_intent()
             .map_err(PublishError::PublishedButNotDurable)?
             .is_some()
@@ -2490,6 +2645,161 @@ fn publish_staged<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_intent_is_single_use_and_faults_are_retained() -> std::io::Result<()> {
+        use super::{
+            ExecutionReleaseIntent, ProtectedJournal, PublishError, Stage, State, publish,
+        };
+        for fault in [
+            None,
+            Some(Stage::Write),
+            Some(Stage::FileSync),
+            Some(Stage::Publish),
+            Some(Stage::DirectorySync),
+            Some(Stage::StagingSync),
+        ] {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("journal");
+            std::fs::create_dir(&root)?;
+            std::fs::create_dir(root.join("entries"))?;
+            std::fs::create_dir(root.join("staging"))?;
+            std::fs::write(root.join("lock"), b"")?;
+            publish(&root.join("entries/00000000000000000000.json"), &record())
+                .map_err(std::io::Error::other)?;
+            let journal = unsafe { ProtectedJournal::open(&root) }?;
+            unsafe { journal.append(State::Active) }.map_err(std::io::Error::other)?;
+            let intent = ExecutionReleaseIntent {
+                version: 1,
+                position: journal.head_position()?.unwrap(),
+                attempt_nonce: [1; 16],
+                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                helper_pid: 123,
+                helper_gate_fd: 3,
+                gate_device: 1,
+                gate_inode: 2,
+            };
+            let result = unsafe {
+                journal.persist_execution_release_intent_with(&intent, &mut |at| {
+                    if fault == Some(at) {
+                        Err(std::io::Error::other("injected"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            match fault {
+                None => assert!(result.is_ok()),
+                Some(Stage::DirectorySync | Stage::StagingSync) => {
+                    assert!(matches!(
+                        result,
+                        Err(PublishError::PublishedButNotDurable(_))
+                    ));
+                }
+                Some(_) => assert!(matches!(result, Err(PublishError::BeforePublication(_)))),
+            }
+            let observed = journal.execution_release_intent()?;
+            if fault.is_none() || matches!(fault, Some(Stage::DirectorySync | Stage::StagingSync)) {
+                assert_eq!(observed, Some(intent.clone()));
+                assert!(unsafe { journal.persist_execution_release_intent(&intent) }.is_err());
+            } else {
+                assert_eq!(observed, None);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_intent_rejects_bad_identity_and_malformed_evidence() -> std::io::Result<()> {
+        use super::{ExecutionReleaseIntent, ProtectedJournal, State, publish};
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        publish(&root.join("entries/00000000000000000000.json"), &record())
+            .map_err(std::io::Error::other)?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        unsafe { journal.append(State::Active) }.map_err(std::io::Error::other)?;
+        let mut intent = ExecutionReleaseIntent {
+            version: 1,
+            position: journal.head_position()?.unwrap(),
+            attempt_nonce: [0; 16],
+            boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            helper_pid: 123,
+            helper_gate_fd: 3,
+            gate_device: 1,
+            gate_inode: 2,
+        };
+        assert!(unsafe { journal.persist_execution_release_intent(&intent) }.is_err());
+        intent.attempt_nonce = [1; 16];
+        intent.position.sequence += 1;
+        assert!(unsafe { journal.persist_execution_release_intent(&intent) }.is_err());
+        std::fs::write(root.join("execution-release-intent.json"), b"{")?;
+        assert!(journal.execution_release_intent().is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_intent_fences_transitions_and_retains_historical_binding() -> std::io::Result<()> {
+        use super::{
+            ExecutionReleaseIntent, ProtectedJournal, ResultPublicationIntent, State, publish,
+            publish_next,
+        };
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        publish(&root.join("entries/00000000000000000000.json"), &record())
+            .map_err(std::io::Error::other)?;
+        let journal = unsafe { ProtectedJournal::open(&root) }?;
+        let active = unsafe { journal.append(State::Active) }.map_err(std::io::Error::other)?;
+        let intent = ExecutionReleaseIntent {
+            version: 1,
+            position: journal.head_position()?.unwrap(),
+            attempt_nonce: [1; 16],
+            boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            helper_pid: 123,
+            helper_gate_fd: 3,
+            gate_device: 1,
+            gate_inode: 2,
+        };
+        unsafe { journal.persist_execution_release_intent(&intent) }
+            .map_err(std::io::Error::other)?;
+        assert!(unsafe { journal.append(State::Finalizing) }.is_err());
+        assert!(unsafe { journal.append(State::ExecutionUnknown) }.is_err());
+        let result_intent = ResultPublicationIntent {
+            version: 1,
+            publication_id: "00000000000000000000000000000001".into(),
+            position: intent.position.clone(),
+            staged_name: "stage".into(),
+            result_name: "result".into(),
+            destination_device: 1,
+            destination_inode: 1,
+            image_device: 1,
+            image_inode: 1,
+        };
+        assert!(unsafe { journal.persist_result_publication_intent(&result_intent) }.is_err());
+        // Simulate an independently written later entry: inspection must bind
+        // to the historical record rather than confuse it with the current head.
+        unsafe {
+            publish_next(
+                &root.join("entries/00000000000000000002.json"),
+                &active,
+                State::ExecutionUnknown,
+            )
+        }
+        .map_err(std::io::Error::other)?;
+        assert_eq!(journal.execution_release_intent()?, Some(intent));
+        std::fs::write(root.join("entries/00000000000000000001.json"), b"{}")?;
+        assert!(journal.execution_release_intent().is_err());
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn result_completion_faults_preserve_reconcilable_evidence() -> std::io::Result<()> {

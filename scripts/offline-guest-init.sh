@@ -922,6 +922,12 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     run_helper_gate_test nested_gate_read_is_verified_before_release
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    run_helper_gate_test nested_release_with_durable_intent
+fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    run_helper_gate_test nested_release_rejects_existing_intent
+fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     run_helper_gate_test nested_wrong_gate_read_is_rejected_and_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then

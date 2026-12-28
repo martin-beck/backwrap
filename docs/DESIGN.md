@@ -1642,6 +1642,118 @@ remains. Startup readiness is not continuous supervision and does not authorize
 payload release. It does not authenticate same-user peers,
 eliminate journal aliases, prove mount quiescence or provide restart recovery.
 
+### Proposed single release authority
+
+This section is a design target, not a description of a supported runtime. The
+current multi-party gate protocol above does not implement these invariants.
+Checking multiple pidfds and then writing a gate cannot atomically establish
+that every checked process is still alive at the write. Moving the write to a
+different observer does not remove that race.
+
+Replace the release-time dependency on those separate participants with a
+dedicated authority process. Before handoff, the existing preparation actors
+remain responsible for failing closed. After a validated handoff, the
+authority alone owns the journal write capability, the sole gate writer, the
+workload identity, cgroup and mount handles, and same-thread ptrace ownership.
+It is a dedicated single-threaded process; alternatively an implementation must
+prove that any tracing-thread exit, panic or unrecoverable failure terminates
+the entire authority process. `PTRACE_O_EXITKILL` is tied to the tracer thread,
+whereas a sibling could otherwise survive holding the journal lock and prevent
+process-death-based recovery. A hung tracer also requires an independently
+bounded recovery path; another thread retaining authority is not sufficient.
+Former preparation actors must no longer hold resources or responsibilities
+needed for safe execution or recovery; otherwise their departure is a failed
+handoff, not an ignorable event. Close inherited or duplicated writable journal
+and gate descriptors, and ensure the workload cannot acquire or export them.
+These are obligations to prove, not properties of the current handles.
+
+The authority starts and traces the authenticated helper, verifies it stopped at
+the expected gate read, and records a durable release intent before queuing the
+gate byte. The intent binds the transaction and its exact expected journal
+position to a unique one-shot attempt nonce, boot-scoped helper identity and
+the verified gate association. Validate these identities against retained live
+handles; serialized numbers alone are not authentication. Publish through a
+bounded exclusive durable operation, sync the intent file and every directory
+whose entries changed, and proceed only after all required syncs succeed and the
+confirmed intent is revalidated. An interrupted or failed write, rename or sync
+is ambiguous even if its effects are visible; torn, conflicting, missing or
+unverifiable records fail closed. No attempt nonce can authorize a second release.
+
+The helper remains stopped while the byte is queued. The authority then
+continues that tracee itself and observes its kernel exec stop. Continuing the
+tracee is the proposed authorization linearization point; it is not proof of
+continuous confinement or that the payload initialized or completed. A
+missing acknowledgement, failed write, interrupted continuation or authority
+crash is ambiguous even if the operation may have taken effect. Recovery treats
+every unresolved intent as potentially
+executed, never retries release, and requires fencing and reconciliation before
+any cleanup or journal outcome is published.
+
+An experimental same-thread composition now records a single head-bound
+execution-release intent before queuing the stopped helper gate and observing
+exec. Protected-journal transitions and result-publication intents reject an
+unresolved release intent. This is not a complete authority transfer: older
+launch paths do not use it, low-level raw journal publication can bypass the
+fence, and there is no authenticated intent-resolution or restart protocol.
+Prepublication errors require caller-enforced nonretry; the API cannot enforce
+that rule across other paths or process death. It neither supplies an
+independent recovery owner nor closes the multi-party race in existing paths.
+
+Kernel-enforced confinement must already hold before the tracee can proceed.
+The complete workload process tree must remain in an identified transaction
+cgroup and a private, controlled mount and PID namespace. Required policy must
+prevent writes outside the retained result, unsafe external IPC, unintended
+network effects, cgroup escape, privileged operations and transfer of protected
+handles. A PID namespace init and cgroup provide complementary lifetime and
+fencing mechanisms, but a signal or a cgroup kill request is not proof that all
+processes and mounts are quiescent. No generic guarantee follows merely from
+`PTRACE_O_EXITKILL`: it applies only while a tracee remains attached to its
+tracer thread, not to an unattached helper, detached payload or all descendants.
+Workloads must not be released unless the required kernel features and enforced
+policies are actually established and verified.
+
+A separately protected recovery service must retain enough authenticated,
+boot-scoped transaction identity to find and fence the exact workload after
+authority loss or restart. Before release it retains protected references to
+the workload mount namespace and mounted storage identities, or establishes a
+separately reviewed reconstruction mechanism that proves the same identities.
+After reboot, lost namespace handles cannot simply be reconstructed from a
+cgroup or boot ID: if retained mount ownership and absence of external holders
+cannot be independently established, recovery remains blocked with results
+preserved. It must not share a writable journal capability with
+the active authority. Recovery must first establish authority death, exclude
+all prior writers and aliases, stop the complete workload, prove process and
+mount quiescence, and acquire independent exclusive journal ownership. Only
+then can it reconcile an interrupted publication and resume the documented
+state machine. A duplicated file description and its advisory lock do not
+prove writer exclusion; writable aliases, inherited handles, mount holders and
+out-of-cgroup processes require separate protection and verification. Reboot
+recovery must not identify a process by a recycled PID or assume that a missing
+status acknowledgement proves non-execution. If ownership, identity, fencing
+or quiescence is uncertain, retain the result and fail closed.
+
+The authority and recovery service are trusted infrastructure. A private
+socket or same-user credentials alone do not authenticate a hostile process
+of the same UID, and an external lifecycle manager is needed if automatic
+recovery must restart after both processes exit. The supported threat model
+must explicitly state who can access the journal, manipulate cgroups or mounts,
+and restart the service. In particular, arbitrary host reads, devices, shared
+resources, external communications, disclosures and charges can have effects
+that cannot generally be rolled back; the runtime must reject unsupported
+operations or describe an explicit weaker mode, not claim universal rollback.
+
+Qualification must inject failure before attachment, after the release intent,
+after queuing the byte, immediately before and after continue, at the exec stop,
+after detach, and with running descendants. It must exercise each former
+participant dying at the old final-poll/write boundary, prove either that the
+handoff had not completed or that its absence no longer removes a safety
+capability, and test authority and recovery-service loss, journal aliases,
+ambiguous sync, torn or mismatched attempt records, duplicate attempt, restarts,
+lost namespace handles, retained mount holders and failed fencing. Test tracer
+thread exit, panic and blocking with a surviving sibling as well as process
+death. No experimental slice or passing guest fixture alone authorizes
+production use.
+
 An independently protected recovery owner can adopt a retained custodian bundle
 and attempt a single exact-head sync followed by `ExecutionUnknown` publication.
 Failure retains the journal handle and consumes the attempt. The caller must
