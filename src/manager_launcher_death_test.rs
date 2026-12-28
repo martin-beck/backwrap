@@ -353,8 +353,14 @@ fn launcher(nested: bool, active: bool) -> io::Result<()> {
         unsafe { guarded.exchange_retained_intent_once(&expected, Duration::from_secs(8)) }?;
         let (mut trace, _) = unsafe { guarded.take_nested_trace_once() }?;
         assert_eq!(
-            unsafe { guarded.observe_guarded_nested_exec_once(&mut trace, Duration::from_secs(8)) }
-                .map_err(|error| error.error)?,
+            unsafe {
+                guarded.observe_guarded_nested_exec_once(
+                    &mut trace,
+                    [71; 16],
+                    Duration::from_secs(8),
+                )
+            }
+            .map_err(|error| error.error)?,
             crate::exec_observation::StartEvidence::KernelExecTransition
         );
         trace.detach_after_exec()?;
@@ -1059,8 +1065,21 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     live_process.0.kill()?;
     live_process.0.wait()?;
     let final_bundle = retry.duplicate_for_test()?;
-    let recorded = unsafe { retry.record_unknown_once(&position) }.map_err(io::Error::other)?;
-    assert_eq!(recorded.state, State::ExecutionUnknown);
+    let recorded = unsafe { retry.record_unknown_once(&position) };
+    if active {
+        assert!(
+            recorded
+                .unwrap_err()
+                .to_string()
+                .contains("unresolved execution release intent")
+        );
+        assert_eq!(retry.head_position()?, Some(position.clone()));
+    } else {
+        assert_eq!(
+            recorded.map_err(io::Error::other)?.state,
+            State::ExecutionUnknown
+        );
+    }
     assert!(unsafe { retry.record_unknown_once(&position) }.is_err());
     drop(retry);
     let recovered = unsafe {
@@ -1076,9 +1095,10 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     };
     assert!(unsafe { transferred_recovery.record_unknown_once(&position) }.is_err());
     eprintln!("GUARDED_FENCED_RECOVERY_CHECKS=passed");
-    eprintln!("GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed");
     if active {
-        eprintln!("GUARDED_ACTIVE_LAUNCHER_DEATH_RECOVERED=passed");
+        eprintln!("GUARDED_ACTIVE_LAUNCHER_DEATH_INTENT_FENCED=passed");
+    } else {
+        eprintln!("GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed");
     }
     eprintln!("GUARDED_LAUNCHER_RECOVERY_ADOPTED=passed");
     ensure_live(&identities.0[1])?;

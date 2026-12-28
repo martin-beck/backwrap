@@ -684,7 +684,7 @@ impl ProtectedJournal {
         unsafe { self.persist_execution_release_intent_with(intent, &mut |_| Ok(())) }
     }
 
-    unsafe fn persist_execution_release_intent_with(
+    pub(crate) unsafe fn persist_execution_release_intent_with(
         &self,
         intent: &ExecutionReleaseIntent,
         inject: &mut impl FnMut(Stage) -> io::Result<()>,

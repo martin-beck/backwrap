@@ -132,6 +132,10 @@ pub struct GuardedManager {
     nested_exec_test_action: Option<NestedExecTestAction>,
     #[cfg(test)]
     nested_release_test_fault: bool,
+    #[cfg(test)]
+    nested_intent_test_fault: Option<crate::transaction_record::Stage>,
+    #[cfg(test)]
+    nested_gate_transfer_test_attempted: bool,
     gated_worker: Option<crate::supervisor_recovery::GatedWorker>,
     #[cfg(test)]
     worker_before_placement_fault: bool,
@@ -356,6 +360,10 @@ impl GuardedManager {
             nested_exec_test_action: None,
             #[cfg(test)]
             nested_release_test_fault: false,
+            #[cfg(test)]
+            nested_intent_test_fault: None,
+            #[cfg(test)]
+            nested_gate_transfer_test_attempted: false,
             gated_worker: None,
             #[cfg(test)]
             worker_before_placement_fault: false,
@@ -1333,17 +1341,22 @@ impl GuardedManager {
     }
 
     /// Attempt a single release of the previously observed nested helper.
-    /// A successful write is not evidence of execution or continuous custody.
-    /// An error retains the manager and trace; a write error is ambiguous.
+    /// An immutable execution intent is persisted before gate transfer or
+    /// writing. A successful write is not evidence of execution or continuous
+    /// custody. An error retains the manager and trace; any publication or
+    /// write failure is unresolved and must not be retried.
     ///
     /// # Safety
     /// Authenticate all participants and executable inputs, protect the gate,
     /// journal, cgroup and mount, exclude competing waiters and writers, and
     /// retain independently supervised recovery across launcher or custodian
-    /// death and every outcome. The caller must fence before reconciliation.
+    /// death and every outcome. Supply a fresh, nonzero attempt nonce and do
+    /// not reuse it across transactions. The caller must fence before
+    /// reconciliation. Existing participant checks can race the gate write.
     pub unsafe fn release_observed_nested_gate_once(
         &mut self,
         trace: &crate::exec_observation::NestedTracee,
+        attempt_nonce: [u8; 16],
     ) -> io::Result<()> {
         if self.nested_release_attempted {
             return Err(io::Error::other("nested gate release already attempted"));
@@ -1353,7 +1366,7 @@ impl GuardedManager {
             return Err(io::Error::other("observed nested gate unavailable"));
         }
         trace.require_observed_gate()?;
-        let (pid, _) = self
+        let (pid, gate_fd) = self
             .nested_helper
             .ok_or_else(|| io::Error::other("nested helper not prepared"))?;
         crate::supervisor_transfer::verify_pidfd_target(&trace.identity(), pid)?;
@@ -1385,11 +1398,59 @@ impl GuardedManager {
         {
             return Err(io::Error::other("active journal publication not confirmed"));
         }
+        let gate = self
+            .gated_worker
+            .as_ref()
+            .and_then(|worker| worker.gate.as_ref())
+            .ok_or_else(|| io::Error::other("gate unavailable"))?;
+        #[cfg(test)]
+        if self.nested_intent_test_fault.is_some() {
+            unsafe {
+                crate::supervisor_recovery::persist_nested_release_intent_faulted(
+                    &self.cgroup,
+                    &self.journal,
+                    trace,
+                    pid,
+                    gate_fd,
+                    gate,
+                    attempt_nonce,
+                    self.nested_intent_test_fault,
+                )
+            }?;
+        } else {
+            unsafe {
+                crate::supervisor_recovery::persist_nested_release_intent(
+                    &self.cgroup,
+                    &self.journal,
+                    trace,
+                    pid,
+                    gate_fd,
+                    gate,
+                    attempt_nonce,
+                )
+            }?;
+        }
+        #[cfg(not(test))]
+        unsafe {
+            crate::supervisor_recovery::persist_nested_release_intent(
+                &self.cgroup,
+                &self.journal,
+                trace,
+                pid,
+                gate_fd,
+                gate,
+                attempt_nonce,
+            )
+        }?;
         let worker = self
             .gated_worker
             .as_mut()
             .ok_or_else(|| io::Error::other("gated worker unavailable"))?;
         if self.recovery_owner_supervisor_attempted {
+            #[cfg(test)]
+            {
+                self.nested_gate_transfer_test_attempted = true;
+            }
             let gate = worker
                 .gate
                 .take()
@@ -1539,6 +1600,7 @@ impl GuardedManager {
     pub unsafe fn observe_guarded_nested_exec_once(
         &mut self,
         trace: &mut crate::exec_observation::NestedTracee,
+        attempt_nonce: [u8; 16],
         timeout: Duration,
     ) -> Result<crate::exec_observation::StartEvidence, GuardedExecError> {
         let deadline = Instant::now()
@@ -1562,12 +1624,12 @@ impl GuardedManager {
             stage: GuardedExecStage::ReleaseGate,
             error,
         })?;
-        unsafe { self.release_observed_nested_gate_once(trace) }.map_err(|error| {
-            GuardedExecError {
+        unsafe { self.release_observed_nested_gate_once(trace, attempt_nonce) }.map_err(
+            |error| GuardedExecError {
                 stage: GuardedExecStage::ReleaseGate,
                 error,
-            }
-        })?;
+            },
+        )?;
         let remaining = exchange_remaining(deadline).map_err(|error| GuardedExecError {
             stage: GuardedExecStage::ObserveExec,
             error,
@@ -5144,6 +5206,19 @@ mod tests {
             "gated-worker-nested-exec-composed-release-failure",
             "gated-worker-nested-exec-composed-observe-failure",
             "gated-worker-nested-exec-composed-invalid-timeout",
+            "gated-worker-nested-exec-composed-zero-nonce",
+            "gated-worker-nested-exec-composed-malformed-intent",
+            "gated-worker-nested-exec-composed-existing-intent",
+            "gated-worker-nested-exec-composed-direct-fault-write",
+            "gated-worker-nested-exec-composed-direct-fault-file-sync",
+            "gated-worker-nested-exec-composed-direct-fault-publish",
+            "gated-worker-nested-exec-composed-direct-fault-directory-sync",
+            "gated-worker-nested-exec-composed-direct-fault-staging-sync",
+            "gated-worker-nested-exec-composed-supervisor-fault-write",
+            "gated-worker-nested-exec-composed-supervisor-fault-file-sync",
+            "gated-worker-nested-exec-composed-supervisor-fault-publish",
+            "gated-worker-nested-exec-composed-supervisor-fault-directory-sync",
+            "gated-worker-nested-exec-composed-supervisor-fault-staging-sync",
             "gated-worker-nested-exec-fault",
             "gated-worker-nested-exec-custodian-death",
             "gated-worker-nested-exec-manager-death",
@@ -5381,6 +5456,7 @@ mod tests {
                 }
                 prepared?;
                 if scenario.starts_with("gated-worker") {
+                    let mut supervisor_identity_process = None;
                     guarded.0.worker_before_placement_fault =
                         scenario == "gated-worker-before-placement";
                     guarded.0.worker_bad_mount = match scenario {
@@ -5400,6 +5476,22 @@ mod tests {
                             Path::new("/backwrap-recovery-custodian"),
                             Duration::from_secs(8),
                         )?;
+                        if scenario.contains("-supervisor-fault-") {
+                            let process = GroupMember(
+                                Command::new("/bin/busybox")
+                                    .args(["sleep", "300"])
+                                    .spawn()?,
+                            );
+                            let owner = crate::pidfd_lifecycle::ChildIdentity::open(&process.0)?
+                                .as_fd()
+                                .try_clone_to_owned()?;
+                            guarded.0.retain_recovery_owner_supervisor_once(
+                                Path::new("/backwrap-recovery-custodian"),
+                                &owner,
+                                Duration::from_secs(8),
+                            )?;
+                            supervisor_identity_process = Some(process);
+                        }
                         let nested = scenario.starts_with("gated-worker-nested");
                         let attached = guarded.0.retain_gated_worker_inner(
                             Path::new("/backwrap-fixture-supervisor"),
@@ -5850,23 +5942,85 @@ mod tests {
                                     "/proc/self/fd/{}/payload-ran",
                                     retained_root.as_raw_fd()
                                 );
+                                let publication_fault = if scenario.ends_with("fault-write") {
+                                    Some(crate::transaction_record::Stage::Write)
+                                } else if scenario.ends_with("fault-file-sync") {
+                                    Some(crate::transaction_record::Stage::FileSync)
+                                } else if scenario.ends_with("fault-publish") {
+                                    Some(crate::transaction_record::Stage::Publish)
+                                } else if scenario.ends_with("fault-directory-sync") {
+                                    Some(crate::transaction_record::Stage::DirectorySync)
+                                } else if scenario.ends_with("fault-staging-sync") {
+                                    Some(crate::transaction_record::Stage::StagingSync)
+                                } else {
+                                    None
+                                };
+                                guarded.0.nested_intent_test_fault = publication_fault;
                                 if scenario.ends_with("release-failure") {
                                     guarded.0.nested_release_test_fault = true;
                                 } else if scenario.ends_with("observe-failure") {
                                     guarded.0.nested_exec_monitor_fault = true;
+                                } else if scenario.ends_with("malformed-intent") {
+                                    std::fs::write(
+                                        journal_path.join("execution-release-intent.json"),
+                                        b"invalid intent",
+                                    )?;
+                                } else if scenario.ends_with("existing-intent") {
+                                    let (helper_pid, helper_gate_fd) =
+                                        guarded.0.nested_helper.unwrap();
+                                    let gate = guarded
+                                        .0
+                                        .gated_worker
+                                        .as_ref()
+                                        .unwrap()
+                                        .gate
+                                        .as_ref()
+                                        .unwrap();
+                                    let metadata = gate.metadata()?;
+                                    use std::os::unix::fs::MetadataExt;
+                                    let intent =
+                                        crate::transaction_record::ExecutionReleaseIntent {
+                                            version: 1,
+                                            position: guarded.0.journal.head_position()?.unwrap(),
+                                            attempt_nonce: [72; 16],
+                                            boot_id: guarded.0.cgroup.observe_identity()?.boot_id,
+                                            helper_pid,
+                                            helper_gate_fd,
+                                            gate_device: metadata.dev(),
+                                            gate_inode: metadata.ino(),
+                                        };
+                                    unsafe {
+                                        guarded.0.journal.persist_execution_release_intent(&intent)
+                                    }
+                                    .map_err(io::Error::other)?;
                                 }
                                 let timeout = if scenario.ends_with("invalid-timeout") {
                                     Duration::ZERO
                                 } else {
                                     Duration::from_secs(8)
                                 };
+                                let nonce = if scenario.ends_with("zero-nonce") {
+                                    [0; 16]
+                                } else {
+                                    [71; 16]
+                                };
                                 let result = unsafe {
-                                    guarded
-                                        .0
-                                        .observe_guarded_nested_exec_once(&mut trace, timeout)
+                                    guarded.0.observe_guarded_nested_exec_once(
+                                        &mut trace, nonce, timeout,
+                                    )
                                 };
                                 if scenario.ends_with("success") {
                                     assert_eq!(result.unwrap(), crate::exec_observation::StartEvidence::KernelExecTransition);
+                                    let intent = guarded
+                                        .0
+                                        .journal
+                                        .execution_release_intent()?
+                                        .expect("release intent missing");
+                                    assert_eq!(intent.attempt_nonce, nonce);
+                                    assert_eq!(
+                                        intent.helper_pid,
+                                        guarded.0.nested_helper.unwrap().0
+                                    );
                                     assert!(!std::path::Path::new(&retained_marker).try_exists()?);
                                     trace.detach_after_exec()?;
                                     let deadline = Instant::now() + Duration::from_secs(8);
@@ -5881,7 +6035,12 @@ mod tests {
                                     assert_eq!(std::fs::read(&retained_marker)?, b"executed");
                                 } else {
                                     let error = result.unwrap_err();
-                                    let expected = if scenario.ends_with("release-failure") {
+                                    let expected = if publication_fault.is_some()
+                                        || scenario.ends_with("release-failure")
+                                        || scenario.ends_with("zero-nonce")
+                                        || scenario.ends_with("malformed-intent")
+                                        || scenario.ends_with("existing-intent")
+                                    {
                                         GuardedExecStage::ReleaseGate
                                     } else if scenario.ends_with("observe-failure") {
                                         GuardedExecStage::ObserveExec
@@ -5889,6 +6048,64 @@ mod tests {
                                         GuardedExecStage::ObserveGate
                                     };
                                     assert_eq!(error.stage, expected);
+                                    if let Some(stage) = publication_fault {
+                                        assert!(error.error.to_string().contains(
+                                            "injected release intent publication failure"
+                                        ));
+                                        assert!(!guarded.0.nested_gate_transfer_test_attempted);
+                                        assert!(
+                                            guarded.0.gated_worker.as_ref().unwrap().gate.is_some()
+                                        );
+                                        if scenario.contains("-supervisor-fault-") {
+                                            guarded.0.recovery_owner_supervisor_live()?;
+                                        }
+                                        let intent =
+                                            guarded.0.journal.execution_release_intent()?;
+                                        if matches!(
+                                            stage,
+                                            crate::transaction_record::Stage::DirectorySync
+                                                | crate::transaction_record::Stage::StagingSync
+                                        ) {
+                                            assert_eq!(intent.unwrap().attempt_nonce, [71; 16]);
+                                        } else {
+                                            assert!(intent.is_none());
+                                        }
+                                    }
+                                    if scenario.ends_with("release-failure")
+                                        || scenario.ends_with("observe-failure")
+                                    {
+                                        assert_eq!(
+                                            guarded
+                                                .0
+                                                .journal
+                                                .execution_release_intent()?
+                                                .unwrap()
+                                                .attempt_nonce,
+                                            [71; 16]
+                                        );
+                                    }
+                                    if scenario.ends_with("zero-nonce") {
+                                        assert!(
+                                            guarded.0.journal.execution_release_intent()?.is_none()
+                                        );
+                                    } else if scenario.ends_with("malformed-intent") {
+                                        assert_eq!(
+                                            std::fs::read(
+                                                journal_path.join("execution-release-intent.json")
+                                            )?,
+                                            b"invalid intent"
+                                        );
+                                    } else if scenario.ends_with("existing-intent") {
+                                        assert_eq!(
+                                            guarded
+                                                .0
+                                                .journal
+                                                .execution_release_intent()?
+                                                .unwrap()
+                                                .attempt_nonce,
+                                            [72; 16]
+                                        );
+                                    }
                                     if scenario.ends_with("invalid-timeout") {
                                         assert_eq!(error.error.kind(), io::ErrorKind::InvalidInput);
                                     } else {
@@ -5896,8 +6113,19 @@ mod tests {
                                     }
                                     assert!(!std::path::Path::new(&retained_marker).try_exists()?);
                                 }
+                                if scenario.contains("-supervisor-fault-") {
+                                    // Avoid signalling the test runner while dismantling its
+                                    // supervised fixture; this is not recovery authorization.
+                                    let supervisor =
+                                        guarded.0.recovery_owner_supervisor.take().unwrap();
+                                    let (mut child, channel) = supervisor.into_parts();
+                                    drop(channel);
+                                    stop_and_reap_test_child(&mut child)?;
+                                    guarded.0.recovery_owner_supervisor_attempted = false;
+                                }
                                 unsafe { guarded.0.fence_once(Duration::from_secs(3)) }?;
                                 guarded.cleanup_checked()?;
+                                drop(supervisor_identity_process);
                                 eprintln!("GUARDED_COMPOSED_EXEC_CASE={scenario}");
                                 continue;
                             }
@@ -5935,7 +6163,9 @@ mod tests {
                                     guarded.0.nested_release_test_fault = true;
                                     assert_eq!(
                                         unsafe {
-                                            guarded.0.release_observed_nested_gate_once(&trace)
+                                            guarded
+                                                .0
+                                                .release_observed_nested_gate_once(&trace, [71; 16])
                                         }
                                         .unwrap_err()
                                         .kind(),
@@ -5945,7 +6175,9 @@ mod tests {
                                     assert!(!guarded.0.nested_release_succeeded);
                                     assert!(
                                         unsafe {
-                                            guarded.0.release_observed_nested_gate_once(&trace)
+                                            guarded
+                                                .0
+                                                .release_observed_nested_gate_once(&trace, [71; 16])
                                         }
                                         .is_err()
                                     );
@@ -5965,10 +6197,18 @@ mod tests {
                                     eprintln!("GUARDED_NESTED_RELEASE_FAILURE_RETAINED=passed");
                                     continue;
                                 }
-                                unsafe { guarded.0.release_observed_nested_gate_once(&trace) }?;
+                                unsafe {
+                                    guarded
+                                        .0
+                                        .release_observed_nested_gate_once(&trace, [71; 16])
+                                }?;
                                 assert!(
-                                    unsafe { guarded.0.release_observed_nested_gate_once(&trace) }
-                                        .is_err()
+                                    unsafe {
+                                        guarded
+                                            .0
+                                            .release_observed_nested_gate_once(&trace, [71; 16])
+                                    }
+                                    .is_err()
                                 );
                                 if scenario == "gated-worker-nested-exec-fault" {
                                     guarded.0.nested_exec_monitor_fault = true;
