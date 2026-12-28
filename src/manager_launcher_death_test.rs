@@ -122,7 +122,7 @@ fn ensure_live(fd: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-fn launcher(nested: bool) -> io::Result<()> {
+fn launcher(nested: bool, active: bool) -> io::Result<()> {
     let raw = std::env::var(CHILD_ENV)
         .map_err(io::Error::other)?
         .parse::<i32>()
@@ -171,7 +171,11 @@ fn launcher(nested: bool) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(
             source.join("payload-fixture"),
-            "#!/bin/sh\nprintf executed > /work/payload-ran\n",
+            if active {
+                "#!/bin/sh\nprintf executed > /work/payload-ran\nwhile :; do :; done\n"
+            } else {
+                "#!/bin/sh\nprintf executed > /work/payload-ran\n"
+            },
         )?;
         std::fs::set_permissions(
             source.join("payload-fixture"),
@@ -215,22 +219,32 @@ fn launcher(nested: bool) -> io::Result<()> {
     }?;
     unsafe { guarded.prepare_gated_workspace_once() }?;
     let (owner_channel, owner_peer) = UnixStream::pair()?;
-    unsafe {
-        guarded.retain_no_journal_owner_once(
-            Path::new("/backwrap-transaction-owner"),
-            &owner_channel,
-            &target,
-            None,
-        )
-    }?;
-    let mut ready = [0];
-    guarded
-        .owner_bootstrap
-        .as_mut()
-        .ok_or_else(|| io::Error::other("owner bootstrap missing"))?
-        .read_exact(&mut ready)?;
-    if ready != *b"R" {
-        return Err(io::Error::other("owner not ready"));
+    if active {
+        unsafe {
+            guarded.retain_private_no_journal_owner_once(
+                Path::new("/backwrap-transaction-owner"),
+                &target,
+                Some(&journal_path.join("lock")),
+            )
+        }?;
+    } else {
+        unsafe {
+            guarded.retain_no_journal_owner_once(
+                Path::new("/backwrap-transaction-owner"),
+                &owner_channel,
+                &target,
+                None,
+            )
+        }?;
+        let mut ready = [0];
+        guarded
+            .owner_bootstrap
+            .as_mut()
+            .ok_or_else(|| io::Error::other("owner bootstrap missing"))?
+            .read_exact(&mut ready)?;
+        if ready != *b"R" {
+            return Err(io::Error::other("owner not ready"));
+        }
     }
     let status_listener = UnixListener::bind(root.join("custodian-status.sock"))?;
     status_listener.set_nonblocking(true)?;
@@ -267,6 +281,42 @@ fn launcher(nested: bool) -> io::Result<()> {
         std::fs::write(group_path.join("cgroup.procs"), payload.0.id().to_string())?;
         Some(payload)
     };
+    if active {
+        let expected = crate::transaction_record::TransitionIntent {
+            version: 1,
+            previous: JournalPosition {
+                sequence: 0,
+                record: initial.clone(),
+            },
+            target: JournalPosition {
+                sequence: 1,
+                record: initial.transition(State::Active)?,
+            },
+            recovery: false,
+        };
+        unsafe { guarded.exchange_retained_intent_once(&expected, Duration::from_secs(8)) }?;
+        let (mut trace, _) = unsafe { guarded.take_nested_trace_once() }?;
+        assert_eq!(
+            unsafe { guarded.observe_guarded_nested_exec_once(&mut trace, Duration::from_secs(8)) }
+                .map_err(|error| error.error)?,
+            crate::exec_observation::StartEvidence::KernelExecTransition
+        );
+        trace.detach_after_exec()?;
+        let retained_root = guarded
+            .manager
+            .root()
+            .ok_or_else(|| io::Error::other("manager root unavailable"))?;
+        let marker = format!("/proc/self/fd/{}/payload-ran", retained_root.as_raw_fd());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !Path::new(&marker).try_exists()? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("released payload did not run"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(marker)?, b"executed");
+        eprintln!("GUARDED_ACTIVE_PAYLOAD_EXECUTED=passed");
+    }
     if !guarded.cgroup.populated()? {
         return Err(io::Error::other("payload cgroup not populated"));
     }
@@ -354,7 +404,10 @@ fn launcher(nested: bool) -> io::Result<()> {
 #[ignore = "requires disposable Btrfs, cgroup-v2 and internal helper executables"]
 fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     if std::env::var_os(CHILD_ENV).is_some() {
-        return launcher(std::env::var_os("BACKWRAP_DEATH_NESTED").is_some());
+        return launcher(
+            std::env::var_os("BACKWRAP_DEATH_NESTED").is_some(),
+            std::env::var_os("BACKWRAP_DEATH_ACTIVE").is_some(),
+        );
     }
     let root = tempfile::Builder::new()
         .prefix("launcher-death-")
@@ -440,6 +493,10 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             .push(crate::supervisor_transfer::receive(&channel)?);
     }
     let nested = std::env::var_os("BACKWRAP_DEATH_NESTED").is_some();
+    let active = std::env::var_os("BACKWRAP_DEATH_ACTIVE").is_some();
+    if active && !nested {
+        return Err(io::Error::other("active test requires nested launcher"));
+    }
     let mut custodian_pid = [0; 32];
     let count = channel.recv(&mut custodian_pid)?;
     let custodian_pid: u32 = std::str::from_utf8(&custodian_pid[..count])
@@ -461,7 +518,13 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
         let helper_pid = crate::supervisor_transfer::pidfd_target(&identities.0[6])?;
         let target_mount = format!("/proc/{helper_pid}/root/work");
         assert!(Path::new(&target_mount).join("payload-fixture").is_file());
-        assert!(!Path::new(&target_mount).join("payload-ran").exists());
+        assert_eq!(
+            Path::new(&target_mount).join("payload-ran").exists(),
+            active
+        );
+        if active {
+            ensure_live(&identities.0[6])?;
+        }
     }
     assert_eq!(
         unsafe { ProtectedJournal::open(&root.path().join("journal")) }
@@ -478,7 +541,10 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     if nested {
         wait_pidfd(&identities.0[6], Duration::from_secs(10))?;
         assert!(!root.path().join("source/payload-ran").exists());
-        assert!(!root.path().join("overlay/upper/payload-ran").exists());
+        assert_eq!(
+            root.path().join("overlay/upper/payload-ran").exists(),
+            active
+        );
         eprintln!("GUARDED_NESTED_LAUNCHER_DEATH_FENCED=passed");
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -540,12 +606,16 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     }
     .map_err(|failure| failure.error)?;
     let position = JournalPosition {
-        sequence: 0,
+        sequence: usize::from(active),
         record: Record {
             version: 1,
             transaction_id: "launcher-death".into(),
             backend: Backend::BtrfsOverlay,
-            state: State::Preparing,
+            state: if active {
+                State::Active
+            } else {
+                State::Preparing
+            },
         },
     };
     assert_eq!(recovered.head_position()?, Some(position.clone()));
@@ -553,6 +623,9 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     assert_eq!(recorded.state, State::ExecutionUnknown);
     assert!(unsafe { recovered.record_unknown_once(&position) }.is_err());
     eprintln!("GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed");
+    if active {
+        eprintln!("GUARDED_ACTIVE_LAUNCHER_DEATH_RECOVERED=passed");
+    }
     eprintln!("GUARDED_LAUNCHER_RECOVERY_ADOPTED=passed");
     ensure_live(&identities.0[1])?;
     let retained = std::fs::read_dir(format!("/proc/{custodian_pid}/fd"))?
