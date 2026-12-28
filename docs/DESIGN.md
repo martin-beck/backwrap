@@ -1628,9 +1628,12 @@ An experimental separate owner-loss supervisor can retain a journal bundle,
 the cgroup and exact pidfds for the launcher, manager, guardian, transaction
 owner, watchdog, custodian and recovery owner. It observes their loss and
 attempts to fence all of them and the cgroup, retaining the journal afterward.
-This process itself has no independent death monitor, so its death can leave a
-live launcher unprotected; startup readiness is not continuous supervision and
-does not authorize payload release. It does not authenticate same-user peers,
+The launcher observes supervisor loss on a separate thread and attempts to
+fence the manager, guardian, transaction owner, watchdog and cgroup; a retained
+control endpoint wakes the supervisor if that monitor disappears. This is not
+independent of launcher death or abort, and an observation-to-release race
+remains. Startup readiness is not continuous supervision and does not authorize
+payload release. It does not authenticate same-user peers,
 eliminate journal aliases, prove mount quiescence or provide restart recovery.
 
 An independently protected recovery owner can adopt a retained custodian bundle
