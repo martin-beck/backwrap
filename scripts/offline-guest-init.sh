@@ -302,6 +302,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^GUARDED_ACTIVE_PAYLOAD_EXECUTED=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^GUARDED_ACTIVE_LAUNCHER_DEATH_RECOVERED=passed$" /tmp/guarded-active-launcher-death.log || result=1
+        grep -q "^GUARDED_RECOVERY_SENDER_OBSERVED=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^CUSTODIAN_KNOWN_WRITERS_FENCED=passed$" /tmp/guarded-active-launcher-death.log || result=1
     fi
     if [ "$result" -eq 0 ]; then

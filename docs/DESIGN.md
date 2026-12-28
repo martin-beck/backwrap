@@ -123,6 +123,11 @@ started and the journal reached Active. Its independent custodian fences the
 known writers and cgroup before transferring retained journal handles; the
 fixture then records ExecutionUnknown. This covers one protected fixture, not
 authentication, unknown writers, restart recovery, or storage quiescence.
+The optional credential-observing handoff receives kernel-reported sender
+credentials on the same datagram as the descriptor bundle. Credentials must be
+enabled before sending and rejected bundles retain all installed descriptors.
+A privileged sender may supply credentials: matching them does not establish
+sender authenticity, writer exclusion, or authority to recover.
 
 The internal transaction-owner launcher now retains a dedicated owner process,
 sole preparation gate, journal, cgroup and guardian handles. It permits its

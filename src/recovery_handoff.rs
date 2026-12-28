@@ -22,6 +22,21 @@ pub struct ReceiveError {
     pub descriptors: Vec<OwnedFd>,
 }
 
+/// Kernel-reported sender identity for one handoff datagram. A privileged
+/// sender may supply credentials; this observation does not authenticate it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderCredentials {
+    pub pid: libc::pid_t,
+    pub uid: libc::uid_t,
+    pub gid: libc::gid_t,
+}
+
+/// A descriptor bundle and the credentials delivered on the same datagram.
+pub struct ObservedHandoff {
+    pub descriptors: RetainedJournalDescriptors,
+    pub sender: SenderCredentials,
+}
+
 /// A recovery owner which retains its adopted journal after every outcome.
 /// This object does not establish writer exclusion, authentication or quiescence.
 #[must_use = "retain journal authority on every recovery outcome"]
@@ -158,10 +173,61 @@ pub unsafe fn receive(
     nonce: [u8; 16],
     timeout: Duration,
 ) -> Result<RetainedJournalDescriptors, ReceiveError> {
+    unsafe { receive_inner(socket, nonce, timeout, false) }.map(|(bundle, _)| bundle)
+}
+
+/// Receive descriptors together with kernel-reported credentials. The caller
+/// must enable `SO_PASSCRED` before any sender can send, protect the socket and
+/// authenticate the sender independently; credentials can be supplied by a
+/// sufficiently privileged process and are not recovery authority.
+///
+/// # Safety
+/// Satisfy all `receive` obligations and prevent changes to the socket option
+/// and competing receivers throughout the handoff.
+pub unsafe fn receive_observed(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    timeout: Duration,
+) -> Result<ObservedHandoff, ReceiveError> {
+    let (descriptors, sender) = unsafe { receive_inner(socket, nonce, timeout, true) }?;
+    Ok(ObservedHandoff {
+        descriptors,
+        sender: sender.expect("credential presence checked"),
+    })
+}
+
+unsafe fn receive_inner(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    timeout: Duration,
+    require_credentials: bool,
+) -> Result<(RetainedJournalDescriptors, Option<SenderCredentials>), ReceiveError> {
     let fail = |error| ReceiveError {
         error,
         descriptors: Vec::new(),
     };
+    if require_credentials {
+        let mut enabled: libc::c_int = 0;
+        let mut size = mem::size_of_val(&enabled) as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                (&mut enabled as *mut libc::c_int).cast(),
+                &mut size,
+            )
+        } != 0
+        {
+            return Err(fail(io::Error::last_os_error()));
+        }
+        if size as usize != mem::size_of_val(&enabled) || enabled != 1 {
+            return Err(fail(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "enable kernel sender credentials before handoff",
+            )));
+        }
+    }
     let deadline = Instant::now()
         .checked_add(timeout)
         .filter(|_| !timeout.is_zero())
@@ -220,6 +286,7 @@ pub unsafe fn receive(
     let mut descriptors = Vec::new();
     let mut headers = 0usize;
     let mut invalid = false;
+    let mut credentials = None;
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&msg);
         while !header.is_null() {
@@ -240,6 +307,20 @@ pub unsafe fn receive(
                             .read_unaligned(),
                     ));
                 }
+            } else if (*header).cmsg_level == libc::SOL_SOCKET
+                && (*header).cmsg_type == libc::SCM_CREDENTIALS
+                && require_credentials
+                && length == libc::CMSG_LEN(mem::size_of::<libc::ucred>() as u32) as usize
+                && credentials.is_none()
+            {
+                let value = libc::CMSG_DATA(header)
+                    .cast::<libc::ucred>()
+                    .read_unaligned();
+                credentials = Some(SenderCredentials {
+                    pid: value.pid,
+                    uid: value.uid,
+                    gid: value.gid,
+                });
             } else {
                 invalid = true;
             }
@@ -253,6 +334,7 @@ pub unsafe fn receive(
         || invalid
         || headers != 1
         || descriptors.len() != 4
+        || (require_credentials && credentials.is_none_or(|value| value.pid <= 0))
     {
         return Err(ReceiveError {
             error: io::Error::new(
@@ -264,18 +346,127 @@ pub unsafe fn receive(
     }
     let [root, entries, staging, lock]: [OwnedFd; 4] =
         descriptors.try_into().expect("four descriptors");
-    unsafe { RetainedJournalDescriptors::from_received(root, entries, staging, lock) }.map_err(
-        |failure| ReceiveError {
+    unsafe { RetainedJournalDescriptors::from_received(root, entries, staging, lock) }
+        .map(|bundle| (bundle, credentials))
+        .map_err(|failure| ReceiveError {
             error: failure.error,
             descriptors: failure.bundle.into_fds().into(),
-        },
-    )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
+
+    #[test]
+    fn observed_handoff_reports_sender_and_preserves_rejected_descriptors() -> io::Result<()> {
+        let (_parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let (sender, receiver) = UnixDatagram::pair()?;
+        let error = match unsafe { receive_observed(&receiver, [7; 16], Duration::from_secs(1)) } {
+            Ok(_) => panic!("credentials were not enabled"),
+            Err(error) => error,
+        };
+        assert_eq!(error.error.kind(), io::ErrorKind::InvalidInput);
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+        send(&sender, [7; 16], bundle.as_fds())?;
+        let rejected = match unsafe { receive_observed(&receiver, [8; 16], Duration::from_secs(1)) }
+        {
+            Ok(_) => panic!("wrong nonce was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(rejected.descriptors.len(), 4);
+        drop(rejected);
+        send(&sender, [7; 16], bundle.as_fds())?;
+        let observed = unsafe { receive_observed(&receiver, [7; 16], Duration::from_secs(1)) }
+            .map_err(|error| error.error)?;
+        assert_eq!(observed.sender.pid, unsafe { libc::getpid() });
+        assert_eq!(observed.sender.uid, unsafe { libc::geteuid() });
+        assert_eq!(observed.sender.gid, unsafe { libc::getegid() });
+        assert_eq!(observed.descriptors.as_fds().len(), 4);
+        for descriptor in observed.descriptors.as_fds() {
+            let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFD) };
+            assert_ne!(flags, -1);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn observed_handoff_rejects_malformed_and_truncated_messages_with_installed_fds()
+    -> io::Result<()> {
+        let run = crate::test_process::run_isolated(
+            "recovery_handoff::tests::observed_handoff_rejects_malformed_and_truncated_messages_with_installed_fds",
+        )?;
+        if matches!(run, crate::test_process::Run::Parent) {
+            return Ok(());
+        }
+        let (parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let (sender, receiver) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+        let mut valid = [0; MESSAGE_LEN];
+        valid[..8].copy_from_slice(MAGIC);
+        valid[8..].fill(5);
+        for payload in [&valid[..3], &[0; MESSAGE_LEN + 1][..]] {
+            raw_send(&sender, payload, &bundle.as_fds())?;
+            let failure =
+                match unsafe { receive_observed(&receiver, [5; 16], Duration::from_secs(1)) } {
+                    Ok(_) => panic!("malformed payload accepted"),
+                    Err(error) => error,
+                };
+            assert_eq!(failure.error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(failure.descriptors.len(), 4);
+        }
+        raw_send(&sender, &valid, &[])?;
+        let failure = match unsafe { receive_observed(&receiver, [5; 16], Duration::from_secs(1)) }
+        {
+            Ok(_) => panic!("missing descriptors accepted"),
+            Err(error) => error,
+        };
+        assert!(failure.descriptors.is_empty());
+
+        let [root, entries, _, lock] = bundle.as_fds();
+        send(&sender, [5; 16], [root, entries, entries, lock])?;
+        let failure = match unsafe { receive_observed(&receiver, [5; 16], Duration::from_secs(1)) }
+        {
+            Ok(_) => panic!("mismatched journal descriptors accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(failure.descriptors.len(), 4);
+        drop(failure);
+
+        let many = vec![bundle.as_fds()[3]; 80];
+        raw_send(&sender, &valid, &many)?;
+        let failure = match unsafe { receive_observed(&receiver, [5; 16], Duration::from_secs(1)) }
+        {
+            Ok(_) => panic!("truncated descriptors accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(failure.error.kind(), io::ErrorKind::InvalidData);
+        assert!(!failure.descriptors.is_empty());
+        assert!(failure.descriptors.len() < many.len());
+        drop(bundle);
+        drop(journal);
+        assert_eq!(
+            unsafe {
+                crate::transaction_record::ProtectedJournal::open(&parent.path().join("journal"))
+            }
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(failure);
+        assert!(
+            unsafe {
+                crate::transaction_record::ProtectedJournal::open(&parent.path().join("journal"))
+            }
+            .is_ok()
+        );
+        run.finish()
+    }
 
     fn raw_send(socket: &UnixDatagram, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         let mut iov = libc::iovec {
