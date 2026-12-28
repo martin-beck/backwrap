@@ -1283,6 +1283,8 @@ impl GuardedManager {
             .as_ref()
             .ok_or_else(|| io::Error::other("gated worker unavailable"))?
             .gate
+            .as_ref()
+            .ok_or_else(|| io::Error::other("gate unavailable"))?
             .try_clone()?;
         let cgroup = self.cgroup.try_clone()?;
         unsafe {
@@ -1387,7 +1389,31 @@ impl GuardedManager {
             .gated_worker
             .as_mut()
             .ok_or_else(|| io::Error::other("gated worker unavailable"))?;
-        worker.gate.write_all(b"G")?;
+        if self.recovery_owner_supervisor_attempted {
+            let gate = worker
+                .gate
+                .take()
+                .ok_or_else(|| io::Error::other("gate unavailable"))?;
+            let supervisor = self
+                .recovery_owner_supervisor
+                .as_ref()
+                .ok_or_else(|| io::Error::other("supervisor unavailable"))?;
+            if let Err(error) = supervisor.transfer_gate(gate.as_fd()) {
+                let _ = supervisor.revoke_gate_request_channel();
+                return Err(error);
+            }
+            drop(gate);
+            if let Err(error) = supervisor.request_gate_release() {
+                let _ = supervisor.revoke_gate_request_channel();
+                return Err(error);
+            }
+        } else {
+            worker
+                .gate
+                .as_mut()
+                .ok_or_else(|| io::Error::other("gate unavailable"))?
+                .write_all(b"G")?;
+        }
         // Model a write whose effect is possible even though confirmation fails.
         #[cfg(test)]
         if self.nested_release_test_fault {
