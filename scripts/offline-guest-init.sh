@@ -282,6 +282,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_LAUNCHER_RECOVERY_HANDOFF=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_RECOVERY_ADOPTED=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed$" /tmp/guarded-launcher-death.log || result=1
+        grep -q "^GUARDED_FENCED_RECOVERY_CHECKS=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^CUSTODIAN_STATUS_AFTER_LAUNCHER_DEATH=passed$" /tmp/guarded-launcher-death.log || result=1
         grep -q "^CUSTODIAN_KNOWN_WRITERS_FENCED=passed$" /tmp/guarded-launcher-death.log || result=1
     fi
@@ -294,6 +295,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^GUARDED_LAUNCHER_RECOVERY_HANDOFF=passed$" /tmp/guarded-nested-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_RECOVERY_ADOPTED=passed$" /tmp/guarded-nested-launcher-death.log || result=1
         grep -q "^GUARDED_LAUNCHER_RECOVERY_UNKNOWN=passed$" /tmp/guarded-nested-launcher-death.log || result=1
+        grep -q "^GUARDED_FENCED_RECOVERY_CHECKS=passed$" /tmp/guarded-nested-launcher-death.log || result=1
     fi
     if [ "$result" -eq 0 ]; then
         BACKWRAP_DEATH_NESTED=1 BACKWRAP_DEATH_ACTIVE=1 BACKWRAP_BTRFS_TEST_PARENT=/btrfs BACKWRAP_TEST_CGROUP_PARENT=/sys/fs/cgroup/backwrap-test-parent /identity-test --ignored --exact manager_process::manager_launcher_death_test::real_guarded_launcher_death_retains_custodian_lock --nocapture > /tmp/guarded-active-launcher-death.log 2>&1 || result=$?
@@ -302,6 +304,7 @@ if [ "$result" -eq 0 ] && [ -x /usr/bin/btrfs ]; then
         grep -q "^test result: ok. 1 passed; 0 failed;" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^GUARDED_ACTIVE_PAYLOAD_EXECUTED=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^GUARDED_ACTIVE_LAUNCHER_DEATH_RECOVERED=passed$" /tmp/guarded-active-launcher-death.log || result=1
+        grep -q "^GUARDED_FENCED_RECOVERY_CHECKS=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^GUARDED_RECOVERY_SENDER_OBSERVED=passed$" /tmp/guarded-active-launcher-death.log || result=1
         grep -q "^CUSTODIAN_KNOWN_WRITERS_FENCED=passed$" /tmp/guarded-active-launcher-death.log || result=1
     fi

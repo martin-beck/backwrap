@@ -129,6 +129,15 @@ enabled before sending and rejected bundles retain all installed descriptors.
 A privileged sender may supply credentials: matching them does not establish
 sender authenticity, writer exclusion, or authority to recover.
 
+A retained recovery owner can bind the adopted journal to a cgroup and five
+individually retained writer identities. Its single recovery attempt checks the
+journal association, observes all identities exited and requires an empty
+cgroup before recording ExecutionUnknown. Every failure retains the handles
+and consumes the attempt. This does not authenticate the handles, establish
+that the writer list is complete, prevent migration, establish mount quiescence
+or survive failure of the outer recovery owner. Those remain independent caller
+obligations; this is not production recovery or permission to clean up.
+
 The internal transaction-owner launcher now retains a dedicated owner process,
 sole preparation gate, journal, cgroup and guardian handles. It permits its
 one-shot gate release only after both journal handoffs acknowledge and the
