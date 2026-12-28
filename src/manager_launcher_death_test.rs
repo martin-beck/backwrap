@@ -250,7 +250,8 @@ fn launcher(nested: bool, active: bool) -> io::Result<()> {
     status_listener.set_nonblocking(true)?;
     let separate_owner = std::env::var_os("BACKWRAP_DEATH_SEPARATE_OWNER").is_some();
     let owner_loss = std::env::var_os("BACKWRAP_DEATH_OWNER_LOSS").is_some();
-    let supervisor_loss = std::env::var_os("BACKWRAP_DEATH_SUPERVISOR_LOSS").is_some();
+    let active_supervisor_loss =
+        std::env::var_os("BACKWRAP_DEATH_ACTIVE_SUPERVISOR_LOSS").is_some();
     let mut recovery_owner = if separate_owner {
         Some(unsafe {
             crate::recovery_owner::RecoveryOwnerProcess::spawn(
@@ -290,7 +291,7 @@ fn launcher(nested: bool, active: bool) -> io::Result<()> {
         if owner.status()? != b"R"[0] {
             return Err(io::Error::other("owner setup unresolved"));
         }
-        if owner_loss || supervisor_loss {
+        if owner_loss || active_supervisor_loss {
             unsafe {
                 guarded.retain_recovery_owner_supervisor_once(
                     Path::new("/backwrap-recovery-custodian"),
@@ -445,7 +446,7 @@ fn launcher(nested: bool, active: bool) -> io::Result<()> {
         )?;
         crate::supervisor_transfer::send_descriptor(&channel, owner.duplicate_status()?.as_fd())?;
         channel.send(owner.child_mut().id().to_string().as_bytes())?;
-        if owner_loss || supervisor_loss {
+        if owner_loss || active_supervisor_loss {
             let supervisor = guarded
                 .recovery_owner_supervisor
                 .as_ref()
@@ -467,6 +468,15 @@ fn launcher(nested: bool, active: bool) -> io::Result<()> {
         )?;
     }
     channel.send(b"R")?;
+    if active_supervisor_loss {
+        let evidence = guarded.recovery_owner_supervisor_loss_evidence(Duration::from_secs(30))?;
+        let message = if evidence.observation.is_ok() && evidence.fencing.is_ok() {
+            b"F"
+        } else {
+            b"E"
+        };
+        channel.send(message)?;
+    }
     loop {
         std::thread::park();
         std::hint::black_box((
@@ -592,7 +602,8 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
         .map_err(io::Error::other)?;
     let separate_owner = std::env::var_os("BACKWRAP_DEATH_SEPARATE_OWNER").is_some();
     let owner_loss = std::env::var_os("BACKWRAP_DEATH_OWNER_LOSS").is_some();
-    let supervisor_loss = std::env::var_os("BACKWRAP_DEATH_SUPERVISOR_LOSS").is_some();
+    let active_supervisor_loss =
+        std::env::var_os("BACKWRAP_DEATH_ACTIVE_SUPERVISOR_LOSS").is_some();
     let mut owner_status = None;
     let owner_pid = if separate_owner {
         identities
@@ -614,7 +625,7 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     } else {
         None
     };
-    if owner_loss || supervisor_loss {
+    if owner_loss || active_supervisor_loss {
         identities
             .0
             .push(crate::supervisor_transfer::receive(&channel)?);
@@ -631,7 +642,11 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
     let group = unsafe { Cgroup::open(group_dir.path()) }?;
     assert!(group.populated()?);
     if nested {
-        let helper_pid = crate::supervisor_transfer::pidfd_target(&identities.0[6])?;
+        let helper = identities
+            .0
+            .last()
+            .ok_or_else(|| io::Error::other("nested helper identity missing"))?;
+        let helper_pid = crate::supervisor_transfer::pidfd_target(helper)?;
         let target_mount = format!("/proc/{helper_pid}/root/work");
         assert!(Path::new(&target_mount).join("payload-fixture").is_file());
         assert_eq!(
@@ -639,7 +654,7 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             active
         );
         if active {
-            ensure_live(&identities.0[6])?;
+            ensure_live(helper)?;
         }
     }
     assert_eq!(
@@ -649,37 +664,34 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
             .kind(),
         io::ErrorKind::WouldBlock
     );
-    if supervisor_loss {
+    if active_supervisor_loss {
+        if !active || !nested {
+            return Err(io::Error::other(
+                "active supervisor-loss scenario requires active nested payload",
+            ));
+        }
         ensure_live(&launcher_identity)?;
+        ensure_live(&identities.0[8])?;
         stop_pidfd(&identities.0[7])?;
         wait_pidfd(&identities.0[7], Duration::from_secs(10))?;
-        ensure_live(&launcher_identity)?;
-        ensure_live(&identities.0[2])?;
-        launcher.0.kill()?;
-        assert_eq!(launcher.0.wait()?.signal(), Some(libc::SIGKILL));
+        let mut observed = [0];
+        if channel.recv(&mut observed)? != 1 || observed != *b"F" {
+            return Err(io::Error::other(
+                "launcher did not report successful supervisor-loss fence",
+            ));
+        }
         for id in [
             &identities.0[0],
             &identities.0[2],
             &identities.0[3],
             &identities.0[4],
             &identities.0[5],
+            &identities.0[8],
         ] {
             wait_pidfd(id, Duration::from_secs(10))?;
         }
-        let status = owner_status
-            .as_ref()
-            .ok_or_else(|| io::Error::other("owner status missing"))?;
-        let mut observed = [0];
-        if status.recv(&mut observed)? != 1 || observed != *b"O" {
-            return Err(io::Error::other(
-                "owner did not retain the handoff after supervisor loss",
-            ));
-        }
-        stop_pidfd(&identities.0[1])?;
-        wait_pidfd(&identities.0[1], Duration::from_secs(10))?;
-        if status.recv(&mut observed)? != 1 || observed != *b"D" {
-            return Err(io::Error::other("owner did not observe custodian loss"));
-        }
+        assert!(!group.populated()?);
+        ensure_live(&launcher_identity)?;
         assert_eq!(
             unsafe { ProtectedJournal::open(&root.path().join("journal")) }
                 .err()
@@ -687,10 +699,14 @@ fn real_guarded_launcher_death_retains_custodian_lock() -> io::Result<()> {
                 .kind(),
             io::ErrorKind::WouldBlock
         );
+        launcher.0.kill()?;
+        assert_eq!(launcher.0.wait()?.signal(), Some(libc::SIGKILL));
+        stop_pidfd(&identities.0[1])?;
+        wait_pidfd(&identities.0[1], Duration::from_secs(10))?;
         stop_pidfd(&identities.0[6])?;
         wait_pidfd(&identities.0[6], Duration::from_secs(10))?;
         assert!(unsafe { ProtectedJournal::open(&root.path().join("journal")) }.is_ok());
-        eprintln!("GUARDED_OWNER_SUPERVISOR_LOSS_UNPROTECTED=passed");
+        eprintln!("GUARDED_ACTIVE_SUPERVISOR_LOSS_FENCED=passed");
         return Ok(());
     }
     if owner_loss {

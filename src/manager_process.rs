@@ -147,6 +147,8 @@ pub struct GuardedManager {
     custodian_attempted: bool,
     recovery_owner_supervisor: Option<crate::recovery_custodian::CustodianProcess>,
     recovery_owner_supervisor_attempted: bool,
+    recovery_owner_supervisor_monitor: Option<Receiver<CustodianLossEvidence>>,
+    recovery_owner_supervisor_evidence: Option<CustodianLossEvidence>,
     custodian_monitor: Option<Receiver<CustodianLossEvidence>>,
     custodian_evidence: Option<CustodianLossEvidence>,
     custodian_monitor_attempted: bool,
@@ -369,6 +371,8 @@ impl GuardedManager {
             custodian_attempted: false,
             recovery_owner_supervisor: None,
             recovery_owner_supervisor_attempted: false,
+            recovery_owner_supervisor_monitor: None,
+            recovery_owner_supervisor_evidence: None,
             custodian_monitor: None,
             custodian_evidence: None,
             custodian_monitor_attempted: false,
@@ -2048,11 +2052,11 @@ impl GuardedManager {
                 "recovery owner supervisor already attempted",
             ));
         }
-        self.recovery_owner_supervisor_attempted = true;
         if self.fence_attempted || self.guardian_fence_attempted {
             return Err(io::Error::other("guarded manager unavailable"));
         }
         self.custodian_monitor_live()?;
+        self.recovery_owner_supervisor_attempted = true;
         self.journal.verify_cgroup_identity(&self.cgroup)?;
         let manager = self.manager.child.identity().as_fd().try_clone_to_owned()?;
         let guardian = self
@@ -2111,12 +2115,161 @@ impl GuardedManager {
             Err(error) => match *error {
                 crate::recovery_custodian::StartError::BeforeSpawn(error) => return Err(error),
                 crate::recovery_custodian::StartError::AfterSpawn { error, process } => {
+                    let _ = process.shutdown_control();
                     self.recovery_owner_supervisor = Some(process);
                     return Err(error);
                 }
             },
         }
+        if let Err(error) = unsafe { self.install_owner_supervisor_monitor(timeout) } {
+            if let Some(process) = &self.recovery_owner_supervisor {
+                let _ = process.shutdown_control();
+            }
+            return Err(error);
+        }
+        self.recovery_owner_supervisor_live()?;
         Ok(())
+    }
+
+    unsafe fn install_owner_supervisor_monitor(&mut self, timeout: Duration) -> io::Result<()> {
+        if timeout.is_zero() {
+            return Err(io::Error::other("zero owner supervisor timeout"));
+        }
+        let process = self
+            .recovery_owner_supervisor
+            .as_ref()
+            .ok_or_else(|| io::Error::other("recovery owner supervisor missing"))?;
+        let supervisor = unsafe { process.identity() }?
+            .as_fd()
+            .try_clone_to_owned()?;
+        match crate::recovery_supervision::wait_exited(&supervisor, Duration::ZERO) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => (),
+            Ok(()) => return Err(io::Error::other("owner supervisor exited during startup")),
+            Err(error) => return Err(error),
+        }
+        let watcher = supervisor.try_clone()?;
+        let manager = self.manager.child.identity().as_fd().try_clone_to_owned()?;
+        let guardian = self
+            .guardian_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("guardian identity missing"))?
+            .as_fd()
+            .try_clone_to_owned()?;
+        let owner = self
+            .owner
+            .as_ref()
+            .ok_or_else(|| io::Error::other("owner identity missing"))?
+            .identity()
+            .as_fd()
+            .try_clone_to_owned()?;
+        let watchdog = unsafe {
+            crate::pidfd_lifecycle::ChildIdentity::open(
+                self.watchdog
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("watchdog missing"))?
+                    .child_mut(),
+            )
+        }?
+        .as_fd()
+        .try_clone_to_owned()?;
+        let retained = unsafe {
+            crate::recovery_supervision::RetainedCustodianSet::new(
+                supervisor,
+                manager,
+                guardian,
+                owner,
+                watchdog,
+                self.cgroup.try_clone()?,
+            )
+        };
+        let control = self
+            .recovery_owner_supervisor
+            .as_mut()
+            .expect("supervisor retained")
+            .clone_and_release_control()?;
+        let thread_control = match control.try_clone() {
+            Ok(control) => control,
+            Err(error) => {
+                let _ = control.shutdown(std::net::Shutdown::Both);
+                return Err(error);
+            }
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let started = std::thread::Builder::new()
+            .name("owner-supervisor-loss-monitor".into())
+            .spawn(move || {
+                let _control = thread_control;
+                let observation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observe_custodian_exit(&watcher)
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("owner supervisor monitor panicked")));
+                let fencing = unsafe { retained.fence_after_custodian_loss(timeout) };
+                let _ = sender.send(CustodianLossEvidence {
+                    observation,
+                    fencing,
+                });
+            });
+        if let Err(error) = started {
+            let _ = control.shutdown(std::net::Shutdown::Both);
+            return Err(error);
+        }
+        drop(control);
+        self.recovery_owner_supervisor_monitor = Some(receiver);
+        Ok(())
+    }
+
+    /// Retain the observation and fencing result after supervisor loss.
+    /// Failure, timeout and success are not execution or recovery authority.
+    pub fn recovery_owner_supervisor_loss_evidence(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<&CustodianLossEvidence> {
+        if self.recovery_owner_supervisor_evidence.is_none() {
+            let receiver = self
+                .recovery_owner_supervisor_monitor
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner supervisor monitor unavailable"))?;
+            self.recovery_owner_supervisor_evidence = Some(
+                receiver
+                    .recv_timeout(timeout)
+                    .map_err(|error| match error {
+                        mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "owner supervisor monitor did not report",
+                        ),
+                        mpsc::RecvTimeoutError::Disconnected => {
+                            io::Error::other("owner supervisor monitor disconnected")
+                        }
+                    })?,
+            );
+        }
+        Ok(self
+            .recovery_owner_supervisor_evidence
+            .as_ref()
+            .expect("evidence retained"))
+    }
+
+    fn recovery_owner_supervisor_live(&mut self) -> io::Result<()> {
+        if !self.recovery_owner_supervisor_attempted {
+            return Ok(());
+        }
+        if self.recovery_owner_supervisor_evidence.is_some() {
+            return Err(io::Error::other("owner supervisor loss already observed"));
+        }
+        let receiver = self
+            .recovery_owner_supervisor_monitor
+            .as_ref()
+            .ok_or_else(|| io::Error::other("owner supervisor monitor unavailable"))?;
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => Ok(()),
+            Err(TryRecvError::Disconnected) => {
+                Err(io::Error::other("owner supervisor monitor disconnected"))
+            }
+            Ok(evidence) => {
+                self.recovery_owner_supervisor_evidence = Some(evidence);
+                Err(io::Error::other("owner supervisor loss already observed"))
+            }
+        }
     }
 
     /// Continuously watch the retained custodian and fence retained processes on
@@ -2260,6 +2413,7 @@ impl GuardedManager {
     /// that observation has started, cannot exclude a later failure and must
     /// never be used as a readiness or execution authorization barrier.
     pub fn custodian_monitor_live(&mut self) -> io::Result<()> {
+        self.recovery_owner_supervisor_live()?;
         if self.custodian_evidence.is_some() {
             return Err(io::Error::other("custodian loss already observed"));
         }
@@ -3608,6 +3762,19 @@ mod tests {
         let descriptor = identity.as_fd().try_clone_to_owned()?;
         observe_custodian_exit(&descriptor)?;
         assert!(child.wait()?.success());
+        Ok(())
+    }
+
+    #[test]
+    fn monitor_control_shutdown_reaches_peer_despite_other_alias() -> io::Result<()> {
+        use std::io::Read;
+        let (control, mut peer) = UnixStream::pair()?;
+        let inherited_alias = control.try_clone()?;
+        peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+        control.shutdown(std::net::Shutdown::Both)?;
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte)?, 0);
+        drop(inherited_alias);
         Ok(())
     }
 

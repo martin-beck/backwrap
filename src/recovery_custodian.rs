@@ -486,6 +486,26 @@ impl CustodianProcess {
             .ok_or_else(|| io::Error::other("custodian control already taken"))
     }
 
+    /// Abort a failed startup without dropping the retained child handle.
+    /// This wakes the peer and is not evidence that fencing completed.
+    pub fn shutdown_control(&self) -> io::Result<()> {
+        self.channel
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian control unavailable"))?
+            .shutdown(std::net::Shutdown::Both)
+    }
+
+    /// Release a cloned control endpoint without losing it on clone failure.
+    pub fn clone_and_release_control(&mut self) -> io::Result<UnixStream> {
+        let control = self
+            .channel
+            .as_ref()
+            .ok_or_else(|| io::Error::other("custodian control unavailable"))?
+            .try_clone()?;
+        self.channel.take();
+        Ok(control)
+    }
+
     /// Monitor the exact child without transferring wait ownership. The caller
     /// must keep the child unreaped and prevent competing waiters while opening.
     ///
