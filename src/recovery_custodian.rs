@@ -2047,17 +2047,30 @@ mod tests {
             let [manager, guardian, launcher, owner, watchdog] =
                 std::array::from_fn(|_| own_identity());
             let (control, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let (transfer, supervisor_transfer) = UnixDatagram::pair().unwrap();
             transfer
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let monitor = std::thread::spawn(move || {
-                observe_with_gate(
+                observe_with_gate_hook(
                     &control,
                     [&manager, &guardian, &launcher, &owner, &watchdog],
                     &[],
                     Duration::from_secs(1),
                     Some(&supervisor_transfer),
+                    |point| {
+                        let failure = if lose_release_ack {
+                            "before-release-ack"
+                        } else {
+                            "before-transfer-ack"
+                        };
+                        if point == failure {
+                            Err(io::Error::other("injected lost acknowledgement"))
+                        } else {
+                            Ok(())
+                        }
+                    },
                 )
             });
             let mut byte = [0];
@@ -2068,11 +2081,9 @@ mod tests {
                 assert_eq!(transfer.recv(&mut byte).unwrap(), 1);
                 drop(writer);
                 transfer.send(b"G").unwrap();
-                transfer.shutdown(std::net::Shutdown::Read).unwrap();
                 assert_eq!(reader.read(&mut byte).unwrap(), 1);
                 assert_eq!(byte, *b"G");
             } else {
-                transfer.shutdown(std::net::Shutdown::Both).unwrap();
                 drop(writer);
             }
             assert!(monitor.join().unwrap().is_err());
