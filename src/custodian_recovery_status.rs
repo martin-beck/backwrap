@@ -15,6 +15,16 @@ const MAX_RESPONSE: usize = 1024;
 #[derive(Debug, PartialEq, Eq)]
 pub struct CustodianStatus {
     pub manager_and_group_fenced: bool,
+    pub handoff: Option<HandoffStatus>,
+}
+
+/// A point-in-time delivery observation; not receipt or recovery authority.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffStatus {
+    NotAttempted,
+    Sent,
+    Failed,
 }
 
 #[derive(Deserialize)]
@@ -23,6 +33,8 @@ struct Response {
     version: u8,
     manager_and_group_fenced: bool,
     recovery_authorized: bool,
+    #[serde(default)]
+    handoff: Option<HandoffStatus>,
 }
 
 /// Read one bounded response from an already authenticated endpoint.
@@ -78,6 +90,7 @@ fn observe_with(
     }
     Ok(CustodianStatus {
         manager_and_group_fenced: value.manager_and_group_fenced,
+        handoff: value.handoff,
     })
 }
 
@@ -85,14 +98,17 @@ fn observe_with(
 /// The listener must be nonblocking and caller-protected; no authority or
 /// descriptors are transferred to clients. Permanent listener errors leave
 /// status unavailable but do not release custody; this is not recovery.
-pub(crate) fn serve_retained(listener: &UnixListener, fenced: bool) -> ! {
-    let response: &[u8] = if fenced {
-        b"{\"version\":1,\"manager_and_group_fenced\":true,\"recovery_authorized\":false}\n"
-    } else {
-        b"{\"version\":1,\"manager_and_group_fenced\":false,\"recovery_authorized\":false}\n"
+pub(crate) fn serve_retained(listener: &UnixListener, fenced: bool, handoff: HandoffStatus) -> ! {
+    let delivery = match handoff {
+        HandoffStatus::NotAttempted => "not_attempted",
+        HandoffStatus::Sent => "sent",
+        HandoffStatus::Failed => "failed",
     };
+    let response = format!(
+        "{{\"version\":1,\"manager_and_group_fenced\":{fenced},\"recovery_authorized\":false,\"handoff\":\"{delivery}\"}}\n"
+    );
     loop {
-        serve_once(listener, response);
+        serve_once(listener, response.as_bytes());
         std::hint::black_box(listener);
     }
 }
@@ -131,7 +147,8 @@ mod tests {
             )
             .unwrap(),
             CustodianStatus {
-                manager_and_group_fenced: true
+                manager_and_group_fenced: true,
+                handoff: None,
             }
         );
         assert_eq!(
@@ -140,9 +157,25 @@ mod tests {
             )
             .unwrap(),
             CustodianStatus {
-                manager_and_group_fenced: false
+                manager_and_group_fenced: false,
+                handoff: None,
             }
         );
+    }
+
+    #[test]
+    fn reports_delivery_without_authorizing_recovery() {
+        for (value, expected) in [
+            ("sent", HandoffStatus::Sent),
+            ("failed", HandoffStatus::Failed),
+            ("not_attempted", HandoffStatus::NotAttempted),
+        ] {
+            let bytes = format!(
+                "{{\"version\":1,\"manager_and_group_fenced\":true,\"recovery_authorized\":false,\"handoff\":\"{value}\"}}"
+            );
+            assert_eq!(response(bytes.as_bytes()).unwrap().handoff, Some(expected));
+        }
+        assert!(response(br#"{"version":1,"manager_and_group_fenced":true,"recovery_authorized":false,"handoff":"unknown"}"#).is_err());
     }
 
     #[test]

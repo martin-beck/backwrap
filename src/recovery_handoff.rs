@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::transaction_record::RetainedJournalDescriptors;
 
 const MAGIC: &[u8; 8] = b"BWRH\x01\0\0\0";
+const FENCED_MAGIC: &[u8; 8] = b"BWRH\x02\0\0\0";
 const MESSAGE_LEN: usize = 24;
 
 /// A failed transfer retains every descriptor installed before failure.
@@ -34,6 +35,15 @@ pub struct SenderCredentials {
 /// A descriptor bundle and the credentials delivered on the same datagram.
 pub struct ObservedHandoff {
     pub descriptors: RetainedJournalDescriptors,
+    pub sender: SenderCredentials,
+}
+
+/// A single received transfer of the journal, cgroup and five writer pidfds.
+/// These descriptors must be authenticated and protected by the recipient.
+pub struct ObservedFencedHandoff {
+    pub descriptors: RetainedJournalDescriptors,
+    pub group: OwnedFd,
+    pub writers: [OwnedFd; 5],
     pub sender: SenderCredentials,
 }
 
@@ -77,7 +87,8 @@ impl RetainedFencedRecovery {
     }
 
     /// Record unresolved execution only after checking the retained boundary.
-    /// Every outcome consumes the attempt and retains all handles in this owner.
+    /// Boundary observation failures retain all handles and may be rechecked.
+    /// Once the journal publication is attempted it cannot be retried.
     ///
     /// # Safety
     /// Continue to satisfy `new`, authenticate the exact expected position,
@@ -93,7 +104,6 @@ impl RetainedFencedRecovery {
                 io::Error::other("fenced recovery already attempted; retain authority").into(),
             );
         }
-        self.attempted = true;
         self.recovery.journal.verify_cgroup_identity(&self.group)?;
         for writer in &self.writers {
             crate::recovery_supervision::wait_exited(writer, Duration::ZERO)?;
@@ -101,12 +111,18 @@ impl RetainedFencedRecovery {
         if self.group.populated()? {
             return Err(io::Error::other("recovery cgroup remains populated").into());
         }
+        self.attempted = true;
         unsafe { self.recovery.record_unknown_once(expected) }
     }
 
     /// Observe the retained head without authorizing any recovery operation.
     pub fn head_position(&self) -> io::Result<Option<crate::transaction_record::JournalPosition>> {
         self.recovery.head_position()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn duplicate_for_test(&self) -> io::Result<RetainedJournalDescriptors> {
+        self.recovery.duplicate_for_custodian()
     }
 }
 
@@ -184,13 +200,32 @@ impl RetainedRecovery {
 }
 
 /// Send one atomic bundle. Originals remain with the sender on every outcome.
+#[cfg(test)]
 pub(crate) fn send(
     socket: &UnixDatagram,
     nonce: [u8; 16],
     fds: [BorrowedFd<'_>; 4],
 ) -> io::Result<()> {
+    send_inner(socket, nonce, MAGIC, &fds)
+}
+
+/// Send a single correlated bundle without relinquishing any original handle.
+pub(crate) fn send_fenced(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    fds: [BorrowedFd<'_>; 10],
+) -> io::Result<()> {
+    send_inner(socket, nonce, FENCED_MAGIC, &fds)
+}
+
+fn send_inner(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    magic: &[u8; 8],
+    fds: &[BorrowedFd<'_>],
+) -> io::Result<()> {
     let mut payload = [0u8; MESSAGE_LEN];
-    payload[..8].copy_from_slice(MAGIC);
+    payload[..8].copy_from_slice(magic);
     payload[8..].copy_from_slice(&nonce);
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
@@ -202,12 +237,13 @@ pub(crate) fn send(
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
     msg.msg_controllen =
-        unsafe { libc::CMSG_SPACE((4 * mem::size_of::<libc::c_int>()) as u32) } as usize;
+        unsafe { libc::CMSG_SPACE((fds.len() * mem::size_of::<libc::c_int>()) as u32) } as usize;
     unsafe {
         let header = libc::CMSG_FIRSTHDR(&msg);
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN((4 * mem::size_of::<libc::c_int>()) as u32) as usize;
+        (*header).cmsg_len =
+            libc::CMSG_LEN((fds.len() * mem::size_of::<libc::c_int>()) as u32) as usize;
         for (index, fd) in fds.iter().enumerate() {
             libc::CMSG_DATA(header)
                 .cast::<libc::c_int>()
@@ -243,7 +279,8 @@ pub unsafe fn receive(
     nonce: [u8; 16],
     timeout: Duration,
 ) -> Result<RetainedJournalDescriptors, ReceiveError> {
-    unsafe { receive_inner(socket, nonce, timeout, false) }.map(|(bundle, _)| bundle)
+    let (fds, _) = receive_inner(socket, nonce, timeout, false, MAGIC, 4)?;
+    unsafe { validate_journal(fds) }
 }
 
 /// Receive descriptors together with kernel-reported credentials. The caller
@@ -259,19 +296,61 @@ pub unsafe fn receive_observed(
     nonce: [u8; 16],
     timeout: Duration,
 ) -> Result<ObservedHandoff, ReceiveError> {
-    let (descriptors, sender) = unsafe { receive_inner(socket, nonce, timeout, true) }?;
+    let (fds, sender) = receive_inner(socket, nonce, timeout, true, MAGIC, 4)?;
+    let descriptors = unsafe { validate_journal(fds) }?;
     Ok(ObservedHandoff {
         descriptors,
         sender: sender.expect("credential presence checked"),
     })
 }
 
-unsafe fn receive_inner(
+/// Receive the complete retained boundary on one versioned datagram.
+///
+/// # Safety
+/// Satisfy `receive_observed` requirements for every descriptor, authenticate
+/// the actual sender independently and preserve all rejected descriptors.
+pub unsafe fn receive_fenced_observed(
+    socket: &UnixDatagram,
+    nonce: [u8; 16],
+    timeout: Duration,
+) -> Result<ObservedFencedHandoff, ReceiveError> {
+    let (mut fds, sender) = receive_inner(socket, nonce, timeout, true, FENCED_MAGIC, 10)?;
+    let rest = fds.split_off(4);
+    let descriptors = match unsafe { validate_journal(fds) } {
+        Ok(bundle) => bundle,
+        Err(mut failure) => {
+            failure.descriptors.extend(rest);
+            return Err(failure);
+        }
+    };
+    let [group, manager, guardian, launcher, owner, watchdog]: [OwnedFd; 6] =
+        rest.try_into().expect("six boundary descriptors");
+    Ok(ObservedFencedHandoff {
+        descriptors,
+        group,
+        writers: [manager, guardian, launcher, owner, watchdog],
+        sender: sender.expect("credential presence checked"),
+    })
+}
+
+unsafe fn validate_journal(fds: Vec<OwnedFd>) -> Result<RetainedJournalDescriptors, ReceiveError> {
+    let [root, entries, staging, lock]: [OwnedFd; 4] = fds.try_into().expect("four descriptors");
+    unsafe { RetainedJournalDescriptors::from_received(root, entries, staging, lock) }.map_err(
+        |failure| ReceiveError {
+            error: failure.error,
+            descriptors: failure.bundle.into_fds().into(),
+        },
+    )
+}
+
+fn receive_inner(
     socket: &UnixDatagram,
     nonce: [u8; 16],
     timeout: Duration,
     require_credentials: bool,
-) -> Result<(RetainedJournalDescriptors, Option<SenderCredentials>), ReceiveError> {
+    magic: &[u8; 8],
+    expected_fds: usize,
+) -> Result<(Vec<OwnedFd>, Option<SenderCredentials>), ReceiveError> {
     let fail = |error| ReceiveError {
         error,
         descriptors: Vec::new(),
@@ -398,12 +477,12 @@ unsafe fn receive_inner(
         }
     }
     if count as usize != MESSAGE_LEN
-        || &payload[..8] != MAGIC
+        || &payload[..8] != magic
         || payload[8..] != nonce
         || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
         || invalid
         || headers != 1
-        || descriptors.len() != 4
+        || descriptors.len() != expected_fds
         || (require_credentials && credentials.is_none_or(|value| value.pid <= 0))
     {
         return Err(ReceiveError {
@@ -414,20 +493,155 @@ unsafe fn receive_inner(
             descriptors,
         });
     }
-    let [root, entries, staging, lock]: [OwnedFd; 4] =
-        descriptors.try_into().expect("four descriptors");
-    unsafe { RetainedJournalDescriptors::from_received(root, entries, staging, lock) }
-        .map(|bundle| (bundle, credentials))
-        .map_err(|failure| ReceiveError {
-            error: failure.error,
-            descriptors: failure.bundle.into_fds().into(),
-        })
+    Ok((descriptors, credentials))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
+
+    #[test]
+    fn fenced_bundle_preserves_distinct_writer_identity_and_order() -> io::Result<()> {
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let (_parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let group = std::fs::File::open("/dev/null")?;
+        let mut children = Vec::new();
+        let mut writers = Vec::new();
+        for _ in 0..5 {
+            let child = Child(std::process::Command::new("sleep").arg("30").spawn()?);
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.0.id(), 0) as i32 };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            writers.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            children.push(child);
+        }
+        let (sender, receiver) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+        send_fenced(
+            &sender,
+            [6; 16],
+            [
+                root,
+                entries,
+                staging,
+                lock,
+                group.as_fd(),
+                writers[0].as_fd(),
+                writers[1].as_fd(),
+                writers[2].as_fd(),
+                writers[3].as_fd(),
+                writers[4].as_fd(),
+            ],
+        )?;
+        let received =
+            unsafe { receive_fenced_observed(&receiver, [6; 16], Duration::from_secs(1)) }
+                .map_err(|error| error.error)?;
+        for (writer, child) in received.writers.iter().zip(&children) {
+            crate::supervisor_transfer::verify_pidfd_target(writer, child.0.id())?;
+        }
+        assert!(
+            crate::supervisor_transfer::verify_pidfd_target(
+                &received.writers[0],
+                children[1].0.id()
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fenced_bundle_is_atomic_versioned_and_retains_all_rejected_descriptors() -> io::Result<()> {
+        let (_parent, journal) = journal()?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root, entries, staging, lock] = bundle.as_fds();
+        let group = std::fs::File::open("/dev/null")?;
+        let fd = group.as_fd();
+        let fds = [root, entries, staging, lock, fd, fd, fd, fd, fd, fd];
+        let (sender, receiver) = UnixDatagram::pair()?;
+        crate::supervisor_transfer::enable_kernel_sender_credentials(&receiver)?;
+        send_fenced(&sender, [7; 16], fds)?;
+        let error =
+            match unsafe { receive_fenced_observed(&receiver, [8; 16], Duration::from_secs(1)) } {
+                Ok(_) => panic!("wrong nonce accepted"),
+                Err(error) => error,
+            };
+        assert_eq!(error.descriptors.len(), 10);
+        send_fenced(&sender, [7; 16], fds)?;
+        let observed =
+            unsafe { receive_fenced_observed(&receiver, [7; 16], Duration::from_secs(1)) }
+                .map_err(|error| error.error)?;
+        assert_eq!(observed.sender.pid, unsafe { libc::getpid() });
+        for descriptor in observed
+            .descriptors
+            .as_fds()
+            .into_iter()
+            .chain(std::iter::once(observed.group.as_fd()))
+            .chain(observed.writers.iter().map(AsFd::as_fd))
+        {
+            assert_ne!(
+                unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+                0
+            );
+        }
+        let other_parent = tempfile::tempdir()?;
+        let other_dir = std::fs::File::open(other_parent.path())?;
+        let invalid = [
+            other_dir.as_fd(),
+            entries,
+            staging,
+            lock,
+            fd,
+            fd,
+            fd,
+            fd,
+            fd,
+            fd,
+        ];
+        send_fenced(&sender, [7; 16], invalid)?;
+        let error =
+            match unsafe { receive_fenced_observed(&receiver, [7; 16], Duration::from_secs(1)) } {
+                Ok(_) => panic!("mixed journal accepted"),
+                Err(error) => error,
+            };
+        assert_eq!(error.descriptors.len(), 10);
+        send(&sender, [7; 16], bundle.as_fds())?;
+        let error =
+            match unsafe { receive_fenced_observed(&receiver, [7; 16], Duration::from_secs(1)) } {
+                Ok(_) => panic!("legacy bundle accepted as fenced"),
+                Err(error) => error,
+            };
+        assert_eq!(error.descriptors.len(), 4);
+        let mut payload = [0; MESSAGE_LEN];
+        payload[..8].copy_from_slice(FENCED_MAGIC);
+        payload[8..].fill(7);
+        raw_send(&sender, &payload[..3], &fds)?;
+        let error =
+            match unsafe { receive_fenced_observed(&receiver, [7; 16], Duration::from_secs(1)) } {
+                Ok(_) => panic!("truncated payload accepted"),
+                Err(error) => error,
+            };
+        assert_eq!(error.descriptors.len(), 10);
+        let many = [fd; 100];
+        raw_send(&sender, &payload, &many)?;
+        let error =
+            match unsafe { receive_fenced_observed(&receiver, [7; 16], Duration::from_secs(1)) } {
+                Ok(_) => panic!("truncated ancillary data accepted"),
+                Err(error) => error,
+            };
+        assert!(!error.descriptors.is_empty());
+        assert!(error.descriptors.len() < many.len());
+        Ok(())
+    }
 
     #[test]
     fn observed_handoff_reports_sender_and_preserves_rejected_descriptors() -> io::Result<()> {

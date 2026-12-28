@@ -483,9 +483,21 @@ unsafe fn monitor_and_hold_with_lock(
     let _observed = observe(&channel, identities.each_ref(), timeout);
     // SAFETY: the caller authenticates and protects the retained handles.
     let fenced = unsafe { fence_known_writers(&group, &identities, timeout) };
-    transfer_after_known_fence(&fenced, &handoff, &lock, &directories);
-    // F certifies only that the manager/cgroup fencing call succeeded.
-    let status = if fenced.is_ok() { b"F" } else { b"E" };
+    let delivery = transfer_after_known_fence(
+        &fenced,
+        &handoff,
+        &lock,
+        &directories,
+        group.as_fd(),
+        &identities,
+    );
+    // F certifies fencing and, when requested, successful local handoff send.
+    let status =
+        if fenced.is_ok() && delivery != crate::custodian_recovery_status::HandoffStatus::Failed {
+            b"F"
+        } else {
+            b"E"
+        };
     let _ = unsafe {
         libc::send(
             channel.as_raw_fd(),
@@ -496,7 +508,7 @@ unsafe fn monitor_and_hold_with_lock(
     };
     if let Some(listener) = &listener {
         std::hint::black_box((&channel, &group, &identities, &lock, &directories, &handoff));
-        crate::custodian_recovery_status::serve_retained(listener, fenced.is_ok());
+        crate::custodian_recovery_status::serve_retained(listener, fenced.is_ok(), delivery);
     }
     loop {
         std::thread::park();
@@ -517,10 +529,13 @@ fn transfer_after_known_fence(
     handoff: &Option<(std::os::unix::net::UnixDatagram, [u8; 16])>,
     lock: &Option<OwnedFd>,
     directories: &[OwnedFd],
-) {
+    group: std::os::fd::BorrowedFd<'_>,
+    identities: &[OwnedFd; 5],
+) -> crate::custodian_recovery_status::HandoffStatus {
+    use crate::custodian_recovery_status::HandoffStatus;
     if let (Ok(()), Some((socket, nonce)), Some(lock)) = (fenced, handoff, lock) {
         if directories.len() == 3 {
-            let _ = crate::recovery_handoff::send(
+            return match crate::recovery_handoff::send_fenced(
                 socket,
                 *nonce,
                 [
@@ -528,10 +543,21 @@ fn transfer_after_known_fence(
                     directories[1].as_fd(),
                     directories[2].as_fd(),
                     lock.as_fd(),
+                    group,
+                    identities[0].as_fd(),
+                    identities[1].as_fd(),
+                    identities[2].as_fd(),
+                    identities[3].as_fd(),
+                    identities[4].as_fd(),
                 ],
-            );
+            ) {
+                Ok(()) => HandoffStatus::Sent,
+                Err(_) => HandoffStatus::Failed,
+            };
         }
+        return HandoffStatus::Failed;
     }
+    HandoffStatus::NotAttempted
 }
 
 /// Fence known writer processes and the protected cgroup; unknown aliases and
@@ -949,6 +975,66 @@ mod tests {
     use std::process::{Child, Command};
 
     #[test]
+    fn handoff_reports_delivery_and_missing_or_disconnected_receivers() -> io::Result<()> {
+        use crate::custodian_recovery_status::HandoffStatus;
+        use std::os::unix::net::UnixDatagram;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("journal");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("entries"))?;
+        std::fs::create_dir(root.join("staging"))?;
+        std::fs::write(root.join("lock"), b"")?;
+        let journal = unsafe { crate::transaction_record::ProtectedJournal::open(&root) }?;
+        let bundle = journal.duplicate_for_custodian()?;
+        let [root_fd, entries, staging, lock] = bundle.as_fds();
+        let directories = [
+            root_fd.try_clone_to_owned()?,
+            entries.try_clone_to_owned()?,
+            staging.try_clone_to_owned()?,
+        ];
+        let lock = Some(lock.try_clone_to_owned()?);
+        let group = std::fs::File::open("/dev/null")?;
+        let identities: [OwnedFd; 5] = std::array::from_fn(|_| group.try_clone().unwrap().into());
+        let (sender, receiver) = UnixDatagram::pair()?;
+        let handoff = Some((sender, [9; 16]));
+        assert_eq!(
+            transfer_after_known_fence(
+                &Ok(()),
+                &handoff,
+                &lock,
+                &directories[..2],
+                group.as_fd(),
+                &identities
+            ),
+            HandoffStatus::Failed
+        );
+        assert_eq!(
+            transfer_after_known_fence(
+                &Ok(()),
+                &handoff,
+                &lock,
+                &directories,
+                group.as_fd(),
+                &identities
+            ),
+            HandoffStatus::Sent
+        );
+        drop(receiver);
+        assert_eq!(
+            transfer_after_known_fence(
+                &Ok(()),
+                &handoff,
+                &lock,
+                &directories,
+                group.as_fd(),
+                &identities
+            ),
+            HandoffStatus::Failed
+        );
+        Ok(())
+    }
+
+    #[test]
     fn failed_fence_sends_no_bundle_and_retains_originals() -> io::Result<()> {
         use std::os::unix::net::UnixDatagram;
         let parent = tempfile::tempdir()?;
@@ -968,11 +1054,19 @@ mod tests {
         let lock = Some(lock.try_clone_to_owned()?);
         let (sender, receiver) = UnixDatagram::pair()?;
         let handoff = Some((sender, [2; 16]));
-        transfer_after_known_fence(
+        let group = std::fs::File::open("/dev/null")?;
+        let identities: [OwnedFd; 5] = std::array::from_fn(|_| group.try_clone().unwrap().into());
+        let delivery = transfer_after_known_fence(
             &Err(io::Error::other("injected fence failure")),
             &handoff,
             &lock,
             &directories,
+            group.as_fd(),
+            &identities,
+        );
+        assert_eq!(
+            delivery,
+            crate::custodian_recovery_status::HandoffStatus::NotAttempted
         );
         let failure = unsafe {
             crate::recovery_handoff::receive(&receiver, [2; 16], Duration::from_millis(20))
@@ -1028,7 +1122,19 @@ mod tests {
             crate::recovery_supervision::wait_exited,
         );
         assert!(result.is_err());
-        transfer_after_known_fence(&result, &handoff, &lock, &directories);
+        let group = std::fs::File::open("/dev/null")?;
+        let delivery = transfer_after_known_fence(
+            &result,
+            &handoff,
+            &lock,
+            &directories,
+            group.as_fd(),
+            &identities,
+        );
+        assert_eq!(
+            delivery,
+            crate::custodian_recovery_status::HandoffStatus::NotAttempted
+        );
         let failure = unsafe {
             crate::recovery_handoff::receive(&receiver, [4; 16], Duration::from_millis(20))
         }

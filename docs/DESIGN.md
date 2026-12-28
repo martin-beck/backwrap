@@ -132,11 +132,23 @@ sender authenticity, writer exclusion, or authority to recover.
 A retained recovery owner can bind the adopted journal to a cgroup and five
 individually retained writer identities. Its single recovery attempt checks the
 journal association, observes all identities exited and requires an empty
-cgroup before recording ExecutionUnknown. Every failure retains the handles
-and consumes the attempt. This does not authenticate the handles, establish
+cgroup before recording ExecutionUnknown. Observation failures retain the
+handles and may be rechecked; a journal publication attempt cannot be retried.
+This does not authenticate the handles, establish
 that the writer list is complete, prevent migration, establish mount quiescence
 or survive failure of the outer recovery owner. Those remain independent caller
 obligations; this is not production recovery or permission to clean up.
+The custodian now sends the journal, retained cgroup and known writer pidfds
+together in one versioned datagram after its fencing attempt succeeds. The
+receiver retains every installed descriptor on malformed or mismatched input.
+The custodian status reports whether this datagram was not attempted, sent,
+or failed. Sent means only that the local socket accepted the datagram, not
+that the recipient received or adopted it; a failed send retains custody and
+is not retried automatically. The launcher can still be alive when the bundle
+arrives, so the recovery owner checks every retained identity before its one
+publication attempt and may recheck a transient liveness observation.
+The transfer is not authentication, proof that all writers are represented,
+or a restart-safe recovery service; sender and path protection remain required.
 
 The internal transaction-owner launcher now retains a dedicated owner process,
 sole preparation gate, journal, cgroup and guardian handles. It permits its
