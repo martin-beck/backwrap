@@ -555,6 +555,49 @@ fn tracee_owner_fixture() -> (
 }
 
 #[test]
+fn tracer_thread_exit_kills_attached_helper_but_drop_alone_does_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (mut child, mut status, _gate, receiver) = spawn_with_identity(&marker);
+    // SAFETY: this test owns the only sender and the gated child.
+    let retained =
+        unsafe { backwrap::supervisor_transfer::receive_helper_pidfd_and_ack(&receiver) }.unwrap();
+    let mut ready = String::new();
+    status.read_line(&mut ready).unwrap();
+    assert_eq!(ready, "READY\n");
+    let (attached_tx, attached_rx) = std::sync::mpsc::sync_channel(0);
+    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel(0);
+    let tracer = std::thread::spawn(move || {
+        // SAFETY: the test thread exclusively owns tracing and wait state.
+        let mut observer = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
+        observer.attach(Duration::from_secs(5)).unwrap();
+        drop(observer);
+        attached_tx.send(()).unwrap();
+        exit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    attached_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(!marker.exists());
+    exit_tx.send(()).unwrap();
+    tracer.join().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        if let Some(exit) = child.try_wait().unwrap() {
+            break exit;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("tracee survived tracer thread exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(exit.signal(), Some(libc::SIGKILL));
+    assert!(!marker.exists());
+}
+
+#[test]
 fn tracee_owner_closed_gate_never_observes_exec() {
     let (child, gate, mut observer, temp) = tracee_owner_fixture();
     observer.attach(Duration::from_secs(5)).unwrap();
@@ -747,6 +790,12 @@ fn nested_observer_death_before_release_is_recovered() {
 
 #[test]
 #[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
+fn nested_tracer_death_at_gate_kills_helper() {
+    nested_tracer_fixture(NestedFixture::TracerDeathAtGate);
+}
+
+#[test]
+#[ignore = "requires a disposable guest with bubblewrap, cgroup v2 and ptrace"]
 fn nested_observer_death_after_release_is_recovered() {
     nested_tracer_fixture(NestedFixture::ObserverDeathAfter);
 }
@@ -814,6 +863,7 @@ enum NestedFixture {
     Timeout,
     ObserverDeathBefore,
     ObserverDeathAfter,
+    TracerDeathAtGate,
     LostAck,
     LostEvent,
     ParentExit,
@@ -833,13 +883,16 @@ fn nested_tracer_fixture(case: NestedFixture) {
         NestedFixture::ClosedGate
             | NestedFixture::ObserverDeathBefore
             | NestedFixture::ObserverDeathAfter
+            | NestedFixture::TracerDeathAtGate
             | NestedFixture::LostAck
             | NestedFixture::LostEvent
             | NestedFixture::ParentExit
     );
     let timeout_case = matches!(
         case,
-        NestedFixture::Timeout | NestedFixture::ObserverDeathBefore
+        NestedFixture::Timeout
+            | NestedFixture::ObserverDeathBefore
+            | NestedFixture::TracerDeathAtGate
     );
     let post_release_case = matches!(
         case,
@@ -850,6 +903,7 @@ fn nested_tracer_fixture(case: NestedFixture) {
     let parent_exit_case = case == NestedFixture::ParentExit;
     let surviving_descendant_case = case == NestedFixture::SurvivingDescendant;
     let unexpected_signal_case = case == NestedFixture::UnexpectedSignal;
+    let gate_stop_case = case == NestedFixture::TracerDeathAtGate;
     use std::os::fd::IntoRawFd;
     const LAUNCHER: &str = "BACKWRAP_NESTED_LAUNCHER_TEST";
     if std::env::var_os(LAUNCHER).is_some() {
@@ -1355,6 +1409,11 @@ fn nested_tracer_fixture(case: NestedFixture) {
         }
         if preplace && close_gate && (timeout_case || post_release_case) {
             let post_release = post_release_case;
+            let duplicate_gate = if gate_stop_case {
+                Some(gate_writer.as_ref().unwrap().try_clone()?)
+            } else {
+                None
+            };
             let (mut owner, mut observer) = std::os::unix::net::UnixStream::pair()?;
             owner.set_read_timeout(Some(Duration::from_secs(5)))?;
             // SAFETY: this disposable single-test guest child uses only the
@@ -1367,8 +1426,13 @@ fn nested_tracer_fixture(case: NestedFixture) {
                 drop(owner);
                 // SAFETY: the fixture keeps the helper gated and unreaped.
                 let mut tracee = unsafe { backwrap::exec_observation::NestedTracee::new(retained) };
-                let ready = tracee.attach(Duration::from_secs(5)).is_ok()
-                    && observer.write_all(b"R").is_ok();
+                let attached = if gate_stop_case {
+                    // SAFETY: this fixture exclusively owns the helper and gate.
+                    unsafe { tracee.attach_at_gate(gate_fd, Duration::from_secs(5)) }
+                } else {
+                    tracee.attach(Duration::from_secs(5))
+                };
+                let ready = attached.is_ok() && observer.write_all(b"R").is_ok();
                 if ready {
                     let mut byte = [0];
                     if post_release {
@@ -1412,6 +1476,9 @@ fn nested_tracer_fixture(case: NestedFixture) {
             owner.read_exact(&mut ready)?;
             if ready != *b"R" {
                 return Err(std::io::Error::other("observer failed to attach").into());
+            }
+            if gate_stop_case {
+                gate_writer.as_mut().unwrap().write_all(b"G")?;
             }
             if post_release {
                 gate_writer.as_mut().unwrap().write_all(b"G")?;
@@ -1462,6 +1529,21 @@ fn nested_tracer_fixture(case: NestedFixture) {
             {
                 return Err(std::io::Error::other("observer death not confirmed").into());
             }
+            let mut helper_exit = libc::pollfd {
+                fd: retained.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Confirm kernel tracee death before closing the gate or fencing the cgroup.
+            if unsafe { libc::poll(&mut helper_exit, 1, 5000) } != 1
+                || helper_exit.revents & libc::POLLIN == 0
+            {
+                return Err(std::io::Error::other("tracee survived tracer death").into());
+            }
+            if marker.exists() {
+                return Err(std::io::Error::other("payload ran after tracer death").into());
+            }
+            drop(duplicate_gate);
             drop(gate_writer.take());
             group
                 .as_ref()

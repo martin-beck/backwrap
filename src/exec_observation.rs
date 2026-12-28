@@ -112,8 +112,11 @@ impl NestedTracee {
 
     /// Seize and interrupt the gated tracee. Errors retain this owner, possibly
     /// with a tracee still attached or stopped; they do not prove termination.
+    /// Linux kills the tracee if this tracer thread exits while the attachment
+    /// remains. Dropping this value while the tracer lives does not trigger that
+    /// behavior. This does not fence descendants or protect after detachment.
     pub fn attach(&mut self, timeout: Duration) -> io::Result<()> {
-        self.attach_with_options(timeout, libc::PTRACE_O_TRACEEXEC)
+        self.attach_with_options(timeout, libc::PTRACE_O_TRACEEXEC | libc::PTRACE_O_EXITKILL)
     }
 
     fn attach_with_options(&mut self, timeout: Duration, options: libc::c_int) -> io::Result<()> {
@@ -177,7 +180,7 @@ impl NestedTracee {
     ) -> io::Result<()> {
         self.attach_with_options_and_check(
             timeout,
-            libc::PTRACE_O_TRACEEXEC | libc::PTRACE_O_TRACESYSGOOD,
+            libc::PTRACE_O_TRACEEXEC | libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL,
             check,
         )?;
         let pid = self.active_pid()?;

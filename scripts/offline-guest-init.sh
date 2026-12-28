@@ -898,6 +898,9 @@ if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     run_helper_gate_test nested_observer_death_before_release_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
+    run_helper_gate_test nested_tracer_death_at_gate_kills_helper
+fi
+if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
     run_helper_gate_test nested_observer_death_after_release_is_recovered
 fi
 if [ "$result" -eq 0 ] && [ -x /helper-gate-test ]; then
