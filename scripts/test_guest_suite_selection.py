@@ -54,7 +54,7 @@ class GuestSuiteSelectionTests(unittest.TestCase):
         wrapper = scripts / "offline-guest-test.sh"
         init = (scripts / "offline-guest-init.sh").read_text()
         names = re.findall(r"^\s*run_helper_gate_test ([A-Za-z0-9_]+)$", init, re.MULTILINE)
-        self.assertEqual(len(names), 17)
+        self.assertEqual(len(names), 18)
         self.assertEqual(len(set(names)), len(names))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -86,7 +86,7 @@ class GuestSuiteSelectionTests(unittest.TestCase):
         scripts = Path(__file__).parent
         init = (scripts / "offline-guest-init.sh").read_text()
         names = re.findall(r"^\s*run_helper_gate_test ([A-Za-z0-9_]+)$", init, re.MULTILINE)
-        self.assertEqual(len(names), 17)
+        self.assertEqual(len(names), 18)
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "console.log"
             command = ["python3", str(scripts / "check_helper_gate_log.py"),
